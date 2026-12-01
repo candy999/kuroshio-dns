@@ -8,7 +8,7 @@
 //! | `/api/public/info` | 連線資訊（DoH 網址、DoT 主機、IP） |
 //! | `/apple/doh.mobileconfig`、`/apple/dot.mobileconfig` | iPhone / iPad / Mac 描述檔 |
 //! | `/favicon.ico`、`/favicon.svg`、`/robots.txt` | 圖示、禁止搜尋引擎收錄 |
-//! | `site.detailPath`（預設 `/detail`）`/` | 隱藏的詳細數據頁（不出現在首頁任何連結），`…/api/*` 是唯讀的管理 API |
+//! | `site.detailPath`（預設 `/detail`）`/` | 隱藏的詳細數據頁（不出現在首頁任何連結），`…/api/*` 是唯讀的管理 API。對外開放時預設路徑換成快照目錄裡的隨機路徑（[`effective_detail_path`]，3.5.3） |
 //!
 //! 網頁檔放在 `data/site/`（執行期是 `app::share_dir(cfg)/site/`），`site.htmlFile` / `site.detailFile`
 //! 可以換成自己的版本；檔案裡的 `{{HOST}}` 換成網域、`{{DOH_PATH}}` 換成 DoH 路徑。
@@ -78,6 +78,9 @@ pub const READ_ONLY: &[&str] = &[
     "/api/filter/check",
     "/api/routing",
 ];
+
+/// 對外開放時詳細頁不開放的唯讀 API（3.5.3）：會列出這台查過哪些網域（CDN 網域資料庫）。管理 API 照舊
+pub const PUBLIC_HIDDEN: &[&str] = &["/api/cdn/domains"];
 
 /// 詳細數據頁的預設路徑
 const DEFAULT_DETAIL_PATH: &str = "/detail";
@@ -330,6 +333,115 @@ pub fn detail_path(configured: &str, doh_path: &str) -> String {
     p
 }
 
+/// 對外開放時，詳細頁的隨機路徑存在快照目錄的這個檔（3.5.3；一行，例如 `/d-0123456789abcdef`）
+pub const DETAIL_PATH_FILE: &str = "site-detail-path.txt";
+
+/// 詳細頁實際用的路徑（[`effective_detail_path`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailPath {
+    pub path: String,
+    /// 對外開放、設定是預設的 `/detail`：用快照目錄裡的隨機路徑
+    pub random: bool,
+}
+
+fn random_detail_path() -> String {
+    use kuroshio_community::util::{hex, random_bytes};
+    format!("/d-{}", hex(&random_bytes::<8>()))
+}
+
+/// 存起來的隨機路徑格式對不對（`/d-` 加 16 個小寫十六進位字元）
+fn valid_random_path(s: &str) -> bool {
+    s.strip_prefix("/d-")
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// DoH 路徑（`listen.doh.path`，不是 `/` 開頭的用 `/dns-query`）
+fn doh_path_of(cfg: &Value) -> String {
+    get(cfg, "listen.doh.path")
+        .and_then(Value::as_str)
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or("/dns-query")
+        .to_string()
+}
+
+fn save_random_path(file: &Path) -> String {
+    let p = random_detail_path();
+    match crate::persist::write_atomic(file, format!("{p}\n").as_bytes()) {
+        Ok(()) => info!(
+            "公開頁對外開放：詳細頁改用不好猜的隨機路徑 {p}（存在 {}，重新啟動沿用）",
+            file.display()
+        ),
+        Err(e) => warn!("詳細頁的隨機路徑存不進 {}：{e}（這次先用 {p}，重新啟動會換一個）", file.display()),
+    }
+    p
+}
+
+/// 詳細頁實際用的路徑（3.5.3）。公開頁對外開放（[`site_public`]）、而且設定的路徑是預設的 `/detail`
+/// （沒填、填 `/detail`、填了不能用的路徑）時，改用快照目錄裡的隨機路徑：第一次產生，之後沿用。
+/// 詳細頁只靠「知道路徑」保護，預設路徑大家都猜得到。沒對外開放（只在區網）照舊用設定的路徑
+pub fn effective_detail_path(cfg: &Value) -> DetailPath {
+    let dp = detail_path(
+        get(cfg, "site.detailPath").and_then(Value::as_str).unwrap_or(DEFAULT_DETAIL_PATH),
+        &doh_path_of(cfg),
+    );
+    if dp != DEFAULT_DETAIL_PATH || !site_public(cfg) {
+        return DetailPath { path: dp, random: false };
+    }
+    let file = crate::app::persist_dir(cfg).join(DETAIL_PATH_FILE);
+    let saved = std::fs::read_to_string(&file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| valid_random_path(s));
+    let path = saved.unwrap_or_else(|| save_random_path(&file));
+    DetailPath { path, random: true }
+}
+
+/// 重新產生詳細頁的隨機路徑（管理頁的「重新產生」；3.5.3）。不是用隨機路徑（沒對外開放、自己設了路徑）時回 None。
+/// 新的路徑在重新載入設定之後生效
+pub fn regenerate_detail_path(cfg: &Value) -> Option<String> {
+    if !effective_detail_path(cfg).random {
+        return None;
+    }
+    Some(save_random_path(&crate::app::persist_dir(cfg).join(DETAIL_PATH_FILE)))
+}
+
+/// 自己設的詳細頁路徑很好猜（3.5.3）：去掉開頭的 `/` 之後不到 12 個字元，或是常見的字
+pub fn guessable_detail_path(p: &str) -> bool {
+    const COMMON: [&str; 12] = [
+        "detail",
+        "details",
+        "stats",
+        "status",
+        "admin",
+        "dashboard",
+        "dns",
+        "kuroshio",
+        "data",
+        "info",
+        "private",
+        "secret",
+    ];
+    let s = p.trim_matches('/').to_ascii_lowercase();
+    s.chars().count() < 12 || COMMON.iter().any(|w| s == *w || s == format!("kuroshio-{w}"))
+}
+
+/// 對外開放、詳細頁還在很好猜的路徑時的提醒（3.5.3；沒有是 None）。預設的 `/detail` 已經換成隨機路徑，
+/// 這裡是自己設了短路徑的情況
+pub fn guessable_detail_note(cfg: &Value) -> Option<String> {
+    // 不讀寫快照目錄：預設的 `/detail` 在對外開放時一定是隨機路徑
+    let dp = detail_path(
+        get(cfg, "site.detailPath").and_then(Value::as_str).unwrap_or(DEFAULT_DETAIL_PATH),
+        &doh_path_of(cfg),
+    );
+    (site_public(cfg) && dp != DEFAULT_DETAIL_PATH && guessable_detail_path(&dp)).then(|| {
+        format!(
+            "公開頁對外開放，詳細頁的路徑 {} 很容易猜到（site.detailPath）：詳細頁只靠路徑保護，\
+             建議改成不好猜的路徑，或改回 /detail 讓黑潮自動換成隨機路徑",
+            dp
+        )
+    })
+}
+
 fn r4(x: f64) -> f64 {
     (x * 10000.0).round() / 10000.0
 }
@@ -364,6 +476,10 @@ pub struct Site {
     html_file: PathBuf,
     detail_file: PathBuf,
     detail_path: String,
+    /// 詳細頁用的是快照目錄裡的隨機路徑（對外開放、設定是預設的 `/detail`；3.5.3）
+    detail_random: bool,
+    /// 公開頁對外開放（[`site_public`]）：詳細頁的唯讀 API 再收斂（3.5.3，見 [`Site::read_only_api`]）
+    public: bool,
     doh_path: String,
     /// 設定算出來的對外 DoH 埠號（請求的 Host 標頭沒帶網域時用，見 [`Site::port_for`]）
     doh_port: u16,
@@ -441,15 +557,8 @@ impl Site {
             .and_then(Value::as_str)
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
             .unwrap_or_default();
-        let doh_path = get(cfg, "listen.doh.path")
-            .and_then(Value::as_str)
-            .filter(|p| p.starts_with('/'))
-            .unwrap_or("/dns-query")
-            .to_string();
-        let dp = detail_path(
-            get(cfg, "site.detailPath").and_then(Value::as_str).unwrap_or(DEFAULT_DETAIL_PATH),
-            &doh_path,
-        );
+        let doh_path = doh_path_of(cfg);
+        let DetailPath { path: dp, random } = effective_detail_path(cfg);
         if hostname.is_empty() {
             info!("公開網頁：沒有設定 site.hostname，網頁改用瀏覽器連進來的網域；詳細數據頁在 {dp}/");
         } else {
@@ -458,7 +567,12 @@ impl Site {
         if let Some(n) = public_min_clients_note(cfg) {
             warn!("{n}");
         }
+        if let Some(n) = guessable_detail_note(cfg) {
+            warn!("{n}");
+        }
         Some(Arc::new(Site {
+            detail_random: random,
+            public: site_public(cfg),
             presence,
             about: crate::about::json(cfg),
             min_clients: min_clients(cfg),
@@ -531,6 +645,18 @@ impl Site {
 
     pub fn detail_path(&self) -> &str {
         &self.detail_path
+    }
+
+    /// 管理頁顯示詳細頁網址用（`/api/status` 的 `site`；3.5.3）
+    pub fn status_json(&self) -> Value {
+        let url = (!self.hostname.is_empty()).then(|| format!("{}{}/", https_origin(&self.hostname, self.doh_port), self.detail_path));
+        json!({
+            "public": self.public,
+            "detailPath": self.detail_path,
+            "detailUrl": url,
+            "detailRandom": self.detail_random,
+            "detailGuessable": self.public && !self.detail_random && guessable_detail_path(&self.detail_path),
+        })
     }
 
     /// 這個請求要顯示的網域：設定 → Host 標頭 → 佔位網域
@@ -686,8 +812,11 @@ impl Site {
 
     /// 詳細頁的唯讀管理 API：只開放 [`READ_ONLY`]。這一頁在公開的 DoH 埠上、只靠路徑保護，所以回應要再整理：
     /// 用戶端 IP 打馬賽克、不帶本機的資料夾路徑、追蹤不回報內部位址通不通，花力氣的 API 有次數上限
+    ///
+    /// 對外開放時（3.5.3）再收斂：列出具體網域的 API（[`PUBLIC_HIDDEN`]，CDN 網域資料庫）不開放；狀態裡的網域排行
+    /// 換成跟公開首頁一樣的匿名排行（`site.minClients`）；追蹤不回報快取與網域資料庫的紀錄（看得出最近有沒有人查過）
     pub async fn read_only_api(&self, sub: &str, q: &HashMap<String, String>) -> SiteResponse {
-        if !READ_ONLY.contains(&sub) {
+        if !READ_ONLY.contains(&sub) || (self.public && PUBLIC_HIDDEN.contains(&sub)) {
             return json_resp(404, &json!({ "error": "not found" }), "no-store");
         }
         let busy = || json_resp(429, &json!({ "error": "查詢太頻繁，請稍後再試" }), "no-store");
@@ -732,9 +861,25 @@ impl Site {
             "/api/status" => {
                 mask_clients(&mut body);
                 strip_paths(&mut body);
+                if self.public {
+                    let stats = &state.resolver.stats;
+                    let rank = |blocked| anon_top(stats.anon_ranking(1, blocked, self.min_clients, 20));
+                    if let Some(s) = body.get_mut("stats").filter(|s| s.is_object()) {
+                        s["topDomains"] = rank(false);
+                        s["topBlocked"] = rank(true);
+                    }
+                }
             }
             "/api/benchmark" => strip_paths(&mut body),
-            "/api/trace" => hide_internal_probes(&mut body),
+            "/api/trace" => {
+                hide_internal_probes(&mut body);
+                if self.public {
+                    if let Some(o) = body.as_object_mut() {
+                        o.remove("cache");
+                        o.remove("cdnDb");
+                    }
+                }
+            }
             _ => {}
         }
         // 其他 API（工作狀態、錯誤訊息…）的文字裡也可能帶本機路徑：一律換掉
@@ -771,7 +916,7 @@ impl Site {
 
     /// 讀網頁檔並代入網域（檔案有改就重新讀）。佔位字：`{{HOST}}` 網域、`{{DOH_PATH}}` DoH 路徑、
     /// `{{DOH_URL}}` 完整的 DoH 網址（埠號不是 443 時帶埠號）、`{{SITE_URL}}` 這一頁的網址、`{{DOH_PORT}}` DoH 埠號、
-    /// `{{DOH_HOSTPORT}}` 網域加埠號（443 時只有網域）
+    /// `{{DOH_HOSTPORT}}` 網域加埠號（443 時只有網域）、`{{DETAIL_HIDE}}` 詳細頁不顯示的區塊（逗號分隔；3.5.3）
     fn page(&self, file: &Path, host: &str, port: u16) -> Option<String> {
         let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
         let text = {
@@ -800,7 +945,9 @@ impl Site {
                     &html_escape(https_origin(host, port).trim_start_matches("https://")),
                 )
                 .replace("{{HOST}}", &html_escape(host))
-                .replace("{{DOH_PATH}}", &html_escape(&self.doh_path)),
+                .replace("{{DOH_PATH}}", &html_escape(&self.doh_path))
+                // 詳細頁不顯示的區塊（對外開放時 CDN 網域資料庫不開放；3.5.3）
+                .replace("{{DETAIL_HIDE}}", if self.public { "domains,crosscdn" } else { "" }),
         )
     }
 
@@ -1432,6 +1579,17 @@ pub fn redact_upstream_urls(v: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// 匿名排行（`[{site, count}]`）→ 狀態的排行格式（`[{name, count}]`，詳細頁的表格用）
+fn anon_top(v: Value) -> Value {
+    Value::Array(
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| json!({ "name": r["site"], "count": r["count"] }))
+            .collect(),
+    )
 }
 
 /// `/api/status` 的 `stats.topClients[].name` 打馬賽克

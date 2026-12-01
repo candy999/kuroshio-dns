@@ -95,10 +95,12 @@ footer { padding: 40px 0; color: var(--text-3); font-size: 13px; }
 <script>
 (() => {
   const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
-  // 共用儀表板：資料來自這一頁底下的唯讀 API（api/…，已經打過馬賽克）
+  // 共用儀表板：資料來自這一頁底下的唯讀 API（api/…，已經打過馬賽克）。
+  // 對外開放時伺服器不提供 CDN 網域資料庫：hide 是伺服器代入的「要拿掉的區塊」
+  const hide = '{{DETAIL_HIDE}}'.split(',').filter(Boolean);
   const dash = KuroshioDashboard.mount($('#dash'), {
     adapter: KuroshioDashboard.publicAdapter('api/'),
-    sections: KuroshioDashboard.DETAIL_SECTIONS,
+    sections: KuroshioDashboard.DETAIL_SECTIONS.filter(s => !hide.includes(s)),
     domainsMode: 'client',
     showErrors: false,
     refreshMs: 15000

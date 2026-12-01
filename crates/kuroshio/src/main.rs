@@ -135,9 +135,14 @@ enum Cmd {
         #[arg(long)]
         uci: bool,
     },
-    /// 匯入 .kuroshio（合併，不會直接覆蓋本機比較新的資料）；服務執行中時交給服務，重新啟動後合併
+    /// 匯入 .kuroshio（合併，不會直接覆蓋本機比較新的資料）；服務執行中時交給服務，重新啟動後合併。
+    /// 預設只收分享檔；還原自己的完整備份要加 --restore
     Import {
         file: PathBuf,
+        /// 還原完整備份（換路由器）：只收完整備份，會改到上游評測結果、自訂過濾規則、社群身分。
+        /// 沒加時只收分享檔（別人給的檔案不能自己選擇完整還原）
+        #[arg(long)]
+        restore: bool,
         #[arg(short, long, default_value_os_t = default_config_path())]
         config: PathBuf,
         #[arg(long)]
@@ -319,6 +324,16 @@ enum ChainAction {
     },
     /// 立刻做一次路徑檢查與串接探測（背景進行；用 `kuroshio chain status` 看結果）
     Recheck {
+        #[arg(short, long, default_value_os_t = default_config_path())]
+        config: PathBuf,
+        #[arg(long)]
+        uci: bool,
+    },
+    /// 接受上游黑潮換過的金鑰（3.5.3）：金鑰換了時串接先暫停，確認是你換的再執行這個。
+    /// 指紋（`kuroshio chain status` 的「等待確認的指紋」）有給的話要跟等待確認的相同
+    AcceptKey {
+        /// 要接受的指紋
+        fingerprint: Option<String>,
         #[arg(short, long, default_value_os_t = default_config_path())]
         config: PathBuf,
         #[arg(long)]
@@ -1218,8 +1233,19 @@ async fn real_main(cli: Cli, threads: usize) -> Result<()> {
             println!("{}", serde_json::to_string(&v)?);
         }
         Cmd::Export { share, out, config, uci } => export_cmd(share, out, &config, uci).await?,
-        Cmd::Import { file, config, uci, json } => {
-            let r = import_cmd(&file, &config, uci, json).await;
+        Cmd::Import {
+            file,
+            restore,
+            config,
+            uci,
+            json,
+        } => {
+            let mode = if restore {
+                kuroshio::backup::Mode::Restore
+            } else {
+                kuroshio::backup::Mode::Share
+            };
+            let r = import_cmd(&file, mode, &config, uci, json).await;
             if json {
                 let v = r.unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": format!("{e:#}") }));
                 println!("{}", serde_json::to_string(&v)?);
@@ -1712,7 +1738,13 @@ async fn export_cmd(share: bool, out: Option<PathBuf>, config: &std::path::Path,
 }
 
 /// `kuroshio import`：服務執行中交給服務（重新啟動後合併），沒有執行就直接合併到磁碟
-async fn import_cmd(file: &std::path::Path, config: &std::path::Path, uci: bool, quiet: bool) -> Result<serde_json::Value> {
+async fn import_cmd(
+    file: &std::path::Path,
+    mode: kuroshio::backup::Mode,
+    config: &std::path::Path,
+    uci: bool,
+    quiet: bool,
+) -> Result<serde_json::Value> {
     use kuroshio::backup::{self, Bundle};
     let (cfg, ..) = effective(config, uci)?;
     let len = std::fs::metadata(file).with_context(|| format!("讀不到 {}", file.display()))?.len();
@@ -1721,6 +1753,8 @@ async fn import_cmd(file: &std::path::Path, config: &std::path::Path, uci: bool,
     }
     let data = std::fs::read(file).with_context(|| format!("讀不到 {}", file.display()))?;
     let bundle = Bundle::decode(&data)?;
+    // 入口跟檔案的種類要一致（3.5.3）：預設只收分享檔，完整備份要加 --restore
+    mode.check(bundle.kind)?;
     let preview = bundle.preview();
     if !quiet {
         println!("{}", backup::preview_text(&preview));
@@ -1743,7 +1777,8 @@ async fn import_cmd(file: &std::path::Path, config: &std::path::Path, uci: bool,
                 _ => None,
             };
             let t0 = backup::now_ms();
-            let (code, b) = admin_call(ep, "POST", "/api/backup/import", Some(&data), std::time::Duration::from_secs(120)).await?;
+            let path = format!("/api/backup/import?mode={}", mode.name());
+            let (code, b) = admin_call(ep, "POST", &path, Some(&data), std::time::Duration::from_secs(120)).await?;
             if code != 200 {
                 anyhow::bail!("服務拒絕匯入：{}", api_error(code, &b));
             }
@@ -2302,8 +2337,22 @@ async fn notify_cmd(event: NotifyEvent) -> i32 {
 /// `kuroshio chain status|recheck`：結束碼 0 = 成功，1 = 服務沒有回應，2 = 設定讀不到
 async fn chain_cmd(action: ChainAction) -> i32 {
     let (config, uci, method, path, json) = match action {
-        ChainAction::Status { config, uci, json } => (config, uci, "GET", "/api/chain", json),
-        ChainAction::Recheck { config, uci } => (config, uci, "POST", "/api/chain/recheck", false),
+        ChainAction::Status { config, uci, json } => (config, uci, "GET", "/api/chain".to_string(), json),
+        ChainAction::Recheck { config, uci } => (config, uci, "POST", "/api/chain/recheck".to_string(), false),
+        ChainAction::AcceptKey { fingerprint, config, uci } => {
+            // 指紋只留英數與 `-`（接進網址）
+            let fp: String = fingerprint
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            let path = if fp.is_empty() {
+                "/api/chain/accept-key".to_string()
+            } else {
+                format!("/api/chain/accept-key?fp={fp}")
+            };
+            (config, uci, "POST", path, false)
+        }
     };
     let (cfg, why) = cli_config_or_default(&config, uci, json);
     let fallback = why.is_some();
@@ -2316,7 +2365,7 @@ async fn chain_cmd(action: ChainAction) -> i32 {
         ep.1 = None;
     }
     let body = (method == "POST").then_some(&b"{}"[..]);
-    match admin_call(&ep, method, path, body, std::time::Duration::from_secs(10)).await {
+    match admin_call(&ep, method, &path, body, std::time::Duration::from_secs(10)).await {
         Err(e) => {
             match &why {
                 Some(w) => eprintln!("設定讀不到（{w}），預設的管理埠也沒有回應（{}）：{e:#}", ep.0),
@@ -2330,6 +2379,11 @@ async fn chain_cmd(action: ChainAction) -> i32 {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             } else if path == "/api/chain/recheck" {
                 println!("已開始重新偵測上游黑潮（背景進行）；稍後用 kuroshio chain status 看結果");
+            } else if path.starts_with("/api/chain/accept-key") {
+                println!(
+                    "已接受上游黑潮的新金鑰（指紋 {}），重新串接中；稍後用 kuroshio chain status 看結果",
+                    v["fingerprint"].as_str().unwrap_or("?")
+                );
             } else {
                 println!("{}", chain_status_text(&v));
             }
@@ -2365,6 +2419,16 @@ fn chain_status_text(v: &serde_json::Value) -> String {
         if let Some(p) = u["previousFingerprint"].as_str() {
             out.push(format!("  之前的指紋：{p}"));
         }
+        if let Some(h) = u["hint"].as_str() {
+            out.push(format!("  提醒：{h}"));
+        }
+    }
+    let pk = &v["pendingKey"];
+    if let Some(f) = pk["fingerprint"].as_str() {
+        out.push(format!(
+            "  等待確認的指紋：{f}（之前的 {}）：確認是你換的，執行 kuroshio chain accept-key {f}",
+            s(&pk["previousFingerprint"])
+        ));
     }
     out.join("\n")
 }

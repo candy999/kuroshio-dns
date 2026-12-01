@@ -223,7 +223,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             const upstream = { address: '192.168.1.1', proto: 'udp', via: 'gateway', version: '3.4.0', nodeId: 'a1b2c3d4e5f60718', fingerprint: FP_UP, allowDownstream: true,
                 caps: ['share', 'reg'], path: ['a1b2c3d4e5f60718'], depth: 2, viaNat: false, since: now - 3600e3, lastOkAt: now - 20e3, failures: 0, keyChangedAt: null, previousFingerprint: null,
                 registered: { ok: true, at: now - 300e3, expiresAt: now + 600e3, names: 6 }, error: null };
+            const FP_NEW = '77AA-0B1C-2D3E-4F50-6172-8394-A5B6-C7D8';
             const CASES = {
+                // 3.5.3：上游的金鑰換了、等確認
+                keyUnconfirmed: { enabled: true, state: 'released', reason: 'key-unconfirmed', text: `暫停串接：上游黑潮的金鑰換了（舊指紋 ${FP_UP}，新指紋 ${FP_NEW}），確認是你換的才接受；在那之前用自己的加密上游`,
+                    upstream: Object.assign({}, upstream, { fingerprint: FP_NEW, since: null, lastOkAt: null, registered: null }), backupActive: false, retryAt: now + 60e3,
+                    pendingKey: { fingerprint: FP_NEW, previousFingerprint: FP_UP, at: now - 60e3 }, shared: null, serving: servingOn },
                 chained: { enabled: true, state: 'chained', reason: null, text: '串接中：上游 192.168.1.1（黑潮 3.4.0），評測結果與 CDN 節點由上游提供', upstream, backupActive: false, retryAt: null,
                     shared: { enabled: true, lastSyncAt: now - 1800e3, nextSyncAt: now + 3600e3, error: null, skippedJobs: ['dns-benchmark', 'cdn-pool'],
                         objects: [{ kind: 'upstreams', at: now - 7200e3, bytes: 6624, importedAt: now - 1800e3, fresh: true, error: null }] }, serving: servingOff },
@@ -237,6 +242,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
                 j.chain = CASES[mode];
                 // 3.5.3：路徑檢查的警告（帶著路上 DNS 回答的版本文字）、上游名稱與原因放 HTML
                 j.network = { path: { enabled: true, checkedAt: now, summary: '一般 DNS 被接走', warnings: ['路由器或業者的 DNS 軟體（' + XSS + '）'] } };
+                // 3.5.3：公開頁對外開放，詳細頁是自動產生的隨機路徑
+                j.site = { public: true, detailPath: '/d-0123456789abcdef', detailUrl: 'https://dns.example.net/d-0123456789abcdef/', detailRandom: true, detailGuessable: false };
                 j.upstreams = [{ id: 'udp://192.168.1.1:53', type: 'udp', role: 'chain', ok: 10, fail: 0, avgMs: 2.1, reason: null, region: null, pathBlocked: false, via: null },
                     { id: 'https://xss.example.net/' + XSS, type: 'doh', role: 'auto', ok: 0, fail: 0, avgMs: null, reason: XSS, region: null, pathBlocked: false, via: null },
                     { id: 'tls://dns.example.net', type: 'dot', role: 'auto', ok: 5, fail: 0, avgMs: 31, reason: '覆蓋', region: 'JP', regionSource: 'registered', near: true, pathBlocked: false, via: null,
@@ -277,6 +284,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
                 '串接畫面：上游不提供資料（allow_downstream 關閉）…會重複使用網路（提醒樣式、整句）', down.slice(0, 300));
             check(up.includes('提供資料給下游黑潮：目前 1 台') && up.includes('有啟用「繞過防護」清單時建議關閉 allow_downstream') && up.includes(FP_ME) && up.includes(FP_DOWN) && up.includes('192.168.1.2') && /經 NAT/.test(up),
                 '串接畫面：上游角色開著時的說明與連上來的下游清單（指紋、位址、經 NAT）', up.slice(0, 500));
+            const sd = await page.textContent('#st-site-detail').catch(() => '');
+            check(sd.includes('https://dns.example.net/d-0123456789abcdef/') && /隨機路徑/.test(sd) && await page.isVisible('#st-site-regen'),
+                '公開頁的詳細頁（3.5.3）：顯示完整網址與「重新產生網址」', sd.slice(0, 200));
+            [down] = await show('keyUnconfirmed');
+            check(down.includes(FP_NEW) && down.includes(FP_UP) && /等你確認/.test(down) && await page.isVisible('#st-chain-accept') && await page.isVisible('#st-chain-down .msg.warn'),
+                '串接畫面：上游的金鑰換了（3.5.3）：新舊指紋、提醒樣式、「接受新的金鑰」按鈕', down.slice(0, 400));
             await page.setViewportSize({ width: 390, height: 800 });
             await page.waitForTimeout(300);
             const w = await page.evaluate(() => document.documentElement.scrollWidth);
@@ -976,8 +989,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             const sd = sb.files['cdn-domains.json'].json.domains[0];
             check(sb.kind === 'share' && sd.name === 'a.example' && !('hits' in sd) && !('policy' in sd) && !('lastSeen' in sd) && !sb.files['blacklist.txt'] && !sb.files['upstreams.json'], '分享檔內容（沒有次數、時間、手動設定，也沒有上游評測與黑名單）', JSON.stringify(sd));
         }
+        // 3.5.3：「匯入分享資料」不收完整備份（檔案不能自己選擇完整還原）
+        await page.setInputFiles('#backup-file', fullFile);
+        await page.click('#backup-import-share');
+        await page.waitForFunction(() => /匯入失敗/.test(document.querySelector('#tool-backup .verdict').textContent), null, { timeout: 15000 }).catch(() => {});
+        const rv = await page.textContent('#tool-backup .verdict');
+        check(/匯入失敗/.test(rv) && /完整備份/.test(rv) && /還原/.test(rv), '「匯入分享資料」選了完整備份：拒絕並說明改用還原', rv);
+        check(await page.isVisible('#backup-import-restore'), '有「還原完整備份」按鈕');
         await page.setInputFiles('#backup-file', shareFile);
-        await page.click('#tool-backup button');
+        await page.click('#backup-import-share');
         await page.waitForFunction(() => /匯入完成|失敗|沒有在 30 秒|沒有讀到/.test(document.querySelector('#tool-backup .verdict').textContent), null, { timeout: 45000 }).catch(() => {});
         const bv = await page.textContent('#tool-backup .verdict');
         const bo = await page.textContent('#tool-backup pre');

@@ -198,12 +198,13 @@ kuroshio notify simulate-memory --avail-mb MB [--minutes 分鐘] | --off [-c 設
 | `kuroshio check-config <檔案>` | 檢查設定檔，印出合併預設值之後的結果；格式錯誤時結束碼非 0 |
 | `kuroshio defaults` | 完整預設設定 |
 | `kuroshio uci-migrate [檔案] [-o 輸出] [--dry-run]` | UCI 設定檔的升級遷移（不需要 `uci` 指令）：依 `main.lists_version` 更新沒動過的預設過濾清單、加上新版本的預設清單，使用者改過的不動。規則跟 OpenWrt 套件升級時做的一樣。沒指定檔案時用 `KUROSHIO_UCI_FILE`，再沒有就是 `/etc/config/kuroshio`。**請明確給使用者自己的設定檔路徑**：`KUROSHIO_UCI_FILE` 常常指到韌體每次開機重新產生的暫存檔，改它沒有用。已經是最新的就不改檔。`main.lists_version` 是看不懂的值時不做遷移，只印出一行說明。第三方韌體升級黑潮 DNS 時、啟動前執行一次 |
-| `kuroshio import <檔案> [-c 設定檔] [--uci] [--json]` | 匯入（合併）備份。部分項目寫入失敗時結束碼 1（3.3.2 起；以前是 0），服務執行中合併時留下的備份檔改名成 `import-pending.kuroshio.failed` |
+| `kuroshio import <檔案> [--restore] [-c 設定檔] [--uci] [--json]` | 匯入（合併）備份。部分項目寫入失敗時結束碼 1（3.3.2 起；以前是 0），服務執行中合併時留下的備份檔改名成 `import-pending.kuroshio.failed`。**3.5.3 起預設只收分享檔**；還原自己的完整備份要加 `--restore`（只收完整備份），檔案種類跟入口不合時拒絕（結束碼 1）。以前開機時用 `kuroshio import` 還原完整備份的腳本要加 `--restore` |
 | `kuroshio url [-c 設定檔] [--uci] [--open]` | 設定頁、公開頁的網址。要登入時印出含**一次性登入碼**的網址（`/login?code=…`，10 分鐘內、只能用一次；3.3.2 起），不含長期的 token。服務沒在執行時拿不到登入碼，改印說明 |
 | `kuroshio query <網域> -s <伺服器>` | 診斷查詢（類似 dig） |
 | `kuroshio check-path [-c 設定檔] [--uci] [--json]` | 路徑檢查（3.3.6 起）：立刻檢查這台機器到網際網路的路上有沒有人動手腳，印出結果。不需要服務在跑；見下面「路徑檢查」 |
 | `kuroshio chain status [-c 設定檔] [--uci] [--json]` | 串接狀態（3.4.0 起，同 `GET /api/chain`）；見下面「串接模式」 |
 | `kuroshio chain recheck [-c 設定檔] [--uci]` | 立刻重新做一次路徑檢查與串接探測（背景進行，同 `POST /api/chain/recheck`） |
+| `kuroshio chain accept-key [指紋] [-c 設定檔] [--uci]` | 接受上游黑潮換過的金鑰（3.5.3，同 `POST /api/chain/accept-key`）；見下面「串接模式」 |
 
 ## 訊號（只有 Unix；Windows 沒有）
 
@@ -309,7 +310,7 @@ KUROSHIO_ON_CONFIG_WRITE="mtd_storage.sh save" kuroshio run --uci
 | `certCovers(info, domain)` | 憑證（`san` = `DNS:a.example.com, DNS:*.example.net`）有沒有涵蓋這個網域，含萬用字元 |
 | `restorePlan(cur, defs, removeOwn)` | 「恢復預設清單」：比對目前的過濾清單與預設清單（先比網址、再比名稱），回傳新的順序 `result` 與變更 `changes`（新增、移除、網址、啟用、其他、保留、順序、`count`）。名稱、分類、保護、繞過防護（`bypass`，3.4.0 起）、探測抽樣（`probe`，3.5.0 起）不同都算「其他」 |
 | `restoreSummary(changes, tr)` | 把 `changes` 變成要顯示的文字：`{ empty, blocks: [{ cls, title, items }] }`，畫面自己組；`tr` 是翻譯函式（可省略） |
-| `chainView(chain, tr, now)` | 3.4.0 起：`/api/status` 的 `chain` → 狀態頁顯示用的資料 `{ down, up }`（各有 `badge`、`text`、`warn`、`rows: [{ label, value }]`；`down` 另有 `objects`、`skipped`，`up` 另有 `note`、`downstreams`）。主要的句子照 API 原樣；`now` 用來判斷公鑰是不是 24 小時內換過（可省略） |
+| `chainView(chain, tr, now)` | 3.4.0 起：`/api/status` 的 `chain` → 狀態頁顯示用的資料 `{ down, up }`（各有 `badge`、`text`、`warn`、`rows: [{ label, value }]`；`down` 另有 `objects`、`skipped`，金鑰換了等確認時另有 `pending: { fingerprint, previous, at }`（3.5.3），`up` 另有 `note`、`downstreams`）。主要的句子照 API 原樣；`now` 用來判斷公鑰是不是 24 小時內換過（可省略） |
 | `upstreamExtra(u, tr)` | 3.5.0：上游的 `servfail`、`late` →「SERVFAIL 3、來不及 5」，放在成功率旁邊；都是 0 或沒有這兩欄回 `''` |
 | `paceView(pace, tr)` | 3.5.0：`/api/status` 的 `cdn.pace` →`{ text, warn }`（`warn` = 減量中；小機器 `lite: true` 永遠在減量，是常態、`warn` 是 `false`）；舊版、空物件回 `null` |
 | `cdnStoreText(cdn, tr)` | 3.5.0：`/api/status` 的 `cdn`（`dbEntries`、`dbDiskKB`、`dbFileKB`、`dbBudgetKB`、`cdnDirKB`）→ 一行摘要；沒有 `dbEntries` 回 `null` |
@@ -419,7 +420,7 @@ KUROSHIO_ON_CONFIG_WRITE="mtd_storage.sh save" kuroshio run --uci
 
 - 通道是一般 DNS 的 CHAOS TXT（`chain.kuroshio` 底下），只在路徑檢查發現「一般 DNS 被上游的黑潮接走」時才用。上游只回答區網（私有）來源的 UDP / TCP 53，其他一律 `REFUSED`。
 - 身分用節點金鑰的簽章驗證（跟社群共用同一把金鑰，放在 `community.dir`：預設是設定檔旁邊的 `state/community/`，OpenWrt 是 `/etc/kuroshio/community/`）。金鑰第一次需要時才建立，所以剛裝好、還沒有下游來問時，上游角色的指紋是 `null`。
-- 上游換了金鑰（重新安裝、換機器）：下游自動改綁新的金鑰，`/api/status` 的 `warnings` 留一行提醒 24 小時，狀態頁顯示新舊指紋。
+- 上游換了金鑰（重新安裝、換機器）：3.5.3 起下游不自動改綁（沒設 `chainPin` 時）：暫停串接、用自己的加密上游，`chain.pendingKey` 與發現清單 `chain-key-unconfirmed` 寫出新舊指紋，等使用者用 `POST /api/chain/accept-key`（或 `kuroshio chain accept-key`）接受；接受後 `warnings` 留一行提醒 24 小時。3.4.0～3.5.2 是自動改綁。
 - 最多 4 層（A ← B ← C ← D）；會形成迴圈時不串接。
 - 串接狀態跨重新載入（SIGHUP、設定頁存檔）保留，不跨重開機。`kuroshio notify wan-changed` 會先離開串接，路徑檢查後自動接回。
 
@@ -476,10 +477,12 @@ UCI 是清單區段的 `option bypass '1'`，JSON 是 `filter.lists[].bypass: tr
     "since": 1795000000000, "lastOkAt": 1795000300000, "failures": 0,
     "keyChangedAt": null, "previousFingerprint": null,
     "registered": { "ok": true, "at": 1795000300000, "expiresAt": 1795001200000, "names": 6 },
+    "hint": null,
     "error": null
   },
   "backupActive": false,
   "retryAt": null,
+  "pendingKey": null, "trustedKeys": 1,
   "shared": {
     "enabled": true, "lastSyncAt": 1795000500000, "nextSyncAt": 1795022100000, "error": null,
     "objects": [
@@ -517,6 +520,9 @@ UCI 是清單區段的 `option bypass '1'`，JSON 是 `filter.lists[].bypass: tr
 | `text` | 給狀態頁直接顯示的一行白話，每一種情況都寫出原因與影響（例如「上游黑潮 3.4.0 不提供資料（allow_downstream 關閉）：自己做評測，會重複使用網路」）。文字內容不是約定；請整句顯示，不要截斷或自己拼 |
 | `upstream` | 探測到的上游（沒探測過、或 `chain` 關著是 `null`）。`via`：`gateway`（上游就是預設閘道）/ `intercept`（經攔截，`address` 是被轉走的保留位址，`text` 寫閘道並加註「經攔截」）；`depth` 是含這台的層數；`viaNat`：上游看到的來源不是這台（中間隔了 NAT）。3.5.0：先綁成 `intercept` 的，之後知道閘道、而且閘道就是同一台上游（同一把金鑰）時會自動改成 `gateway`（串接不中斷，`since` 不變）；`direct`（沒試過是 `null`）= `{ lastTryAt, lastResult, upgradedAt, failures, blockedUntil }`，`lastResult` 是 `upgraded`／`other-key`（閘道是別台）／`no-response`／`verify-failed`／`not-allowed`／`loop`／`too-deep`／`pin-mismatch`／`suspended`／`direct-failed`（直連沒多久就中斷，`blockedUntil` 之前維持經攔截） |
 | `backupActive` | 串接上游暫時不能用，正在用自己的加密上游 |
+| `pendingKey` | 3.5.3：上游黑潮的金鑰換了、等確認（`reason` 是 `key-unconfirmed`）：`{ fingerprint, previousFingerprint, at }`；沒有是 `null`。第一次見到的上游自動信任；之後金鑰換了、沒設 `chainPin` 時不自動改綁，用自己的加密上游，等使用者用 `POST /api/chain/accept-key` 接受。存在快照目錄（`chain-trust.json`），重新啟動也在 |
+| `trustedKeys` | 3.5.3：記住幾把信任過的上游金鑰（最多 4） |
+| `upstream.hint` | 3.5.3：經攔截綁定、沒設 `chainPin` 時的提醒句子（建議設定 `chainPin` 或改成直連）；其他是 `null` |
 | `retryAt` | `released` 時下一次重試的時間 |
 | `shared` | 共用結果（沒有串接是 `null`）。`error` 與 `objects[].error` 是代碼，例如 `memory`（記憶體不夠，這次沒同步）、`key-changed`（3.4.3：上游的金鑰 24 小時內換過，先不收共用資料）、`import-failed`（例如評測結果照這台的設定篩完不夠用、官方範圍跟這台的差太多）、`newer-format`、`own-newer`（3.4.2：這台自己的評測結果比上游給的新，不拿來蓋掉；只是說明、不是失敗）。`ownRuns`（3.4.2）：這台自己真的跑完每個工作的時間（`at`，還沒跑過是 `null`）與最晚什麼時候會自己跑（`dueAt`）：上游給的資料再新鮮，自己超過 7 天沒跑就照排程自己跑一次 |
 | `audit` | 3.4.2：抽查上游給的 CDN 答案（每 16 筆抽 1、每 30 秒最多 1 個）。`valid` 憑證有效、`unverified` 連不上或不判斷、`siteInvalid` 網站本身憑證不符（自己的上游給的也不符）、`suspicious` 上游給的不符而自己的正常、`recentSuspicious` 1 小時內的可疑次數（到 3 就解除串接）、`releases` 因此解除的次數、`last` 最近一次可疑（名稱、IP、時間） |
@@ -542,8 +548,9 @@ UCI 是清單區段的 `option bypass '1'`，JSON 是 `filter.lists[].bypass: tr
 |---|---|
 | `GET /api/chain` | 同 `/api/status` 的 `chain` |
 | `POST /api/chain/recheck` | 立刻做一次路徑檢查與串接探測（背景進行），回 `{"ok":true,"started":true}`；路徑檢查關著（`upstream.pathCheck: false`）回 HTTP 400 |
+| `POST /api/chain/accept-key?fp=<指紋>` | 3.5.3：接受等待確認的上游金鑰（`pendingKey`），回 `{"ok":true,"fingerprint":…}`，記住新的金鑰並立刻重新串接。`fp` 可省略；給了就要跟 `pendingKey.fingerprint` 相同（大小寫、`-` 不拘），不同或沒有等待確認的回 HTTP 400 |
 
-兩個都要登入（跟其他管理 API 一樣）。`kuroshio chain status`（`--json` 印出同樣的 JSON）與 `kuroshio chain recheck` 是包一層管理 API，結束碼：`0` 成功、`1` 服務沒有回應或拒絕、`2` 設定讀不到。
+都要登入（跟其他管理 API 一樣）。`kuroshio chain status`（`--json` 印出同樣的 JSON）、`kuroshio chain recheck`、`kuroshio chain accept-key [指紋]` 是包一層管理 API，結束碼：`0` 成功、`1` 服務沒有回應或拒絕、`2` 設定讀不到。
 
 `kuroshio check-path`（不需要服務在跑）在攔截者是黑潮時，「攔截者」那一行下面多一行：
 
@@ -555,7 +562,7 @@ UCI 是清單區段的 `option bypass '1'`，JSON 是 `filter.lists[].bypass: tr
 
 ### 狀態頁
 
-LuCI 與 Windows / Linux 設定頁的狀態頁有「串接」區塊：下游角色與上游角色兩部分一定都顯示，主要的句子直接用 `text`、`serving.text`、`serving.note`，沒有任何要按的按鈕。自己做管理頁面時可以用 `data/shared/ui-core.js` 的 `chainView(chain, tr, now)` 把這個物件整理成「標籤：值」（見上面「網頁共用檔」）。
+LuCI 與 Windows / Linux 設定頁的狀態頁有「串接」區塊：下游角色與上游角色兩部分一定都顯示，主要的句子直接用 `text`、`serving.text`、`serving.note`；唯一要按的按鈕是 `pendingKey` 有值時的「接受新的金鑰」（3.5.3）。自己做管理頁面時可以用 `data/shared/ui-core.js` 的 `chainView(chain, tr, now)` 把這個物件整理成「標籤：值」（見上面「網頁共用檔」）。
 
 ## 並行數與背景補問（3.4.0 起）
 
@@ -762,7 +769,7 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 ```
 
 - 分工：`warnings` = 現在需要處理的；`findings` = 觀察到的現象與經過。同一件事不兩邊都放。
-- `key`（約定）：`upstream-failing`、`upstream-all-down`、`serve-stale-high`、`cdn-verify-fail-high`、`chain-intercepted`、`chain-released-untrusted`、`chain-audit-released`、`list-copy-no-room`、`cdn-db-pruning`、`job-failing`、`friends-sync-failing`、`reach-single-pop`、`reach-none`、`pop-mismatch`、`pop-switched`、`pop-flapping`、`slower-fallback`、`slower-fuse`、`cdn-verify-paced`（3.5.0 F12：新網域很多，CDN 驗證減量中）、`site-min-clients-1`（3.5.1：公開頁對外開放、網站排行最少人數還是 1）、`data-leftovers`（3.5.1：data/ 有舊版留下、已經不讀的檔，可以刪）。之後可能會加，不認得的 `key` 請照 `text` 顯示。
+- `key`（約定）：`upstream-failing`、`upstream-all-down`、`serve-stale-high`、`cdn-verify-fail-high`、`chain-intercepted`、`chain-released-untrusted`、`chain-audit-released`、`list-copy-no-room`、`cdn-db-pruning`、`job-failing`、`friends-sync-failing`、`reach-single-pop`、`reach-none`、`pop-mismatch`、`pop-switched`、`pop-flapping`、`slower-fallback`、`slower-fuse`、`cdn-verify-paced`（3.5.0 F12：新網域很多，CDN 驗證減量中）、`site-min-clients-1`（3.5.1：公開頁對外開放、網站排行最少人數還是 1）、`site-detail-guessable`（3.5.3：公開頁對外開放、自己設的詳細頁路徑很好猜）、`chain-key-unconfirmed`（3.5.3，warn：上游黑潮的金鑰換了、等確認）、`data-leftovers`（3.5.1：data/ 有舊版留下、已經不讀的檔，可以刪）。之後可能會加，不認得的 `key` 請照 `text` 顯示。
 - 3.5.0 F3：`serve-stale-high` 要四個條件都成立才出現——最近 15 分鐘查詢 100 筆以上、過期快取回答的佔 5% 以上、背景更新失敗 5 次以上、而且過期回答裡至少四分之一是更新失敗（查詢少、重複多的家裡過期比例本來就高，不代表上游有狀況）；文字寫「…其中 M 次背景更新失敗：上游可能有狀況」。`cdn-db-pruning` 的文字改成「CDN 網域資料超過筆數上限（依磁碟預算與實際大小換算），淘汰了最久沒用的（累計 N 筆）」。
 - `sev`：`warn` / `info`。排序：`warn` 在前，同級 `lastAt` 新的在前。
 - `text`：一句話（最長 200 個字元，內容不是約定）；只放數量、CDN 名稱、機房代碼，不放網域與用戶端 IP。
@@ -969,6 +976,8 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
   |---|---|---|---|
   | `/api/chain` | 唯讀 | 3.4.0（rpcd 3.5.0 才開放） | 狀態頁從 `/api/status` 的 `chain` 讀，這條給直接查詢用 |
   | `/api/chain/recheck` | 動作（POST） | 3.4.0（rpcd 3.5.0 才開放） | 狀態頁「重新檢查上游黑潮」 |
+  | `/api/chain/accept-key` | 動作（POST） | 3.5.3 | 狀態頁「接受新的金鑰」（上游黑潮的金鑰換了時） |
+  | `/api/site/regenerate-detail` | 動作（POST） | 3.5.3 | 狀態頁「公開頁的詳細頁」的「重新產生網址」 |
   | `/api/cdn/domain` | 唯讀 | 3.0 | 沒有（給查詢用） |
   | `/api/cdn/cross` | 唯讀 | 3.0 | 沒有（給查詢用） |
   | `/api/cdn/explain` | 唯讀 | 3.5.0 | CDN 頁「為什麼沒換到台灣」 |

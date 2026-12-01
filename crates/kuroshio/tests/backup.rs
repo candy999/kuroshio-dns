@@ -142,6 +142,20 @@ async fn export_import_through_running_service() {
     assert_eq!(code, 400);
     assert!(String::from_utf8_lossy(&b).contains("不是黑潮 DNS 的備份檔"));
     assert!(!state.join(PENDING_FILE).exists());
+    // 3.5.3：入口決定接受哪一種檔案。沒帶 mode 當成「匯入分享資料」：完整備份被拒絕，說明改用還原
+    let full_bytes = full.encode();
+    for path in ["/api/backup/import", "/api/backup/import?mode=share"] {
+        let (code, _, b) = http(admin, "POST", path, &[], &full_bytes).await;
+        assert_eq!(code, 400, "{path}");
+        let msg = String::from_utf8_lossy(&b);
+        assert!(msg.contains("完整備份") && msg.contains("還原"), "{msg}");
+        assert!(!state.join(PENDING_FILE).exists(), "{path}：被拒絕的檔案不留著等合併");
+    }
+    let (code, _, b) = http(admin, "POST", "/api/backup/import?mode=restore", &[], &bytes).await;
+    assert_eq!(code, 400, "還原入口不收分享檔");
+    assert!(String::from_utf8_lossy(&b).contains("分享檔"));
+    assert_eq!(http(admin, "POST", "/api/backup/import?mode=x", &[], &bytes).await.0, 400);
+    assert!(!state.join(PENDING_FILE).exists());
 
     // 匯入前，記憶體裡又改了一次（關機時才會寫出）
     post_json(admin, "/api/cdn/policy?name=a.example&policy=never").await;

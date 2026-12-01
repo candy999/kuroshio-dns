@@ -956,20 +956,54 @@ fn e2e_impostor_rejected() {
     cleanup(&dir);
 }
 
-/// 串接後上游換成另一台（新的金鑰）：自動重新串接，留下舊指紋與警告
+/// 串接後上游換成另一台（新的金鑰）、沒設 chainPin：不自動改綁（3.5.3）。暫停串接、用自己的上游、
+/// 發現清單 WARN；重新啟動後還在等確認；接受之後綁定新的那台，留下舊指紋與警告
 #[test]
-fn e2e_upstream_swapped_rebinds_with_warning() {
+fn e2e_upstream_swapped_waits_for_confirmation() {
     let mut p = chained_pair("swapped");
     let old = p.up.fingerprint();
     let up2 = upstream_node(&p.dir, "up2", &p.public, true);
     // 同一個保留位址後面換了一台
     p.dnat.set(([127, 0, 0, 1], up2.dns).into());
     p.up.kill();
-    let c = p.down.wait_chain(" 下游綁定新的金鑰", WAIT, |c| {
-        c["state"] == "chained" && c["upstream"]["fingerprint"].as_str().is_some_and(|f| f != old)
+    let c = p.down.wait_chain(" 下游發現金鑰換了、等確認", WAIT, |c| {
+        c["state"] == "released" && c["reason"] == "key-unconfirmed"
     });
-    // 新的那台第一次被問 auth 才建立金鑰：綁定之後再讀它的指紋
-    assert_eq!(c["upstream"]["fingerprint"], up2.fingerprint(), "綁定的是新的那台");
+    // 新的那台第一次被問 auth 才建立金鑰：之後再讀它的指紋
+    let new = up2.fingerprint();
+    assert_eq!(c["pendingKey"]["fingerprint"], new, "{c}");
+    assert_eq!(c["pendingKey"]["previousFingerprint"], old, "{c}");
+    assert!(c["text"].as_str().unwrap().contains("確認"), "{c}");
+    let st = p.down.status();
+    assert!(!has_chain_upstream(&st), "沒有串接上游：用自己的加密上游 {}", st["upstreams"]);
+    assert_eq!(p.down.resolve(other_client()), Some((0, vec![OWN])), "什麼都不會壞");
+    let finds = st["findings"].to_string();
+    assert!(
+        st["findings"].as_array().is_some_and(|a| a.is_empty()) || finds.contains("chain-key-unconfirmed"),
+        "{finds}"
+    );
+
+    // 重新啟動：等待確認的狀態從快照目錄讀回來，不會因為重新啟動就自動信任
+    let fallback = p.down.cfg["upstream"]["fallback"].clone();
+    p.down.kill();
+    p.down.launch(json!({ "upstream": { "fallback": fallback } }));
+    let c = p.down.chain();
+    assert_eq!(c["pendingKey"]["fingerprint"], new, "{c}");
+    p.down.recheck();
+    p.down
+        .wait_chain(" 重新啟動後還在等確認", WAIT, |c| c["reason"] == "key-unconfirmed");
+    assert!(!has_chain_upstream(&p.down.status()));
+
+    // 指紋不符的不接受；接受等待確認的那一把：記住新的金鑰、恢復串接
+    assert_eq!(
+        http(p.down.admin, "POST", &format!("/api/chain/accept-key?fp={old}")).unwrap().0,
+        400
+    );
+    assert_eq!(p.down.post(&format!("/api/chain/accept-key?fp={new}"))["ok"], true);
+    let c = p.down.wait_chain(" 接受之後綁定新的金鑰", WAIT, |c| {
+        c["state"] == "chained" && c["upstream"]["fingerprint"] == new.as_str()
+    });
+    assert!(c["pendingKey"].is_null(), "{c}");
     assert_eq!(c["upstream"]["previousFingerprint"], old, "{c}");
     assert!(c["upstream"]["keyChangedAt"].is_u64(), "{c}");
     assert!(c["text"].as_str().unwrap().contains("上游節點的金鑰換過"), "{c}");
@@ -981,6 +1015,11 @@ fn e2e_upstream_swapped_rebinds_with_warning() {
         .any(|w| w.as_str().is_some_and(|w| w.contains("上游節點的金鑰換過")));
     assert!(warned, "{}", st["warnings"]);
     assert_eq!(p.down.resolve(other_client()), Some((0, vec![VIA_UPSTREAM])));
+    let saved: Value = serde_json::from_slice(&std::fs::read(p.down.dir.join("state").join("chain-trust.json")).unwrap()).unwrap();
+    assert!(
+        saved["pending"].is_null() && saved["trusted"].as_array().is_some_and(|a| a.len() == 2),
+        "{saved}"
+    );
     drop(up2);
 }
 

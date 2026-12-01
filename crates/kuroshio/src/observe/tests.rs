@@ -402,6 +402,7 @@ fn noisy_inputs() -> FindInputs {
             relax_secs: 180,
         }),
         site_min_clients: crate::site::public_min_clients_note(&public_site_cfg(1)),
+        site_detail_guessable: None,
         data_leftovers: vec!["seed/upstreams.json".into()],
     }
 }
@@ -678,21 +679,94 @@ fn rules_quiet_when_everything_is_fine() {
             ..
         }
     )));
-    // 串接經攔截超過 10 分鐘
-    let inp = FindInputs {
+    // 串接經攔截超過 10 分鐘、沒設 chainPin（`upstream.hint`）：提示設 chainPin 或改成直連（3.5.3）
+    let on = |chain: Value| {
+        let inp = FindInputs {
+            now: NOW,
+            chain,
+            ..FindInputs::default()
+        };
+        rules(&inp, &[]).0.into_iter().find_map(|o| match o {
+            Obs::State {
+                key: "chain-intercepted",
+                on: true,
+                text,
+                ..
+            } => Some(text),
+            _ => None,
+        })
+    };
+    let hint = crate::chain::client::INTERCEPT_HINT;
+    let t = on(json!({ "state": "chained", "upstream": { "via": "intercept", "hint": hint, "since": NOW - 11 * 60_000 } }));
+    assert!(t.as_deref().is_some_and(|t| t.contains("chainPin") && t.contains("直接")), "{t:?}");
+    assert!(
+        on(json!({ "state": "chained", "upstream": { "via": "intercept", "since": NOW - 11 * 60_000 } })).is_none(),
+        "設了 chainPin（沒有 hint）：不提示"
+    );
+    assert!(
+        on(json!({ "state": "chained", "upstream": { "via": "intercept", "hint": hint, "since": NOW - 60_000 } })).is_none(),
+        "剛綁定（可能馬上改成直連）"
+    );
+}
+
+/// 3.5.3：上游黑潮的金鑰換了、等確認：WARN，文字有新舊指紋
+#[test]
+fn chain_key_unconfirmed_warns() {
+    let inp = |chain: Value| FindInputs {
         now: NOW,
-        chain: json!({ "state": "chained", "upstream": { "via": "intercept", "since": NOW - 11 * 60_000 } }),
+        chain,
         ..FindInputs::default()
     };
-    let (obs, _) = rules(&inp, &[]);
-    assert!(obs.iter().any(|o| matches!(
-        o,
-        Obs::State {
-            key: "chain-intercepted",
-            on: true,
-            ..
-        }
-    )));
+    let pending = json!({ "fingerprint": "ab12-cd34", "previousFingerprint": "ef56-7890", "at": NOW });
+    let (obs, _) = rules(
+        &inp(json!({ "enabled": true, "state": "released", "reason": "key-unconfirmed", "pendingKey": pending })),
+        &[],
+    );
+    let mut e = Engine::new();
+    e.apply(&obs, NOW);
+    let v = e.json();
+    let f = find(&v, "chain-key-unconfirmed").expect("WARN");
+    assert_eq!(f["sev"], "warn");
+    let t = f["text"].as_str().unwrap();
+    assert!(t.contains("ef56-7890") && t.contains("ab12-cd34") && t.contains("確認"), "{t}");
+    assert!(t.chars().count() <= TEXT_MAX);
+    let (obs, _) = rules(&inp(json!({ "enabled": true, "state": "chained", "pendingKey": null })), &[]);
+    let mut e = Engine::new();
+    e.apply(&obs, NOW);
+    assert!(find(&e.json(), "chain-key-unconfirmed").is_none());
+    let (obs, _) = rules(&inp(json!({ "enabled": false, "pendingKey": pending })), &[]);
+    let mut e = Engine::new();
+    e.apply(&obs, NOW);
+    assert!(find(&e.json(), "chain-key-unconfirmed").is_none(), "串接關著不提醒");
+}
+
+/// 3.5.3：對外開放時自己設了很好猜的詳細頁路徑：info。預設的 /detail 會換成隨機路徑，不提醒
+#[test]
+fn site_detail_guessable_note() {
+    let cfg = |path: &str| {
+        let mut c = public_site_cfg(2);
+        c["site"]["detailPath"] = json!(path);
+        c
+    };
+    for p in ["/stats", "/my-dash", "/dashboard", "/kuroshio-detail"] {
+        assert!(crate::site::guessable_detail_note(&cfg(p)).is_some_and(|t| t.contains(p)), "{p}");
+    }
+    for p in ["/detail", "", "/api", "/x-7f3a9c21d04e", "/d-0123456789abcdef"] {
+        assert!(crate::site::guessable_detail_note(&cfg(p)).is_none(), "{p}");
+    }
+    let mut home = cfg("/stats");
+    home["listen"]["doh"]["enabled"] = json!(false);
+    assert!(crate::site::guessable_detail_note(&home).is_none(), "沒對外開放：只在區網，不提醒");
+    let i = FindInputs {
+        now: NOW,
+        site_detail_guessable: crate::site::guessable_detail_note(&cfg("/stats")),
+        ..FindInputs::default()
+    };
+    let mut e = Engine::new();
+    e.apply(&rules(&i, &[]).0, NOW);
+    let v = e.json();
+    let f = find(&v, "site-detail-guessable").expect("info");
+    assert_eq!(f["sev"], "info");
 }
 
 #[test]

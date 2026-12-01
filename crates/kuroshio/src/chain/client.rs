@@ -9,7 +9,10 @@
 //! - 狀態都在一個 `Mutex<Inner>` 裡；狀態轉移是純函式 [`step`]（不做網路 IO），IO 在外層執行 [`Io`]
 //!   （發挑戰、設定／清除上游），所以狀態機可以不靠網路測。網路 IO 一律不拿著鎖做。
 //! - `chain` 關、沒有攔截、攔截者不是黑潮、版本低於 3.4.0：**不發任何 `chain.kuroshio` 查詢**。
-//! - 不存檔：綁定與「公鑰換過」的時間只在行程層級的 [`Client`] 裡（跨重新載入、不跨重開機）。
+//! - 綁定與「公鑰換過」的時間只在行程層級的 [`Client`] 裡（跨重新載入、不跨重開機）。信任過的上游金鑰與
+//!   「等待確認」的新金鑰（[`Trust`]，3.5.3）存在快照目錄的 [`TRUST_FILE`]，跨重新啟動。
+//! - 第一次見到上游黑潮時自動信任（零設定）；之後金鑰換了、又沒設 `chainPin`：不自動改綁，暫停串接、
+//!   用自己的加密上游，等使用者確認（[`Client::accept_key`]）。
 //! - 不用時間戳判斷回應有沒有過期（下游的時鐘可能還沒對時）：只靠一次性的 nonce 與簽章。
 //! - 經攔截綁定後改成直連閘道（3.5.0 C2，規格 1.6）：之後的路徑檢查或心跳知道閘道了，就對閘道直連探測一次；
 //!   簽章驗證通過、同一把金鑰才換位址（[`Event::GatewayProbed`]）。直連沒多久就失敗 → 一段時間不用直連（[`note_direct_end`]）。
@@ -38,6 +41,15 @@ use tracing::{info, warn};
 
 /// 「上游節點的金鑰換過」的警告留多久
 const KEY_CHANGE_WARN_MS: u64 = 24 * 3600 * 1000;
+
+/// 經攔截綁定、沒設 `chainPin` 時的提示（狀態的 `upstream.hint`、發現清單；3.5.3）
+pub const INTERCEPT_HINT: &str = "經攔截綁定（不是直連閘道）：建議設定 chainPin 鎖定上游黑潮的指紋，或讓這台直接以上游黑潮當閘道／DNS";
+
+/// 信任過的上游金鑰與等待確認的新金鑰存在快照目錄的這個檔（3.5.3）
+pub const TRUST_FILE: &str = "chain-trust.json";
+/// 最多記住幾把信任過的上游金鑰（新的在前）。換網路的機器（例如筆電在家裡、公司各接一台上游黑潮）
+/// 不必每次換回來都再確認一次
+pub const MAX_TRUSTED: usize = 4;
 
 // ---------------- 狀態與原因 ----------------
 
@@ -78,6 +90,8 @@ pub enum Reason {
     AuditFailed,
     /// 上游的指紋跟設定的 `chainPin` 不符（3.4.4；3.4.3 算成 `VerifyFailed`，狀態頁寫「簽章不對」）
     PinMismatch,
+    /// 上游的金鑰跟記住的不同、沒設 `chainPin`：等使用者確認（3.5.3；以前自動改綁）
+    KeyUnconfirmed,
 }
 
 impl Reason {
@@ -95,6 +109,7 @@ impl Reason {
             Reason::Tampered => "tampered",
             Reason::AuditFailed => "audit-failed",
             Reason::PinMismatch => "pin-mismatch",
+            Reason::KeyUnconfirmed => "key-unconfirmed",
         }
     }
 
@@ -113,6 +128,7 @@ impl Reason {
             Reason::Tampered => "攔截者竄改答案",
             Reason::AuditFailed => "上游給的答案查核不通過（憑證不符，自己的上游的答案正常）",
             Reason::PinMismatch => "上游的指紋跟設定的 chainPin 不符",
+            Reason::KeyUnconfirmed => "上游節點的金鑰換了，等你確認",
         }
     }
 }
@@ -389,6 +405,72 @@ impl Direct {
     }
 }
 
+/// 等待確認的上游金鑰（3.5.3）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingKey {
+    public: [u8; 32],
+    /// 之前信任的（最近一次用的）金鑰
+    previous: [u8; 32],
+    /// 第一次看到的時間（毫秒）
+    at: u64,
+}
+
+/// 信任過的上游金鑰與等待確認的新金鑰（3.5.3）。存在快照目錄（[`TRUST_FILE`]），有上限：
+/// 信任的最多 [`MAX_TRUSTED`] 把，等待確認的只有一把（再換一把就取代）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trust {
+    keys: Vec<[u8; 32]>,
+    pending: Option<PendingKey>,
+}
+
+fn key_hex(v: &Value) -> Option<[u8; 32]> {
+    let s = v.as_str()?;
+    if s.len() != 64 {
+        return None;
+    }
+    kuroshio_community::util::unhex(s)?.try_into().ok()
+}
+
+impl Trust {
+    /// 記住（放到最前面，超過上限丟掉最舊的）；有變動回 true
+    fn remember(&mut self, k: [u8; 32]) -> bool {
+        if self.keys.first() == Some(&k) {
+            return false;
+        }
+        self.keys.retain(|x| *x != k);
+        self.keys.insert(0, k);
+        self.keys.truncate(MAX_TRUSTED);
+        true
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "trusted": self.keys.iter().map(|k| hex(k)).collect::<Vec<_>>(),
+            "pending": self.pending.map(|p| json!({ "public": hex(&p.public), "previous": hex(&p.previous), "at": p.at })),
+        })
+    }
+
+    /// 讀檔（格式不對的項目略過；超過上限的只留前面的）
+    pub fn from_json(v: &Value) -> Trust {
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        for k in v["trusted"].as_array().into_iter().flatten().filter_map(key_hex) {
+            if !keys.contains(&k) && keys.len() < MAX_TRUSTED {
+                keys.push(k);
+            }
+        }
+        let p = &v["pending"];
+        let pending = match (key_hex(&p["public"]), key_hex(&p["previous"])) {
+            (Some(public), Some(previous)) if !keys.contains(&public) => Some(PendingKey {
+                public,
+                previous,
+                at: p["at"].as_u64().unwrap_or(0),
+            }),
+            _ => None,
+        };
+        Trust { keys, pending }
+    }
+}
+
 struct Inner {
     settings: ChainSettings,
     timing: Timing,
@@ -400,8 +482,10 @@ struct Inner {
     bound: Option<Bound>,
     /// 最近一次綁定的上游位址（解除後狀態頁照樣顯示真正的位址，不顯示探測用的保留位址；3.4.2）
     last_addr: Option<(SocketAddr, bool, Via)>,
-    /// 最近一次綁定的公鑰（連續性：跟它不同就是「上游換了」；第一次綁定不算）
-    remembered: Option<[u8; 32]>,
+    /// 信任過的上游金鑰與等待確認的新金鑰（3.5.3；以前只記最近一次綁定的公鑰、換了就自動改綁）
+    trust: Trust,
+    /// `trust` 改過、還沒寫檔
+    trust_dirty: bool,
     key_changed_at: Option<u64>,
     previous_fp: Option<String>,
     backoff: Option<Duration>,
@@ -453,7 +537,8 @@ impl Inner {
             probe: None,
             bound: None,
             last_addr: None,
-            remembered: None,
+            trust: Trust::default(),
+            trust_dirty: false,
             key_changed_at: None,
             previous_fp: None,
             backoff: None,
@@ -705,7 +790,9 @@ fn reject(i: &mut Inner, r: Reason, now: Now) -> Vec<Io> {
             i.unsupported_retried = true;
             Some(i.timing.retry_max)
         }
-        Reason::VerifyFailed | Reason::NoResponse | Reason::PinMismatch => Some(next_backoff(i)),
+        // 金鑰等確認（3.5.3）：照退避重試（1～10 分鐘一次，一次只是一兩筆 CH TXT 查詢）。上游換回記住的金鑰就自動接回；
+        // 使用者接受之後立刻重試（[`Client::accept_key`]）
+        Reason::VerifyFailed | Reason::NoResponse | Reason::PinMismatch | Reason::KeyUnconfirmed => Some(next_backoff(i)),
         // 上游關了 allow_downstream：每 10 分鐘（加 0～20% 亂數）探測一次，上游重新開放後自動接回（3.4.2；
         // 以前要等下一次路徑檢查，最久 6 小時）。探測只是一筆 CH TXT 查詢
         Reason::NotAllowed => Some(i.timing.retry_max.mul_f64(1.0 + 0.2 * now.rnd)),
@@ -733,8 +820,8 @@ fn start_probe(i: &mut Inner) -> Vec<Io> {
 fn step(i: &mut Inner, ev: Event, own: &[[u8; 8]], now: Now) -> Vec<Io> {
     match ev {
         Event::Disabled => {
+            // 信任過的金鑰與等待確認的金鑰留著（3.5.3）：關掉再打開不等於重新信任
             i.probe = None;
-            i.remembered = None;
             i.last_addr = None;
             i.direct = Direct::default();
             to_none(i, None)
@@ -764,9 +851,9 @@ fn step(i: &mut Inner, ev: Event, own: &[[u8; 8]], now: Now) -> Vec<Io> {
             release(i, Reason::NoResponse, Some(retry), now)
         }
         Event::WanChanged => {
+            // 信任過的金鑰留著（3.5.3；以前換網路就忘掉、下一把一律自動信任）
             i.view = None;
             i.probe = None;
-            i.remembered = None;
             i.last_addr = None;
             // 換了網路：直連失敗的紀錄不適用了
             i.direct = Direct::default();
@@ -849,20 +936,55 @@ fn step(i: &mut Inner, ev: Event, own: &[[u8; 8]], now: Now) -> Vec<Io> {
             let Some((hit, tcp)) = i.view.as_ref().and_then(View::usable_hit) else {
                 return to_none(i, None);
             };
+            // 第一次見到上游黑潮：自動信任（零設定）。之後金鑰換了、又沒設 `chainPin`：不自動改綁（3.5.3）。
+            // 暫停串接、用自己的加密上游（本來就會走的路），等使用者確認是自己換的才接受
+            let known = i.trust.keys.contains(&public);
+            let previous = i.trust.keys.first().copied();
+            if let (false, None, Some(old)) = (known, &i.settings.pin, previous) {
+                if i.trust.pending.map(|p| p.public) != Some(public) {
+                    i.trust.pending = Some(PendingKey {
+                        public,
+                        previous: old,
+                        at: now.ms,
+                    });
+                    i.trust_dirty = true;
+                    warn!(
+                        "串接：上游黑潮的金鑰換了（舊指紋 {}，新指紋 {}）：先暫停串接、用自己的加密上游；\
+                         確認是你換的才接受（管理頁的串接區塊，或 kuroshio chain accept-key）",
+                        short_fp(&old),
+                        short_fp(&public)
+                    );
+                }
+                return reject(i, Reason::KeyUnconfirmed, now);
+            }
             let (addr, via) = match gateway {
                 Some(b) if b.1.error.is_none() && b.1.public == Some(public) => (b.0, Via::Gateway),
                 _ => (hit, Via::Intercept),
             };
-            if let Some(old) = i.remembered.filter(|o| *o != public) {
+            // 記住的金鑰以外的（只有設了 chainPin、指紋符合時會到這裡）：記下換過
+            if let (false, Some(old)) = (known, previous) {
                 i.key_changed_at = Some(now.ms);
                 i.previous_fp = Some(short_fp(&old));
                 warn!(
-                    "串接：上游節點的金鑰換了（舊指紋 {}，新指紋 {}），已自動改綁新的金鑰；如果不是你換的請檢查上游",
+                    "串接：上游節點的金鑰換了（舊指紋 {}，新指紋 {}），符合設定的 chainPin，改綁新的金鑰",
                     short_fp(&old),
                     short_fp(&public)
                 );
             }
-            i.remembered = Some(public);
+            if i.trust.remember(public) {
+                i.trust_dirty = true;
+            }
+            // 等待確認的金鑰：上游換回記住的金鑰（或 chainPin 選了它）就不用再確認
+            if let Some(p) = i.trust.pending.take() {
+                i.trust_dirty = true;
+                if p.public != public {
+                    warn!(
+                        "串接：上游黑潮回到記住的金鑰（指紋 {}）；先前出現、沒有接受的金鑰（指紋 {}）不再等確認",
+                        short_fp(&public),
+                        short_fp(&p.public)
+                    );
+                }
+            }
             i.backoff = None;
             i.unsupported_retried = false;
             i.awaiting_return = false;
@@ -933,7 +1055,7 @@ fn step(i: &mut Inner, ev: Event, own: &[[u8; 8]], now: Now) -> Vec<Io> {
             }
             let bound_pub = i.bound.as_ref().map(|b| b.public);
             if p.public != bound_pub {
-                // 上游換了：立刻重新探測，通過就自動綁定新的公鑰（remembered 還是舊的，綁定時記警告）
+                // 上游換了：立刻重新探測。新的金鑰不在信任清單裡、又沒設 chainPin 時等確認（3.5.3）
                 warn!(
                     "串接：心跳回來的上游公鑰跟綁定的不同（{} → {}），重新驗證",
                     bound_pub.map(|b| short_fp(&b)).unwrap_or_default(),
@@ -1069,6 +1191,8 @@ pub struct Client {
     gateway_override: Mutex<Option<Option<SocketAddr>>>,
     /// 狀態改變時的回呼（WP5 的共用結果：串接解除時檢查資料新不新鮮、叫醒同步）
     on_change: Mutex<Vec<StateFn>>,
+    /// 信任的上游金鑰存在哪（[`TRUST_FILE`]；還沒設定時不寫檔，測試用）
+    trust_file: Mutex<Option<std::path::PathBuf>>,
 }
 
 /// 狀態改變的回呼：（原本的狀態，新的狀態）。不拿著狀態的鎖呼叫
@@ -1086,7 +1210,88 @@ impl Client {
             generation: AtomicU32::new(0),
             gateway_override: Mutex::new(None),
             on_change: Mutex::new(Vec::new()),
+            trust_file: Mutex::new(None),
         })
+    }
+
+    /// 信任的上游金鑰存在哪（快照目錄的 [`TRUST_FILE`]；3.5.3）。第一次設定（或換了位置）時讀檔，
+    /// 之後以記憶體裡的為準（重新載入設定不重讀）
+    pub fn set_trust_file(&self, path: std::path::PathBuf) {
+        let mut f = self.trust_file.lock().unwrap();
+        if f.as_ref() == Some(&path) {
+            return;
+        }
+        let trust = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|v| Trust::from_json(&v))
+            .unwrap_or_default();
+        if let Some(p) = trust.pending {
+            warn!(
+                "串接：上游黑潮的金鑰換了、還在等確認（新指紋 {}）：確認是你換的才接受（管理頁的串接區塊，或 kuroshio chain accept-key）",
+                short_fp(&p.public)
+            );
+        }
+        let mut i = self.inner.lock().unwrap();
+        i.trust = trust;
+        i.trust_dirty = false;
+        *f = Some(path);
+    }
+
+    /// `trust` 改過就寫檔（只有第一次信任、換了金鑰、接受、等待確認的金鑰出現或消失時；很少）
+    fn save_trust(&self) {
+        let v = {
+            let mut i = self.inner.lock().unwrap();
+            if !i.trust_dirty {
+                return;
+            }
+            i.trust_dirty = false;
+            i.trust.to_json()
+        };
+        let Some(path) = self.trust_file.lock().unwrap().clone() else {
+            return;
+        };
+        let body = serde_json::to_vec(&v).unwrap_or_default();
+        if let Err(e) = crate::persist::write_atomic(&path, &body) {
+            warn!("串接：信任的上游金鑰寫不進 {}：{e}", path.display());
+        }
+    }
+
+    /// 接受等待確認的上游金鑰（3.5.3；管理頁的按鈕、`kuroshio chain accept-key`）。`fp`：要接受的指紋
+    /// （給了就要跟等待確認的那一把相同，避免按下去時已經換成別把）。接受之後記住新的金鑰、立刻重新串接；
+    /// 跟以前自動改綁一樣，24 小時內先不收上游的共用資料
+    pub fn accept_key(&self, fp: Option<&str>) -> Result<Value, String> {
+        let accepted = {
+            let mut i = self.inner.lock().unwrap();
+            let Some(p) = i.trust.pending else {
+                return Err("沒有等待確認的上游金鑰".into());
+            };
+            let want = short_fp(&p.public);
+            if let Some(f) = fp.map(str::trim).filter(|f| !f.is_empty()) {
+                if kuroshio_config::chain::normalize_fp(f) != kuroshio_config::chain::normalize_fp(&want) {
+                    return Err(format!("指紋不符：等待確認的是 {want}"));
+                }
+            }
+            let now = now_ms();
+            i.trust.pending = None;
+            i.trust.remember(p.public);
+            i.trust_dirty = true;
+            i.key_changed_at = Some(now);
+            i.previous_fp = Some(short_fp(&p.previous));
+            if i.state == State::Released && i.reason == Some(Reason::KeyUnconfirmed) {
+                i.backoff = None;
+                i.retry_at = Some(Instant::now());
+                i.retry_at_ms = Some(now);
+            }
+            info!(
+                "串接：接受上游黑潮的新金鑰（指紋 {want}，舊指紋 {}），重新串接",
+                short_fp(&p.previous)
+            );
+            want
+        };
+        self.save_trust();
+        self.wake.notify_one();
+        Ok(json!({ "ok": true, "fingerprint": accepted }))
     }
 
     /// 狀態改變時呼叫 `f`（狀態離開 `Chained`、進入 `Chained` 等；同一個狀態換原因不算）
@@ -1242,6 +1447,7 @@ impl Client {
                 }
             }
         }
+        self.save_trust();
         // 探測、驗證、心跳之後登記（條件不符時不發任何查詢）
         self.register().await;
     }
@@ -1262,6 +1468,10 @@ impl Client {
             }
             // 設了 `chainPin`、上游的指紋不符：不登記（主機名稱只給鎖定的那一台；3.4.4，3.4.3 複驗 G5）
             if !reg_pin_ok(&i, &p) {
+                return None;
+            }
+            // 金鑰等確認中：不向還沒確認的那一台登記（3.5.3）
+            if i.reason == Some(Reason::KeyUnconfirmed) || i.trust.pending.is_some_and(|k| Some(k.public) == p.public) {
                 return None;
             }
             // 綁定中用綁定的位址；還沒綁定（或中斷）用攔截命中的保留位址。TCP 可用就走 TCP（登記封包比較大）
@@ -1517,7 +1727,7 @@ impl Client {
                 let up = Self::upstream_phrase(i);
                 match i.key_changed_at.filter(|t| now_ms < t + KEY_CHANGE_WARN_MS) {
                     Some(t) => format!(
-                        "串接中：{up}（黑潮 {ver}）；上游節點的金鑰換過（{}），如果不是你換的請檢查上游",
+                        "串接中：{up}（黑潮 {ver}）；上游節點的金鑰換過（{}，已接受），24 小時內先不收上游的共用資料",
                         kuroshio_jobs::time::fmt_date_time(t)
                     ),
                     None => format!("串接中：{up}（黑潮 {ver}），評測結果與 CDN 節點由上游提供"),
@@ -1538,6 +1748,14 @@ impl Client {
                 "不串接：上游黑潮的指紋跟設定的 chainPin 不符（設定鎖定的是別台），用自己的上游".into()
             }
             (State::Released, Some(Reason::UpstreamChanged)) => "上游節點的金鑰換了：重新驗證中".into(),
+            (State::Released, Some(Reason::KeyUnconfirmed)) => match i.trust.pending {
+                Some(p) => format!(
+                    "暫停串接：上游黑潮的金鑰換了（舊指紋 {}，新指紋 {}），確認是你換的才接受；在那之前用自己的加密上游",
+                    short_fp(&p.previous),
+                    short_fp(&p.public)
+                ),
+                None => "暫停串接：上游黑潮的金鑰換了，等你確認；在那之前用自己的加密上游".into(),
+            },
             (State::Released, Some(Reason::Loop)) => "不串接：上游的串接鏈裡有這台（會形成迴圈）".into(),
             (State::Released, Some(Reason::TooDeep)) => "不串接：上游的串接已經有 4 層（超過上限）".into(),
             (State::Released, Some(Reason::Tampered)) => "不串接：攔截者竄改答案，用自己的加密上游".into(),
@@ -1602,6 +1820,9 @@ impl Client {
             "previousFingerprint": i.previous_fp,
             "registered": i.registered.as_ref().map(Registered::json),
             "direct": i.direct.json(),
+            // 3.5.3：經攔截綁定、沒設 chainPin：攔截的人換成別台也只能靠第一次的信任與答案抽查，建議鎖定指紋或改成直連
+            "hint": (i.state == State::Chained && b.is_some_and(|b| b.via == Via::Intercept) && i.settings.pin.is_none())
+                .then_some(INTERCEPT_HINT),
             "error": p.error,
         })
     }
@@ -1630,6 +1851,14 @@ impl Client {
             "upstream": if i.settings.chain { Self::upstream_json(&i) } else { Value::Null },
             "backupActive": suspended || (i.state == State::Released && i.reason == Some(Reason::NoResponse)),
             "retryAt": i.retry_at_ms,
+            // 3.5.3：上游黑潮的金鑰換了、等確認（`POST /api/chain/accept-key?fp=指紋` 接受）
+            "pendingKey": match (i.settings.chain, i.trust.pending) {
+                (true, Some(p)) => json!({
+                    "fingerprint": short_fp(&p.public), "previousFingerprint": short_fp(&p.previous), "at": p.at,
+                }),
+                _ => Value::Null,
+            },
+            "trustedKeys": i.trust.keys.len(),
             "shared": if i.settings.chain { shared } else { Value::Null },
             "serving": serving,
         })
@@ -1659,7 +1888,7 @@ impl Client {
         let i = self.inner.lock().unwrap();
         let t = i.key_changed_at.filter(|t| now_ms < t + KEY_CHANGE_WARN_MS)?;
         Some(format!(
-            "串接：上游節點的金鑰換過（{}，舊指紋 {}）：已自動改綁新的金鑰，如果不是你換的請檢查上游",
+            "串接：上游節點的金鑰換過（{}，舊指紋 {}）：已接受新的金鑰，24 小時內先不收上游的共用資料",
             kuroshio_jobs::time::fmt_date_time(t),
             i.previous_fp.as_deref().unwrap_or("?")
         ))
@@ -2000,7 +2229,7 @@ mod tests {
         assert_eq!(i.state, State::Chained);
         assert_eq!(i.bound.as_ref().unwrap().via, Via::Intercept);
         assert!(i.key_changed_at.is_none());
-        // 心跳的公鑰換了 → 重新探測 → 綁定新的、記警告
+        // 心跳的公鑰換了 → 重新探測 → 沒設 chainPin：不自動改綁，等確認（3.5.3）
         let b = [9u8; 32];
         let io = step(&mut i, Event::Heartbeat(ok_probe(b, vec![])), &[], now());
         assert!(
@@ -2008,7 +2237,7 @@ mod tests {
             "{io:?}"
         );
         step(&mut i, Event::Probed(ok_probe(b, vec![])), &[], now());
-        step(
+        let io = step(
             &mut i,
             Event::Verified {
                 again: ok_probe(b, vec![]),
@@ -2017,9 +2246,210 @@ mod tests {
             &[],
             now(),
         );
+        assert!(!io.iter().any(|x| matches!(x, Io::Bind { .. })), "{io:?}");
+        assert_eq!((i.state, i.reason), (State::Released, Some(Reason::KeyUnconfirmed)));
+        assert_eq!(i.trust.pending.map(|p| (p.public, p.previous)), Some((b, a)));
+        assert!(i.key_changed_at.is_none(), "還沒接受");
+    }
+
+    /// 走完探測、驗證（同一把金鑰）；回傳驗證那一步的 Io
+    fn probe_and_verify(i: &mut Inner, public: [u8; 32], t: Now) -> Vec<Io> {
+        step(i, Event::Probed(ok_probe(public, vec![])), &[], t);
+        step(
+            i,
+            Event::Verified {
+                again: ok_probe(public, vec![]),
+                gateway: None,
+            },
+            &[],
+            t,
+        )
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("kuroshio-chain-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn test_client(dir: &std::path::Path) -> Arc<Client> {
+        let key = Arc::new(NodeKey::new(dir.join("keys")));
+        let c = Client::new(settings(true), key, Timing::default());
+        c.set_trust_file(dir.join(TRUST_FILE));
+        c
+    }
+
+    /// 3.5.3：第一次見到上游照常自動信任（零設定）；之後金鑰換了：暫停、用自己的上游、等確認；
+    /// 上游換回記住的金鑰就自動接回
+    #[test]
+    fn first_sight_trusts_then_key_change_waits_for_confirmation() {
+        let (a, b) = ([7u8; 32], [9u8; 32]);
+        let mut i = inner(true);
+        assert!(i.trust.keys.is_empty());
+        chained(&mut i, a);
+        assert_eq!(i.trust.keys, vec![a], "第一次：自動信任並記住");
+        assert!(i.trust_dirty && i.key_changed_at.is_none());
+        i.trust_dirty = false;
+        assert!(Client::upstream_json(&i)["hint"].is_null(), "直連閘道：沒有提示");
+
+        // WAN 變動、chain 關掉再打開：記住的金鑰留著
+        step(&mut i, Event::WanChanged, &[], now());
+        step(&mut i, Event::Disabled, &[], now());
+        assert_eq!(i.trust.keys, vec![a]);
+
+        // 換成別的金鑰：不綁定（狀態機不發 Bind，上游清單裡沒有串接上游 = 用自己的加密上游）
+        step(&mut i, Event::Report(view(Some("3.4.0"))), &[], now());
+        let io = probe_and_verify(&mut i, b, now());
+        assert!(!io.iter().any(|x| matches!(x, Io::Bind { .. })), "{io:?}");
+        assert!(i.bound.is_none());
+        assert_eq!((i.state, i.reason), (State::Released, Some(Reason::KeyUnconfirmed)));
+        assert_eq!(Reason::KeyUnconfirmed.code(), "key-unconfirmed");
+        assert!(i.retry_at.is_some(), "照退避重試（會自己恢復）");
+        let p = i.trust.pending.unwrap();
+        assert_eq!((p.public, p.previous), (b, a));
+        assert!(i.trust_dirty, "等待確認要存檔");
+        let t = Client::text(&i, now().ms);
+        assert!(
+            t.contains(&fingerprint(&a)) && t.contains(&fingerprint(&b)) && t.contains("確認"),
+            "{t}"
+        );
+        let since = p.at;
+        // 重試又看到同一把：等待確認的紀錄不變（不重寫檔）
+        i.trust_dirty = false;
+        assert!(matches!(step(&mut i, Event::Retry, &[], now())[0], Io::Probe { .. }));
+        probe_and_verify(&mut i, b, now());
+        assert_eq!(i.trust.pending.unwrap().at, since);
+        assert!(!i.trust_dirty);
+        assert_eq!(i.trust.keys, vec![a]);
+
+        // 上游換回記住的金鑰：自動接回，不用再確認
+        step(&mut i, Event::Retry, &[], now());
+        let io = probe_and_verify(&mut i, a, now());
+        assert!(io.iter().any(|x| matches!(x, Io::Bind { .. })), "{io:?}");
         assert_eq!(i.state, State::Chained);
-        assert_eq!(i.previous_fp.as_deref(), Some(fingerprint(&a).as_str()));
-        assert!(i.key_changed_at.is_some());
+        assert!(i.trust.pending.is_none() && i.key_changed_at.is_none());
+    }
+
+    /// 3.5.3：接受之後記住新的金鑰、立刻重試、恢復串接；等待確認的狀態存在快照目錄，重新啟動後還在；有上限
+    #[test]
+    fn accept_key_persists_and_resumes() {
+        let dir = tmp_dir("trust");
+        let (a, b) = ([7u8; 32], [9u8; 32]);
+        let c = test_client(&dir);
+        assert_eq!(c.accept_key(None).unwrap_err(), "沒有等待確認的上游金鑰");
+        {
+            let mut i = c.inner.lock().unwrap();
+            chained(&mut i, a);
+            step(&mut i, Event::WanChanged, &[], now());
+            step(&mut i, Event::Report(view(Some("3.4.0"))), &[], now());
+            probe_and_verify(&mut i, b, now());
+            assert_eq!(i.reason, Some(Reason::KeyUnconfirmed));
+        }
+        c.save_trust();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(TRUST_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["trusted"], json!([hex(&a)]));
+        assert_eq!(saved["pending"]["public"], hex(&b));
+
+        // 重新啟動：從快照目錄讀回「等待確認」
+        let c2 = test_client(&dir);
+        let st = c2.status_json();
+        assert_eq!(st["pendingKey"]["fingerprint"], fingerprint(&b));
+        assert_eq!(st["pendingKey"]["previousFingerprint"], fingerprint(&a));
+        assert_eq!(st["trustedKeys"], 1);
+        {
+            // 重新啟動後再看到同一把：還是等確認，不會因為重新啟動就自動信任
+            let mut i = c2.inner.lock().unwrap();
+            step(&mut i, Event::Report(view(Some("3.4.0"))), &[], now());
+            probe_and_verify(&mut i, b, now());
+            assert_eq!((i.state, i.reason), (State::Released, Some(Reason::KeyUnconfirmed)));
+        }
+        // 重新載入（同一個檔）不重讀
+        c2.set_trust_file(dir.join(TRUST_FILE));
+        assert!(c2.inner.lock().unwrap().trust.pending.is_some());
+
+        // 指紋不符：不接受
+        let e = c2.accept_key(Some(&fingerprint(&a))).unwrap_err();
+        assert!(e.contains("指紋不符") && e.contains(&fingerprint(&b)), "{e}");
+        assert!(c2.inner.lock().unwrap().trust.pending.is_some());
+        // 接受（指紋大小寫、分隔符號不拘）
+        let v = c2.accept_key(Some(&fingerprint(&b).to_ascii_uppercase())).unwrap();
+        assert_eq!(v["fingerprint"], fingerprint(&b));
+        {
+            let mut i = c2.inner.lock().unwrap();
+            assert!(i.trust.pending.is_none());
+            assert_eq!(i.trust.keys, vec![b, a], "記住新的金鑰（新的在前）");
+            assert!(i.retry_at.is_some_and(|t| t <= Instant::now()), "立刻重試");
+            assert!(i.key_changed_at.is_some(), "跟以前換金鑰一樣：24 小時內先不收共用資料");
+            assert_eq!(i.previous_fp.as_deref(), Some(fingerprint(&a).as_str()));
+            assert!(matches!(step(&mut i, Event::Retry, &[], now())[0], Io::Probe { .. }));
+            let io = probe_and_verify(&mut i, b, now());
+            assert!(io.iter().any(|x| matches!(x, Io::Bind { .. })), "接受之後恢復串接：{io:?}");
+            assert_eq!(i.state, State::Chained);
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(TRUST_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["trusted"], json!([hex(&b), hex(&a)]));
+        assert!(saved["pending"].is_null());
+
+        // 有上限：信任的最多 MAX_TRUSTED 把，檔案裡多的不讀、格式不對的略過
+        let mut many: Vec<String> = (1..=MAX_TRUSTED as u8 + 3).map(|n| hex(&[n; 32])).collect();
+        many.insert(0, "zz".into());
+        let t = Trust::from_json(&json!({ "trusted": many, "pending": { "public": "nothex", "previous": hex(&a) } }));
+        assert_eq!(t.keys.len(), MAX_TRUSTED);
+        assert!(t.pending.is_none());
+        let mut t = Trust::default();
+        for n in 0..10u8 {
+            t.remember([n; 32]);
+        }
+        assert_eq!(t.keys.len(), MAX_TRUSTED);
+        assert_eq!(t.keys[0], [9; 32]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 3.5.3：設了 chainPin 時照舊：指紋符合的金鑰直接綁定（不用確認），不符的不綁
+    #[test]
+    fn chain_pin_skips_confirmation() {
+        let (a, b) = ([7u8; 32], [9u8; 32]);
+        let mut i = inner(true);
+        chained(&mut i, a);
+        i.settings.pin = Some(kuroshio_config::chain::normalize_fp(&fingerprint(&b)));
+        step(&mut i, Event::WanChanged, &[], now());
+        step(&mut i, Event::Report(view(Some("3.4.0"))), &[], now());
+        let io = probe_and_verify(&mut i, b, now());
+        assert!(io.iter().any(|x| matches!(x, Io::Bind { .. })), "{io:?}");
+        assert_eq!(i.state, State::Chained);
+        assert!(i.trust.pending.is_none());
+        assert_eq!(i.trust.keys, vec![b, a]);
+        assert!(i.key_changed_at.is_some(), "換過：照舊記下");
+    }
+
+    /// 3.5.3：經攔截綁定、沒設 chainPin：狀態帶提示（建議設 chainPin 或改成直連）
+    #[test]
+    fn intercept_binding_hints_pin() {
+        let mut i = inner(true);
+        chained_via_intercept(&mut i, [7u8; 32], now());
+        assert_eq!(Client::upstream_json(&i)["hint"], INTERCEPT_HINT);
+        i.settings.pin = Some(kuroshio_config::chain::normalize_fp(&fingerprint(&[7u8; 32])));
+        assert!(Client::upstream_json(&i)["hint"].is_null(), "設了 chainPin：不提示");
+    }
+
+    /// 3.5.3：金鑰等確認中不向那一台登記
+    #[test]
+    fn no_registration_while_key_unconfirmed() {
+        let dir = tmp_dir("reg");
+        let c = test_client(&dir);
+        {
+            let mut i = c.inner.lock().unwrap();
+            chained(&mut i, [7u8; 32]);
+            step(&mut i, Event::WanChanged, &[], now());
+            step(&mut i, Event::Report(view(Some("3.4.0"))), &[], now());
+            probe_and_verify(&mut i, [9u8; 32], now());
+            assert_eq!(i.reason, Some(Reason::KeyUnconfirmed));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(c.register()).is_none());
+        assert!(c.inner.lock().unwrap().registered.is_none(), "沒有送出登記");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---------------- 經攔截 → 直連閘道（3.5.0 C2）----------------
@@ -2150,7 +2580,7 @@ mod tests {
         let b = i.bound.as_ref().unwrap();
         assert_eq!((b.addr, b.via, b.public), (hit(), Via::Intercept, a));
         assert_eq!(i.probe.as_ref().unwrap().public, Some(a), "最近一次的探測結果不被別台的蓋掉");
-        assert_eq!(i.remembered, Some(a));
+        assert_eq!(i.trust.keys.first(), Some(&a));
         assert!(i.key_changed_at.is_none(), "不算上游換了金鑰");
         assert_eq!(Client::upstream_json(&i)["direct"]["lastResult"], "other-key");
         assert_eq!(Client::upstream_json(&i)["via"], "intercept");
@@ -2418,7 +2848,7 @@ mod tests {
         assert_eq!(i.next_hb, hb, "心跳的時間不動");
         assert_eq!(i.key_changed_at, Some(t0.ms - 1000), "金鑰換過的紀錄（24 小時不收共用資料）照舊");
         assert!(changed_within(i.key_changed_at, at(t0, 61).ms, KEY_CHANGE_WARN_MS));
-        assert_eq!(i.remembered, Some(a));
+        assert_eq!(i.trust.keys.first(), Some(&a));
         // WAN 變動：直連的紀錄清掉
         i.direct.failures = 2;
         step(&mut i, Event::WanChanged, &[], at(t0, 100));

@@ -504,8 +504,9 @@ async fn impostor_replays_old_response() {
     assert!(d.client.interceptor_json()["error"].as_str().unwrap().contains("nonce"));
 }
 
+/// 3.5.3：上游換了金鑰、沒設 chainPin：不自動改綁，暫停串接、用自己的上游，等確認；接受之後才綁定新的
 #[tokio::test]
-async fn key_change_rebinds_and_warns() {
+async fn key_change_waits_for_confirmation() {
     let u = Upstream::new();
     let a = fake_upstream(u.clone()).await;
     let d = down(true);
@@ -518,7 +519,25 @@ async fn key_change_rebinds_and_warns() {
     *u.key.lock().unwrap() = KeyPair::generate();
     let new = u.public();
     let c = d.client.clone();
-    wait_for("綁定新的公鑰", Duration::from_secs(5), || {
+    wait_for("暫停串接、等確認", Duration::from_secs(5), || {
+        c.state() == (State::Released, Some(Reason::KeyUnconfirmed))
+    })
+    .await;
+    assert!(d.mgr.chain().is_none(), "沒有串接上游");
+    assert_eq!(ids(&d.mgr), own_ids(), "用自己的上游");
+    let s = d.client.status_json();
+    assert_eq!(s["pendingKey"]["fingerprint"], fingerprint(&new));
+    assert_eq!(s["pendingKey"]["previousFingerprint"], old);
+    assert!(
+        d.client.key_change_warning(kuroshio_community::util::now_ms()).is_none(),
+        "還沒接受"
+    );
+    // 過了好幾次心跳／重試也不會自己綁上去
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!d.client.is_chained());
+    assert!(d.client.accept_key(Some(&old)).is_err(), "指紋不符");
+    d.client.accept_key(Some(&fingerprint(&new))).unwrap();
+    wait_for("接受之後綁定新的公鑰", Duration::from_secs(5), || {
         c.bound_key() == Some(new) && c.is_chained()
     })
     .await;

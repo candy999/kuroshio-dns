@@ -148,13 +148,13 @@ kuroshio check-config <file>                     檢查設定檔
 | `/api/ddns` 的 `sources`、`records` | 每個出口偵測到的 IP、每筆記錄的結果 |
 | `/api/community/*` | v2 新增的聲譽、候選統計（見 03） |
 | `/api/backup/export?kind=full\|share`（GET） | 先把記憶體裡的狀態寫出，再下載 `.kuroshio` 備份檔（`application/octet-stream`、`content-disposition: attachment; filename="kuroshio-<種類>-YYYYMMDD.kuroshio"`） |
-| `/api/backup/import`（POST，內容 = 檔案本身，最多 64 MB） | 檢查後存成 `<state>/import-pending.kuroshio`，在程式內重新啟動；回 `{ok, reloading:true, preview}`。新的一輪在讀取任何狀態之前合併（舊的一輪先把記憶體寫出，不會蓋掉合併結果） |
+| `/api/backup/import?mode=share\|restore`（POST，內容 = 檔案本身，最多 64 MB） | `mode`（3.5.3）是使用者選的入口：`share`（預設，沒帶也是）只收分享檔，`restore` 只收完整備份，種類不合回 400（不照檔案自己宣告的 `kind` 決定合併方式）；`restore` 的回應 `preview.restore` 列出會改到的部分（`{ count, items, text }`：上游評測結果、汙染黑名單、自訂規則、社群身分）。檢查後存成 `<state>/import-pending.kuroshio`，在程式內重新啟動；回 `{ok, reloading:true, preview}`。新的一輪在讀取任何狀態之前合併（舊的一輪先把記憶體寫出，不會蓋掉合併結果） |
 | `/api/backup/last-import` | 上一次匯入的合併結果（`<state>/import-last.json`；沒有時 `{none:true}`） |
 | `/api/persist/flush`（POST） | 立即儲存學習資料：有變動的快照全部寫進快照目錄（同 SIGUSR1、`kuroshio notify save`）；回 `{ok, files, bytes, at（Unix 毫秒）, dir}` |
 | `/api/filter/reset-rules`（POST） | 恢復預設自訂規則：`filter.customRules` 的第一個檔案先複製成 `<檔名>.bak`，再寫入這個版本的預設規則（`<shareDir>/default-custom-rules.txt`，沒有就用執行檔內建的），立刻重新載入；已經是預設時不動檔案。回 `{ok, changed, file, backup, source（檔案路徑或 builtin）, bytes, reloaded}` |
 | `/api/stats/exclude`（`?date=YYYY-MM-DD` 是 POST，`&on=0` 取消；不帶 `date` 是 GET） | 3.5.1：把某一天標成「異常、不計入期間統計」（例如壓測那天）。公開頁與儀表板的 7 天、30 天統計（計數、命中率、CDN、網站排行）跳過這一天，`days` 少一天、`excludedDays` 列出被跳過的日子；只看今天時照常。每日紀錄照樣保留（`stats.json` 的那一天多 `"excluded": true`，備份一起帶走）。只能標還保留著的日子（最多 31 天，跟著每日紀錄到期），沒有這一天回 404；回 `{excluded:[日期…], date, changed}`。沒有設定頁的按鈕，OpenWrt 的 rpcd 也不開放（在路由器上用 `curl` 呼叫本機的管理 API） |
 
-`rpcd.sh` 的允許清單同步加入新路徑。備份不走 `api` / `action`：rpcd 另有 `backup_export {kind}`（執行 `kuroshio export --uci`，檔案放在 `/tmp/kuroshio-backup.kuroshio` 讓 LuCI 下載）與 `backup_import {}`（匯入 LuCI 上傳的 `/tmp/kuroshio-import.kuroshio`），兩個都需要 ACL 寫入權限。
+`rpcd.sh` 的允許清單同步加入新路徑。備份不走 `api` / `action`：rpcd 另有 `backup_export {kind}`（執行 `kuroshio export --uci`，檔案放在 `/tmp/kuroshio-backup.kuroshio` 讓 LuCI 下載）與 `backup_import {mode}`（匯入 LuCI 上傳的 `/tmp/kuroshio-import.kuroshio`；`mode` 是 `share`（預設）或 `restore`，3.5.3），兩個都需要 ACL 寫入權限。
 
 **備份檔（`.kuroshio`）**：zstd 壓縮的 JSON `{ format: "kuroshio-backup", version: 1, kind: "full"|"share", exportedAt, core, files: { 相對路徑: {json}|{text}|{b64} } }`。
 `full` 有狀態目錄的學習資料（CDN 網域、節點池、IPv6 節點、候選 IP、網段分類、評測結果、汙染黑名單、統計、常用網域）、自訂規則（`custom-rules.txt`）、社群狀態與金鑰（`community/`、金鑰目錄不同時 `community-keys/`）；
@@ -178,7 +178,7 @@ kuroshio check-config <file>                     檢查設定檔
 | `/` | 首頁：特色、匿名統計、設定教學、「這台裝置有沒有在用」偵測（`check`） |
 | `/api/public/stats`、`/presence`、`/info` | 匿名統計、使用偵測、連線資訊 |
 | `/apple/doh.mobileconfig`、`/apple/dot.mobileconfig` | Apple 描述檔 |
-| `site.detailPath`（預設 `/detail`） | 詳細資料頁（唯讀管理 API，用戶端 IP 打馬賽克） |
+| `site.detailPath`（預設 `/detail`） | 詳細資料頁（唯讀管理 API，用戶端 IP 打馬賽克）。對外開放時預設路徑換成隨機路徑（3.5.3，見下面） |
 | `/assets/dashboard.js`、`/assets/dashboard.css` | 共用儀表板（見 7.3） |
 | `/robots.txt` | 禁止收錄 |
 
@@ -194,6 +194,11 @@ kuroshio check-config <file>                     檢查設定檔
   每筆查詢都會算：只比對最後兩段的長度與內容，不配置記憶體，比以前逐一比對四十幾個字串少。
 - **排除異常日（3.5.1）**：`/api/stats/exclude?date=YYYY-MM-DD`（POST）把壓測那種日子標成異常，7 天、30 天的統計跳過它（見第 6 節的管理 API 表）。以前一天的壓測就把 7 天、30 天的命中率從 49.6% 拉到 8.6%，要等 30 天才恢復。
 - **最少人數預設自動（3.5.1）**：公開頁開著、DoH 開著、有設定網域（`site.hostname`，`domain` 會自動帶入）——也就是公開頁對外開放——時用 2：公開伺服器用 1 會列出只有一台裝置去過的網站、每日排行保存 31 天。其他情況（大部分是家裡的路由器，只有一兩台裝置）用 1，改成 2 排行就空了。自己填了數字的照填的；對外開放又自己填 1 時，啟動時記一行 WARN、發現清單有一筆 info（`site-min-clients-1`）。
+- **詳細頁在對外開放時（3.5.3）**：詳細頁是站長自己看的隱藏頁，只靠「知道網址」保護，預設的 `/detail` 大家都猜得到。
+  - 公開頁對外開放（同上：公開頁、DoH 都開、有網域；`site::site_public`）而且 `site.detailPath` 是預設的 `/detail`（沒填、填 `/detail`、填了不能用的路徑）時，改用快照目錄 `site-detail-path.txt` 裡的隨機路徑（`/d-` 加 16 個小寫十六進位字元）：第一次啟動產生，之後沿用；`/detail` 回 404。`site::effective_detail_path` 是唯一的算法，公開頁、cmd 的 `site` 指令、HTTP.sys 的網址登記、IIS 的轉寫規則都用它。
+  - 管理頁（設定頁、LuCI 的狀態頁）從 `/api/status` 的 `site`（`{ public, detailPath, detailUrl, detailRandom, detailGuessable }`；公開頁關著是 `null`）顯示完整網址；`POST /api/site/regenerate-detail` 重新產生（只有隨機路徑時可以，重新載入設定後生效，舊網址立刻失效）。
+  - 沒對外開放（只在區網）照舊用設定的路徑。對外開放、自己設的路徑很好猜（不到 12 個字元或常見的字）時，啟動日誌（WARN）與發現清單（`site-detail-guessable`，info）提醒。
+  - 唯讀 API 再收斂：狀態的網域排行（`stats.topDomains`、`topBlocked`）換成跟首頁一樣的匿名排行（`site.minClients`，今天前 20 名）；會列出具體網域的 `/api/cdn/domains` 回 404（`site::PUBLIC_HIDDEN`，管理 API 照舊；`/api/cdn/explain` 本來就不在唯讀清單）；追蹤不回報 `cache`、`cdnDb`（看得出最近有沒有人查過那個網域），次數上限照舊。用戶端排行照舊打馬賽克（IPv4 留前兩段、IPv6 留前兩組）。網頁用 `{{DETAIL_HIDE}}`（`domains,crosscdn`）拿掉 CDN 網域資料庫兩個區塊。
 - **CDN 連線去向（3.5.1）**：首頁「加速成效」多一張圖，資料是 `/api/public/stats` 的 `routing[]`（每家 CDN 的彙總數字，沒有網域、用戶端），畫法見 7.3。
 - 排行的資料（3.5.1）：今天的網站與被擋網站各最多 20,000 個（`stats.rs` 的 `Limits.anon_sites`），過去每一天各留前 300 名。收滿時一次淘汰次數最少的一半（同樣次數時最久沒被查到的先，`evict_half()`），再收新的網站；以前收滿就不再加，壓測那天被單一來源的一次性網域佔滿，之後真正使用者的新網站都記不到。每收一萬個新網站才整理一次（攤銷 O(1)），在既有的統計鎖裡做、只比次數與順序兩個數字、不複製網站名稱。
 

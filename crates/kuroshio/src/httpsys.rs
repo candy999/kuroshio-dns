@@ -170,7 +170,8 @@ pub fn plan(cfg: &Value) -> Result<(String, u16, Prefixes), String> {
         p => p.to_string(),
     };
     let site_on = get(cfg, "site.enabled").and_then(Value::as_bool).unwrap_or(false);
-    let detail = site_on.then(|| crate::site::detail_path(get(cfg, "site.detailPath").and_then(Value::as_str).unwrap_or(""), &doh_path));
+    // 對外開放時是快照目錄裡的隨機路徑（3.5.3）
+    let detail = site_on.then(|| crate::site::effective_detail_path(cfg).path);
     let p = url_prefixes(&domain, port, &doh_path, detail.as_deref());
     Ok((domain, port, p))
 }

@@ -1141,7 +1141,8 @@ fn spawn_chain_grants(grants: &Arc<crate::chain::grants::Grants>, access: &Arc<c
     });
 }
 
-/// 串接模式的下游狀態機（規格 10 的 1.4～1.8）：不存檔，綁定跨重新載入（行程層級）、不跨重開機
+/// 串接模式的下游狀態機（規格 10 的 1.4～1.8）：綁定跨重新載入（行程層級）、不跨重開機；
+/// 信任過的上游金鑰存在快照目錄（3.5.3）
 fn start_chain(cfg: &Value, base_dir: &std::path::Path, resolver: &Arc<Resolver>) {
     use crate::chain::{client, ident};
     let settings = kuroshio_config::chain::ChainSettings::from_cfg(cfg);
@@ -1152,6 +1153,8 @@ fn start_chain(cfg: &Value, base_dir: &std::path::Path, resolver: &Arc<Resolver>
         c
     });
     c.set_gateway_override(crate::pathcheck::gateway_override());
+    // 信任過的上游金鑰、等待確認的新金鑰（3.5.3）：存在快照目錄，跨重新啟動
+    c.set_trust_file(persist_dir(cfg).join(client::TRUST_FILE));
     // 上游回應器（規格 1.9，在明文監聽之前已經建立）：串接中把上游的節點 ID 鏈告訴它（防迴圈）
     c.attach(settings, &resolver.upstreams, resolver.chain.get());
     c.spawn();

@@ -36,6 +36,7 @@
 | `kuroshio check-path [--json]` | 路徑檢查：IPv6、一般 DNS 有沒有被接走（被誰）、協定被擋、TLS 攔截、能不能串接 |
 | `kuroshio chain status [--json]` | 串接狀態：上游黑潮、指紋、共用結果、連上來的下游 |
 | `kuroshio chain recheck` | 立刻重新做一次路徑檢查與串接探測（背景進行） |
+| `kuroshio chain accept-key [指紋]` | 上游黑潮的金鑰換了、確認是你換的：接受新的金鑰（3.5.3） |
 | `kuroshio access check <IP>` | 這個 IP 能不能連進來、符合哪一條規則 |
 | `kuroshio access groups` | 台灣 IP 群組（ISP）、大小、是否生效 |
 | `kuroshio compare` | 2.x 與 3.0 並行比對（換版前驗證） |
@@ -45,7 +46,8 @@
 | 指令 | 說明 |
 |---|---|
 | `kuroshio export [--share] [-o 檔案]` | 匯出學習資料（.kuroshio） |
-| `kuroshio import <檔案>` | 匯入（合併） |
+| `kuroshio import <檔案>` | 匯入分享資料（合併；只收分享檔） |
+| `kuroshio import --restore <檔案>` | 還原完整備份（合併；只收完整備份，會改到上游評測結果、自訂規則、社群身分） |
 | `kuroshio community invite [--refresh]` | 顯示（或重新產生）我的好友邀請碼 |
 | `kuroshio community join <邀請碼>` | 貼上好友的邀請碼加好友 |
 | `kuroshio acme issue [--force]` | 內建 ACME 立即申請 / 續期 |

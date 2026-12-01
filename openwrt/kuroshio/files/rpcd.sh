@@ -13,6 +13,7 @@
 #    dnr           DNR 會發布什麼、沒發的原因（kuroshio dnr；區網位址在這裡自己取，不收參數）
 #    backup_export 匯出學習資料到 /tmp/kuroshio-backup.kuroshio（LuCI 再下載）  ← ACL 寫入權限
 #    backup_import 匯入 LuCI 上傳的 /tmp/kuroshio-import.kuroshio（合併）       ← ACL 寫入權限
+#                  mode：share（預設，只收分享檔）／restore（只收完整備份；3.5.3）
 # =====================================================================
 . /usr/share/libubox/jshn.sh
 
@@ -51,6 +52,7 @@ read_input() {
 	json_get_var P_QUERY query
 	json_get_var P_LINES lines
 	json_get_var P_KIND kind
+	json_get_var P_MODE mode
 }
 
 BACKUP_OUT=/tmp/kuroshio-backup.kuroshio
@@ -59,7 +61,7 @@ BACKUP_IN=/tmp/kuroshio-import.kuroshio
 case "$1" in
 list)
 	cat <<-'EOF'
-	{"status":{},"api":{"path":"str","query":"str"},"action":{"path":"str","query":"str"},"defaults":{},"acme_status":{},"acme_issue":{},"log":{"lines":64},"about":{},"backup_export":{"kind":"str"},"backup_import":{},"dnr":{}}
+	{"status":{},"api":{"path":"str","query":"str"},"action":{"path":"str","query":"str"},"defaults":{},"acme_status":{},"acme_issue":{},"log":{"lines":64},"about":{},"backup_export":{"kind":"str"},"backup_import":{"mode":"str"},"dnr":{}}
 	EOF
 	;;
 call)
@@ -90,7 +92,8 @@ call)
 		read_input
 		case "$P_PATH" in
 		/api/cache/flush|/api/filter/update|/api/jobs/run|/api/cdn/verify|/api/cdn/policy|/api/cdn/ecs|/api/ddns/update) ;;
-		/api/filter/reset-rules|/api/persist/flush|/api/memory/trim|/api/chain/recheck|/api/querylog/enable) ;;
+		/api/filter/reset-rules|/api/persist/flush|/api/memory/trim|/api/chain/recheck|/api/chain/accept-key|/api/querylog/enable) ;;
+		/api/site/regenerate-detail) ;;
 		/api/community/check|/api/community/add|/api/community/accept|/api/community/reject|/api/community/block|/api/community/unblock|/api/community/delete|/api/community/sync) ;;
 		/api/community/invite/refresh|/api/community/invite/use) ;;
 		/api/community/rotate|/api/community/accept-key|/api/community/channel) ;;
@@ -141,6 +144,9 @@ call)
 		;;
 	backup_import)
 		# 服務執行中：交給服務、等它重新啟動合併；沒有執行：直接合併。輸出合併結果（JSON）
+		# mode：使用者按的是哪個按鈕（3.5.3）。預設是「匯入分享資料」，只有 restore 才還原完整備份
+		read_input
+		if [ "$P_MODE" = restore ]; then set -- --restore; else set --; fi
 		if [ ! -s "$BACKUP_IN" ]; then
 			echo '{"ok":false,"error":"沒有收到檔案"}'
 			exit 0
@@ -152,7 +158,7 @@ call)
 			echo '{"ok":false,"error":"上傳的檔案不是 LuCI 建立的，沒有匯入"}'
 			exit 0
 		fi
-		out=$(/usr/bin/kuroshio import --uci --json "$BACKUP_IN" 2>/dev/null)
+		out=$(/usr/bin/kuroshio import --uci --json "$@" "$BACKUP_IN" 2>/dev/null)
 		rm -f "$BACKUP_IN"
 		case "$out" in
 		'{'*) printf '%s' "$out" ;;

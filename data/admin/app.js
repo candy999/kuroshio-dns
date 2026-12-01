@@ -766,6 +766,30 @@
 			ex.appendChild(el('p', { class: 'msg info', id: 'st-path',
 				text: np.enabled === false ? '路徑檢查已關閉' : (np.summary || '') + ' · 檢查於 ' + fmtTime(np.checkedAt) }));
 		}
+		// 公開頁的詳細頁（3.5.3）：對外開放時預設路徑換成隨機路徑，這裡顯示完整網址，可以重新產生
+		var site = st.site;
+		if (site && site.detailPath) {
+			ex.appendChild(el('h3', { text: '公開頁的詳細頁' }));
+			var dl = site.detailUrl || site.detailPath + '/';
+			ex.appendChild(el('p', { class: site.detailGuessable ? 'msg warn' : 'msg info', id: 'st-site-detail' }, [
+				el('span', { text: (site.public ? '對外開放，' : '只在區網，') + '詳細頁（不出現在首頁的連結，只靠網址保護，請勿轉傳）：' }),
+				el('span', { class: 'mono', text: dl }),
+				el('span', { text: site.detailRandom ? '（自動產生的隨機路徑）' : site.detailGuessable ? '（路徑很容易猜到，建議改成不好猜的路徑，或改回 /detail 讓黑潮自動換成隨機路徑）' : '' })
+			]));
+			if (site.detailRandom) {
+				var regen = actBtn('重新產生網址', '', function () {
+					if (!window.confirm('重新產生後，舊的詳細頁網址立刻失效（服務會重新載入設定）。確定嗎？')) return;
+					return api('/api/site/regenerate-detail', { method: 'POST' }).then(function (r) {
+						if (r.status === 401) return;
+						if (!r.ok) { toast('重新產生失敗：' + errText(r), true); return; }
+						toast('已重新產生，重新載入設定後生效');
+						return waitRestart().then(refreshStatus);
+					});
+				});
+				regen.id = 'st-site-regen';
+				ex.appendChild(el('p', {}, regen));
+			}
+		}
 		var ac = st.access;
 		if (ac && (ac.failClosed || ac.warning)) {
 			ex.appendChild(el('h3', { text: '連線來源' }));
@@ -788,7 +812,7 @@
 	/**
 	 * 串接模式（3.4.0）：下游角色（這台向上游黑潮拿資料）與上游角色（提供資料給下游）兩個區塊都一定顯示。
 	 * 主要的句子直接用 API 給的 text / serving.text / serving.note（整理由 ui-core.js 的 chainView 做）；
-	 * 沒有任何要按的按鈕（沒有同意、沒有核准）
+	 * 沒有同意、核准這類按鈕；唯一要按的是上游黑潮的金鑰換了時的「接受新的金鑰」（3.5.3）
 	 */
 	function renderChain(chain) {
 		var box = $('st-chain');
@@ -812,10 +836,26 @@
 			return el('div', { class: 'table-wrap' }, t);
 		};
 		var d = v.down, u = v.up;
+		// 上游黑潮的金鑰換了、等確認（3.5.3）：唯一要按的按鈕。指紋一律當文字（textContent）
+		var accept = null;
+		if (d.pending) {
+			var fp = d.pending.fingerprint;
+			accept = el('p', {}, actBtn('接受新的金鑰', 'primary', function () {
+				if (!window.confirm('確定上游黑潮的新金鑰是你自己換的（重灌、換機器）嗎？\n新指紋：' + fp + '\n之前的指紋：' + d.pending.previous + '\n不確定的話請先不要接受（這段時間用自己的加密上游，什麼都不會壞），或在設定裡填 chainPin。')) return;
+				return api('/api/chain/accept-key?fp=' + encodeURIComponent(fp), { method: 'POST' }).then(function (r) {
+					if (r.status === 401) return;
+					if (!r.ok) { toast('接受失敗：' + errText(r), true); return; }
+					toast('已接受新的金鑰，重新串接中');
+					return refreshStatus();
+				});
+			}));
+			accept.firstChild.id = 'st-chain-accept';
+		}
 		append(box, [
 			el('div', { class: 'card chain-role', id: 'st-chain-down' }, [
 				el('h4', {}, ['下游角色：向上游黑潮拿資料 ', badge(d.badge.text, d.badge.kind)]),
 				el('p', { class: d.warn ? 'msg warn' : 'msg info', text: d.text }),
+				accept,
 				kv(d.rows),
 				d.objects.length ? grid('st-chain-shared', ['共用結果', '上游產生', '匯入', '狀態'], d.objects.map(function (o) { return [o.name, o.at, o.imported, o.state]; }), '') : null,
 				d.skipped ? el('p', { class: 'muted', text: '略過的工作（由上游黑潮提供）：' + (d.skipped.length ? d.skipped.join('、') : '沒有，照排程自己做') }) : null
@@ -2225,16 +2265,20 @@
 			el('li', {}, [el('strong', { text: '分享給朋友' }), '：CDN 網域驗證紀錄（只有網域名稱與驗證結果，不含查詢次數與時間）、台灣節點池（匯入的一方只當候選，本機驗證通過才使用）。上游評測與黑名單由每台機器自己判定，不放進分享檔。沒有身分、金鑰、統計與自訂規則。'])
 		]), bc.body);
 		var file = el('input', { type: 'file', accept: '.kuroshio', 'aria-label': '選擇要匯入的 .kuroshio 檔', id: 'backup-file' });
-		var imp = actBtn('匯入', '', function () {
+		// 兩個入口（3.5.3）：「匯入分享資料」只收分享檔，「還原完整備份」只收完整備份；檔案不能自己選擇完整還原
+		var doImport = function (mode) {
 			var f = file.files && file.files[0];
 			if (!f) { bc.show('請先選擇 .kuroshio 檔', 'warn'); return; }
+			if (mode === 'restore' && !window.confirm('還原完整備份會改到上游評測結果、汙染 DNS 黑名單、自訂過濾規則與社群身分（本機比較新的資料保留）。\n只還原你自己匯出的完整備份；別人給的檔案請用「匯入分享資料」。確定要還原嗎？')) return;
 			bc.show('上傳中…', '');
 			return f.arrayBuffer().then(function (buf) {
-				return api('/api/backup/import', { method: 'POST', raw: buf });
+				return api('/api/backup/import?mode=' + mode, { method: 'POST', raw: buf });
 			}).then(function (r) {
 				if (r.status === 401) return;
 				if (!r.ok) return bc.show('匯入失敗：' + errText(r), 'err');
 				var pv = r.data && r.data.preview ? previewText(r.data.preview) : '';
+				var rs = r.data && r.data.preview && r.data.preview.restore;
+				if (rs && rs.text) pv += '\n' + rs.text;
 				bc.show('檔案沒問題，服務重新啟動並合併中…', '', pv);
 				return waitRestart().then(function (back) {
 					if (!back) return bc.show('服務沒有在 30 秒內回來，請看日誌。', 'err', pv);
@@ -2248,12 +2292,16 @@
 					});
 				});
 			});
-		});
+		};
+		var imp = actBtn('匯入分享資料', '', function () { return doImport('share'); });
+		imp.id = 'backup-import-share';
+		var rst = actBtn('還原完整備份', '', function () { return doImport('restore'); });
+		rst.id = 'backup-import-restore';
 		append(bc.body, [
 			el('a', { class: 'btn primary', id: 'backup-full', href: '/api/backup/export?kind=full', download: '', text: '下載完整備份' }),
 			el('a', { class: 'btn', id: 'backup-share', href: '/api/backup/export?kind=share', download: '', text: '下載分享檔' }),
 			el('span', { class: 'sep-v', 'aria-hidden': 'true' }),
-			file, imp
+			file, imp, rst
 		]);
 		api('/api/backup/last-import').then(function (x) {
 			var d = x.ok && x.data;

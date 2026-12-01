@@ -147,7 +147,8 @@ impl Info {
             });
             return info;
         }
-        let detail = crate::site::detail_path(&s("site.detailPath"), &doh_path);
+        // 對外開放時是快照目錄裡的隨機路徑（3.5.3）
+        let detail = crate::site::effective_detail_path(cfg).path;
         for base in public.iter().chain(local.iter()) {
             info.site_urls.push(format!("{base}/"));
         }
