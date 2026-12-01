@@ -168,16 +168,16 @@ return view.extend({
 		var loadPools = function() {
 			return common.api('/api/cdn/pools').then(function(r) {
 				poolBox.innerHTML = '';
-				if (!r || r.ok === false) { poolBox.appendChild(E('em', {}, (r && r.error) || _('服務未啟動'))); return; }
+				if (!r || r.ok === false) { poolBox.appendChild(common.T('em', {}, (r && r.error) || _('服務未啟動'))); return; }
 				var rows = Object.keys(r.result || {}).map(function(k) {
 					var p = r.result[k];
 					var ok4 = (p.v4 || []).filter(function(x) { return !x.bad; });
 					return E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td' }, LABELS[k] || k),
-						E('td', { 'class': 'td' }, '%d / %d'.format(ok4.length, (p.v4 || []).length)),
-						E('td', { 'class': 'td' }, String((p.v6 || []).length)),
-						E('td', { 'class': 'td' }, ok4.slice(0, 4).map(function(x) { return x.ip + (x.ms != null ? ' (' + Math.round(x.ms) + 'ms)' : ''); }).join(', ') || '-'),
-						E('td', { 'class': 'td' }, p.scan ? 'TW %d · Global %d · Dead %d'.format(p.scan.tw, p.scan.global, p.scan.dead) : '-')
+						common.T('td', { 'class': 'td' }, LABELS[k] || k),
+						common.T('td', { 'class': 'td' }, '%d / %d'.format(ok4.length, (p.v4 || []).length)),
+						common.T('td', { 'class': 'td' }, String((p.v6 || []).length)),
+						common.T('td', { 'class': 'td' }, ok4.slice(0, 4).map(function(x) { return x.ip + (x.ms != null ? ' (' + Math.round(x.ms) + 'ms)' : ''); }).join(', ') || '-'),
+						common.T('td', { 'class': 'td' }, p.scan ? 'TW %d · Global %d · Dead %d'.format(p.scan.tw, p.scan.global, p.scan.dead) : '-')
 					]);
 				});
 				poolBox.appendChild(E('table', { 'class': 'table' }, [

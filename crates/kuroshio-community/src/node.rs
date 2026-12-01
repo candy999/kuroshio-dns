@@ -585,7 +585,7 @@ impl Community {
             since: b.since,
             net: NetInfo {
                 asn: b.net.asn,
-                colo: crate::util::clip(&b.net.colo, 8),
+                colo: crate::util::clean(&b.net.colo, 8),
                 isp: None,
             },
             friends: b.friends.into_iter().take(200).map(|f| f.into_vec()).collect(),

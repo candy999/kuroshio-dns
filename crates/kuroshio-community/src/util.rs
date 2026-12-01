@@ -148,6 +148,17 @@ pub fn clip(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// 好友給的文字（錯誤原因、機房代碼…）存起來或放進 API 之前：去掉控制字元與看不見的字元、換行換成空白、
+/// 最多 `max_chars` 個字元（3.5.3）。「<」「>」保留，顯示時由前端當純文字
+pub fn clean(s: &str, max_chars: usize) -> String {
+    kuroshio_net::text::clean_text(s, max_chars)
+}
+
+/// 存起來的錯誤原因（`last_error`、事件說明）最多幾個字元
+pub const ERROR_MAX: usize = 200;
+/// 動作回應的原因與步驟說明最多幾個字元（自己組的句子會帶網域、指紋，比存起來的長）
+pub const REASON_MAX: usize = 600;
+
 /// 給人看的日期（UTC，事件說明用）
 pub fn fmt_date(ms: u64) -> String {
     let days = (ms / DAY) as i64;
@@ -168,6 +179,12 @@ pub fn fmt_date(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_peer_text() {
+        assert_eq!(clean("對方回應 403 <b>x</b>\r\n\u{1b}[0m", ERROR_MAX), "對方回應 403 <b>x</b> [0m");
+        assert_eq!(clean(&"錯".repeat(500), ERROR_MAX).chars().count(), ERROR_MAX);
+    }
 
     #[test]
     fn domains() {

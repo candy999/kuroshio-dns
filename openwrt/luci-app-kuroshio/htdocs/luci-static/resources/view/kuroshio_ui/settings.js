@@ -510,7 +510,7 @@ return view.extend({
 				var st = r && r.result;
 				if (!r || r.ok === false || !st) return common.notify(r);
 				var lines = (st.records || []).map(function(x) { return '%s %s %s：%s'.format(x.name, x.type, x.ip || '', x.ok ? x.action : x.error); });
-				ui.addNotification(null, E('div', {}, [E('p', {}, st.error || _('DDNS 已更新')), common.pre(lines.join('\n'))]), st.error ? 'warning' : 'info');
+				ui.addNotification(null, E('div', {}, [T('p', {}, st.error || _('DDNS 已更新')), common.pre(lines.join('\n'))]), st.error ? 'warning' : 'info');
 			});
 		};
 

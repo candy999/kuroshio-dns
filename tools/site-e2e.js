@@ -23,6 +23,9 @@ let pass = 0, fail = 0;
 const ok = m => { pass++; console.log(`  ✔ ${m}`); };
 const bad = m => { fail++; console.log(`  ✘ ${m}`); };
 const check = (cond, m, detail) => (cond ? ok(m) : bad(detail ? `${m}\n     ${detail}` : m));
+// 3.5.3：外來的文字（網域名稱、上游名稱）放 HTML，要當純文字顯示、不能被執行
+const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
+const XSS_TEXT = '<img src=x onerror=';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const freePort = () => new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -186,6 +189,43 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             await page.close();
         }
         check(errors.length === 0, '沒有 JavaScript 錯誤', errors.join('\n     '));
+
+        // 3.5.3：API 回的網域名稱、上游名稱帶 HTML 時當純文字（改寫 API 回應，伺服器本身不會產生這種名稱）
+        console.log('外來文字當純文字');
+        {
+            const page = await ctx.newPage();
+            // 伺服器的回應用 fetchSite 拿（dns.example 只有瀏覽器認得），改寫後交給瀏覽器
+            const patch = async (r, fn) => {
+                const u = new URL(r.request().url());
+                const res = await fetchSite(port, u.pathname + u.search);
+                let j = null;
+                try { j = JSON.parse(res.body); } catch (e) { return r.fulfill({ status: res.status, contentType: res.headers['content-type'], body: res.body }); }
+                fn(j);
+                return r.fulfill({ status: res.status, contentType: 'application/json', body: JSON.stringify(j) });
+            };
+            const addSite = j => { if (j && Array.isArray(j.topSites)) j.topSites.unshift({ site: 'xss.example.com/' + XSS, count: 1e9 }); };
+            await page.route(/\/api\/public(\/stats)?\?range=/, r => patch(r, addSite));
+            await page.route(/\/detail\/api\/status/, r => patch(r, j => {
+                if (j && Array.isArray(j.upstreams)) j.upstreams.unshift(Object.assign({}, j.upstreams[0] || {}, { id: 'https://xss.example.net/' + XSS, reason: XSS }));
+            }));
+            await page.route(/\/detail\/api\/cdn\/domains/, r => patch(r, j => {
+                const list = Array.isArray(j) ? j : j && Array.isArray(j.domains) ? j.domains : null;
+                if (list && list.length) list.unshift(Object.assign({}, list[0], { name: 'xss.example.com' + XSS }));
+            }));
+            await page.goto(`${BASE}/`);
+            await page.waitForSelector('#siteRank .rank-row', { timeout: 20000 });
+            await page.waitForTimeout(1000);
+            check((await page.textContent('#siteRank')).includes('xss.example.com/' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
+                '公開頁：熱門網站的網域名稱裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
+            await page.goto(`${BASE}/detail/`);
+            await page.waitForSelector('#overview .tiles .tile', { timeout: 20000 });
+            await page.waitForSelector('#domains table tr:nth-child(3)', { timeout: 20000 });
+            await page.waitForTimeout(1000);
+            const dt = await page.locator('main').textContent();
+            check(dt.includes('https://xss.example.net/' + XSS_TEXT) && dt.includes('xss.example.com' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
+                '詳細頁：上游名稱、CDN 網域名稱裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
+            await page.close();
+        }
     } catch (e) {
         bad(`測試中斷：${e.stack || e}`);
     } finally {

@@ -264,7 +264,7 @@ return view.extend({
 		o.editable = true;
 		o = s.option(form.DynamicList, 'at', _('時間'), _('HH:MM，可以多個'));
 		o.validate = function(id, v) { return !v || /^([01]\d|2[0-3]):[0-5]\d$/.test(v) || _('格式：HH:MM'); };
-		o.textvalue = function(sid) { return [].concat(this.cfgvalue(sid) || []).join(', '); };
+		o.textvalue = function(sid) { return common.esc([].concat(this.cfgvalue(sid) || []).join(', ')); };
 		o = s.option(form.MultiValue, 'weekday', _('星期'), _('都不選 = 每天'));
 		WEEKDAYS.forEach(function(w, i) { o.value(String(i), w); });
 		o.textvalue = function(sid) {

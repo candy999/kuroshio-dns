@@ -344,6 +344,8 @@ impl PeerStore {
     }
 
     pub fn event(&mut self, domain: &str, kind: &str, detail: &str) {
+        // 說明可能帶著好友給的文字（錯誤原因）：整理過才存、才寫日誌
+        let detail = &crate::util::clean(detail, crate::util::ERROR_MAX);
         self.events.push(Event {
             at: now_ms(),
             domain: domain.to_string(),
@@ -783,7 +785,7 @@ impl PeerStore {
     pub fn note_failure(&mut self, domain: &str, err: &str, now: u64) {
         if let Some(p) = self.get_mut(domain) {
             p.fail_count += 1;
-            p.last_error = Some(crate::util::clip(err, 200));
+            p.last_error = Some(crate::util::clean(err, crate::util::ERROR_MAX));
             p.next_try = now + (1u64 << (p.fail_count - 1).min(5)).min(24) * HOUR;
         }
     }
@@ -965,6 +967,26 @@ mod tests {
         // 再失敗：退避從 1 小時重新算
         s.note_failure("f.test", "逾時", now + 20);
         assert_eq!(s.get("f.test").unwrap().next_try, now + 20 + HOUR);
+    }
+
+    /// 3.5.3：好友回的錯誤原因存進 `last_error`、事件之前整理過（控制字元、長度）；「<」「>」保留
+    #[test]
+    fn failure_text_is_cleaned() {
+        let mut s = store();
+        let now = 1_000 * DAY;
+        s.on_request("f.test", "r", vec![], PeerInfo::default(), now, |_, _| Action::Accept);
+        s.note_failure("f.test", "對方回應 403 <img src=x onerror=1>\r\n\u{1b}[2J\u{202e}x", now);
+        assert_eq!(
+            s.get("f.test").unwrap().last_error.as_deref(),
+            Some("對方回應 403 <img src=x onerror=1> [2Jx")
+        );
+        s.note_failure("f.test", &"x".repeat(5000), now);
+        assert_eq!(
+            s.get("f.test").unwrap().last_error.as_ref().unwrap().chars().count(),
+            crate::util::ERROR_MAX
+        );
+        s.event("f.test", "測試", "a\nb\u{0}c");
+        assert_eq!(s.events.last().unwrap().detail, "a bc");
     }
 
     #[test]

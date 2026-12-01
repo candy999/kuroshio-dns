@@ -465,7 +465,7 @@ pub fn validate(r: &WireRecord, now: u64) -> Check {
     let mut out = r.clone();
     out.obs = r.obs.min(now + 10 * MINUTE);
     out.exp = r.exp.min(now + 31 * DAY);
-    out.pop = r.pop.as_ref().map(|s| crate::util::clip(s, 8));
+    out.pop = r.pop.as_ref().map(|s| crate::util::clean(s, 8));
     let ok = match kind {
         Kind::Node => (|| {
             let p = short_name(&r.p)?;

@@ -777,16 +777,19 @@ impl ChaosTcp {
     }
 }
 
-/// TXT 回答的第一段文字
+/// 版本文字最多幾個字元
+const VERSION_TEXT_MAX: usize = 64;
+
+/// TXT 回答的第一段文字（攔截者的版本）。回答來自路上的任何人：去掉控制字元與看不見的字元、
+/// 最多 64 個字元，才進到狀態頁的警告與 API（3.5.3）
 fn txt_answer(resp: &[u8]) -> Option<String> {
     let m = kuroshio_proto::Message::parse(resp).ok()?;
     if m.rcode != 0 {
         return None;
     }
     m.answers.iter().filter(|r| r.rtype == 16).find_map(|r| {
-        let s = tls::txt_strings(&r.data)?;
-        let s = s.trim().to_string();
-        (!s.is_empty()).then(|| s.chars().take(64).collect())
+        let s = crate::text::clean_text(&tls::txt_strings(&r.data)?, VERSION_TEXT_MAX);
+        (!s.is_empty()).then_some(s)
     })
 }
 
@@ -1153,6 +1156,44 @@ pub fn summary(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CH TXT 的回答封包（測試用）：每個字串是一段 TXT 字串
+    fn txt_resp(parts: &[&[u8]]) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        for p in parts {
+            rdata.push(p.len() as u8);
+            rdata.extend_from_slice(p);
+        }
+        kuroshio_proto::Message {
+            id: 1,
+            flags: 0x8000,
+            answers: vec![kuroshio_proto::message::Record {
+                name: "version.bind".into(),
+                rtype: 16,
+                class: 3,
+                ttl: 0,
+                data: kuroshio_proto::message::RData::Raw(rdata),
+            }],
+            ..Default::default()
+        }
+        .encode()
+    }
+
+    #[test]
+    fn version_text_is_cleaned_and_limited() {
+        assert_eq!(txt_answer(&txt_resp(&[b"dnsmasq-2.90"])).as_deref(), Some("dnsmasq-2.90"));
+        // 控制字元、換行去掉；「<」「>」保留（前端當純文字顯示）
+        assert_eq!(
+            txt_answer(&txt_resp(&[b"<img src=x onerror=1>\x00\x1b[2J\r\nok"])).as_deref(),
+            Some("<img src=x onerror=1>[2J ok")
+        );
+        // 最多 64 個字元（多段 TXT 接起來也一樣）
+        let long = [b'a'; 200];
+        let v = txt_answer(&txt_resp(&[&long[..], &long[..100]])).unwrap();
+        assert_eq!(v.chars().count(), 64);
+        // 整理完是空的：當成沒有回答
+        assert_eq!(txt_answer(&txt_resp(&[b" \x07 \x00"])), None);
+    }
 
     #[test]
     fn interceptor_text_with_and_without_gateway() {

@@ -24,6 +24,8 @@ const readFile = async file => (MOCK ? mockGet('/__mock/file?path=' + encodeURIC
 let pass = 0, fail = 0;
 const ok = m => { pass++; console.log(`  ✔ ${m}`); };
 const bad = m => { fail++; console.log(`  ✘ ${m}`); };
+// 3.5.3：mock 在網路路徑警告、好友的錯誤原因、上游名稱、事件等欄位放了 HTML（luci-mock.js 的 XSS），要當純文字顯示
+const XSS_TEXT = '<img src=x onerror=';
 
 (async () => {
     fs.mkdirSync(SHOTS, { recursive: true });
@@ -47,6 +49,13 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
     }
     await page.screenshot({ path: `${SHOTS}/login.png`, fullPage: true });
 
+    /** 外來的文字沒有被當成 HTML 執行（mock 的 XSS 字串會把 window.__xss 加 1） */
+    const noScript = async label => {
+        await page.waitForTimeout(300);   // 讓壞掉的 <img> 有時間觸發 onerror
+        const n = await page.evaluate(() => window.__xss || 0).catch(() => 0);
+        n ? bad(`${label}：外來的文字被當成 HTML 執行（window.__xss = ${n}）`) : ok(`${label}：外來的文字沒有被當成 HTML`);
+    };
+
     const visit = async (name, mode) => {
         errors = [];
         await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/${name}`);
@@ -57,6 +66,7 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
         if (errors.length) bad(`${mode} ${name}：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
         else if (!TITLE.test(text)) bad(`${mode} ${name}：內容沒有出來\n     ${text.slice(0, 300)}`);
         else ok(`${mode} ${name}`);
+        if (MOCK) await noScript(`${mode} ${name}`);
         return text;
     };
 
@@ -111,6 +121,11 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
         const ks = await cardText('keyswap.example.org');
         /同步失敗：連線逾時/.test(ks) && /對方版本較舊（v1）/.test(ks) && /NEW0-KEY1-2222/.test(ks) && /成為好友/.test(ks) ? ok('社群頁：最後錯誤、舊版本、待確認的新金鑰') : bad(`社群頁：好友提醒不對\n     ${ks}`);
         /自動封鎖於/.test(await cardText('spam.example.com')) ? ok('社群頁：自動封鎖時間') : bad('社群頁：沒有自動封鎖時間');
+        // 3.5.3：好友回的錯誤原因（存起來、每次開頁都顯示）、未就緒的問題、事件紀錄：看得到原文字
+        ks.includes(XSS_TEXT) && (await page.locator('#kuroshio-community-problems').innerText().catch(() => '')).includes(XSS_TEXT)
+            && (await page.locator('#view').innerText()).includes('同步失敗（' + XSS_TEXT)
+            ? ok('社群頁：好友的錯誤原因、問題、事件當純文字顯示') : bad(`社群頁：好友的錯誤原因沒有照原文字顯示\n     ${ks}`);
+        await noScript('社群頁（好友清單）');
         // 每種狀態的按鈕
         const btns = async d => (await card(d).locator('.kuroshio-peer-actions button').allInnerTexts()).join(',');
         const want = { 'req.example.net': '同意,拒絕,封鎖', 'friend.example.net': '立即同步,刪除,刪除並封鎖', 'keyswap.example.org': '立即同步,刪除,刪除並封鎖,接受新金鑰',
@@ -158,6 +173,12 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
         await page.waitForFunction(() => /bad\.example\.com 沒有回應/.test(document.body.innerText), null, { timeout: 5000 })
             .then(() => ok('社群頁：新增好友失敗顯示原因'), () => bad('社群頁：新增好友失敗沒有顯示原因'));
         (await page.inputValue('#kuroshio-community-add-input')) === 'bad.example.com' ? ok('社群頁：失敗時輸入框保留') : bad('社群頁：失敗時輸入框被清空');
+        // 3.5.3：好友回的錯誤原因直接進操作提示：當純文字
+        await page.fill('#kuroshio-community-add-input', 'xss.example.com');
+        await expectCall('新增好友（對方回的原因有 HTML）', () => page.press('#kuroshio-community-add-input', 'Enter'), '/api/community/add', 'domain=xss.example.com');
+        await page.waitForFunction(t => document.body.innerText.includes('對方回應 403 ' + t), XSS_TEXT, { timeout: 5000 })
+            .then(() => ok('社群頁：操作提示裡對方回的原因當純文字'), () => bad('社群頁：操作提示沒有照原文字顯示對方回的原因'));
+        await noScript('社群頁（操作提示）');
         await page.fill('#kuroshio-community-add-input', 'new.example.net');
         await expectCall('新增好友', () => page.click('button:has-text("送出請求")'), '/api/community/add', 'domain=new.example.net');
         (await page.inputValue('#kuroshio-community-add-input')) === '' ? ok('社群頁：送出成功後清空輸入框') : bad('社群頁：送出成功後沒有清空輸入框');
@@ -169,6 +190,14 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
         const text = await visit(p, 'simple');
         // 3.5.2：積極台灣節點（簡易模式也看得到）
         if (NAME === 'kuroshio' && p === 'cdn') /積極台灣節點/.test(text) ? ok('CDN 頁有「積極台灣節點」') : bad('CDN 頁沒有「積極台灣節點」');
+        // 3.5.3：追蹤結果（DNS 答案）裡的 HTML 當純文字
+        if (NAME === 'kuroshio' && p === 'cdn' && MOCK) {
+            await page.fill('input[placeholder="www.example.com"]', 'www.example.com');
+            await page.click('button:has-text("追蹤")');
+            await page.waitForFunction(t => [].some.call(document.querySelectorAll('#view pre'), x => x.innerText.includes(t)), XSS_TEXT, { timeout: 5000 })
+                .then(() => ok('CDN 頁：追蹤結果的 DNS 答案當純文字'), () => bad('CDN 頁：追蹤結果沒有照原文字顯示'));
+            await noScript('CDN 頁（追蹤）');
+        }
         // 黑潮：共用邏輯 kuroshio/ui-core.js（data/shared/ui-core.js）用 ?v=BUILD 載入成全域的 KuroshioUiCore
         if (NAME === 'kuroshio' && p === 'status') {
             const core = await page.evaluate(() => ({ ok: !!(window.KuroshioUiCore && window.KuroshioUiCore.restorePlan),
@@ -224,6 +253,10 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
             // 3.3.6 路徑檢查：網路路徑區塊、上游的選上原因、路徑不通、經由攔截者
             /網路路徑/.test(text) && /一般 DNS 被路由器 192\.0\.2\.1 上的黑潮（3\.3\.6）接走：評測不測一般 DNS/.test(text) && !/\[object /.test(text)
                 ? ok('狀態頁：網路路徑（一般 DNS 被誰接走、提醒）') : bad('狀態頁的網路路徑區塊不對（沒有提醒，或出現 [object …]）');
+            // 3.5.3：路上 DNS 回答的版本文字、上游名稱、錯誤紀錄裡的 HTML 當純文字
+            (await page.locator('#kuroshio-path').innerText().catch(() => '')).includes('DNS 軟體（' + XSS_TEXT)
+                && text.includes('https://xss.example.net/' + XSS_TEXT) && text.includes('上游回應格式錯誤：' + XSS_TEXT)
+                ? ok('狀態頁：網路路徑警告、上游、錯誤紀錄的外來文字照原文字顯示') : bad('狀態頁：外來文字沒有照原文字顯示');
             /自動（最快）/.test(text) && /路徑不通，先不用/.test(text) && /經由攔截者/.test(text)
                 ? ok('狀態頁：上游的選上原因、路徑不通、經由攔截者') : bad('狀態頁的上游沒有原因 / 路徑標示');
             // 3.4.0：上游所在地區顯示在原因旁邊；串接上游的角色是「串接」。3.5.0：國別標成註冊地（沒有 regionSource 的舊資料也是）

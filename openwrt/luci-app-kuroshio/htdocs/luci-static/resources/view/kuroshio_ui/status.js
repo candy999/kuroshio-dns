@@ -62,6 +62,8 @@ function memSizes(z) {
 }
 
 var tile = function(label, value, sub) { return common.tile(label, value, sub); };
+// 外來的字串（核心 API 的提醒、路徑檢查的版本文字、上游名稱…）一律當純文字（見 kuroshio/ui.js 的說明）
+var T = common.T;
 
 // 瀏覽器快取：LuCI 用固定的 ?v=（LuCI 本身的版本）載入外掛的檔案，升級黑潮之後瀏覽器可能還拿到舊的 common.js，
 // 新功能就會按了沒反應。版本對不上時重新下載本外掛的所有檔案（更新瀏覽器快取）再重新整理一次；還是對不上就提示
@@ -183,13 +185,13 @@ return view.extend({
 		var sim = mem.simulated;
 		var memSec = (shed.length || fl.notice || mem.floor || sim || mem.futile) ? common.section(_('記憶體控制'), [
 			// 測試開關（3.5.0，system.testHooks）：模擬記憶體不足中
-			sim ? E('div', { 'class': 'alert-message warning' }, _('測試模式：模擬系統可用記憶體只剩 %s MB（還有 %s 分鐘，到期自動恢復）。不是測試的話請把設定的 system.testHooks 關掉。').format(sim.availMB, Math.ceil((sim.remainingSec || 0) / 60))) : '',
+			sim ? T('div', { 'class': 'alert-message warning' }, _('測試模式：模擬系統可用記憶體只剩 %s MB（還有 %s 分鐘，到期自動恢復）。不是測試的話請把設定的 system.testHooks 關掉。').format(sim.availMB, Math.ceil((sim.remainingSec || 0) / 60))) : '',
 			mem.protectedSuspended ? E('div', { 'class': 'alert-message danger' }, _('記憶體嚴重不足：連保護清單（惡意 / 反詐騙）都暫停了，只剩自訂規則；DNS 照常轉送。記憶體回來後自動恢復。'))
 				: (mem.floor ? E('div', { 'class': 'alert-message danger' }, _('記憶體不足：只轉送 DNS（暫停 CDN 調整、快取最小）。記憶體回來後自動恢復。')) : ''),
 			// 退讓於事無補（3.5.0）：缺口是其他程式造成，黑潮全部讓出也補不了（路由器上幾乎不會出現）
 			mem.futile ? E('div', { 'class': 'alert-message warning' }, _('系統可用記憶體不足是其他程式造成，黑潮讓出也補不了：只停止長大、照樣寫出快照，不縮快取、不停用過濾清單。')) : '',
-			fl.notice ? E('div', { 'class': 'alert-message warning' }, fl.notice) : '',
-			E('p', {}, _('目前：%s（系統可用 %s MB / 保留 %s MB）').format(mem.stateLabel || mem.state || '-', mbOf(mem.availKB), mbOf(mem.reserveKB)) +
+			fl.notice ? T('div', { 'class': 'alert-message warning' }, fl.notice) : '',
+			T('p', {}, _('目前：%s（系統可用 %s MB / 保留 %s MB）').format(mem.stateLabel || mem.state || '-', mbOf(mem.availKB), mbOf(mem.reserveKB)) +
 				(mem.waiting ? ' · ' + mem.waiting : '')),
 			shed.length ? table([_('已釋出'), _('內容'), _('約'), _('時間')], shed.map(function(x) {
 				return [x.label, x.detail || '', (x.freedBytes / 1024).toFixed(0) + ' KB', fmtTime(x.at)];
@@ -199,10 +201,10 @@ return view.extend({
 		// 連線來源限制（規格 08）：模式、拒絕次數、資料日期；資料讀不到時公網來源一律擋下，要明顯提醒
 		var ac = api.access;
 		var accSec = ac ? common.section(_('連線來源'), [
-			ac.failClosed ? E('div', { 'class': 'alert-message danger' }, _('台灣 IP 資料讀不到：公網來源暫時一律擋下（區網、好友、自訂允許照常）') + (ac.warning ? '：' + ac.warning : ''))
-				: (ac.warning ? E('div', { 'class': 'alert-message warning' }, ac.warning) : ''),
+			ac.failClosed ? T('div', { 'class': 'alert-message danger' }, _('台灣 IP 資料讀不到：公網來源暫時一律擋下（區網、好友、自訂允許照常）') + (ac.warning ? '：' + ac.warning : ''))
+				: (ac.warning ? T('div', { 'class': 'alert-message warning' }, ac.warning) : ''),
 			E('p', {}, [
-				E('strong', {}, { taiwan: _('只開放台灣'), custom: _('自訂 ISP'), open: _('全開放') }[ac.mode] || ac.mode || '-'),
+				T('strong', {}, { taiwan: _('只開放台灣'), custom: _('自訂 ISP'), open: _('全開放') }[ac.mode] || ac.mode || '-'),
 				' · ', _('已拒絕 %s 次（啟動後）').format(fmtNum(ac.denied && ac.denied.total)),
 				ac.generatedAt ? ' · ' + _('台灣 IP 資料 %s').format(ac.generatedAt) : '',
 				' · ', E('a', { 'href': L.url('admin/services/kuroshio/access') }, _('設定'))
@@ -217,11 +219,12 @@ return view.extend({
 
 		// 網路路徑（3.3.6）：一般 DNS 有沒有被接走、被誰；被擋的協定；IPv6
 		var np = (api.network && api.network.path) || null;
+		// 警告裡有路上 DNS 回答的版本文字（誰都可能回）：當純文字
 		var pathSec = np ? common.section(_('網路路徑'), (np.warnings || []).map(function(w) {
-			return E('div', { 'class': 'alert-message warning' }, w);
+			return T('div', { 'class': 'alert-message warning' }, w);
 		}).concat([
 			E('p', {}, np.checkedAt ? [
-				np.summary || '',
+				String(np.summary || ''),
 				' · ', _('檢查於 %s').format(fmtTime(np.checkedAt)),
 				np.enabled === false ? ' · ' + _('路徑檢查已關閉') : ''
 			] : (np.enabled === false ? _('路徑檢查已關閉') : _('還沒檢查（啟動後幾秒內完成）')))
@@ -237,22 +240,22 @@ return view.extend({
 		var finds = Array.isArray(api.findings) ? common.findingsView(api.findings) : null;
 		var findSec = finds ? common.section(_('發現'), finds.length ? finds.map(function(f) {
 			return E('p', { 'style': 'margin:.2em 0' + (f.dim ? ';opacity:.55' : '') }, [
-				common.badge(f.sev === 'warn' ? _('注意') : _('資訊'), f.sev === 'warn' ? 'warn' : 'off'), ' ', f.text, ' ',
-				E('span', { 'class': 'cbi-value-description', 'style': 'display:inline' }, f.meta)
+				common.badge(f.sev === 'warn' ? _('注意') : _('資訊'), f.sev === 'warn' ? 'warn' : 'off'), ' ', String(f.text == null ? '' : f.text), ' ',
+				T('span', { 'class': 'cbi-value-description', 'style': 'display:inline' }, f.meta)
 			]);
 		}) : [E('p', { 'class': 'cbi-section-descr' }, _('目前沒有觀察到特別的現象'))], { 'id': 'kuroshio-findings' }) : '';
 
 		// 這條線到得了哪些台灣機房（3.5.0 E3～E7）：一句話＋摺疊的機房表；CDN 關、舊版核心時不顯示
 		var rv = api.cdn ? common.reachView(api.cdn) : null;
 		var reachSec = rv ? common.section(_('線路'), [].concat(
-			rv.lines.map(function(l) { return E('p', { 'style': 'margin:.2em 0' }, l); }),
-			[rv.note, rv.unconfirmed, rv.audit].filter(function(x) { return !!x; }).map(function(l) { return E('p', { 'class': 'cbi-section-descr' }, l); }),
-			rv.fuse ? [E('div', { 'class': 'alert-message warning' }, rv.fuse)] : [],
+			rv.lines.map(function(l) { return T('p', { 'style': 'margin:.2em 0' }, l); }),
+			[rv.note, rv.unconfirmed, rv.audit].filter(function(x) { return !!x; }).map(function(l) { return T('p', { 'class': 'cbi-section-descr' }, l); }),
+			rv.fuse ? [T('div', { 'class': 'alert-message warning' }, rv.fuse)] : [],
 			rv.pops.length ? [E('details', {}, [E('summary', {}, _('機房明細')), table([_('家族'), _('機房'), _('節點'), _('網段'), _('CDN'), _('延遲')], rv.pops.map(function(p) {
 				return [p.family, p.pop + (p.city ? ' ' + p.city : ''), p.nodes, p.prefixes, p.providers, p.ms];
 			}), [2, 3, 4, 5])])] : [],
 			rv.health.text || rv.health.rows.length ? [E('details', {}, [E('summary', {}, _('機房健康')),
-				rv.health.text ? E('p', { 'class': 'cbi-section-descr' }, rv.health.text) : '',
+				rv.health.text ? T('p', { 'class': 'cbi-section-descr' }, rv.health.text) : '',
 				rv.health.rows.length ? table([_('CDN'), _('家族'), _('機房'), _('節點'), _('壞的'), _('失敗率'), _('延遲'), ''], rv.health.rows.map(function(h) {
 					return [h.provider, h.family, h.pop, h.nodes, h.bad, h.failRate, h.ms, h.held];
 				}), [3, 4, 5, 6]) : ''])] : []
@@ -261,8 +264,8 @@ return view.extend({
 		// CDN 驗證節流與網域資料的磁碟用量（3.5.0 F12、F8）：舊版核心沒有這些欄位時不顯示
 		var pv = api.cdn ? common.paceView(api.cdn.pace) : null, store = api.cdn ? common.cdnStoreText(api.cdn) : null;
 		var cdnSec = pv || store ? common.section(_('CDN 驗證與資料'), [
-			pv ? E('div', { 'class': pv.warn ? 'alert-message warning' : 'cbi-section-descr', 'id': 'kuroshio-cdn-pace' }, pv.text) : '',
-			store ? E('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-cdn-store' }, store) : ''
+			pv ? T('div', { 'class': pv.warn ? 'alert-message warning' : 'cbi-section-descr', 'id': 'kuroshio-cdn-pace' }, pv.text) : '',
+			store ? T('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-cdn-store' }, store) : ''
 		], { 'id': 'kuroshio-cdn-info' }) : '';
 
 		// 串接模式（3.4.0）：下游角色（這台向上游黑潮拿資料）與上游角色（提供資料給下游）兩個區塊都一定顯示。
@@ -270,14 +273,14 @@ return view.extend({
 		// 只有「重新檢查」（3.5.0）：立刻重新偵測上游黑潮（跟路徑檢查後的重新偵測一樣），不改任何設定
 		var chain = api.chain || null, cv = chain ? common.chainView(chain) : null;
 		var kvTable = function(rows) { return rows.length ? table([_('項目'), _('內容')], rows.map(function(r) { return [r.label, r.value]; })) : ''; };
-		var say = function(text, warn) { return E('div', { 'class': warn ? 'alert-message warning' : 'cbi-section-descr', 'style': 'white-space:normal' }, text); };
+		var say = function(text, warn) { return T('div', { 'class': warn ? 'alert-message warning' : 'cbi-section-descr', 'style': 'white-space:normal' }, text); };
 		var chainSec = chain ? common.section(_('串接'), cv ? [
 			E('div', { 'id': 'kuroshio-chain-down' }, [
 				E('h4', {}, [_('下游角色：向上游黑潮拿資料'), ' ', common.badge(cv.down.badge.text, cv.down.badge.kind)]),
 				say(cv.down.text, cv.down.warn),
 				kvTable(cv.down.rows),
 				cv.down.objects.length ? table([_('共用結果'), _('上游產生'), _('匯入'), _('狀態')], cv.down.objects.map(function(o) { return [o.name, o.at, o.imported, o.state]; })) : '',
-				cv.down.skipped ? E('p', { 'style': 'margin-top:.6em' }, _('略過的工作（由上游黑潮提供）：') + (cv.down.skipped.length ? cv.down.skipped.join('、') : _('沒有，照排程自己做'))) : '',
+				cv.down.skipped ? T('p', { 'style': 'margin-top:.6em' }, _('略過的工作（由上游黑潮提供）：') + (cv.down.skipped.length ? cv.down.skipped.join('、') : _('沒有，照排程自己做'))) : '',
 				E('p', { 'style': 'margin-top:.6em' }, E('button', { 'class': 'btn cbi-button', 'id': 'kuroshio-chain-recheck', 'click': ui.createHandlerFn(self, function() {
 					return common.action('/api/chain/recheck').then(function(r) { common.notify(r, _('已重新檢查上游黑潮，幾秒後重新整理就看得到結果')); });
 				}) }, _('重新檢查上游黑潮')))
@@ -285,7 +288,7 @@ return view.extend({
 			E('div', { 'id': 'kuroshio-chain-up' }, [
 				E('h4', {}, [_('上游角色：提供資料給下游黑潮'), ' ', common.badge(cv.up.badge.text, cv.up.badge.kind)]),
 				say(cv.up.text, cv.up.warn),
-				cv.up.note ? E('p', { 'class': 'cbi-section-descr' }, cv.up.note) : '',
+				cv.up.note ? T('p', { 'class': 'cbi-section-descr' }, cv.up.note) : '',
 				kvTable(cv.up.rows),
 				common.scroll(common.table([_('連上來的下游（指紋）'), _('位址'), _('版本'), _('第一次出現'), _('最後出現'), ''], cv.up.downstreams.map(function(d) {
 					return [d.fingerprint, d.address, d.version, d.firstSeen, d.lastSeen, d.nat];
@@ -309,14 +312,14 @@ return view.extend({
 			return [u.id, role, fmtNum(u.ok), fmtNum(u.fail), u.avgMs != null ? u.avgMs + ' ms' : '-', note.join(' · ')];
 		});
 		var upSec = common.section(_('上游'), [
-			E('p', { 'class': 'cbi-section-descr' }, api.autoUpstreams && api.autoUpstreams.source === 'default-list'
+			T('p', { 'class': 'cbi-section-descr' }, api.autoUpstreams && api.autoUpstreams.source === 'default-list'
 				? _('自動上游來自預設名單（還沒評測，%d 台）：第一次評測完成後換成評測結果').format(api.autoUpstreams.count || 0)
 				: api.autoUpstreams ? (api.autoUpstreams.source === 'chain'
 				? _('自動上游來自上游黑潮 %s 的評測（串接的共用結果；最快 = 速度最好；覆蓋 = 補足 CDN 節點涵蓋）').format(api.autoUpstreams.generatedAt)
 				: _('自動上游來自 %s 的評測（最快 = 速度最好；覆蓋 = 補足 CDN 節點涵蓋）').format(api.autoUpstreams.generatedAt)) : _('還沒有每日評測結果，暫時使用固定上游與備援。')),
 			table([_('上游'), _('角色'), _('成功'), _('失敗'), _('平均延遲'), ''], ups, [2, 3, 4]),
-			this._scope ? E('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-bench-scope' }, this._scope) : '',
-			this._ctl ? E('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-control' }, this._ctl + _('（有過濾的大型 DNS，用來確認評測判得出過濾；永遠不選）')) : ''
+			this._scope ? T('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-bench-scope' }, this._scope) : '',
+			this._ctl ? T('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-control' }, this._ctl + _('（有過濾的大型 DNS，用來確認評測判得出過濾；永遠不選）')) : ''
 		]);
 
 		var jobs = api.jobs || {};

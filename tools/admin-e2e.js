@@ -26,6 +26,9 @@ let pass = 0, fail = 0;
 const ok = m => { pass++; console.log(`  ✔ ${m}`); };
 const bad = m => { fail++; console.log(`  ✘ ${m}`); };
 const check = (cond, m, detail) => (cond ? ok(m) : bad(detail ? `${m}\n     ${detail}` : m));
+// 3.5.3：外來的文字（路上 DNS 回答的版本、好友回的錯誤原因、上游名稱）放 HTML，要當純文字顯示、不能被執行
+const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
+const XSS_TEXT = '<img src=x onerror=';
 
 const freePort = () => new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -232,7 +235,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
                 const res = await r.fetch();
                 const j = await res.json();
                 j.chain = CASES[mode];
+                // 3.5.3：路徑檢查的警告（帶著路上 DNS 回答的版本文字）、上游名稱與原因放 HTML
+                j.network = { path: { enabled: true, checkedAt: now, summary: '一般 DNS 被接走', warnings: ['路由器或業者的 DNS 軟體（' + XSS + '）'] } };
                 j.upstreams = [{ id: 'udp://192.168.1.1:53', type: 'udp', role: 'chain', ok: 10, fail: 0, avgMs: 2.1, reason: null, region: null, pathBlocked: false, via: null },
+                    { id: 'https://xss.example.net/' + XSS, type: 'doh', role: 'auto', ok: 0, fail: 0, avgMs: null, reason: XSS, region: null, pathBlocked: false, via: null },
                     { id: 'tls://dns.example.net', type: 'dot', role: 'auto', ok: 5, fail: 0, avgMs: 31, reason: '覆蓋', region: 'JP', regionSource: 'registered', near: true, pathBlocked: false, via: null,
                         servfail: 2, late: 7, unanswered: 1 }].concat(j.upstreams || []);
                 // 3.5.0 F12、F8：CDN 驗證節流（減量中）與網域資料的磁碟用量
@@ -253,6 +259,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             const upTable = await page.textContent('#st-up');
             check(/串接/.test(upTable) && /自動（覆蓋 · 鄰近（註冊地 JP））/.test(upTable), '上游表格：串接上游的角色、地區（3.5.0：註冊地）顯示在原因旁邊', upTable.slice(0, 300));
             check(/SERVFAIL 2、來不及 7/.test(upTable), '上游表格：SERVFAIL 與來不及另外計（3.5.0 F4）', upTable.slice(0, 300));
+            {
+                const all = await page.textContent('body');
+                await page.waitForTimeout(300);
+                check(all.includes('DNS 軟體（' + XSS_TEXT) && upTable.includes('https://xss.example.net/' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
+                    '狀態：網路路徑警告、上游名稱裡的 HTML 當純文字（3.5.3）', `__xss = ${await page.evaluate(() => window.__xss)}`);
+            }
             const cdnInfo = (await page.textContent('#st-cdn-pace').catch(() => '')) + ' ' + (await page.textContent('#st-cdn-store').catch(() => ''));
             check(/CDN 驗證減量中/.test(cdnInfo) && /磁碟佔用 2\.2 MB（檔案長度合計 1\.7 MB）/.test(cdnInfo) && await page.isVisible('#st-cdn-pace.msg.warn'),
                 'CDN 驗證節流（減量中，提醒樣式）與網域資料的磁碟用量（3.5.0 F12、F8）', cdnInfo.slice(0, 300));
@@ -745,7 +757,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             { domain: 'friend.example.com', rel: 'friend', channel: 'doq', invitedAt: now - 86400000, friendSince: now - 86400000, lastSyncOk: now - 60000,
                 info: { asn: 4780, colo: 'TPE', rttMs: 25, jitterMs: 3, lossPct: 1 }, stats: { offered: 120, invalid: 2, tried: 40, ok: 38, fail: 2 },
                 scores: { node: { score: 0.9, ok: 9, fail: 0, invalid: 0 }, site: { score: 0.95, ok: 38, fail: 2, invalid: 0 } } },
-            { domain: 'keys.example.org', rel: 'friend', channel: 'https', preferChannel: 'https', lastError: '連線逾時', pendingKey: { kid: 'aa', fingerprint: '11:22:33' }, stats: {} },
+            { domain: 'keys.example.org', rel: 'friend', channel: 'https', preferChannel: 'https', lastError: '連線逾時（對方回應 500 ' + XSS + '）', pendingKey: { kid: 'aa', fingerprint: '11:22:33' }, stats: {},
+                info: { asn: 9924, colo: XSS } },
             { domain: 'out.example.org', rel: 'out', stats: {} },
             { domain: 'blocked.example.net', rel: 'none', myBlock: true, stats: {} }
         ];
@@ -755,7 +768,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             const name = u.pathname.replace('/api/community/', ''), d = u.searchParams.get('domain');
             const json = v => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(v) });
             if (name === 'peers') return json(peers);
-            if (name === 'events') return json([{ at: now, domain: 'friend.example.com', type: '成為好友', detail: '透過邀請碼加入' }, { at: now - 1000, domain: 'in.example.net', type: '收到請求', detail: '' }]);
+            if (name === 'events') return json([{ at: now, domain: 'friend.example.com', type: '成為好友', detail: '透過邀請碼加入' }, { at: now - 1000, domain: 'in.example.net', type: '收到請求', detail: '' },
+                { at: now - 2000, domain: 'keys.example.org', type: '同步失敗', detail: XSS }]);
             if (r.request().method() !== 'POST' || name === 'check' || name.startsWith('invite')) return r.continue();
             posted.push({ name, domain: d, block: u.searchParams.get('block'), channel: u.searchParams.get('channel'), method: r.request().method() });
             const p = peers.find(x => x.domain === d);
@@ -764,6 +778,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             else if (name === 'delete' && p) peers = peers.filter(x => x !== p);
             else if (name === 'unblock' && p) p.myBlock = false;
             else if (name === 'channel' && p) p.preferChannel = u.searchParams.get('channel') === 'auto' ? null : u.searchParams.get('channel');
+            else if (name === 'add' && d === 'xss.example.com') return json({ ok: false, reason: '對方回應 403 ' + XSS });
             else if (name === 'add') peers.push({ domain: d, rel: 'out', stats: {} });
             return json({ ok: true });
         });
@@ -780,6 +795,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         const kc = await page.textContent(card('keys.example.org'));
         check(/連線逾時/.test(kc) && /沒有用舊金鑰簽名/.test(kc) && /指定 HTTPS/.test(kc), '最後錯誤、待確認的新金鑰、指定的管道', kc);
         check(/成為好友.*透過邀請碼加入/.test(await page.textContent('#community-events')), '事件紀錄');
+        await page.waitForTimeout(300);
+        check(kc.includes('連線逾時（對方回應 500 ' + XSS_TEXT) && kc.includes(XSS_TEXT + '"window.__xss') && (await page.textContent('#community-events')).includes(XSS_TEXT)
+            && !(await page.evaluate(() => window.__xss)), '好友回的錯誤原因、機房、事件裡的 HTML 當純文字（3.5.3）', kc);
         await shot('06g-community-peers');
         await page.emulateMedia({ colorScheme: 'dark' });
         await shot('06g-dark-community-peers');
@@ -839,6 +857,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         check(lastPost().name === 'add' && lastPost().domain === 'new.example.com' && /已送出好友請求/.test(await page.textContent('#community-add-result'))
             && /等待對方同意/.test(await page.textContent(card('new.example.com')).catch(() => '')) && await page.inputValue('#community-add-input') === '',
             '新增好友（網域）：送出後清單出現「等待對方同意」', JSON.stringify(lastPost()));
+        // 3.5.3：好友回的錯誤原因直接進操作提示：當純文字
+        await page.fill('#community-add-input', 'xss.example.com');
+        await page.press('#community-add-input', 'Enter');
+        await page.waitForFunction(t => (document.getElementById('community-add-result') || {}).textContent.includes(t), '對方回應 403 ' + XSS_TEXT, { timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(300);
+        check((await page.textContent('#community-add-result')).includes('對方回應 403 ' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
+            '新增好友失敗：對方回的原因裡的 HTML 當純文字（3.5.3）', await page.textContent('#community-add-result'));
         check(posted.every(x => x.method === 'POST'), '所有動作都用 POST');
         await page.unroute('**/api/community/**');
 

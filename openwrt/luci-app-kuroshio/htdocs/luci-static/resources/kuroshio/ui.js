@@ -48,11 +48,30 @@ function rpcCall(fn, path, query, retries) {
 	});
 }
 
+/*
+ * 外來的字串（核心 API、好友、上游、DNS 答案、網域名稱、使用者輸入，以及用它們 format 出來的翻譯字串）一律當純文字。
+ * LuCI 的 E(tag, attrs, 字串) / dom.content / ui.addNotification / ui.showModal 遇到「單一字串」會寫進 innerHTML
+ * （陣列裡的字串才會建成文字節點），所以不要把這類字串直接交給它們：用 T()、text()。
+ * 表單的 description 一定當 HTML 顯示（LuCI 用 innerHTML），裡面要放外來值時先用 esc()。
+ */
+
 /** 文字一律用 textContent 放進去（核心回傳的字串不當成 HTML） */
 function T(tag, attrs, text) {
 	var n = E(tag, attrs || {});
 	n.textContent = (text == null) ? '' : String(text);
 	return n;
+}
+
+/** 字串 → 文字節點（節點原樣回傳），可以直接當 E() 的 children */
+function text(x) {
+	if (x != null && x.nodeType) return x;
+	return document.createTextNode(x == null ? '' : String(x));
+}
+
+/** 跳脫成 HTML 文字（只給一定會被當 HTML 的地方用，例如表單的 description、GridSection 的 textvalue） */
+var ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function esc(s) {
+	return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) { return ESC[c]; });
 }
 
 function safeUrl(u) { return (typeof u === 'string' && /^https?:\/\//.test(u)) ? u : null; }
@@ -220,7 +239,7 @@ function restorePlan(cur, defs, removeOwn) {
 /** 「恢復預設清單」確認視窗裡的變更清單（節點；文字由 ui-core.js 的 restoreSummary 產生） */
 function restoreSummary(ch) {
 	var sum = needCore().restoreSummary(ch, function(s) { return _(s); });
-	if (sum.empty) return E('p', { 'class': 'kuroshio-restore-none' }, sum.empty);
+	if (sum.empty) return T('p', { 'class': 'kuroshio-restore-none' }, sum.empty);
 	return E('div', { 'class': 'kuroshio-restore-list' }, sum.blocks.map(function(b) {
 		return E('div', { 'class': 'kuroshio-restore-' + b.cls }, [T('strong', {}, b.title),
 			E('ul', { 'style': 'margin:.2em 0 .6em 1.2em' }, b.items.map(function(x) { return T('li', {}, x); }))]);
@@ -242,6 +261,8 @@ return baseclass.extend({
 	defaults: {},
 
 	T: T,
+	text: text,
+	esc: esc,
 
 	/** 日期時間（固定格式，見上方 fmtTime） */
 	time: fmtTime,
@@ -552,11 +573,12 @@ return baseclass.extend({
 		return o;
 	},
 
+	/** 操作結果的通知：錯誤原因來自核心（可能帶著好友、上游的文字），一律當純文字 */
 	notify: function(res, okText) {
 		if (res && res.ok === false)
-			ui.addNotification(null, E('p', {}, res.error || _('操作失敗')), 'danger');
+			ui.addNotification(null, T('p', {}, res.error || _('操作失敗')), 'danger');
 		else
-			ui.addNotification(null, E('p', {}, okText || _('完成')), 'info');
+			ui.addNotification(null, T('p', {}, okText || _('完成')), 'info');
 		return res;
 	},
 
@@ -636,7 +658,8 @@ return baseclass.extend({
 		return box;
 	},
 
+	/** 預先排版的文字（錯誤紀錄、事件、追蹤結果的 JSON）：一律當純文字 */
 	pre: function(text) {
-		return E('pre', { 'style': 'white-space:pre-wrap;max-height:30em;overflow:auto;font-size:12px' }, text);
+		return T('pre', { 'style': 'white-space:pre-wrap;max-height:30em;overflow:auto;font-size:12px' }, text);
 	}
 });

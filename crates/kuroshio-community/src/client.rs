@@ -38,8 +38,9 @@ impl std::fmt::Display for ReplyErr {
     }
 }
 
+/// 動作失敗的回應：原因可能帶著好友回的文字，整理過才放進 API（3.5.3）
 fn fail(reason: impl std::fmt::Display) -> Value {
-    json!({ "ok": false, "reason": reason.to_string() })
+    json!({ "ok": false, "reason": crate::util::clean(&reason.to_string(), crate::util::REASON_MAX) })
 }
 
 /// 好友給的上游候選，全部好友合計最多幾個（每日評測要一個一個測，不能讓好友一多就放大）
@@ -160,7 +161,10 @@ impl Community {
             let e = Envelope::decode(&r.body).ok();
             return Err(ReplyErr::Status(
                 r.status,
-                e.as_ref().and_then(|e| e.error.clone()).unwrap_or_default(),
+                e.as_ref()
+                    .and_then(|e| e.error.as_deref())
+                    .map(|s| crate::util::clean(s, 64))
+                    .unwrap_or_default(),
                 e.and_then(|e| e.pow_bits),
             ));
         }
@@ -389,13 +393,16 @@ impl Community {
                         now,
                     ),
                     "key-mismatch" => st.store.note_failure(domain, "對方記得的金鑰跟我現在的不一樣，請對方人工確認", now),
-                    other => st.store.note_failure(domain, &format!("對方回應 {other}"), now),
+                    other => st
+                        .store
+                        .note_failure(domain, &format!("對方回應 {}", crate::util::clean(other, 32)), now),
                 }
             }
             if accepted {
                 self.later(self.tuning.follow_up_ms, Job::Sync(domain.to_string()));
             }
-            return json!({ "ok": true, "status": rb.status, "error": rb.error });
+            let error = rb.error.as_deref().map(|s| crate::util::clean(s, crate::util::ERROR_MAX));
+            return json!({ "ok": true, "status": crate::util::clean(&rb.status, 32), "error": error });
         }
         fail("工作量證明失敗")
     }
@@ -646,6 +653,7 @@ impl Community {
                     if still && attempt == 0 && v.status == "accepted" {
                         continue;
                     }
+                    let other = crate::util::clean(other, 32);
                     return json!({ "ok": false, "status": other, "reason": format!("對方回應 {other}") });
                 }
             }
@@ -1193,6 +1201,16 @@ pub(crate) fn p_block(st: &mut State, domain: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.5.3：動作失敗的原因（可能帶著好友回的文字）整理過才放進 API
+    #[test]
+    fn fail_reason_is_cleaned() {
+        let e = ReplyErr::Status(403, "<b>no</b>".into(), None);
+        assert_eq!(fail(e)["reason"], "對方回應 403 <b>no</b>");
+        let v = fail(format!("x\u{0}\r\ny{}", "z".repeat(5000)));
+        assert_eq!(v["reason"].as_str().unwrap().chars().count(), crate::util::REASON_MAX);
+        assert!(v["reason"].as_str().unwrap().starts_with("x y"));
+    }
 
     #[test]
     fn upstream_candidates_total_cap_prefers_shared() {

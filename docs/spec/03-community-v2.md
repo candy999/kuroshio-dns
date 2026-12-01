@@ -352,6 +352,7 @@ poke { t:"poke", from, to, ts, nonce, pairId, what:"data"|"relation"|"rotate", s
 - **TLS / QUIC 管道的請求**：沒有網址路徑，信封多一個 `a`（動作名稱）；取身分文件送 `{v:2, a:"identity"}`。HTTPS 不帶 `a`。
 - **錯誤回應**：三種管道一樣是 CBOR `{v:2, err:狀態碼, error:代碼}`（PoW 不足另帶 `powBits`，請求者照這個位元重算一次）；HTTPS 另外用同一個 HTTP 狀態碼。`poke`、`rotate` 成功回 204（TLS / QUIC 是空的回應）。代碼：`not-ready` 503、`rate-limited` 429、`too-large` 413、`bad-envelope` / `bad-body` / `bad-message` / `wrong-recipient` / `bad-sender` / `clock-skew` / `replay` / `pow` 400、`bad-signature` / `unknown-sender` 401。
 - **好友請求的回應**是簽過名的 `relation`；狀態多三種只出現在請求回應的：`unverified`（回連驗證失敗，附 `error`）、`key-mismatch`（我記得的金鑰跟你現在的不一樣，等人工確認）。
+- **好友給的文字**（錯誤回應的 `error` 代碼、`relation` 的 `error` 與不認得的狀態、身分文件的機房代碼）存進 `lastError`、事件，或放進動作回應的 `reason`、`steps[].text` 之前整理過（3.5.3）：去掉控制字元與看不見的字元、換行換成空白，`lastError` 與事件說明最多 200 個字元、`reason` 與步驟說明最多 600 個字元、錯誤代碼 64 個字元。`<`、`>` 保留，介面一律當純文字顯示。
 - **relation 的回應**也是 `relation`：內容是收件者這邊的看法（`accepted`+`pairId` / `pending` / `rejected`+`until` / `blocked` / `not-friend`）。7.5 的「對一次狀態」就是送 `relation{status:accepted, pairId}`、拿回對方的看法再套用。
 - **rotate 沒有 `to`**：同一份聲明送給所有好友，也放進身分文件的 `rot: [{body, sig}]`（擴充欄位，輪替後 7 天），錯過通知的好友讀身分文件時用自己記得的舊金鑰驗證。
 - **request body** 多一個 `kid`（簽這個請求的金鑰，必須等於信封的 kid），`pow` 一定是最後一個欄位（PoW 只改 body 最後 8 bytes）。

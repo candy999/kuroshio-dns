@@ -278,12 +278,14 @@ impl Stored {
     }
 }
 
+// 原因與每一步的說明可能帶著對方回的文字（錯誤原因）：整理過才放進 API（3.5.3）
 fn fail(stage: &str, reason: impl std::fmt::Display, steps: Vec<Value>) -> Value {
-    json!({ "ok": false, "stage": stage, "reason": reason.to_string(), "steps": steps })
+    let reason = crate::util::clean(&reason.to_string(), crate::util::REASON_MAX);
+    json!({ "ok": false, "stage": stage, "reason": reason, "steps": steps })
 }
 
 fn step(name: &str, ok: bool, text: impl std::fmt::Display) -> Value {
-    json!({ "step": name, "ok": ok, "text": text.to_string() })
+    json!({ "step": name, "ok": ok, "text": crate::util::clean(&text.to_string(), crate::util::REASON_MAX) })
 }
 
 /// 身分文件的簽名金鑰是不是邀請碼裡的那一把：直接相同，或由那一把簽的輪替聲明換過來的
@@ -507,7 +509,7 @@ impl Community {
         steps.push(step(stage, ok, &text));
         let mut v = json!({ "ok": ok, "stage": stage, "status": status, "domain": domain, "steps": steps });
         if !ok {
-            v["reason"] = json!(text);
+            v["reason"] = json!(crate::util::clean(&text, crate::util::REASON_MAX));
         }
         v
     }

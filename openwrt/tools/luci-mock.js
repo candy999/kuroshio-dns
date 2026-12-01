@@ -84,15 +84,20 @@ const DDNS = () => (uci.kuroshio.ddns.enabled === '1' ? { enabled: true, lastRun
     records: [{ name: 'dns.example.com', type: 'A', content: '203.0.113.25', ip: '203.0.113.25', ok: true, action: 'unchanged' },
         { name: 'dns.example.com', type: 'A', content: '198.51.100.7', ip: '198.51.100.7', ok: true, action: 'kept' },
         { name: 'dns.example.com', type: 'HTTPS', ok: false, action: 'error', error: 'Cloudflare API 403' }] } : { enabled: false });
+// 3.5.3：外來的文字（路上 DNS 回答的版本、好友的錯誤原因、上游名稱、網域）要當純文字。幾個欄位放 HTML，
+// luci-e2e.js 檢查頁面上看得到原文字、而且沒有被當成 HTML 執行（window.__xss 沒有被設）
+const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
 const STATUS = {
     version: '3.5.2', stats: { uptimeSec: 3700, today: { date: '2026-11-11', query: 1234, hit: 900, hitRate: 72.9, blocked: 50, blockedAds: 40, blockedTelemetry: 8, blockedMalware: 2, route: {}, latency: { hit: { p50: 1, p95: 2 }, miss: { p50: 20, p95: 80 } } } },
-    cacheEntries: 800, cacheBytes: 300000, errors: { count: 0, recent: [] }, ownIp: null,
+    cacheEntries: 800, cacheBytes: 300000, errors: { count: 1, recent: [{ at: Date.now() - 60000, msg: '上游回應格式錯誤：' + XSS }] }, ownIp: null,
     upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ok: 100, fail: 1, avgMs: 12, servfail: 2, late: 5, unanswered: 1 },
       { id: 'https://doh.example/dns-query', role: 'auto', reason: '最快', ok: 50, fail: 0, avgMs: 20 },
       { id: 'quic://doq.example:853', role: 'auto', reason: '覆蓋', region: 'JP', ok: 0, fail: 0, avgMs: null, pathBlocked: true },
-      { id: 'udp://192.0.2.54:53', role: 'fallback', ok: 0, fail: 0, avgMs: null, via: 'interceptor' }], autoUpstreams: null,
+      { id: 'udp://192.0.2.54:53', role: 'fallback', ok: 0, fail: 0, avgMs: null, via: 'interceptor' },
+      { id: 'https://xss.example.net/' + XSS, role: 'auto', reason: XSS, ok: 0, fail: 0, avgMs: null }], autoUpstreams: null,
     network: { path: { enabled: true, policy: 'skip-plain', checkedAt: 1795000000000, summary: 'IPv6 不可用，一般 DNS 被路由器 192.0.2.1 上的黑潮（3.3.6）接走',
-      warnings: ['一般 DNS 被路由器 192.0.2.1 上的黑潮（3.3.6）接走：評測不測一般 DNS，一般 DNS 只當最後備援'] } },
+      warnings: ['一般 DNS 被路由器 192.0.2.1 上的黑潮（3.3.6）接走：評測不測一般 DNS，一般 DNS 只當最後備援',
+        '路由器或業者的 DNS 軟體（' + XSS + '）'] } },
     filter: { lists: 100000, custom: 3, domains: 90000, memoryBytes: 4000000, notice: '記憶體不足，暫時停用：大廣告 清單（3000 條規則）', unloaded: [{ name: '大廣告', rules: 3000, bytes: 27000, reason: 'memory', at: 1793000000000 }] }, cdn: { stats: {}, domains: 10 },
     jobs: { config: { 'dns-benchmark': { at: ['04:10'] } }, state: {}, running: null },
     system: { memTotalMB: 256, cores: 2, arch: 'mipsel', rssKB: 20000, memAvailableMB: 120, memory: { enabled: true, state: 'critical', stateLabel: '不足', rssKB: 30000, availKB: 6144, totalKB: 262144, reserveKB: 16384, reserveAuto: true, reserveHow: '自動：max(16 MB, 實體記憶體 5%, min_free_kbytes 1024 KB × 3)', marginKB: 8192, headroomKB: 0, psi: { someAvg10: 12.5, fullAvg10: 0.4 }, pollSec: 2, growth: false, floor: true, protectedSuspended: false, sizes: { cacheEntries: 64, cacheMax: 64, cacheConfiguredMax: 100000, cdnInRam: 0, cdnOnDiskOnly: 4200, filterListRules: 97000 }, shed: [{ step: 'cache', label: '縮小 DNS 快取', detail: '4000 → 1000 筆', freedBytes: 900000, at: 1793000000000 }], freedBytes: 900000, events: [] }, persist: { bytesToday: 2048, storage: 'flash', intervalMin: 360, effectiveIntervalMin: 720, maxAgeHours: 24, oldestUnsavedSec: 5400, forcedByAge: 1, estimatedDailyBytes: 1200000, lowSpace: false, space: { totalBytes: 50000000, freeBytes: 30000000, reserveBytes: 5000000, reserveAuto: true, reserveHow: '自動（Flash）', marginBytes: 2500000, headroomBytes: 25000000, optionalFiles: 3, optionalBytes: 1200000, keepingOptional: true, deleted: [] } } },
@@ -193,7 +198,7 @@ const community = {
         PEER({ domain: 'keyswap.example.org', rel: 'friend', fingerprint: '9999-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-0000', channel: 'https',
             info: { asn: 9924, colo: 'KHH', rttMs: 25, jitterMs: 8, lossPct: 2 }, stats: { offered: 10, invalid: 0, tried: 0, ok: 0, fail: 0 },
             pendingKey: { kid: 'ab12', fingerprint: 'NEW0-KEY1-2222-3333-4444-5555-6666-7777' }, oldVersion: true, oldVersionSince: NOW - 2 * D,
-            lastError: '同步失敗：連線逾時', friendSince: NOW - 3 * D, lastSyncOk: NOW - 2 * D }),
+            lastError: '同步失敗：連線逾時（對方回應 500 ' + XSS + '）', friendSince: NOW - 3 * D, lastSyncOk: NOW - 2 * D }),
         PEER({ domain: 'wait.example.com', rel: 'out' }),
         PEER({ domain: 'spam.example.com', myBlock: true, autoBlockAt: NOW - H }),
         PEER({ domain: 'blockedme.example.net', theirBlock: true }),
@@ -207,7 +212,7 @@ const COMMUNITY_STATUS = () => {
     // 3.5.0 E10：ISP 群組（mine 只在開著時給）
     const share = (uci.kuroshio.community || {}).share_isp_group === '1';
     return { ispGroup: share ? { share: true, mine: 'cht', sameGroupFriends: 1 } : { share: false, sameGroupFriends: 0 }, enabled: true, ready: community.ready, domain: 'dns.example.com', fingerprint: '7197-1882-14EA-0AF1-8FCC-0C6C-00A3-7A4A',
-        check: { at: NOW - 10 * 60000, ready: community.ready, problems: community.ready ? [] : ['dns.example.com 解析出的 IP（198.51.100.7）跟出口 IP（203.0.113.25）不一樣'],
+        check: { at: NOW - 10 * 60000, ready: community.ready, problems: community.ready ? [] : ['dns.example.com 解析出的 IP（198.51.100.7）跟出口 IP（203.0.113.25）不一樣', '測試：' + XSS],
             cert: { validTo: '2027-01-31', daysLeft: 80 } },
         txt: { name: '_kuroshio.dns.example.com', value: 'v=k1; fp=719718821' },
         rotation: community.rotated ? { at: NOW, oldKid: 'aa', until: NOW + 7 * D } : null,
@@ -215,7 +220,8 @@ const COMMUNITY_STATUS = () => {
         externalConfirmed: { from: 'friend.example.net', at: NOW - H },
         counts: { friends: n(p => p.rel === 'friend'), incoming: n(p => p.rel === 'in'), outgoing: n(p => p.rel === 'out'), blocked: n(p => p.myBlock), pendingKeys: n(p => p.pendingKey) } };
 };
-const COMMUNITY_EVENTS = () => [{ at: NOW - H, domain: 'req.example.net', type: '收到請求', detail: '人工審核' }, { at: NOW - 2 * H, domain: 'spam.example.com', type: '自動封鎖', detail: null }];
+const COMMUNITY_EVENTS = () => [{ at: NOW - H, domain: 'req.example.net', type: '收到請求', detail: '人工審核' }, { at: NOW - 2 * H, domain: 'spam.example.com', type: '自動封鎖', detail: null },
+    { at: NOW - 3 * H, domain: 'keyswap.example.org', type: '同步失敗', detail: XSS }];
 const calls = [];
 const COMMUNITY_ACTION = (p, query) => {
     const q = new URLSearchParams(query || '');
@@ -223,6 +229,8 @@ const COMMUNITY_ACTION = (p, query) => {
     if (p === '/api/community/rotate') community.rotated = true;
     if (p === '/api/community/accept') community.peers.filter(x => x.domain === q.get('domain')).forEach(x => { x.rel = 'friend'; x.friendSince = Date.now(); });
     if (p === '/api/community/add' && q.get('domain') === 'bad.example.com') return { ok: false, reason: 'bad.example.com 沒有回應（連線逾時）' };
+    // 好友回的錯誤原因直接進操作提示（3.5.3：當純文字）
+    if (p === '/api/community/add' && q.get('domain') === 'xss.example.com') return { ok: false, reason: '對方回應 403 ' + XSS };
     return { ok: true };
 };
 // 儀表板（/api/dashboard 等）：用 tools/dashboard-seed.js 的範例統計算出跟 kuroshio 一樣格式的資料
@@ -399,7 +407,7 @@ if (process.env.MOCK_SCENE) setScene(process.env.MOCK_SCENE);
 const API = { '/api/access': ACCESS, '/api/community/status': COMMUNITY_STATUS, '/api/community/peers': () => community.peers, '/api/community/events': COMMUNITY_EVENTS, '/api/community/invite': INVITE, '/api/status': () => STATUS, '/api/interfaces': () => IFACES, '/api/paths': () => PATHS, '/api/ddns': DDNS,
     '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/domains': DOMAINS_API,
     '/api/filter/check': query => (/ads\./.test(new URLSearchParams(query || '').get('name') || '') ? { action: 'block', rule: '||ads.example.com^', cat: 'ads', tier: 'list' } : { action: 'none' }),
-    '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };
+    '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80', 'www.example.com 300 IN TXT "' + XSS + '"'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };
 let defaults = null;
 try { defaults = JSON.parse(execFileSync(BIN, ['defaults', '--json'], { encoding: 'utf-8' })); } catch (e) { console.log('（沒有 kuroshio 執行檔：預設值提示不顯示）'); }
 

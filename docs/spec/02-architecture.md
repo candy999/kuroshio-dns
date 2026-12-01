@@ -206,6 +206,12 @@ kuroshio check-config <file>                     檢查設定檔
 
 Windows 設定頁用原生 JS（不用前端框架、不需要編譯步驟），透過 `/api/*` 操作。頁面有嚴格的 CSP（只載入自己的檔案、不允許行內程式與樣式），伺服器給的字串一律用 `textContent`。頁面的欄位定義（名稱、說明、預設值、簡易 / 專業）整理成一份 `web/fields.json`，Windows 設定頁直接用；LuCI 的說明文字之後也可以從同一份產生，避免兩邊說明不一致。
 
+外來的文字一律當純文字顯示（3.5.3 起所有前端都檢查過）：核心 API 回的字串、好友回的錯誤原因、路上 DNS 回答的版本、上游名稱、網域名稱、DNS 答案、使用者輸入，以及用這些值 `format` 出來的翻譯字串都算外來。
+
+- Windows 設定頁、共用儀表板、公開頁與詳細頁：用 `textContent`（`el()` 的字串參數也是建成文字節點），不組 HTML 字串。
+- LuCI：`E(tag, attrs, 字串)`、`dom.content`、`ui.addNotification`、`ui.showModal` 遇到**單一字串**會寫進 `innerHTML`（陣列裡的字串才建成文字節點），所以外來字串一律經過 `kuroshio/ui.js` 的 `T()`（`textContent`）或 `text()`（文字節點）；`common.notify`、`common.pre` 也是純文字。表單的 `description` 與自己改寫的 `textvalue` 一定當 HTML 顯示，裡面放外來值時先用 `esc()` 跳脫。自己寫死的說明（含 `<br>`）照舊當 HTML。
+- 核心另外加一層（縱深防禦，不取代前端）：路徑檢查的版本文字、好友回的錯誤原因在存起來或放進 API 之前去掉控制字元與看不見的字元、限制長度（`kuroshio_net::text::clean_text`）；`<`、`>` 保留，錯誤原因才看得懂。
+
 ### 7.3 共用儀表板（`data/dashboard/`）
 
 公開頁的圖表與詳細頁的表格（查詢趨勢、查詢去向、上游、CDN 機會成本、路由地圖、台灣節點池、CDN 網域資料庫、跨 CDN 備援、排行、過濾規則、排程工作、追蹤網域）是同一份 `dashboard.js` + `dashboard.css`，三個地方共用：

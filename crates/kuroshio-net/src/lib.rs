@@ -10,5 +10,6 @@ pub mod path;
 pub mod perf;
 pub mod probe;
 pub mod quic;
+pub mod text;
 pub mod tls;
 pub mod upstream;

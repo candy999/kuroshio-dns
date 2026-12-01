@@ -12,6 +12,9 @@ var CHANNEL = { doq: 'DoQ', dot: 'DoT', https: 'HTTPS' };
 var KIND = { node: _('節點池'), site: _('網站驗證'), cross: _('跨 CDN'), upstream: _('上游 DNS') };
 var MUTED = 'font-size:12px;opacity:.75';
 
+// 好友回的文字（錯誤原因、機房、指紋）、網域、核心的提示一律當純文字（見 kuroshio/ui.js 的說明）
+var T = common.T;
+
 function fmtTime(t, mode) { return common.time(t, mode); }
 
 function peerState(p) {
@@ -77,14 +80,14 @@ return view.extend({
 		return common.action(path, params).then(function(r) {
 			var res = r && r.result;
 			if (!r || r.ok === false) {
-				ui.addNotification(null, E('p', {}, (r && r.error) || _('操作失敗')), 'danger');
+				ui.addNotification(null, T('p', {}, (r && r.error) || _('操作失敗')), 'danger');
 				return false;
 			}
 			if (res && res.ok === false) {
-				ui.addNotification(null, E('p', {}, res.reason || _('操作失敗')), 'warning');
+				ui.addNotification(null, T('p', {}, res.reason || _('操作失敗')), 'warning');
 				return self.refresh().then(function() { return false; });
 			}
-			ui.addNotification(null, E('p', {}, okText || _('完成')), 'info');
+			ui.addNotification(null, T('p', {}, okText || _('完成')), 'info');
 			return self.refresh().then(function() { return true; });
 		});
 	},
@@ -93,13 +96,13 @@ return view.extend({
 	confirmAct: function(title, text, okLabel, path, params, okText) {
 		var self = this;
 		ui.showModal(title, [
-			E('p', {}, text),
+			T('p', {}, text),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('取消')), ' ',
 				E('button', { 'class': 'btn cbi-button-negative', 'id': 'kuroshio-confirm', 'click': ui.createHandlerFn(self, function() {
 					ui.hideModal();
 					return self.act(path, params, okText);
-				}) }, okLabel)
+				}) }, [okLabel])
 			])
 		]);
 	},
@@ -111,9 +114,9 @@ return view.extend({
 		var c = s.check || {}, ep = s.endpoints || {}, n = s.counts || {};
 		var rows = [
 			[_('狀態'), s.ready ? common.badge(_('就緒'), 'ok') : E('div', {}, [common.badge(_('未就緒'), 'err'),
-				E('ul', { 'id': 'kuroshio-community-problems', 'style': 'margin:.3em 0 0 1.2em' }, (c.problems || []).map(function(p) { return E('li', {}, p); }))])],
+				E('ul', { 'id': 'kuroshio-community-problems', 'style': 'margin:.3em 0 0 1.2em' }, (c.problems || []).map(function(p) { return T('li', {}, p); }))])],
 			[_('網域'), s.domain || '-'],
-			[_('公鑰指紋'), E('code', {}, s.fingerprint || '-')],
+			[_('公鑰指紋'), T('code', {}, s.fingerprint || '-')],
 			[_('對外網址'), [ep.doh, ep.dot, ep.doq].filter(Boolean).join('　') || '-'],
 			[_('憑證'), c.cert && c.cert.validTo ? _('%s 到期（剩 %d 天）').format(c.cert.validTo, c.cert.daysLeft) : '-'],
 			[_('外部連線'), s.externalConfirmed ? _('已由 %s 於 %s 連入確認').format(s.externalConfirmed.from, fmtTime(s.externalConfirmed.at)) : _('還沒有其他節點連進來過（加好友時對方會回連驗證）')],
@@ -122,13 +125,13 @@ return view.extend({
 		];
 		if (s.txt && s.txt.value && s.domain)
 			rows.push([_('TXT 記錄（選用）'), E('div', { 'id': 'kuroshio-community-txt' }, [
-				E('code', { 'style': 'word-break:break-all' }, s.txt.name + '  TXT  "' + s.txt.value + '"'),
+				T('code', { 'style': 'word-break:break-all' }, s.txt.name + '  TXT  "' + s.txt.value + '"'),
 				E('div', { 'style': MUTED }, _('有設定時好友會多比對一次金鑰（第二管道）；沒設定也可以。'))])]);
 		if (s.rotation) rows.push([_('金鑰輪替'), _('已換新金鑰，舊金鑰到 %s 前仍有效（好友會自動更新）').format(fmtTime(s.rotation.until))]);
 		return E('div', { 'class': 'cbi-section kuroshio-sec', 'id': 'kuroshio-community-status' }, [
 			E('h3', {}, _('我的身分')),
 			E('table', { 'class': 'table' }, rows.map(function(r) {
-				return E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td left', 'width': '25%' }, r[0]), E('td', { 'class': 'td left', 'style': 'overflow-wrap:anywhere' }, r[1])]);
+				return E('tr', { 'class': 'tr' }, [T('td', { 'class': 'td left', 'width': '25%' }, r[0]), E('td', { 'class': 'td left', 'style': 'overflow-wrap:anywhere' }, common.text(r[1]))]);
 			})),
 			E('div', { 'style': 'margin-top:.5em;display:flex;gap:.5em;flex-wrap:wrap' }, [
 				E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, 'act', '/api/community/check', {}, _('已重新檢查')) }, _('重新檢查')),
@@ -143,7 +146,7 @@ return view.extend({
 		var btn = function(label, path, params, cls, ok, confirmText) {
 			var fn = confirmText ? ui.createHandlerFn(self, 'confirmAct', label, confirmText, label, path, params, ok)
 				: ui.createHandlerFn(self, 'act', path, params, ok);
-			return E('button', { 'class': 'btn cbi-button ' + (cls || ''), 'click': fn }, label);
+			return T('button', { 'class': 'btn cbi-button ' + (cls || ''), 'click': fn }, label);
 		};
 		var acts = [];
 		if (p.rel === 'in') acts.push(btn(_('同意'), '/api/community/accept', { domain: d }, 'cbi-button-positive', _('已同意')),
@@ -160,7 +163,7 @@ return view.extend({
 		if (p.rel === 'friend') {
 			var sel = E('select', { 'class': 'cbi-input-select kuroshio-channel', 'aria-label': _('指定管道'), 'style': 'width:auto' },
 				[['', _('管道：自動')], ['doq', _('DoQ 優先')], ['dot', _('DoT 優先')], ['https', _('HTTPS 優先')]].map(function(o) {
-					return E('option', { 'value': o[0] }, o[1]);
+					return T('option', { 'value': o[0] }, o[1]);
 				}));
 			sel.value = p.preferChannel || '';
 			sel.addEventListener('change', function() {
@@ -182,20 +185,21 @@ return view.extend({
 			[_('加入'), p.invitedAt ? _('透過邀請碼，%s').format(fmtTime(p.invitedAt)) : (p.friendSince ? _('成為好友 %s').format(fmtTime(p.friendSince)) : '-')]
 		];
 		var notes = [];
-		if (p.lastError) notes.push(E('div', { 'class': 'kuroshio-peer-error', 'style': 'color:#c00;font-size:12px' }, p.lastError));
+		// 好友回的錯誤原因（存在核心，每次開頁都會顯示）：當純文字
+		if (p.lastError) notes.push(T('div', { 'class': 'kuroshio-peer-error', 'style': 'color:#c00;font-size:12px' }, p.lastError));
 		if (p.oldVersion) notes.push(E('div', { 'style': 'color:#b36b00;font-size:12px' }, _('對方版本較舊（v1），每 6 小時重試')));
-		if (p.pendingKey) notes.push(E('div', { 'style': 'color:#b36b00;font-size:12px' }, _('對方換了金鑰，但沒有用舊金鑰簽名：確認是對方本人換的才接受。新指紋 %s').format(p.pendingKey.fingerprint || '-')));
-		if (p.autoBlockAt) notes.push(E('div', { 'style': MUTED }, _('自動封鎖於 %s').format(fmtTime(p.autoBlockAt))));
+		if (p.pendingKey) notes.push(T('div', { 'style': 'color:#b36b00;font-size:12px' }, _('對方換了金鑰，但沒有用舊金鑰簽名：確認是對方本人換的才接受。新指紋 %s').format(p.pendingKey.fingerprint || '-')));
+		if (p.autoBlockAt) notes.push(T('div', { 'style': MUTED }, _('自動封鎖於 %s').format(fmtTime(p.autoBlockAt))));
 		return E('div', { 'class': 'kuroshio-peer', 'data-domain': d, 'data-rel': p.rel,
 			'style': 'border:1px solid rgba(127,127,127,.35);border-radius:6px;padding:.6em .8em;margin:.6em 0' }, [
 			E('div', { 'style': 'display:flex;gap:.6em;align-items:center;flex-wrap:wrap' }, [
-				E('strong', { 'style': 'font-family:monospace;word-break:break-all' }, d),
+				T('strong', { 'style': 'font-family:monospace;word-break:break-all' }, d),
 				common.badge(peerState(p), stateKind(p)),
-				p.fingerprint ? E('span', { 'style': MUTED + ';font-family:monospace' }, String(p.fingerprint).slice(0, 19) + '…') : ''
+				p.fingerprint ? T('span', { 'style': MUTED + ';font-family:monospace' }, String(p.fingerprint).slice(0, 19) + '…') : ''
 			]),
 			notes.length ? E('div', { 'style': 'margin-top:.3em' }, notes) : '',
 			E('dl', { 'style': 'display:grid;grid-template-columns:repeat(auto-fill,minmax(13em,1fr));gap:.4em 1.2em;margin:.5em 0' }, kv.map(function(x) {
-				return E('div', { 'style': 'min-width:0' }, [E('dt', { 'style': MUTED + ';font-weight:normal' }, x[0]), E('dd', { 'style': 'margin:0;overflow-wrap:anywhere' }, x[1])]);
+				return E('div', { 'style': 'min-width:0' }, [T('dt', { 'style': MUTED + ';font-weight:normal' }, x[0]), T('dd', { 'style': 'margin:0;overflow-wrap:anywhere' }, x[1])]);
 			})),
 			acts.length ? E('div', { 'class': 'kuroshio-peer-actions', 'style': 'display:flex;gap:.4em;flex-wrap:wrap;align-items:center' }, acts) : ''
 		]);
@@ -220,7 +224,7 @@ return view.extend({
 			return;
 		}
 		if (!res.ok) {
-			box.replaceChildren(E('em', {}, res.reason || _('無法產生邀請碼')));
+			box.replaceChildren(T('em', {}, res.reason || _('無法產生邀請碼')));
 			return;
 		}
 		var code = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'id': 'kuroshio-invite-code', 'readonly': 'readonly', 'value': res.code,
@@ -256,10 +260,10 @@ return view.extend({
 		var qr = res.qr ? E('img', { 'id': 'kuroshio-invite-qr', 'alt': _('我的邀請碼 QR 碼'), 'width': 160, 'height': 160,
 			'style': 'background:#fff;padding:4px;border-radius:4px', 'src': 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(res.qr) }) : '';
 		box.replaceChildren(E('div', {}, [
-			res.ready ? '' : E('p', { 'style': 'color:#b36b00' }, _('社群模式還沒就緒（%s）：好友暫時無法用這個邀請碼加你。').format((res.problems || []).join('；'))),
+			res.ready ? '' : T('p', { 'style': 'color:#b36b00' }, _('社群模式還沒就緒（%s）：好友暫時無法用這個邀請碼加你。').format((res.problems || []).join('；'))),
 			E('div', { 'style': 'display:flex;gap:1em;flex-wrap:wrap;align-items:flex-start' }, [qr,
 				E('div', { 'style': 'flex:1 1 18em;min-width:0' }, [code,
-					E('div', { 'style': 'font-size:12px;opacity:.75;margin:.3em 0' }, _('建立於 %s　身分指紋 %s').format(fmtTime(res.createdAt), res.fingerprint || '-')),
+					T('div', { 'style': 'font-size:12px;opacity:.75;margin:.3em 0' }, _('建立於 %s　身分指紋 %s').format(fmtTime(res.createdAt), res.fingerprint || '-')),
 					E('div', { 'style': 'display:flex;gap:.5em;flex-wrap:wrap' }, [
 						E('button', { 'class': 'btn cbi-button', 'click': copy }, _('複製邀請碼')),
 						E('button', { 'class': 'btn cbi-button cbi-button-negative', 'click': refresh }, _('重新產生'))]),
@@ -273,16 +277,16 @@ return view.extend({
 		out.replaceChildren(E('em', {}, _('驗證中…（會回連對方確認身分，最多約 30 秒）')));
 		return common.action('/api/community/invite/use', { code: code }).then(function(r) {
 			var d = r && r.result;
-			if (!r || r.ok === false || !d) { out.replaceChildren(E('p', { 'style': 'color:#c00' }, (r && r.error) || _('服務沒有在執行，或社群模式沒有啟用'))); return; }
-			if (d.error && !d.steps) { out.replaceChildren(E('p', { 'style': 'color:#c00' }, d.error)); return; }
+			if (!r || r.ok === false || !d) { out.replaceChildren(T('p', { 'style': 'color:#c00' }, (r && r.error) || _('服務沒有在執行，或社群模式沒有啟用'))); return; }
+			if (d.error && !d.steps) { out.replaceChildren(T('p', { 'style': 'color:#c00' }, d.error)); return; }
 			var steps = (d.steps || []).map(function(s) {
-				return E('li', {}, [E('strong', { 'style': 'color:' + (s.ok ? 'green' : '#c00') }, s.ok ? _('完成') : _('失敗')), ' ', s.text]);
+				return E('li', {}, [E('strong', { 'style': 'color:' + (s.ok ? 'green' : '#c00') }, s.ok ? _('完成') : _('失敗')), ' ', common.text(s.text)]);
 			});
 			var verdict = d.ok ? (d.stage === 'accepted' ? _('已成為好友：%s').format(d.domain) : _('已送出請求，等待 %s 審核').format(d.domain)) : (d.reason || _('加好友失敗'));
 			out.replaceChildren(E('div', { 'id': 'kuroshio-invite-result' }, [
 				E('ol', {}, steps),
-				(d.problems || []).length ? E('ul', { 'class': 'kuroshio-invite-problems' }, d.problems.map(function(p) { return E('li', {}, p); })) : '',
-				E('p', { 'style': 'font-weight:bold;color:' + (d.ok ? 'green' : '#c00') }, verdict)]));
+				(d.problems || []).length ? E('ul', { 'class': 'kuroshio-invite-problems' }, d.problems.map(function(p) { return T('li', {}, p); })) : '',
+				T('p', { 'style': 'font-weight:bold;color:' + (d.ok ? 'green' : '#c00') }, verdict)]));
 			if (d.ok) { input.value = ''; return self.refresh(); }
 		});
 	},
@@ -344,7 +348,7 @@ return view.extend({
 		var ig = data[1] && data[1].result ? common.ispGroupText(data[1].result.ispGroup) : null;
 		o = common.flag(s, null, 'share_isp_group', _('跟好友說我用哪一家業者（ISP 群組）'), 'community.shareIspGroup',
 			_('開了之後好友會知道你用哪一家業者（群組，例如 cht），不含 IP；身分文件不放，只有好友拿得到。收到的群組只用來決定好友提示的先後（同一家業者的先驗證），信任一律來自本機驗證。') +
-			(ig ? ' ' + ig : ''));
+			(ig ? ' ' + common.esc(ig) : ''));
 		common.num(s, null, 'stale_days', _('好友幾天連不上就自動刪除'), 'community.staleDays');
 		if (pro) {
 			common.num(s, null, 'reject_days', _('拒絕後幾天才能再請求'), 'community.rejectDays');

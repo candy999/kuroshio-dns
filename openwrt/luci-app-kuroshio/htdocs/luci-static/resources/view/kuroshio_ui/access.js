@@ -178,7 +178,7 @@ return view.extend({
 				cur.push(net);
 				w.setValue(cur);
 			}
-			ui.addNotification(null, E('p', {}, _('已把 %s 加到%s（按「儲存並套用」才會生效）').format(net, opt === 'deny' ? _('封鎖名單') : _('允許名單'))), 'info');
+			ui.addNotification(null, T('p', {}, _('已把 %s 加到%s（按「儲存並套用」才會生效）').format(net, opt === 'deny' ? _('封鎖名單') : _('允許名單'))), 'info');
 		};
 
 		// ---------------- 目前狀態 ----------------

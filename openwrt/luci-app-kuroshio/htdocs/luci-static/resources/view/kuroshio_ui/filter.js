@@ -107,8 +107,8 @@ return view.extend({
 		o.rmempty = false;
 		o.validate = function(id, v) { return /^https?:\/\/\S+$/.test(v) || _('請輸入 http:// 或 https:// 開頭的網址'); };
 		o.textvalue = function(sid) {
-			var v = this.cfgvalue(sid) || '';
-			return v.length > 60 ? v.slice(0, 57) + '…' : v;
+			var v = String(this.cfgvalue(sid) || '');
+			return common.esc(v.length > 60 ? v.slice(0, 57) + '…' : v);
 		};
 		o = s.option(form.ListValue, 'category', _('分類'));
 		o.value('ads', _('廣告 / 追蹤'));
@@ -282,7 +282,7 @@ return view.extend({
 				} catch (e) {
 					plan = null;
 					okBtn.disabled = true;
-					dom.content(box, E('p', { 'class': 'alert-message error' }, _('無法比對目前的清單：%s').format(e && e.message || e)));
+					dom.content(box, common.T('p', { 'class': 'alert-message error' }, _('無法比對目前的清單：%s').format(e && e.message || e)));
 				}
 			};
 			own.addEventListener('change', draw);
