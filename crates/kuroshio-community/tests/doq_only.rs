@@ -32,10 +32,11 @@ async fn doq_node(domain: &str, r: &Arc<StaticResolver>) -> Node {
     n
 }
 
-/// 在 DoQ 的埠號上也開一個 TCP 監聽：記下依序連進來的是 HTTPS（ALPN http/1.1）還是 DoT（ALPN kuroshio/2），連上就斷
-async fn watch_tcp(port: u16) -> Arc<Mutex<Vec<&'static str>>> {
+/// 在 DoQ 的埠號上也開一個 TCP 監聽：記下依序連進來的是 HTTPS（ALPN http/1.1）還是 DoT（ALPN kuroshio/2），連上就斷。
+/// 同一個號碼的 TCP 開不了（Windows 上可能落在系統保留的 TCP 範圍，os error 10013）回傳 None
+async fn watch_tcp(port: u16) -> Option<Arc<Mutex<Vec<&'static str>>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.ok()?;
     let s = seen.clone();
     tokio::spawn(async move {
         while let Ok((mut tcp, _)) = l.accept().await {
@@ -56,7 +57,7 @@ async fn watch_tcp(port: u16) -> Arc<Mutex<Vec<&'static str>>> {
             });
         }
     });
-    seen
+    Some(seen)
 }
 
 #[test]
@@ -70,10 +71,18 @@ fn first_contact_order_is_https_dot_doq() {
 async fn add_by_domain_over_doq_only() {
     let r = resolver(&[]);
     let a = doq_node("qa.test", &r).await;
-    let b = doq_node("qb.test", &r).await;
+    // QUIC 拿到的 UDP 埠號，同一個號碼的 TCP 不一定開得了（Windows 系統保留的範圍）：換一個節點再試，最多 10 次
+    let mut tries = 0;
+    let (b, seen) = loop {
+        let b = doq_node("qb.test", &r).await;
+        if let Some(seen) = watch_tcp(b.doq).await {
+            break (b, seen);
+        }
+        tries += 1;
+        assert!(tries < 10, "找不到 TCP 也開得了的 DoQ 埠號");
+    };
     a.data.set(vec![node_rec("104.16.1.1")]);
     b.data.set(vec![node_rec("104.16.2.2")]);
-    let seen = watch_tcp(b.doq).await;
 
     // 輸入「網域:埠」：HTTPS、DoT、DoQ 都用這個埠；前兩個不通 → DoQ
     let res = a.c.send_request(&format!("qb.test:{}", b.doq), true).await;
