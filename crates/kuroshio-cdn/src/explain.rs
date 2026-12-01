@@ -62,6 +62,8 @@ pub mod tw_first {
     pub const V4_TRIAL: &str = "v4-trial";
     /// IPv4 也換不到台灣：照常回 IPv6
     pub const V4_NOT_TW: &str = "v4-not-tw";
+    /// 這個網域最近的答案本來就沒有 IPv6（上游沒有 AAAA）：沒有東西要捨棄
+    pub const NO_V6: &str = "no-v6";
     /// 這個網域不做 CDN 改寫（手動不換、App 自選節點、業者專用 IP、台灣本地 CDN、記憶體最低限度）
     pub const NOT_APPLICABLE: &str = "not-applicable";
     /// 串接中：由上游黑潮照這台的設定處理
@@ -361,6 +363,10 @@ impl Cdn {
         } || (alias && v6_ok.is_some_and(|v| !Cdn::verified_ips(pools, provider, 6, v, None).is_empty()));
         if v6_tw {
             return (tf::V6_TW, format!("{pre}IPv6 也是台灣節點，照常回 AAAA。"));
+        }
+        // 上游本來就沒有 AAAA（最近的答案沒有 IPv6、也沒有驗證過 IPv6）：回的是上游的空答案，不是這個功能捨棄的
+        if ecs6.is_none() && e.ips6.is_empty() && e.v6.is_none() {
+            return (tf::NO_V6, format!("{pre}這個網域本來就沒有 IPv6（上游沒有 AAAA），沒有要捨棄的。"));
         }
         if alias
             && pools.has(provider)

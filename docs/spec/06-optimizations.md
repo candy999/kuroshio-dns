@@ -469,7 +469,7 @@ RFC 2308 第 5 節：沒有 SOA 的否定回應不該快取，裝置很快會再
 **狀態與說明**：`/api/status` 的 `cdn.stats.aaaaSuppressed`、`aaaaKeptBusy`（32 位元、到上限就停）；`cdn.twFirst`：
 `{ enabled, ttl, slowerFuse, providers: [{ provider, busy, reason, text, since, v4MedianMs, v6MedianMs, usualMs, at }] }`。
 `/api/cdn/explain` 在開了時多 `twFirst: { decision, text }`，`decision` 是 `suppress`、`v6-tw`、`v6-dropped`（這家沒有台灣 IPv6 節點，`v6Policy = drop` 本來就不回）、
-`v4-busy`、`unmeasured`、`v4-trial`、`v4-not-tw`、`not-applicable`、`chained`；`suppress`、`v4-busy` 的說明也接在 `text` 後面
+`v4-busy`、`unmeasured`、`v4-trial`、`v4-not-tw`、`no-v6`（上游本來就沒有 AAAA，沒有要捨棄的）、`not-applicable`、`chained`；`suppress`、`v4-busy` 的說明也接在 `text` 後面
 （`unmeasured` 只在開機後很短的時間，不接）。
 
 **查詢路徑的成本**：設定關著時只多讀一個布林。開著時只有 CDN 網域的 AAAA／HTTPS 多走一次：在既有的狀態鎖裡分類這次的 IPv6、查台灣 IP 範圍、

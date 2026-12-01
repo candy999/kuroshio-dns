@@ -492,3 +492,19 @@ fn ecs_and_nearest_use_tw_ip_ranges() {
     assert_eq!(explain_tw(&c, "fastly.example.com").0, "v4-not-tw");
     assert_eq!(c.stats().aaaa_suppressed, 0);
 }
+
+/// 上游本來就沒有 AAAA（最近的答案沒有 IPv6、也沒有驗證過 IPv6）：explain 不說「先不回」，說本來就沒有 IPv6；
+/// 有了 IPv6 答案、而且不是台灣之後才是 `suppress`（Windows 實測：thetrevorproject.org、www.nvidia.com）
+#[test]
+fn explain_says_no_v6_when_upstream_has_none() {
+    let (c, _) = setup(json!({}));
+    v4_ok(&c, SITE);
+    let (d, text) = explain_tw(&c, SITE);
+    assert_eq!(d, "no-v6", "{text}");
+    assert!(!text.contains("先不回 AAAA"), "{text}");
+    let v = c.explain(SITE, Context::default());
+    assert!(v["twFirst"]["text"].as_str().unwrap_or("").contains("本來就沒有 IPv6"), "{v}");
+    let _ = aaaa(&c, SITE, ABROAD6);
+    let (d, _) = explain_tw(&c, SITE);
+    assert_eq!(d, "suppress");
+}
