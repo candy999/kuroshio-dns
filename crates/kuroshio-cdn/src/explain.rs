@@ -294,7 +294,7 @@ impl Cdn {
         // 積極台灣節點（3.5.2）：開了才說明 AAAA 會不會先不回
         if self.cfg.tw_first {
             let tf = self.tw_first_explain(&st, e, &provider, decision, ctx, now);
-            if matches!(tf.0, tf::SUPPRESS | tf::V4_BUSY | tf::UNMEASURED) {
+            if matches!(tf.0, tf::SUPPRESS | tf::V4_BUSY) {
                 v["text"] = json!(format!("{}{}", v["text"].as_str().unwrap_or(""), tf.1));
             }
             v["twFirst"] = json!({ "decision": tf.0, "text": tf.1 });
@@ -348,8 +348,17 @@ impl Cdn {
         }
         let alias = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
         let v6_ok = e.v6.as_deref().filter(|v| v.is("ok") && v.valid(now));
-        let v6_tw = e.ips6.iter().any(|ip| tw6(pools, *ip))
-            || (alias && v6_ok.is_some_and(|v| !Cdn::verified_ips(pools, provider, 6, v, None).is_empty()));
+        // ECS 型採用的 IPv6（台灣網段問到的）也算這次要回的
+        let ecs6 = e
+            .ecs
+            .as_deref()
+            .filter(|x| self.cfg.is_ecs(provider) && x.until.unwrap_or(0) > now && x.is("ok"))
+            .and_then(|x| x.ips6.as_deref())
+            .filter(|l| !l.is_empty());
+        let v6_tw = match ecs6 {
+            Some(l) => l.iter().any(|ip| tw6(st, *ip)),
+            None => e.ips6.iter().any(|ip| tw6(st, *ip)),
+        } || (alias && v6_ok.is_some_and(|v| !Cdn::verified_ips(pools, provider, 6, v, None).is_empty()));
         if v6_tw {
             return (tf::V6_TW, format!("{pre}IPv6 也是台灣節點，照常回 AAAA。"));
         }
@@ -365,6 +374,14 @@ impl Cdn {
             );
         }
         match self.tw_first_v4(st, e, provider, now) {
+            V4::Tw { isp: true, .. } => (
+                tf::SUPPRESS,
+                format!(
+                    "{pre}IPv4 是台灣業者網路裡的 {} 節點、IPv6 不是台灣節點，先不回 AAAA（HTTPS 記錄也拿掉 ipv6hint），讓裝置走 IPv4（TTL {} 秒）。",
+                    providers::label(provider),
+                    crate::twfirst::TW_FIRST_TTL
+                ),
+            ),
             V4::Tw { .. } => (
                 tf::SUPPRESS,
                 format!(

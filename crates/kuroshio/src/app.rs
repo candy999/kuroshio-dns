@@ -1257,6 +1257,36 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
         return None;
     }
     resolver.set_cdn(Some(cdn.clone()));
+    // 3.5.2 積極台灣節點：台灣 IP 範圍（tw-ip.json，同來源存取控制用的那一份）交給 CDN，判斷「原本就在台灣」、
+    // Akamai 這類 ECS 型拿到的是不是台灣業者網路裡的節點。之後每 10 分鐘看有沒有換過（每月工作、本機副本讀回來），換了才重建
+    {
+        let (c, r) = (cdn.clone(), resolver.clone());
+        tokio::spawn(async move {
+            let mut last: Option<Arc<kuroshio_jobs::geo::TwIp>> = None;
+            let mut first = true;
+            loop {
+                let cur = r.access.get().and_then(|a| a.data());
+                let same = match (&last, &cur) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if first || !same {
+                    let list: Vec<String> = cur
+                        .as_ref()
+                        .map(|t| {
+                            let all = t.all();
+                            all.v4_cidrs().into_iter().chain(all.v6_cidrs()).collect()
+                        })
+                        .unwrap_or_default();
+                    c.set_tw_ip(list.iter().map(String::as_str));
+                    last = cur;
+                    first = false;
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
+    }
     let min = |k: &str, d: u64| Duration::from_secs(get(cfg, k).and_then(Value::as_u64).unwrap_or(d).max(1) * 60);
     let periodic = |first: Duration, every: Duration, f: fn(Arc<kuroshio_cdn::Cdn>) -> BoxFut| {
         let c = cdn.clone();

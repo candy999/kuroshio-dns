@@ -183,6 +183,9 @@ pub struct State {
     pub ecs_wins: HashMap<String, u32>,
     /// 線路感知（3.5.0 E3～E5、E7）：只在記憶體、有上限
     pub line: crate::reach::Line,
+    /// 台灣 IP 範圍（`tw-ip.json` 全部群組的聯集，主程式用 [`Cdn::set_tw_ip`] 給；3.5.2 積極台灣節點判斷
+    /// 「原本就在台灣」、Akamai 這類 ECS 型拿到的是不是台灣業者網路裡的節點）。跟著狀態鎖：查詢路徑在既有的鎖裡查，不另外加鎖
+    pub tw_ip: Arc<crate::cidr::CidrSet>,
     /// 目前公布給查詢用的分類快照（跟 `Cdn::classifier` 是同一份；用來判斷範圍有沒有換過）
     classifier: Arc<Classifier>,
 }
@@ -540,6 +543,7 @@ impl Cdn {
                 ecs_subnets: c.ecs.tw_subnets.clone(),
                 ecs_wins: HashMap::new(),
                 line,
+                tw_ip: Arc::new(crate::cidr::CidrSet::new().done()),
                 classifier,
             }),
             cfg: c,

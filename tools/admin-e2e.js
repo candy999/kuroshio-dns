@@ -274,10 +274,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         check(await page.isVisible('[data-key="listen.doh.windowsMode"]'), '服務與監聽：Windows 443 模式');
         check(await page.isVisible('[data-key="listen.plain.port"]') && !(await page.isVisible('[data-key="listen.doh.trustProxy"]')), '簡易模式隱藏專業欄位');
         check(await page.isVisible('#notice'), '服務與監聽分類也顯示 Windows 提醒');
-        // 3.5.2：積極台灣節點（簡易模式也看得到，預設關）
+        // 3.5.2：積極台灣節點（簡易模式也看得到，預設開）
         await page.click('#cfg-groups button[data-group=cdn]');
-        check(await page.isVisible('[data-key="cdn.twFirst"]') && !(await page.isChecked('[data-key="cdn.twFirst"] input[type=checkbox]'))
-            && /積極台灣節點/.test(await page.textContent('[data-key="cdn.twFirst"]')), 'CDN：積極台灣節點（簡易模式、預設關）');
+        check(await page.isVisible('[data-key="cdn.twFirst"]') && await page.isChecked('[data-key="cdn.twFirst"] input[type=checkbox]')
+            && /積極台灣節點/.test(await page.textContent('[data-key="cdn.twFirst"]')), 'CDN：積極台灣節點（簡易模式、預設開）');
         await page.click('#cfg-groups button[data-group=listen]');
         await shot('03-settings-simple');
         await page.click('#mode-toggle button[data-mode=pro]');

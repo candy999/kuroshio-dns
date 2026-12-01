@@ -299,10 +299,19 @@ impl Cdn {
                 res.tags.push(why.into());
                 return res;
             }
+            let dropped_before = st.stats.v6dropped;
             let eligible = self.apply_locked(st, msg, &name, qtype, provider, via, &cname, c1, &mut res, &mut tasks);
             // 積極台灣節點（3.5.2）：只有 AAAA／HTTPS、只有走到改寫流程的 CDN 網域（手動「不換」、App 自選節點、
-            // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。預設關：只多讀一個設定
+            // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。關掉時只多讀一個設定
             if eligible && (qtype == rtype::AAAA || qtype == rtype::HTTPS) && tw_first.unwrap_or(self.cfg.tw_first) {
+                // `v6Policy = drop` 這次把 AAAA 丟光了（空答案）：TTL 也最多 60 秒（試用期的 10 秒照 10 秒），
+                // IPv6 換成功之後跟積極台灣節點的空答案一樣一分鐘內恢復
+                if qtype == rtype::AAAA && st.stats.v6dropped != dropped_before && !msg.answers.iter().any(|a| a.rtype == rtype::AAAA) {
+                    res.ttl_cap = Some(
+                        res.ttl_cap
+                            .map_or(crate::twfirst::TW_FIRST_TTL, |c| c.min(crate::twfirst::TW_FIRST_TTL)),
+                    );
+                }
                 self.tw_first_locked(st, msg, &name, qtype, provider, &mut res);
             }
             // 小機器減量（3.4.2）：只問過一次的網域先不驗證（剛註冊、只出現一次的網域不值得驗）。
@@ -1034,22 +1043,21 @@ impl Cdn {
     /// HTTPS 記錄拿掉 `ipv6hint`，TTL 最多 60 秒。拿著狀態鎖；只有開了設定、AAAA／HTTPS、CDN 網域才會走到
     fn tw_first_locked(&self, st: &mut State, msg: &mut Message, name: &str, qtype: u16, provider: &str, res: &mut ApplyResult) {
         use crate::twfirst::{tw6, TW_FIRST_TTL, V4};
-        let pools = &st.pools;
         // 這次要回的 IPv6（AAAA，或 HTTPS 記錄的 ipv6hint）：沒有就沒有事；有任何一個是台灣節點就照常回（規則 1）
         let (mut any6, mut tw) = (false, false);
         if qtype == rtype::AAAA {
             // 這次換成了這家的 IPv6 台灣節點（不是最近節點型）
-            tw = res.rewritten == Some(Rewrite::Alias) && !pools.is_nearest(provider);
+            tw = res.rewritten == Some(Rewrite::Alias) && !st.pools.is_nearest(provider);
             for ip in msg.answers.iter().filter(|a| a.rtype == rtype::AAAA).filter_map(ip_of) {
                 any6 = true;
-                tw |= tw6(pools, ip);
+                tw |= tw6(st, ip);
             }
         } else {
             for a in msg.answers.iter().filter(|a| is_svcb(a)) {
                 if let RData::Raw(d) = &a.data {
                     for ip in svcb::hints(d).1 {
                         any6 = true;
-                        tw |= tw6(pools, IpAddr::V6(ip));
+                        tw |= tw6(st, IpAddr::V6(ip));
                     }
                 }
             }

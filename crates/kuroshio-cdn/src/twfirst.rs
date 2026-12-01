@@ -1,4 +1,4 @@
-//! 積極台灣節點（3.5.2，`cdn.twFirst`，預設關）。
+//! 積極台灣節點（3.5.2，`cdn.twFirst`，預設開；關掉＝3.5.1 的行為）。
 //!
 //! 雙協定的裝置會先走 IPv6（Happy Eyeballs）。黑潮把 IPv4 換到台灣節點了，IPv6 卻換不到（那家 CDN 沒有台灣 IPv6
 //! 節點、IPv6 驗證沒過、還在驗證）時，裝置照樣走 IPv6 出國。開了這個選項，黑潮認得的 CDN 網域在這種情況下：
@@ -6,7 +6,8 @@
 //! 1. IPv6 的答案是台灣節點（換好的、或原本就在台灣）→ 照常回。
 //! 2. IPv6 不是台灣，同一個網域的 IPv4 是驗證過的台灣節點（或原本就在台灣），而且 IPv4 不塞 →
 //!    AAAA 回空答案（NOERROR、沒有記錄）、HTTPS 記錄拿掉 `ipv6hint`，TTL 最多 [`TW_FIRST_TTL`] 秒。
-//! 3. IPv4 也不是台灣（換不到、還在驗證、驗證沒過、ECS／最近節點型這類沒有確認機房的）→ 照常回 IPv6。
+//! 3. IPv4 也不是台灣（換不到、還在驗證、驗證沒過）→ 照常回 IPv6。Akamai 這類 ECS 型、Fastly 這類最近節點型、
+//!    只認得 CNAME 的沒有台灣節點池：實際要回給裝置的 IPv4 在台灣 IP 範圍（`tw-ip.json`）裡才算台灣（業者網路裡的節點）。
 //! 4. IPv4 很塞（[`busy_reason`]）→ 照常回 IPv6。
 //!
 //! 「很塞」只用既有的量測，在背景（每一輪定時健檢結束時）算好放進原子旗標，查詢路徑只讀旗標；
@@ -24,6 +25,7 @@ use crate::Cls;
 use serde_json::{json, Value};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 /// 先不回 IPv6 的答案最多快取幾秒：關掉設定、IPv6 換成功、IPv4 變塞之後一分鐘內恢復
@@ -270,11 +272,12 @@ impl Flags {
 /// 這個網域的 IPv4 現在會不會回台灣節點
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V4 {
-    /// 會：驗證過的台灣節點（`orig` = 原本的答案就在台灣）
-    Tw { orig: bool },
+    /// 會：驗證過的台灣節點（`orig` = 原本的答案就在台灣；`isp` = Akamai 這類 ECS 型、最近節點型、只認得 CNAME 的，
+    /// 要回給裝置的 IPv4 在台灣 IP 範圍裡，也就是台灣業者網路裡的節點）
+    Tw { orig: bool, isp: bool },
     /// 還在驗證（試用期）
     Trial,
-    /// 不會：驗證沒過、節點池沒有、這家沒有確認機房的台灣節點（ECS 型、最近節點型、只認得 CNAME 的）
+    /// 不會：驗證沒過、節點池沒有、要回的 IPv4 不在台灣
     NotTw,
     /// 會，但 IPv4 台灣節點現在很塞
     Busy(Busy),
@@ -282,9 +285,13 @@ pub enum V4 {
     Unmeasured,
 }
 
-/// IPv6 的這個位址是不是台灣節點：節點池分類是台灣（換好的節點都在台灣 /48 裡），或就是這家 IPv6 節點池的節點。
-/// 最近節點型（Fastly）的節點不在台灣，不算
-pub(crate) fn tw6(pools: &crate::pools::Pools, ip: IpAddr) -> bool {
+/// IPv6 的這個位址是不是台灣節點：在台灣 IP 範圍裡（台灣業者網路裡的節點），或節點池分類是台灣
+/// （換好的節點都在台灣 /48 裡），或就是這家 IPv6 節點池的節點。最近節點型（Fastly）的節點池不在台灣，不算
+pub(crate) fn tw6(st: &State, ip: IpAddr) -> bool {
+    if st.tw_ip.contains(ip) {
+        return true;
+    }
+    let pools = &st.pools;
     match pools.classify(ip) {
         Some(c) if !pools.is_nearest(c.provider) => {
             c.cls == Cls::Tw || pools.p.get(c.provider).is_some_and(|d| d.pool6.iter().any(|x| x.ip == ip))
@@ -293,26 +300,52 @@ pub(crate) fn tw6(pools: &crate::pools::Pools, ip: IpAddr) -> bool {
     }
 }
 
+/// 這些 IPv4 是不是都在台灣（有一個以上、全部在台灣 IP 範圍裡）
+fn all_in(st: &State, ips: &[IpAddr]) -> bool {
+    !ips.is_empty() && ips.iter().all(|ip| st.tw_ip.contains(*ip))
+}
+
 impl Cdn {
-    /// 這個網域的 IPv4 現在會不會回台灣節點（查詢路徑與 `explain` 共用；拿著狀態鎖時呼叫、不發請求）。
-    /// 跟 `alias_family()` 同樣的判斷：原本的答案在台灣，或驗證通過、驗證過的節點現在還能用（`verified_ips`）
+    /// 換上台灣 IP 範圍（`tw-ip.json` 的 CIDR，IPv4、IPv6 混在一起；主程式啟動時與資料更新時呼叫）。
+    /// 格式錯誤的略過。回傳收進來的筆數
+    pub fn set_tw_ip<'a>(&self, cidrs: impl IntoIterator<Item = &'a str>) -> usize {
+        let mut s = crate::cidr::CidrSet::new();
+        let mut n = 0;
+        for c in cidrs {
+            n += s.add(c) as usize;
+        }
+        let s = Arc::new(s.done());
+        self.with_state(|st| st.tw_ip = s);
+        n
+    }
+
+    /// 這個網域的 IPv4 現在會不會回台灣節點（查詢路徑與 `explain` 共用；拿著狀態鎖時呼叫、不發請求、不另外加鎖）。
+    ///
+    /// - 任播置換型（Cloudflare 等，有台灣節點池）：跟 `alias_family()` 同樣的判斷——原本的答案在台灣（節點池分類是台灣，
+    ///   或在台灣 IP 範圍裡），或驗證通過、驗證過的節點現在還能用（`verified_ips`）。塞不塞看健檢的旗標。
+    /// - ECS 型（Akamai）、最近節點型（Fastly）、只認得 CNAME 的：看實際要回給裝置的那一組 IPv4——ECS 採用的結果、
+    ///   最近節點型換過去的節點，或原本的答案——全部在台灣 IP 範圍裡才算（台灣業者網路裡的節點）。這幾種沒有台灣節點池的健檢，
+    ///   塞不塞只看 E7 的保險絲
     pub(crate) fn tw_first_v4(&self, st: &State, e: &Domain, provider: &str, now: u64) -> V4 {
         let pools = &st.pools;
-        let alias = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
-        if !alias || !pools.has(provider) {
-            return V4::NotTw;
+        let prov = providers::get(provider);
+        let alias = prov.is_some_and(|p| p.alias && !p.nearest) && pools.has(provider);
+        if !alias {
+            if !self.served4_tw(st, e, provider, now) {
+                return V4::NotTw;
+            }
+            if st.line.fuse.active(now) {
+                return V4::Busy(Busy::Fuse);
+            }
+            return V4::Tw { orig: false, isp: true };
         }
         let (mut tw, mut abroad) = (false, false);
-        for c in e
-            .ips4
-            .iter()
-            .filter_map(|ip| pools.classify(*ip))
-            .filter(|c| c.provider == provider)
-        {
-            match c.cls {
-                Cls::Tw => tw = true,
-                Cls::Global | Cls::Unknown => abroad = true,
-                Cls::Dead => {}
+        for ip in e.ips4.iter() {
+            match pools.classify(*ip).filter(|c| c.provider == provider).map(|c| c.cls) {
+                _ if st.tw_ip.contains(*ip) => tw = true,
+                Some(Cls::Tw) => tw = true,
+                Some(Cls::Global | Cls::Unknown) => abroad = true,
+                _ => {}
             }
         }
         let orig = tw && !abroad;
@@ -354,7 +387,46 @@ impl Cdn {
         if st.line.fuse.active(now) {
             return V4::Busy(Busy::Fuse);
         }
-        V4::Tw { orig }
+        V4::Tw { orig, isp: false }
+    }
+
+    /// 沒有台灣節點池的 CDN（ECS 型、最近節點型、只認得 CNAME 的）：A 查詢實際會回給裝置的 IPv4 是不是都在台灣 IP 範圍裡。
+    /// 順序同 `apply_locked()`：ECS 結果有效而且採用 → ECS 的；最近節點型驗證通過、比原本快 → 換過去的節點；其他 → 原本的答案
+    fn served4_tw(&self, st: &State, e: &Domain, provider: &str, now: u64) -> bool {
+        let pools = &st.pools;
+        if self.cfg.is_ecs(provider) {
+            if let Some(x) = e.ecs.as_deref().filter(|x| x.until.unwrap_or(0) > now && x.is("ok")) {
+                if let Some(l) = x.ips4.as_deref().filter(|l| !l.is_empty()) {
+                    return all_in(st, l);
+                }
+            }
+            return all_in(st, &e.ips4);
+        }
+        if pools.is_nearest(provider) && pools.has(provider) {
+            let needs: Vec<IpAddr> = e
+                .ips4
+                .iter()
+                .copied()
+                .filter(|ip| {
+                    pools
+                        .classify(*ip)
+                        .is_some_and(|c| c.provider == provider && matches!(c.cls, Cls::Global | Cls::Unknown))
+                })
+                .collect();
+            let pool = pools.map_ips(provider, 4, &needs);
+            let rewritten = !needs.is_empty() && !pool.is_empty() && self.nearest_gain(pools, provider, 4, &needs, &pool).0;
+            if rewritten {
+                return match Self::vstate(pools, Some(e), 4, now) {
+                    crate::optimizer::VState::Ok => match e.verdict(4).filter(|v| v.is("ok") && v.valid(now)) {
+                        Some(v) => all_in(st, &Self::verified_ips(pools, provider, 4, v, Some(&needs))),
+                        None => all_in(st, &pool),
+                    },
+                    crate::optimizer::VState::Trial if !self.cfg.trial_original => all_in(st, &pool),
+                    _ => all_in(st, &e.ips4),
+                };
+            }
+        }
+        all_in(st, &e.ips4)
     }
 
     /// 「很塞」的量測多久沒更新就當成不知道：3 輪健檢再加 10 分鐘（預設 100 分鐘）

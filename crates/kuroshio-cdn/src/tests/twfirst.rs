@@ -60,7 +60,7 @@ fn setup_unmeasured(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
     let net = MockNet::new();
     let mut cfg = json!({
         "enabled": true, "trialTtl": 10, "v6Policy": "keep", "twFirst": true,
-        "providers": { "cloudflare": { "enabled": true }, "fastly": { "enabled": true } },
+        "providers": { "cloudflare": { "enabled": true }, "fastly": { "enabled": true }, "akamai": { "enabled": true, "ecs": true } },
         "ecs": { "twSubnets": [] }
     });
     kuroshio_config::merge(&mut cfg, &over);
@@ -80,7 +80,14 @@ fn setup_unmeasured(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
         f.pool4 = vec![];
         f.pool6 = vec![];
         f.bad.clear();
+        f.range4 = cidr(&["203.0.113.0/24"]);
+        f.range6 = cidr(&["2001:db8:b000::/36"]);
+        f.tw = cidr(&[]);
+        f.global = cidr(&[]);
+        f.dead = cidr(&[]);
     });
+    // 台灣 IP 範圍（tw-ip.json 的替身）：192.0.2.0/25 當成台灣業者的網段
+    c.set_tw_ip(["192.0.2.0/25"]);
     (c, net)
 }
 
@@ -195,6 +202,39 @@ fn suppress_when_v4_tw_and_v6_abroad() {
     c.apply(&mut m, "tw.example.com", 1);
     let (m, _) = aaaa(&c, "tw.example.com", ABROAD6);
     assert!(answer_ips(&m, 28).is_empty(), "原本就在台灣的 IPv4 也算");
+}
+
+/// `v6Policy = drop` 把 AAAA 丟光的空答案：開了積極台灣節點時 TTL 最多 60 秒；關掉時照舊用原始 TTL
+#[test]
+fn v6_policy_drop_ttl_capped_when_on() {
+    for (tw_first, want) in [(true, Some(60)), (false, None)] {
+        let (c, _) = setup(json!({ "v6Policy": "drop", "twFirst": tw_first }));
+        v4_ok(&c, SITE);
+        // IPv6 驗證失敗：`v6Policy = drop` 丟掉這家的 AAAA
+        verdict(&c, SITE, 6, "fail", Some(TW6));
+        let (m, r) = aaaa(&c, SITE, ABROAD6);
+        assert!(answer_ips(&m, 28).is_empty(), "v6Policy 丟掉");
+        assert!(r.tags.iter().any(|t| t.contains("V6丟棄")), "{:?}", r.tags);
+        assert_eq!(r.ttl_cap, want, "twFirst = {tw_first}");
+        assert_eq!(c.stats().aaaa_suppressed, 0, "是 v6Policy 丟的，不算積極台灣節點");
+        // 這家沒有台灣 IPv6 節點池：一樣
+        c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().pool6 = vec![]);
+        let (m, r) = aaaa(&c, "nopool.example.com", ABROAD6);
+        assert!(answer_ips(&m, 28).is_empty());
+        assert_eq!(r.ttl_cap, want);
+    }
+    // 丟掉這家之後還有別的 AAAA（不是空答案）：不動 TTL
+    let (c, _) = setup(json!({ "v6Policy": "drop" }));
+    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().pool6 = vec![]);
+    let mut m = msg(
+        "edge.example.net",
+        28,
+        &[ABROAD6, "2001:db8:ffff::1"],
+        vec![cname(SITE, "edge.example.net", 300)],
+    );
+    let r = c.apply(&mut m, SITE, rtype::AAAA);
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:ffff::1"]);
+    assert_eq!(r.ttl_cap, None);
 }
 
 /// IPv6 是台灣節點（換好的、或原本就是）→ 照常回
@@ -368,4 +408,87 @@ async fn health_round_sets_busy_flag() {
     assert_eq!(c.tw_flags.get("cloudflare"), (true, true), "正常一輪還不恢復");
     c.health_check().await;
     assert_eq!(c.tw_flags.get("cloudflare"), (true, false), "連續兩輪正常才恢復");
+}
+
+/// Akamai（ECS 型）：實際要回的 IPv4（ECS 採用的結果，或原本的答案）在台灣 IP 範圍裡＝台灣業者網路裡的節點 → 捨棄 AAAA；
+/// 不在台灣範圍 → 照常。Fastly（最近節點型）的節點在 HKG（不在台灣範圍）→ 照常
+#[test]
+fn ecs_and_nearest_use_tw_ip_ranges() {
+    const AK: &str = "e1.dscx.akamaiedge.net";
+    let ak_a = |c: &Arc<Cdn>, name: &str, v4: &str| {
+        let mut m = msg(AK, 1, &[v4], vec![cname(name, AK, 300)]);
+        c.apply(&mut m, name, 1);
+        m
+    };
+    let ak_aaaa = |c: &Arc<Cdn>, name: &str| {
+        let mut m = msg(AK, 28, &["2001:db8:a000::1"], vec![cname(name, AK, 300)]);
+        let r = c.apply(&mut m, name, rtype::AAAA);
+        (m, r)
+    };
+    let set_ecs = |c: &Arc<Cdn>, name: &str, v4: &str| {
+        c.with_state(|st| {
+            st.db.set_ecs(
+                name,
+                crate::db::Ecs {
+                    verdict: Some(intern("ok")),
+                    ips4: Some(ips(&[v4])),
+                    until: Some(now_ms() + 3_600_000),
+                    ..Default::default()
+                },
+            )
+        });
+    };
+    let (c, _) = setup(json!({}));
+    // ECS 帶台灣網段問到的是台灣業者網路裡的 Akamai 節點
+    let m = ak_a(&c, "ak.example.com", "192.0.2.200");
+    assert_eq!(answer_ips(&m, 1), ["192.0.2.200"], "ECS 還沒有結果：原本的答案");
+    set_ecs(&c, "ak.example.com", "192.0.2.10");
+    let m = ak_a(&c, "ak.example.com", "192.0.2.200");
+    assert_eq!(answer_ips(&m, 1), ["192.0.2.10"], "A 回 ECS 採用的結果");
+    let (m, r) = ak_aaaa(&c, "ak.example.com");
+    assert!(answer_ips(&m, 28).is_empty(), "IPv4 是台灣業者網路裡的節點：捨棄 AAAA");
+    assert_eq!(r.ttl_cap, Some(60));
+    let (d, text) = explain_tw(&c, "ak.example.com");
+    assert_eq!(d, "suppress");
+    assert!(text.contains("IPv4 是台灣業者網路裡的 Akamai 節點"), "{text}");
+    // ECS 採用的不在台灣範圍：照常
+    set_ecs(&c, "ak.example.com", "192.0.2.150");
+    let (m, _) = ak_aaaa(&c, "ak.example.com");
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:a000::1"]);
+    assert_eq!(explain_tw(&c, "ak.example.com").0, "v4-not-tw");
+    // 沒有 ECS 結果、原本的答案就在台灣範圍：原本就在台灣
+    ak_a(&c, "ak2.example.com", "192.0.2.20");
+    let (m, _) = ak_aaaa(&c, "ak2.example.com");
+    assert!(answer_ips(&m, 28).is_empty());
+    // 原本的答案不在台灣範圍、也沒有 ECS 結果：照常
+    ak_a(&c, "ak3.example.com", "192.0.2.220");
+    let (m, _) = ak_aaaa(&c, "ak3.example.com");
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:a000::1"]);
+    // E7 保險絲跳了：沒有節點池健檢的 CDN 也當成很塞
+    c.with_state(|st| {
+        let now = now_ms();
+        for _ in 0..crate::reach::FUSE_MIN {
+            st.line.fuse.note(true, now);
+        }
+    });
+    let (m, _) = ak_aaaa(&c, "ak2.example.com");
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:a000::1"]);
+
+    // Fastly（最近節點型）：節點在 HKG、原本的答案也不在台灣範圍 → 照常
+    let (c, net) = setup(json!({}));
+    c.with_state(|st| {
+        let mut n = PoolNode::new(ip("203.0.113.5"));
+        n.ms = Num::V(20.0);
+        n.pop = Some(intern("HKG"));
+        st.pools.p.get_mut("fastly").unwrap().pool4 = vec![n];
+    });
+    net.set_cached("203.0.113.200", 90.0);
+    let mut m = msg("fastly.example.com", 1, &["203.0.113.200"], vec![]);
+    c.apply(&mut m, "fastly.example.com", 1);
+    verdict(&c, "fastly.example.com", 4, "ok", Some("203.0.113.5"));
+    let mut m = msg("fastly.example.com", 28, &["2001:db8:b000::1"], vec![]);
+    c.apply(&mut m, "fastly.example.com", rtype::AAAA);
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:b000::1"], "HKG 不是台灣：照常回");
+    assert_eq!(explain_tw(&c, "fastly.example.com").0, "v4-not-tw");
+    assert_eq!(c.stats().aaaa_suppressed, 0);
 }

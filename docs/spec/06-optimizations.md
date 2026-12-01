@@ -401,7 +401,7 @@ IPv6 每家最多 `cdn.v6NodesMax`（2,000）。Fastly 另外帶那台量到的 
 `90.98.128.0/18`，IPv6 是 `2a04:4e40::/32`、`2a04:4e42::/31`、`2a04:4e44::/32`）。種子只當起點：用之前照樣驗證，第一次節點池工作照樣重量。
 離線重播（`tests/speed.rs`）改用 `tests/replay-pools.json`（2026-11-11 種子的 v4 量測），種子更新不影響重播的結果。
 
-### 3.16 積極台灣節點（3.5.2，`cdn.twFirst`，預設關）
+### 3.16 積極台灣節點（3.5.2，`cdn.twFirst`，預設開）
 
 **問題**：雙協定的裝置先走 IPv6（Happy Eyeballs）。HiNet 上業者 DNS 給的 Cloudflare IPv6 大多落在新加坡、IPv4 多落在聖荷西／達拉斯；
 黑潮兩邊都會換，但 IPv6 換不到台灣時（那家沒有台灣 IPv6 節點池、IPv6 驗證沒過或還在驗證、Fastly 這類在台灣沒有節點），
@@ -409,18 +409,33 @@ IPv4 換到台北了、裝置還是走 IPv6 出國。`v6Policy = drop`（預設�
 還在驗證（試用期，TTL 10 秒照回原本的 IPv6）、驗證過的 IPv6 節點已經不在節點池、`v6Policy = keep`、HTTPS 記錄試用期的 `ipv6hint`、
 多家 CDN 混在一起的 AAAA 都還會出國。
 
+**預設開**：CDN 網域的 IPv6 不是台灣節點、而 IPv4 是時，先讓裝置走 IPv4。關掉（`cdn.twFirst: false`、UCI `option tw_first '0'`、設定頁取消勾選）＝3.5.1 的行為；
+`twfirst.rs` 的測試裡有關掉時跟 3.5.1 一樣的檢查（`untouched_when_not_cdn_or_off`、`v6_policy_drop_ttl_capped_when_on`），2.x 對照測試（`parity.rs`）也關掉它來比。
+
+**台灣 IP 範圍**：`tw-ip.json`（全部群組的聯集；跟來源 IP 存取控制、路徑檢查的業者判斷用同一份 `Access::data()`）。
+主程式在 CDN 啟動時交給 `Cdn::set_tw_ip()`，之後每 10 分鐘比一次指標，資料換過（每月工作、本機副本讀回來）才重建。
+放在 `State.tw_ip`（`CidrSet`，排序好的區段、二分搜尋）：查詢路徑在 `apply()` 本來就拿著的狀態鎖裡查，不另外加鎖、不配置。
+
 **規則**（`optimizer.rs` 的 `tw_first_locked()`，在 `apply_locked()` 改寫完之後；判斷在 `twfirst.rs`）：只對 AAAA 與 HTTPS 查詢、只對走到改寫流程的 CDN 網域
 （手動「不換」、App 自選節點、台灣本地 CDN、業者專用 IP、多來源沒有格子、內建服務、新網域先不收的都不碰）。
 
-1. 這次要回的 IPv6（AAAA，或 HTTPS 記錄的 `ipv6hint`）有任何一個是台灣節點（節點池分類是台灣，或就是 IPv6 節點池的節點；最近節點型不算），
+1. 這次要回的 IPv6（AAAA，或 HTTPS 記錄的 `ipv6hint`）有任何一個是台灣節點（在台灣 IP 範圍裡、節點池分類是台灣，或就是 IPv6 節點池的節點；最近節點型的節點池不算），
    或這次換成了這家的 IPv6 台灣節點 → 照常回。沒有 IPv6 → 不用做事。
 2. 否則看同一個網域的 IPv4（`tw_first_v4()`，跟 `alias_family()` 同一個判斷）：
-   - 原本的答案（`ips4`）裡這家的 IP 全部在台灣，或驗證通過、驗證過的節點現在還能用（`verified_ips`；手動「一定換」看節點池）→ 是台灣；
-   - 還在驗證（試用期）→ 不是（規則 5）；驗證失敗、比原本慢、驗證過的節點不在節點池了、沒有節點池 → 不是；
-   - ECS 型（Akamai）、最近節點型（Fastly）、只認得 CNAME 的 → 不是：它們找到的是「比較近」的節點，沒有確認機房在台灣（正確優先）。跨 CDN 換過去的 AAAA 本來就拿掉了。
+   - **任播置換型**（Cloudflare 等，有台灣節點池）：原本的答案（`ips4`）在台灣（這家的 IP 節點池分類是台灣、或在台灣 IP 範圍裡，而且沒有國外的），
+     或驗證通過、驗證過的節點現在還能用（`verified_ips`；手動「一定換」看節點池）→ 是台灣；
+     還在驗證（試用期）→ 不是（規則 5）；驗證失敗、比原本慢、驗證過的節點不在節點池了 → 不是。
+   - **ECS 型（Akamai）、最近節點型（Fastly）、只認得 CNAME 的**（沒有台灣節點池）：看 A 查詢**實際要回給裝置的那一組 IPv4**（`served4_tw()`，順序同 `apply_locked()`）：
+     ECS 結果有效、`ok`、有 IPv4 → ECS 採用的；最近節點型驗證通過而且比原本快（`nearest_gain`）→ 換過去的節點；其他 → 原本的答案。
+     全部在台灣 IP 範圍裡才算（Akamai 在台灣各家 ISP 裡都有節點，ECS 拿到的常是業者網路裡的快取）；不在的照舊不算（例如 Fastly 的 HKG）。
+     這幾種沒有台灣節點池的健檢，「很塞」只看 E7 的保險絲。`explain` 說「IPv4 是台灣業者網路裡的 Akamai 節點」。
+   - 跨 CDN 換過去的 AAAA 本來就拿掉了。
 3. IPv4 是台灣而且不塞 → AAAA 全部拿掉（CNAME 留著，就是 NOERROR／NODATA）、HTTPS 記錄拿掉 `ipv6hint`（`ipv4hint` 照 `alias_svcb()` 換好的），
    TTL 取 min（原本的上限，60 秒）：試用期的 10 秒照 10 秒。`cdn.stats.aaaaSuppressed` 加 1，標記 `XX:積極台灣→不回 IPv6`。
 4. IPv4 很塞、或這一家還沒量過 → 照常回，`cdn.stats.aaaaKeptBusy` 加 1，標記 `XX:IPv4 很塞→照常回 IPv6`。
+5. 開著時（`apply_with()` 裡、`apply_locked()` 之後），這次 `v6Policy = drop` 把 AAAA 丟光了（`stats.v6dropped` 有加、而且沒有剩下任何 AAAA，也就是空答案）：
+   TTL 一樣取 min（原本的上限，60 秒），試用期的 10 秒照 10 秒。不算進 `aaaaSuppressed`（是 `v6dropped`）。關掉時照舊用原始 TTL（3.5.1 的行為）。
+   HTTPS 記錄被 `v6Policy` 拿掉 `ipv6hint` 的不動（記錄還在，不是空答案）。
 
 **SOA**：照黑潮自己產生的空答案的慣例（`v6Policy = drop`、HTTPS 擋掉的空答案）不另外造 SOA：答案原本沒有權威區段，造一筆假的 SOA 會冒用別人的區域。
 RFC 2308 第 5 節：沒有 SOA 的否定回應不該快取，裝置很快會再問（命中黑潮的快取，置換是送出時才做的、快取存的是原本的答案）；
@@ -443,7 +458,7 @@ RFC 2308 第 5 節：沒有 SOA 的否定回應不該快取，裝置很快會再
   量測太久沒更新（`STALE_ROUNDS` 3 輪健檢再加 10 分鐘，預設 100 分鐘；記憶體壓力、系統時間沒對時的期間定時健檢不跑）也一樣，健檢回來自己恢復。
 - **WAN 變動**：「平常」的延遲清掉重新累積（線路可能不一樣了）；很塞的狀態留著，下一輪健檢自然更新。
 - **上限**：狀態都在記憶體（`Line.tw`，每家一筆、「平常」24 格固定大小），重新啟動清空、不存檔；不新增背景工作、不發探測。
-- 最近節點型（Fastly）不判斷（沒有台灣節點）。
+- 最近節點型（Fastly）不判斷（沒有台灣節點）；沒有台灣節點池的 CDN 只看保險絲（見規則 2）。
 
 **串接**：上游黑潮的置換是送出回應時做的（快取存原本的答案），所以由上游照**下游的設定**決定：下游問 AAAA／HTTPS 時帶私有 EDNS 選項 65432
 （`KUROSHIO_TW_FIRST`，1 個位元組，1＝開、0＝關；名單裡有串接上游才帶，重新編碼一次查詢，同 3.4.3 的 65431），上游 `apply_with()` 用它取代自己的 `cdn.twFirst`。
@@ -454,10 +469,11 @@ RFC 2308 第 5 節：沒有 SOA 的否定回應不該快取，裝置很快會再
 **狀態與說明**：`/api/status` 的 `cdn.stats.aaaaSuppressed`、`aaaaKeptBusy`（32 位元、到上限就停）；`cdn.twFirst`：
 `{ enabled, ttl, slowerFuse, providers: [{ provider, busy, reason, text, since, v4MedianMs, v6MedianMs, usualMs, at }] }`。
 `/api/cdn/explain` 在開了時多 `twFirst: { decision, text }`，`decision` 是 `suppress`、`v6-tw`、`v6-dropped`（這家沒有台灣 IPv6 節點，`v6Policy = drop` 本來就不回）、
-`v4-busy`、`unmeasured`、`v4-trial`、`v4-not-tw`、`not-applicable`、`chained`；`suppress`、`v4-busy`、`unmeasured` 的說明也接在 `text` 後面。
+`v4-busy`、`unmeasured`、`v4-trial`、`v4-not-tw`、`not-applicable`、`chained`；`suppress`、`v4-busy` 的說明也接在 `text` 後面
+（`unmeasured` 只在開機後很短的時間，不接）。
 
-**查詢路徑的成本**：設定關著時只多讀一個布林。開著時只有 CDN 網域的 AAAA／HTTPS 多走一次：在既有的狀態鎖裡分類這次的 IPv6、讀 IPv4 的驗證結果與一個原子旗標；
-不新增鎖、不發請求。
+**查詢路徑的成本**：設定關著時只多讀一個布林。開著時只有 CDN 網域的 AAAA／HTTPS 多走一次：在既有的狀態鎖裡分類這次的 IPv6、查台灣 IP 範圍、
+讀 IPv4 的驗證結果與一個原子旗標；不新增鎖、不發請求。
 
 ## 4. 實作順序
 

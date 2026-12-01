@@ -122,9 +122,9 @@ pub struct CdnConfig {
     /// 台灣節點實測明顯比原本慢就暫時用原本的答案（3.5.0 E7，`cdn.slowerFallback`，預設開）。
     /// 關掉＝驗證通過就換（3.4.x 的行為）。第 5.2 節骨架，甲批接上
     pub slower_fallback: bool,
-    /// 積極台灣節點（3.5.2，`cdn.twFirst`，預設關）：黑潮認得的 CDN 網域，IPv6 換不到台灣、IPv4 是驗證過的台灣節點
+    /// 積極台灣節點（3.5.2，`cdn.twFirst`，預設開）：黑潮認得的 CDN 網域，IPv6 換不到台灣、IPv4 是驗證過的台灣節點
     /// （或原本就在台灣）而且不塞時，AAAA 先回空答案、HTTPS 記錄拿掉 `ipv6hint`，讓裝置走 IPv4 的台灣節點。
-    /// 關掉＝3.5.1 的行為。見 `twfirst.rs`
+    /// 關掉（false、UCI 的 "0"）＝3.5.1 的行為。見 `twfirst.rs`
     pub tw_first: bool,
     /// 定時健檢的間隔（分鐘，`cdn.healthIntervalMin`；計時器在主程式）。積極台灣節點用它判斷「很塞」的量測是不是太久沒更新
     pub health_interval_min: u64,
@@ -225,7 +225,7 @@ impl CdnConfig {
             pop_switch: lite_value(c.get("popSwitch")) != Some(false),
             spread_prefixes: lite_value(c.get("spreadPrefixes")) != Some(false),
             slower_fallback: lite_value(c.get("slowerFallback")) != Some(false),
-            tw_first: lite_value(c.get("twFirst")) == Some(true),
+            tw_first: lite_value(c.get("twFirst")) != Some(false),
             health_interval_min: (or(c, "healthIntervalMin", 30.0) as u64).max(1),
             providers,
             ecs: EcsCfg {
@@ -413,16 +413,16 @@ mod tests {
         assert_eq!(on(&off), (false, false, false, false));
     }
 
-    /// 3.5.2 積極台灣節點：預設（與沒寫）關；true、UCI 的 "1" 才開
+    /// 3.5.2 積極台灣節點：預設（與沒寫）開；false、UCI 的 "0" 是關
     #[test]
     fn tw_first_switch() {
         let d = CdnConfig::from_value(&build_for(&Host { cores: 2, aes: false }, &json!({})));
-        assert!(!d.tw_first, "預設關：不改變 3.5.1 的行為");
-        assert!(!CdnConfig::from_value(&json!({ "cdn": {} })).tw_first);
-        for v in [json!(true), json!("1"), json!("on")] {
+        assert!(d.tw_first, "預設開");
+        assert!(CdnConfig::from_value(&json!({ "cdn": {} })).tw_first);
+        for v in [json!(true), json!("1"), json!("on"), json!("auto")] {
             assert!(CdnConfig::from_value(&json!({ "cdn": { "twFirst": v } })).tw_first, "{v}");
         }
-        for v in [json!(false), json!("0"), json!("auto")] {
+        for v in [json!(false), json!("0"), json!("off")] {
             assert!(!CdnConfig::from_value(&json!({ "cdn": { "twFirst": v } })).tw_first, "{v}");
         }
     }

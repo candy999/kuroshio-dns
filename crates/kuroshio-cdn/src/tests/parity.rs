@@ -156,7 +156,7 @@ fn parity_rewrite_decisions() {
     let mk = |mode: &str| {
         let net = MockNet::new();
         let cfg = json!({
-            "enabled": true, "trialTtl": 10, "v6Policy": "drop", "trialMode": mode,
+            "enabled": true, "trialTtl": 10, "v6Policy": "drop", "trialMode": mode, "twFirst": false,
             "providers": { "cloudflare": {"enabled": true}, "akamai": {"enabled": true, "ecs": true}, "fastly": {"enabled": true} },
             "ecs": { "twSubnets": [] }
         });
