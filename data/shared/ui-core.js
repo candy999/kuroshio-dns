@@ -228,7 +228,8 @@
 	 * tr：翻譯函式（LuCI 傳 _，不給 = 原文）；now：現在的毫秒（判斷公鑰是不是 24 小時內換過；不給 = Date.now()）。
 	 * 回傳 { down, up }，兩個一定都有（狀態頁兩個區塊都要顯示）：
 	 *   down：{ badge: { text, kind（ok / warn / off）}, text, warn（true = text 用提醒樣式）, rows: [{ label, value }],
-	 *           objects: [{ name, at, imported, state, ok }]（共用結果）, skipped: [工作名稱] 或 null（沒有串接時） }
+	 *           objects: [{ name, at, imported, state, ok }]（共用結果）, skipped: [工作名稱] 或 null（沒有串接時），
+	 *           pending: { fingerprint, previous, at }（上游的金鑰換了、等確認；3.5.3，沒有時不帶這個欄位） }
 	 *   up：  { badge, text, warn, note, rows, downstreams: [{ fingerprint, address, version, firstSeen, lastSeen, nat }] }
 	 */
 	function chainView(c, tr, now) {
@@ -244,6 +245,7 @@
 		if (c.enabled === false) down.badge = { text: t('已關閉'), kind: 'off' };
 		else if (c.state === 'chained') down.badge = c.backupActive ? { text: t('串接中（暫時用自己的上游）'), kind: 'warn' } : { text: t('串接中'), kind: 'ok' };
 		else if (c.state === 'detected' || c.state === 'verifying') down.badge = { text: t('驗證中'), kind: 'warn' };
+		else if (c.state === 'released' && c.reason === 'key-unconfirmed') down.badge = { text: t('金鑰換了，等你確認'), kind: 'warn' };
 		else if (c.state === 'released') down.badge = { text: t('沒有串接'), kind: CHAIN_CALM[c.reason] ? 'off' : 'warn' };
 		else down.badge = { text: t('沒有偵測到'), kind: 'off' };
 		// 「會重複使用網路」（上游不提供、自己的 chain 關著）與異常都用提醒樣式，整句照 API 原樣顯示
@@ -264,6 +266,15 @@
 			var r = u.registered;
 			if (r) row(down.rows, '向上游登記', r.ok ? format(t('已登記 %d 個主機名稱，到期 %s'), [r.names || 0, fmtTime(r.expiresAt)])
 				: t('登記失敗') + (r.error ? '：' + r.error : ''));
+			// 經攔截綁定、沒設 chainPin（3.5.3）：建議鎖定指紋或改成直連
+			if (u.hint) row(down.rows, '提醒', t(String(u.hint)));
+		}
+		// 上游黑潮的金鑰換了、等確認（3.5.3）：pending = { fingerprint, previous, at }，狀態頁顯示「接受新的金鑰」按鈕
+		var pk = c.pendingKey;
+		if (pk && pk.fingerprint) {
+			down.pending = { fingerprint: String(pk.fingerprint), previous: pk.previousFingerprint ? String(pk.previousFingerprint) : '?', at: fmtTime(pk.at) };
+			down.warn = true;
+			row(down.rows, '等待確認的新指紋', down.pending.fingerprint + format(t('（%s 出現；之前的 %s）'), [down.pending.at, down.pending.previous]));
 		}
 		if (c.backupActive) row(down.rows, '目前的上游', t('暫時用自己的加密上游'));
 		if (c.retryAt) row(down.rows, '下次重試', fmtTime(c.retryAt, 'sec'));

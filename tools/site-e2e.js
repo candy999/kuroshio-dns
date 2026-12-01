@@ -95,6 +95,16 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
         if (!up) throw new Error(`kuroshio 沒有啟動（結束碼 ${exited}）`);
         console.log(`kuroshio ${BIN}\n公開頁 ${BASE}/`);
 
+        // 3.5.3：對外開放（公開頁、DoH 都開、有網域）時詳細頁不用猜得到的 /detail，改用快照目錄裡的隨機路徑
+        console.log('詳細頁的路徑（對外開放）');
+        const dpFile = path.join(dir, 'state', 'site-detail-path.txt');
+        const DP = fs.existsSync(dpFile) ? fs.readFileSync(dpFile, 'utf-8').trim() : '';
+        check(/^\/d-[0-9a-f]{16}$/.test(DP), '對外開放：詳細頁用自動產生的隨機路徑（存在快照目錄）', DP);
+        check((await fetchSite(port, '/detail/')).status === 404, '對外開放：預設的 /detail 不是詳細頁（404）');
+        check((await fetchSite(port, DP + '/api/cdn/domains?limit=5')).status === 404, '對外開放：詳細頁的 CDN 網域資料庫 API 不開放（404）');
+        const dst = JSON.parse((await fetchSite(port, DP + '/api/status')).body);
+        check(Array.isArray(dst.stats && dst.stats.topDomains), '對外開放：詳細頁的狀態照常（網域排行改成匿名排行）');
+
         console.log('連線資訊與描述檔（DoH 在 ' + port + ' 埠）');
         const info = JSON.parse((await fetchSite(port, '/api/public/info')).body);
         check(info.doh === `${BASE}/dns-query` && info.dohPort === port && info.site === `${BASE}/`, '/api/public/info 的 DoH 網址帶埠號', JSON.stringify(info).slice(0, 200));
@@ -168,13 +178,15 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             await page.screenshot({ path: path.join(SHOTS, `index-${scheme}-${w}.png`), fullPage: true });
 
             console.log(`詳細頁（${tag}）`);
-            await page.goto(`${BASE}/detail/`);
+            await page.goto(`${BASE}${DP}/`);
             await page.waitForSelector('#overview .tiles .tile', { timeout: 20000 });
-            await page.waitForSelector('#domains table tr:nth-child(3)', { timeout: 20000 });
+            await page.waitForSelector('#pools .card', { timeout: 20000 });
             await page.waitForTimeout(1000);
             const dt = await page.locator('main').textContent();
             check(/DNS 查詢/.test(dt) && /上游/.test(dt) && /udp:\/\/127\.0\.0\.1:9|127\.0\.0\.1/.test(dt), '詳細頁：總覽、上游');
-            check(await page.locator('#pools .card').count() >= 1 && await page.locator('#domains table tr').count() > 2, '詳細頁：節點池、CDN 網域資料庫（種子資料）');
+            // 3.5.3：對外開放時不顯示 CDN 網域資料庫（伺服器也不提供）
+            check(await page.locator('#pools .card').count() >= 1 && await page.locator('#domains').count() === 0 && await page.locator('#crosscdn').count() === 0,
+                '詳細頁：節點池；對外開放時沒有 CDN 網域資料庫區塊');
             check(/過濾規則/.test(dt) && /排程工作/.test(dt) && /追蹤網域/.test(dt), '詳細頁：過濾、工作、追蹤');
             await page.click('.seg button[data-range="7d"]');
             await page.waitForTimeout(800);

@@ -24,7 +24,8 @@ var path = function(f) { return f.charAt(0) === '/' ? f : BENCH + f; };
 var BACKUP_OUT = '/tmp/kuroshio-backup.kuroshio';
 var BACKUP_IN = '/tmp/kuroshio-import.kuroshio';
 var callExport = rpc.declare({ object: 'kuroshio', method: 'backup_export', params: ['kind'] });
-var callImport = rpc.declare({ object: 'kuroshio', method: 'backup_import' });
+// mode：share（匯入分享資料，只收分享檔）／restore（還原完整備份，只收完整備份）；檔案不能自己選擇完整還原（3.5.3）
+var callImport = rpc.declare({ object: 'kuroshio', method: 'backup_import', params: ['mode'] });
 
 /** 文字一律用 textContent（核心回傳的字串不當成 HTML） */
 function T(tag, attrs, text) {
@@ -72,11 +73,29 @@ function exportBackup(kind, btn, out) {
 	}).then(function() { btn.disabled = false; });
 }
 
-function importBackup(btn, out) {
+/** 還原完整備份前確認：會改到上游評測結果、自訂過濾規則、社群身分（本機比較新的資料保留） */
+function confirmRestore() {
+	return new Promise(function(resolve) {
+		ui.showModal(_('還原完整備份'), [
+			T('p', {}, _('完整還原會改到上游評測結果、汙染 DNS 黑名單、自訂過濾規則與社群身分（本機比較新的資料保留）。')),
+			T('p', {}, _('只還原你自己匯出的完整備份；別人給的檔案請用「匯入分享資料」。')),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': function() { ui.hideModal(); resolve(false); } }, _('取消')), ' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': function() { ui.hideModal(); resolve(true); } }, _('選擇檔案並還原'))
+			])
+		]);
+	});
+}
+
+function importBackup(btn, out, mode) {
 	btn.disabled = true;
-	return ui.uploadFile(BACKUP_IN).then(function() {
+	var ask = mode === 'restore' ? confirmRestore() : Promise.resolve(true);
+	return ask.then(function(go) {
+		if (!go) throw new Error('cancel');
+		return ui.uploadFile(BACKUP_IN);
+	}).then(function() {
 		out.textContent = _('匯入中：服務會重新啟動並合併資料，約需幾秒…');
-		return callImport();
+		return callImport(mode);
 	}).then(function(r) {
 		if (!r || r.ok === false) throw new Error((r && r.error) || _('匯入失敗'));
 		out.textContent = '';
@@ -88,6 +107,8 @@ function importBackup(btn, out) {
 		out.appendChild(T('strong', {}, _('匯入完成')));
 		var pv = previewLine(r.preview);
 		if (pv) out.appendChild(T('div', { 'style': 'opacity:.8' }, pv));
+		// 完整還原改到的部分（3.5.3）
+		if (r.preview && r.preview.restore && r.preview.restore.text) out.appendChild(T('div', { 'style': 'opacity:.8' }, r.preview.restore.text));
 		out.appendChild(T('pre', { 'style': 'white-space:pre-wrap;font-size:12px' }, lines.join('\n')));
 		ui.addNotification(null, T('p', {}, _('匯入完成')), 'info');
 	}).catch(function(e) {
@@ -108,7 +129,7 @@ function backupSection() {
 	};
 	return E('div', { 'class': 'cbi-section kuroshio-sec', 'id': 'kuroshio-backup' }, [
 		T('h3', {}, _('備份與分享')),
-		T('p', { 'class': 'cbi-section-descr' }, _('換路由器時把累積的學習資料帶過去，或分享給朋友手動匯入。匯入是「合併」：本機比較新的資料會留著，不會被蓋掉。')),
+		T('p', { 'class': 'cbi-section-descr' }, _('換路由器時把累積的學習資料帶過去，或分享給朋友手動匯入。匯入是「合併」：本機比較新的資料會留著，不會被蓋掉。朋友給的分享檔用「匯入分享資料」；自己的完整備份用「還原完整備份」（兩個入口各自只收對應的檔案）。')),
 		E('ul', { 'style': 'margin:.4em 0 .8em 1.2em;list-style:disc' }, [
 			E('li', {}, [T('strong', {}, _('完整備份')), T('span', {}, _('：全部學習資料、自訂規則、社群身分與好友。含私鑰，請自己保管，不要給別人。'))]),
 			E('li', {}, [T('strong', {}, _('分享給朋友')), T('span', {}, _('：CDN 網域驗證紀錄（只有網域名稱與驗證結果，不含查詢次數與時間）、台灣節點池（匯入的一方只當候選，本機驗證通過才使用）。上游評測與黑名單由每台機器自己判定，不放進分享檔。沒有身分、金鑰、統計與自訂規則。'))])
@@ -116,7 +137,8 @@ function backupSection() {
 		E('div', { 'style': 'display:flex;gap:.5em;flex-wrap:wrap;align-items:center' }, [
 			btn(_('下載完整備份'), 'cbi-button-action', function(b) { return exportBackup('full', b, out); }),
 			btn(_('下載分享檔'), '', function(b) { return exportBackup('share', b, out); }),
-			btn(_('匯入 .kuroshio 檔…'), 'cbi-button-apply', function(b) { return importBackup(b, out); })
+			btn(_('匯入分享資料…'), 'cbi-button-apply', function(b) { return importBackup(b, out, 'share'); }),
+			btn(_('還原完整備份…'), '', function(b) { return importBackup(b, out, 'restore'); })
 		]),
 		out
 	]);

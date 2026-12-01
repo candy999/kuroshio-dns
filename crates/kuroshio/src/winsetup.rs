@@ -60,6 +60,8 @@ pub struct IisOptions {
     pub h3_port: Option<u16>,
     /// 公開頁也交給黑潮 DNS（`site.enabled`）：(詳細頁路徑)
     pub site: Option<String>,
+    /// 詳細頁是自動產生的隨機路徑（對外開放；3.5.3）：規則比對所有隨機路徑的格式，重新產生之後不用重跑 `iis setup`
+    pub detail_random: bool,
 }
 
 impl IisOptions {
@@ -88,11 +90,14 @@ impl IisOptions {
                 .find(|p| *p != 0)
                 .unwrap_or(443)
         });
+        let detail = on("site.enabled").then(|| crate::site::effective_detail_path(cfg));
         IisOptions {
             backend: format!("{host}:{port}"),
             doh_path: s("listen.doh.path", "/dns-query").trim_start_matches('/').to_string(),
             h3_port,
-            site: on("site.enabled").then(|| s("site.detailPath", "/detail").trim_matches('/').to_string()),
+            // 對外開放時是快照目錄裡的隨機路徑（3.5.3）
+            detail_random: detail.as_ref().is_some_and(|d| d.random),
+            site: detail.map(|d| d.path.trim_matches('/').to_string()),
         }
     }
 }
@@ -129,7 +134,9 @@ pub fn web_config(o: &IisOptions) -> String {
             "apple/.*".into(),
             "assets/dashboard\\.(js|css)".into(),
         ];
-        if !detail.is_empty() {
+        if o.detail_random {
+            parts.push("d-[0-9a-f]{16}(/.*)?".into());
+        } else if !detail.is_empty() {
             parts.push(format!("{}(/.*)?", regex_escape(detail)));
         }
         pattern = format!("^({}|\\.well-known/kuroshio/.*|{})$", regex_escape(&o.doh_path), parts.join("|"));
@@ -396,6 +403,16 @@ mod tests {
         let x = web_config(&IisOptions::from_cfg(&cfg));
         assert!(!x.contains("Alt-Svc"));
         assert!(x.contains(r#"<match url="^(dns-query|\.well-known/kuroshio/.*||index\.html|robots\.txt|favicon\.(ico|svg)|qr\.svg|api/public/.*|apple/.*|assets/dashboard\.(js|css)|stats(/.*)?)$" />"#), "{x}");
+        // 3.5.3：對外開放、預設路徑：詳細頁是隨機路徑，規則比對隨機路徑的格式（重新產生之後不用重跑 iis setup）
+        let dir = std::env::temp_dir().join(format!("kuroshio-iis-{}", std::process::id()));
+        let cfg = json!({ "listen": { "doh": { "enabled": true, "port": 8053 } }, "site": { "enabled": true, "hostname": "dns.example.net" },
+            "system": { "persistDir": dir.to_string_lossy() } });
+        let o = IisOptions::from_cfg(&cfg);
+        assert!(o.detail_random && o.site.as_deref().is_some_and(|p| p.starts_with("d-")));
+        let x = web_config(&o);
+        assert!(x.contains("|d-[0-9a-f]{16}(/.*)?)$"), "{x}");
+        assert!(!x.contains("detail"), "{x}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

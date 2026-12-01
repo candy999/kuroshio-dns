@@ -92,7 +92,7 @@ kuroshio/
 
 ```sh
 kuroshio export -c "$CONF" -o /持久目錄/kuroshio-backup.kuroshio   # 完整備份，含社群私鑰，權限請設 600
-kuroshio import /持久目錄/kuroshio-backup.kuroshio -c "$CONF"        # 開機時、啟動前執行
+kuroshio import --restore /持久目錄/kuroshio-backup.kuroshio -c "$CONF"   # 開機時、啟動前執行（3.5.3 起還原完整備份要加 --restore）
 ```
 
 完整備份大約 300 KB 起跳（依學到的網域數增加，每個網域約 90 bytes）。

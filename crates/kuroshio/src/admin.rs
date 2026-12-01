@@ -163,6 +163,8 @@ pub fn is_action(path: &str, q: &HashMap<String, String>) -> bool {
         | "/api/cdn/ecs"
         | "/api/notify/wan-changed"
         | "/api/chain/recheck"
+        | "/api/chain/accept-key"
+        | "/api/site/regenerate-detail"
         | "/api/querylog/enable" => true,
         // 帶 date 是改標記（動作）；不帶是看目前標了哪些
         "/api/stats/exclude" => q.contains_key("date"),
@@ -652,19 +654,28 @@ async fn backup_export(st: &Arc<AppState>, req: &Req) -> Out {
     }
 }
 
-/// `POST /api/backup/import`（內容 = 檔案本身）：檢查後放著，服務在程式內重新啟動時合併
+/// `POST /api/backup/import?mode=share|restore`（內容 = 檔案本身）：檢查後放著，服務在程式內重新啟動時合併。
+/// `mode`（3.5.3）是使用者選的入口：`share`（預設，沒帶也是）只收分享檔，`restore` 只收完整備份；
+/// 不照檔案自己宣告的種類決定。完整還原的回應帶 `preview.restore`（會改到哪幾類）
 async fn backup_import(st: &Arc<AppState>, req: &Req) -> Response {
+    let q = parse_query(&req.query);
+    let Some(mode) = crate::backup::Mode::parse(q.get("mode").map(String::as_str)) else {
+        return bad("mode 只能是 share（匯入分享資料）或 restore（還原完整備份）", 400);
+    };
     if req.body.is_empty() {
         return bad("沒有收到檔案", 400);
     }
     // 解壓縮檢查與寫檔是同步的工作：放到 blocking 執行緒，不卡住其他請求
     let (loc, body) = (st.backup.clone(), req.body.clone());
-    let preview = match tokio::task::spawn_blocking(move || crate::backup::stage_pending(&loc, &body)).await {
+    let preview = match tokio::task::spawn_blocking(move || crate::backup::stage_pending(&loc, &body, mode)).await {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => return bad(&format!("{e:#}"), 400),
         Err(e) => return bad(&format!("{e}"), 500),
     };
     info!("收到{}，重新載入後合併", preview["kindLabel"].as_str().unwrap_or("備份"));
+    if let Some(t) = preview.pointer("/restore/text").and_then(Value::as_str) {
+        info!("還原完整備份：{t}");
+    }
     let r = st.reload.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -781,6 +792,8 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 "findings": crate::observe::findings(st),
                 // 3.5.0 E8：過期快取的比率（今天、最近 15 分鐘、最近 1 小時）
                 "stale": r.stats.stale_rates(),
+                // 3.5.3：公開頁（對外開放、詳細頁的網址；對外開放時預設路徑換成隨機路徑）。公開頁關著是 null
+                "site": r.site.get().map(|s| s.status_json()),
             });
             if lite {
                 if let Some(o) = out.as_object_mut() {
@@ -832,6 +845,30 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             });
             ok(json!({ "ok": true, "started": true }))
         }
+        // 3.5.3：重新產生詳細頁的隨機路徑（只有對外開放、設定是預設的 /detail 時），重新載入後生效
+        "/api/site/regenerate-detail" => match crate::site::regenerate_detail_path(&st.cfg) {
+            Some(p) => {
+                info!("詳細頁的隨機路徑重新產生了，重新載入設定後生效");
+                let rl = st.reload.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    rl.notify_one();
+                });
+                ok(json!({ "ok": true, "detailPath": p, "reloading": true }))
+            }
+            None => bad(
+                "詳細頁不是用自動產生的隨機路徑（公開頁沒有對外開放，或自己設了 site.detailPath），不用重新產生",
+                400,
+            ),
+        },
+        // 3.5.3：接受上游黑潮換過的金鑰（`fp`：要接受的指紋，給了就要跟等待確認的相同）
+        "/api/chain/accept-key" => match crate::chain::current() {
+            None => bad("串接沒有啟動", 404),
+            Some(c) => match c.accept_key(q.get("fp").map(String::as_str)) {
+                Ok(v) => ok(v),
+                Err(e) => bad(&e, 400),
+            },
+        },
         "/api/benchmark" => ok(std::fs::read(r.upstreams.state_file())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())

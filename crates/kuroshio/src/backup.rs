@@ -96,6 +96,45 @@ impl Kind {
     }
 }
 
+/// 匯入的意圖（3.5.3）：由使用者選的入口決定，不由檔案自己宣告的種類決定。
+/// 別人給的檔案可能宣告成完整備份；以前一律照檔案的種類合併，等於讓檔案自己選擇「完整還原」
+/// （換掉上游評測結果、加入自訂過濾規則、社群身分）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// 匯入分享資料（預設）：只接受分享檔
+    Share,
+    /// 還原完整備份（換路由器）：只接受完整備份
+    Restore,
+}
+
+impl Mode {
+    /// `share`（預設，沒帶也是）／`restore`；其他回 None
+    pub fn parse(s: Option<&str>) -> Option<Mode> {
+        match s.map(str::trim).unwrap_or("") {
+            "" | "share" => Some(Mode::Share),
+            "restore" => Some(Mode::Restore),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Share => "share",
+            Mode::Restore => "restore",
+        }
+    }
+    /// 檔案的種類跟入口不合時的說明
+    pub fn check(self, kind: Kind) -> Result<()> {
+        match (self, kind) {
+            (Mode::Share, Kind::Share) | (Mode::Restore, Kind::Full) => Ok(()),
+            (Mode::Share, Kind::Full) => bail!(
+                "這是完整備份（含上游評測結果、自訂過濾規則、社群身分），不能用「匯入分享資料」匯入；\
+                 確定是你自己的備份，請改用「還原完整備份」（指令列：kuroshio import --restore）"
+            ),
+            (Mode::Restore, Kind::Share) => bail!("這是分享檔，不是完整備份：請改用「匯入分享資料」"),
+        }
+    }
+}
+
 fn label(key: &str) -> &'static str {
     match key {
         DOMAINS => "CDN 網域驗證紀錄",
@@ -474,10 +513,54 @@ impl Bundle {
         if community > 0 {
             groups.push(("community".into(), label(COMMUNITY), community, "個檔案"));
         }
-        json!({
+        let mut v = json!({
             "kind": self.kind.name(), "kindLabel": self.kind.label(),
             "exportedAt": self.exported_at, "core": self.core,
             "files": groups.iter().map(|(f, l, n, u)| json!({ "file": f, "label": l, "count": n, "unit": u })).collect::<Vec<_>>(),
+        });
+        if self.kind == Kind::Full {
+            v["restore"] = self.restore_summary();
+        }
+        v
+    }
+
+    /// 完整還原會改到的部分（3.5.3，還原前顯示、回應裡也列出）：上游評測結果、汙染 DNS 黑名單、自訂過濾規則、
+    /// 社群身分與好友。`{ count: 幾類, items: [{ file, label, count, unit }], text }`
+    pub fn restore_summary(&self) -> Value {
+        let mut items = Vec::new();
+        for key in [UPSTREAMS, BLACKLIST, CUSTOM] {
+            if let Some(d) = self.files.get(key) {
+                let (n, unit) = count(key, d);
+                items.push(json!({ "file": key, "label": label(key), "count": n, "unit": unit }));
+            }
+        }
+        let comm = self
+            .files
+            .keys()
+            .filter(|k| k.starts_with(COMMUNITY) || k.starts_with(KEYS))
+            .count();
+        if comm > 0 {
+            items.push(json!({ "file": "community", "label": label(COMMUNITY), "count": comm, "unit": "個檔案" }));
+        }
+        let names: Vec<String> = items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    i["label"].as_str().unwrap_or("?"),
+                    i["count"],
+                    i["unit"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        json!({
+            "count": items.len(),
+            "text": if names.is_empty() {
+                "這份完整備份不會改到上游、自訂規則與社群身分".to_string()
+            } else {
+                format!("還原會改到 {} 類：{}（本機比較新的資料保留）", names.len(), names.join("、"))
+            },
+            "items": items,
         })
     }
 }
@@ -1258,13 +1341,18 @@ pub fn preview_text(p: &Value) -> String {
             f["unit"].as_str().unwrap_or("")
         ));
     }
+    if let Some(t) = p.pointer("/restore/text").and_then(Value::as_str) {
+        out.push(t.to_string());
+    }
     out.join("\n")
 }
 
 /// 管理 API 收到的檔案：檢查後放到 `import-pending.kuroshio`，等服務重新啟動時合併；回傳預覽。
 /// 會解壓縮與寫檔：從 async 的處理函式呼叫時要放在 `spawn_blocking` 裡
-pub fn stage_pending(loc: &Locations, bytes: &[u8]) -> Result<Value> {
+pub fn stage_pending(loc: &Locations, bytes: &[u8], mode: Mode) -> Result<Value> {
     let b = Bundle::decode(bytes)?;
+    // 入口跟檔案的種類要一致（3.5.3）：檔案不能自己選擇完整還原
+    mode.check(b.kind)?;
     let p = loc.pending_file();
     // 狀態目錄放得下嗎（暫存檔 + 合併時的單一網域檔，抓兩倍）
     if let Some(free) = crate::space::free_bytes(&loc.state) {
@@ -1896,9 +1984,9 @@ mod tests {
         // 等著合併的檔案：合併後刪掉、結果存起來
         let dst4 = tmp("dst4");
         let l4 = Locations::in_dir(&dst4);
-        let p = stage_pending(&l4, &export(&sloc, Kind::Share).encode()).unwrap();
+        let p = stage_pending(&l4, &export(&sloc, Kind::Share).encode(), Mode::Share).unwrap();
         assert_eq!(p["kind"], "share");
-        assert!(stage_pending(&l4, b"junk").is_err());
+        assert!(stage_pending(&l4, b"junk", Mode::Share).is_err());
         assert_eq!(last_import(&l4)["none"], true);
         let r = apply_pending(&l4).unwrap();
         assert_eq!(r["ok"], true);
@@ -1908,5 +1996,54 @@ mod tests {
         for d in [src, dst, dst3, dst4] {
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    /// 3.5.3：匯入的入口決定接受哪一種檔案，檔案不能自己選擇完整還原
+    #[test]
+    fn import_mode_follows_entry_not_file() {
+        assert_eq!(Mode::parse(None), Some(Mode::Share), "沒帶參數當成分享");
+        assert_eq!(Mode::parse(Some("")), Some(Mode::Share));
+        assert_eq!(Mode::parse(Some("share")), Some(Mode::Share));
+        assert_eq!(Mode::parse(Some("restore")), Some(Mode::Restore));
+        assert_eq!(Mode::parse(Some("full")), None);
+        assert_eq!(Mode::parse(Some("x")), None);
+
+        let src = tmp("mode-src");
+        let sloc = Locations::in_dir(&src);
+        write_json(
+            &src.join(UPSTREAMS),
+            &json!({ "generatedAt": 5, "selected": [{ "id": "udp://192.0.2.53" }] }),
+        )
+        .unwrap();
+        std::fs::write(src.join(CUSTOM), "||ads.example.com^\n").unwrap();
+        let full = export(&sloc, Kind::Full).encode();
+        let share = export(&sloc, Kind::Share).encode();
+
+        let dst = tmp("mode-dst");
+        let l = Locations::in_dir(&dst);
+        let e = stage_pending(&l, &full, Mode::Share).unwrap_err().to_string();
+        assert!(e.contains("完整備份") && e.contains("還原"), "{e}");
+        assert!(!l.pending_file().exists(), "被拒絕的檔案不留著等合併");
+        let e = stage_pending(&l, &share, Mode::Restore).unwrap_err().to_string();
+        assert!(e.contains("分享檔"), "{e}");
+        assert!(!l.pending_file().exists());
+
+        let p = stage_pending(&l, &full, Mode::Restore).unwrap();
+        assert_eq!(p["kind"], "full");
+        assert!(l.pending_file().exists(), "還原入口照常");
+        let r = &p["restore"];
+        assert_eq!(r["count"], 2, "{r}");
+        let labels: Vec<&str> = r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["上游評測結果", "自訂過濾規則"]);
+        assert!(r["text"].as_str().unwrap().contains("2 類"));
+        let p = stage_pending(&l, &share, Mode::Share).unwrap();
+        assert!(p.get("restore").is_none(), "分享檔沒有還原摘要");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 }

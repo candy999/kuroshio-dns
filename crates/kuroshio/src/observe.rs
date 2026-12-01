@@ -549,6 +549,8 @@ pub struct FindInputs {
     pub memory: Option<crate::memgov::MemSummary>,
     /// 公開頁對外開放、網站排行最少人數是 1（[`crate::site::public_min_clients_note`]，3.5.1）
     pub site_min_clients: Option<String>,
+    /// 公開頁對外開放、詳細頁還在很好猜的路徑（[`crate::site::guessable_detail_note`]，3.5.3）
+    pub site_detail_guessable: Option<String>,
     /// data/ 裡舊版留下、這一版已經不讀的檔（[`crate::manifest::leftovers`]，3.5.1）
     pub data_leftovers: Vec<String>,
 }
@@ -634,11 +636,29 @@ pub fn rules(i: &FindInputs, samples: &[Sample]) -> (Vec<Obs>, Sample) {
     let ch = &i.chain;
     let chained = ch["state"] == "chained";
     let since = ch["upstream"]["since"].as_u64();
+    // 經攔截綁定、沒設 chainPin（`upstream.hint`；3.5.3 起提示怎麼做）
     out.push(state(
         "chain-intercepted",
         Sev::Info,
-        chained && ch["upstream"]["via"] == "intercept" && since.is_some_and(|t| now.saturating_sub(t) > 10 * 60_000),
-        "串接超過 10 分鐘還是經由攔截（沒有換成直連閘道）".into(),
+        chained
+            && ch["upstream"]["via"] == "intercept"
+            && ch["upstream"]["hint"].is_string()
+            && since.is_some_and(|t| now.saturating_sub(t) > 10 * 60_000),
+        "串接超過 10 分鐘還是經由攔截（沒有換成直連閘道）：建議設定 chainPin 鎖定上游黑潮的指紋，或讓這台直接以上游黑潮當閘道／DNS".into(),
+    ));
+    // 上游黑潮的金鑰換了、等確認（3.5.3；以前自動改綁）。指紋不是網域也不是 IP，可以放進文字
+    let pk = &ch["pendingKey"];
+    let fp = |k: &str| pk[k].as_str().filter(|f| f.len() <= 80).unwrap_or("?").to_string();
+    out.push(state(
+        "chain-key-unconfirmed",
+        Sev::Warn,
+        ch["enabled"] == true && pk.is_object(),
+        format!(
+            "上游黑潮的金鑰換了（舊指紋 {}、新指紋 {}），確認是你換的才接受（管理頁的串接區塊，或 kuroshio chain accept-key）；\
+             在那之前暫停串接、用自己的加密上游",
+            fp("previousFingerprint"),
+            fp("fingerprint")
+        ),
     ));
     let untrusted = ch["state"] == "released" && matches!(ch["reason"].as_str(), Some("tampered" | "pin-mismatch"));
     out.push(state(
@@ -717,6 +737,12 @@ pub fn rules(i: &FindInputs, samples: &[Sample]) -> (Vec<Obs>, Sample) {
         Sev::Info,
         i.site_min_clients.is_some(),
         i.site_min_clients.clone().unwrap_or_default(),
+    ));
+    out.push(state(
+        "site-detail-guessable",
+        Sev::Info,
+        i.site_detail_guessable.is_some(),
+        i.site_detail_guessable.clone().unwrap_or_default(),
     ));
 
     // data/ 的舊檔（3.5.1）：以前只有啟動日誌與 `/api/status.data.leftovers`，發現清單看不到
@@ -938,6 +964,7 @@ fn find_inputs(st: &AppState, now: u64) -> FindInputs {
         friends_failing3: st.community.as_ref().and_then(|c| c.sync_summary()).map_or(0, |s| s.failing3),
         memory: st.memgov.as_ref().map(|g| g.finding_summary()),
         site_min_clients: crate::site::public_min_clients_note(&st.cfg),
+        site_detail_guessable: crate::site::guessable_detail_note(&st.cfg),
         // 只看 `manifest::RETIRED` 裡的幾個檔在不在（不讀、不掃目錄）；評估最多 30 秒一次
         data_leftovers: crate::manifest::leftovers(&crate::app::share_dir(&st.cfg)),
     }

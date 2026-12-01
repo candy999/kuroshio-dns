@@ -266,15 +266,25 @@ return view.extend({
 		], { 'id': 'kuroshio-cdn-info' }) : '';
 
 		// 串接模式（3.4.0）：下游角色（這台向上游黑潮拿資料）與上游角色（提供資料給下游）兩個區塊都一定顯示。
-		// 主要的句子直接用 API 給的 text / serving.text / serving.note；沒有同意、核准這類按鈕。
+		// 主要的句子直接用 API 給的 text / serving.text / serving.note；沒有同意、核准這類按鈕（上游黑潮的金鑰換了時的「接受新的金鑰」除外，3.5.3）。
 		// 只有「重新檢查」（3.5.0）：立刻重新偵測上游黑潮（跟路徑檢查後的重新偵測一樣），不改任何設定
 		var chain = api.chain || null, cv = chain ? common.chainView(chain) : null;
 		var kvTable = function(rows) { return rows.length ? table([_('項目'), _('內容')], rows.map(function(r) { return [r.label, r.value]; })) : ''; };
 		var say = function(text, warn) { return E('div', { 'class': warn ? 'alert-message warning' : 'cbi-section-descr', 'style': 'white-space:normal' }, text); };
+		// 純文字節點（外來字串不當成 HTML）
+		var txt = function(tag, attrs, text) { var n = E(tag, attrs || {}); n.textContent = text == null ? '' : String(text); return n; };
+		// 上游黑潮的金鑰換了、等確認（3.5.3）：「接受新的金鑰」按鈕（指紋一定要跟等待確認的相同）
+		var pend = cv && cv.down.pending;
+		var acceptBtn = pend ? E('p', { 'style': 'margin-top:.6em' }, txt('button', { 'class': 'btn cbi-button cbi-button-apply', 'id': 'kuroshio-chain-accept', 'click': ui.createHandlerFn(self, function() {
+			if (!window.confirm(_('確定上游黑潮的新金鑰是你自己換的（重灌、換機器）嗎？') + '\n' + _('新指紋：') + pend.fingerprint + '\n' + _('之前的指紋：') + pend.previous + '\n' +
+				_('不確定的話請先不要接受（這段時間用自己的加密上游，什麼都不會壞），或在設定裡填 chainPin。'))) return;
+			return common.action('/api/chain/accept-key', { fp: pend.fingerprint }).then(function(r) { common.notify(r, _('已接受新的金鑰，重新串接中；幾秒後重新整理就看得到結果')); });
+		}) }, _('接受新的金鑰'))) : '';
 		var chainSec = chain ? common.section(_('串接'), cv ? [
 			E('div', { 'id': 'kuroshio-chain-down' }, [
 				E('h4', {}, [_('下游角色：向上游黑潮拿資料'), ' ', common.badge(cv.down.badge.text, cv.down.badge.kind)]),
 				say(cv.down.text, cv.down.warn),
+				acceptBtn,
 				kvTable(cv.down.rows),
 				cv.down.objects.length ? table([_('共用結果'), _('上游產生'), _('匯入'), _('狀態')], cv.down.objects.map(function(o) { return [o.name, o.at, o.imported, o.state]; })) : '',
 				cv.down.skipped ? E('p', { 'style': 'margin-top:.6em' }, _('略過的工作（由上游黑潮提供）：') + (cv.down.skipped.length ? cv.down.skipped.join('、') : _('沒有，照排程自己做'))) : '',
@@ -292,6 +302,20 @@ return view.extend({
 				}), _('目前沒有下游連上來')))
 			])
 		] : [say(chain.text || '-', false)], { 'id': 'kuroshio-chain' }) : '';
+
+		// 公開頁的詳細頁（3.5.3）：對外開放時預設路徑換成隨機路徑，這裡顯示完整網址，可以重新產生
+		var site = api.site;
+		var siteSec = site && site.detailPath ? common.section(_('公開頁的詳細頁'), [
+			E('p', { 'class': site.detailGuessable ? 'alert-message warning' : 'cbi-section-descr', 'id': 'kuroshio-site-detail' }, [
+				txt('span', {}, (site.public ? _('對外開放，') : _('只在區網，')) + _('詳細頁（不出現在首頁的連結，只靠網址保護，請勿轉傳）：')),
+				txt('code', {}, site.detailUrl || (site.detailPath + '/')),
+				txt('span', {}, site.detailRandom ? _('（自動產生的隨機路徑）') : site.detailGuessable ? _('（路徑很容易猜到，建議改成不好猜的路徑，或改回 /detail 讓黑潮自動換成隨機路徑）') : '')
+			]),
+			site.detailRandom ? E('p', {}, txt('button', { 'class': 'btn cbi-button', 'id': 'kuroshio-site-regen', 'click': ui.createHandlerFn(self, function() {
+				if (!window.confirm(_('重新產生後，舊的詳細頁網址立刻失效（服務會重新載入設定）。確定嗎？'))) return;
+				return common.action('/api/site/regenerate-detail').then(function(r) { common.notify(r, _('已重新產生，幾秒後重新整理就看得到新的網址')); });
+			}) }, _('重新產生網址'))) : ''
+		], { 'id': 'kuroshio-site' }) : '';
 
 		var ups = (api.upstreams || []).map(function(u) {
 			var role = { pinned: _('固定'), auto: _('自動'), fallback: _('備援'), chain: _('串接') }[u.role] || u.role;
@@ -358,7 +382,7 @@ return view.extend({
 			common.pre(errs.slice(0, 10).map(function(e) { return fmtTime(e.at, 'sec') + '  ' + e.msg; }).join('\n'))
 		]) : '';
 
-		return E([], [head, tiles, findSec, freshSec, hw, memSec, accSec, lsSec, pathSec, reachSec, cdnSec, chainSec, upSec, jobSec, infoSec, actions, errSec]);
+		return E([], [head, tiles, findSec, freshSec, hw, memSec, accSec, lsSec, pathSec, reachSec, cdnSec, chainSec, siteSec, upSec, jobSec, infoSec, actions, errSec]);
 	},
 
 	render: function(data) {

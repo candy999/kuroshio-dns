@@ -973,3 +973,94 @@ async fn ended_round_answers_reloading() {
     assert_eq!(json_of(&r), json!({}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 3.5.3：對外開放（公開頁、DoH 都開、有網域）時，詳細頁不用猜得到的預設路徑：第一次產生隨機路徑、存在快照目錄、
+/// 重新啟動沿用；唯讀 API 再收斂（網域排行照 site.minClients、CDN 網域資料庫不開放、追蹤不回報快取）。
+/// 沒對外開放時照舊用 /detail
+#[tokio::test]
+async fn public_detail_uses_random_path_and_hides_activity() {
+    let dir = tmp("public-detail");
+    let file = dir.join("state").join(kuroshio::site::DETAIL_PATH_FILE);
+    // 沒對外開放（DoH 沒開）：照舊 /detail，不產生檔案
+    let (s, _st, _) = site(&config(&dir, json!({})));
+    assert_eq!(s.detail_path(), "/detail");
+    assert_eq!(get(&s, "/detail/").await.unwrap().status, 200);
+    assert!(!file.exists());
+
+    let cfg = config(&dir, json!({ "listen": { "doh": { "enabled": true } } }));
+    let (s, st, _) = site(&cfg);
+    let dp = s.detail_path().to_string();
+    assert!(dp.starts_with("/d-") && dp.len() == 19, "{dp}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), dp, "存在快照目錄");
+    // 預設路徑不再是詳細頁
+    for p in ["/detail", "/detail/", "/detail/api/status", "/detail/api/cdn/domains"] {
+        assert_eq!(get(&s, p).await.unwrap().status, 404, "{p}");
+    }
+    let page = get(&s, &format!("{dp}/")).await.unwrap();
+    assert_eq!(page.status, 200);
+    assert!(text(&page).contains("'domains,crosscdn'"), "詳細頁不顯示 CDN 網域資料庫");
+    // 重新啟動（重新建立）沿用同一個路徑；同一個設定的其他地方（cmd 的網址）也一樣
+    let (s2, _st2, _) = site(&cfg);
+    assert_eq!(s2.detail_path(), dp);
+    assert_eq!(kuroshio::site::effective_detail_path(&cfg).path, dp);
+    // 自己填了 /detail 也一樣換成隨機路徑；填了別的照用
+    let mut own = cfg.clone();
+    own["site"]["detailPath"] = json!("/detail");
+    assert_eq!(kuroshio::site::effective_detail_path(&own).path, dp);
+    own["site"]["detailPath"] = json!("/my-own-long-path-77");
+    assert_eq!(kuroshio::site::effective_detail_path(&own).path, "/my-own-long-path-77");
+    assert!(kuroshio::site::regenerate_detail_path(&own).is_none(), "自己設的路徑不重新產生");
+
+    // 管理 API 的狀態帶完整網址（管理頁顯示）
+    let _ = st.resolver.site.set(s.clone());
+    let raw = kuroshio::admin::route(&st, "/api/status", &Default::default()).await.body;
+    let url = raw["site"]["detailUrl"].as_str().unwrap();
+    assert!(url.starts_with("https://dns.example") && url.ends_with(&format!("{dp}/")), "{url}");
+    assert_eq!(
+        (raw["site"]["public"].as_bool(), raw["site"]["detailRandom"].as_bool()),
+        (Some(true), Some(true))
+    );
+
+    // 網域排行套用 site.minClients（對外開放 auto = 2）：只有一個人去過的不列
+    let (a, b) = (ip("203.0.113.1"), ip("203.0.113.2"));
+    for c in [a, b] {
+        st.resolver.stats.query_name("www.example.com", c);
+        st.resolver.stats.site("www.example.com", c);
+    }
+    st.resolver.stats.query_name("lonely.example.net", a);
+    st.resolver.stats.site("lonely.example.net", a);
+    let r = get(&s, &format!("{dp}/api/status")).await.unwrap();
+    assert_eq!(r.status, 200);
+    let v = json_of(&r);
+    let names: Vec<&str> = v["stats"]["topDomains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.is_empty() && names.iter().all(|n| n.contains("example.com")), "{names:?}");
+    assert!(!text(&r).contains("lonely"), "只有一台裝置去過的網站不列");
+    assert!(!text(&r).contains("203.0.113.1"), "用戶端照舊打馬賽克");
+    // 管理 API 照舊是完整的排行
+    let raw = kuroshio::admin::route(&st, "/api/status", &Default::default()).await.body;
+    assert!(raw["stats"]["topDomains"].to_string().contains("lonely.example.net"));
+
+    // CDN 網域資料庫不開放（管理 API 照舊）
+    let r = get(&s, &format!("{dp}/api/cdn/domains?limit=5")).await.unwrap();
+    assert_eq!(r.status, 404);
+    assert_eq!(json_of(&r), json!({ "error": "not found" }));
+    // 追蹤：不回報快取與網域資料庫的紀錄（看得出最近有沒有人查過）
+    let r = get(&s, &format!("{dp}/api/trace?name=www.example.com")).await.unwrap();
+    assert_eq!(r.status, 200);
+    let v = json_of(&r);
+    assert!(v.get("cache").is_none() && v.get("cdnDb").is_none(), "{v}");
+    assert!(v.get("upstreams").is_some());
+
+    // 重新產生：換一個新的，重新建立後生效
+    let n = kuroshio::site::regenerate_detail_path(&cfg).unwrap();
+    assert_ne!(n, dp);
+    let (s3, _st3, _) = site(&cfg);
+    assert_eq!(s3.detail_path(), n);
+    assert_eq!(get(&s3, &format!("{dp}/")).await.unwrap().status, 404, "舊的隨機路徑失效");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
