@@ -46,6 +46,29 @@ pub mod decision {
 }
 use decision as d;
 
+/// 積極台灣節點（3.5.2）的說明代碼（`twFirst.decision`）
+pub mod tw_first {
+    /// IPv6 不是台灣節點、IPv4 是：先不回 AAAA
+    pub const SUPPRESS: &str = "suppress";
+    /// IPv6 也是台灣節點：照常回
+    pub const V6_TW: &str = "v6-tw";
+    /// 這家沒有台灣 IPv6 節點，照 `cdn.v6Policy`（`drop`）本來就不回這家的 IPv6
+    pub const V6_DROPPED: &str = "v6-dropped";
+    /// IPv4 台灣節點很塞：照常回 IPv6
+    pub const V4_BUSY: &str = "v4-busy";
+    /// 剛開機、這家的 IPv4 台灣節點還沒量過：照常回 IPv6
+    pub const UNMEASURED: &str = "unmeasured";
+    /// IPv4 還在驗證中：照常回 IPv6
+    pub const V4_TRIAL: &str = "v4-trial";
+    /// IPv4 也換不到台灣：照常回 IPv6
+    pub const V4_NOT_TW: &str = "v4-not-tw";
+    /// 這個網域不做 CDN 改寫（手動不換、App 自選節點、業者專用 IP、台灣本地 CDN、記憶體最低限度）
+    pub const NOT_APPLICABLE: &str = "not-applicable";
+    /// 串接中：由上游黑潮照這台的設定處理
+    pub const CHAINED: &str = "chained";
+}
+use tw_first as tf;
+
 /// 這台目前的情況（由呼叫端給：串接中、記憶體最低限度暫停 CDN）
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Context {
@@ -268,6 +291,14 @@ impl Cdn {
             );
         }
         v["steps"] = Value::Array(steps);
+        // 積極台灣節點（3.5.2）：開了才說明 AAAA 會不會先不回
+        if self.cfg.tw_first {
+            let tf = self.tw_first_explain(&st, e, &provider, decision, ctx, now);
+            if matches!(tf.0, tf::SUPPRESS | tf::V4_BUSY | tf::UNMEASURED) {
+                v["text"] = json!(format!("{}{}", v["text"].as_str().unwrap_or(""), tf.1));
+            }
+            v["twFirst"] = json!({ "decision": tf.0, "text": tf.1 });
+        }
         // 多來源（3.5.1 M5）：另一家的那一格也說明——查詢路徑依這次回答的業者用那一家的驗證結果
         // （以前只看目前這一格，例如這一格是只辨識的業者，就說「只辨識不改寫」，回答換成另一家時其實會換）
         if !ctx.chained && !ctx.suspended {
@@ -287,6 +318,71 @@ impl Cdn {
             }
         }
         v
+    }
+
+    /// 積極台灣節點（3.5.2）：這個網域的 AAAA 會不會先不回、為什麼（同查詢路徑 `tw_first_locked()` 的判斷；
+    /// IPv6 用最近一次答案的 `ips6` 與 IPv6 的驗證結果）。回傳（代碼，白話）
+    pub(crate) fn tw_first_explain(
+        &self,
+        st: &crate::cdn::State,
+        e: &Domain,
+        provider: &str,
+        decision: &str,
+        ctx: Context,
+        now: u64,
+    ) -> (&'static str, String) {
+        use crate::twfirst::{tw6, V4};
+        let pools = &st.pools;
+        let pre = "積極台灣節點：";
+        if ctx.chained {
+            return (
+                tf::CHAINED,
+                format!("{pre}串接中，IPv6 要不要先不回由上游黑潮照這台的設定判斷（上游要 3.5.2 以上）。"),
+            );
+        }
+        let skip = ctx.suspended
+            || matches!(decision, d::POLICY_NEVER | d::APP_LAYER | d::DEDICATED | d::ESSENTIAL)
+            || providers::get(provider).is_some_and(|p| p.tw_native);
+        if skip {
+            return (tf::NOT_APPLICABLE, format!("{pre}這個網域不做 CDN 改寫，IPv6 照常回。"));
+        }
+        let alias = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
+        let v6_ok = e.v6.as_deref().filter(|v| v.is("ok") && v.valid(now));
+        let v6_tw = e.ips6.iter().any(|ip| tw6(pools, *ip))
+            || (alias && v6_ok.is_some_and(|v| !Cdn::verified_ips(pools, provider, 6, v, None).is_empty()));
+        if v6_tw {
+            return (tf::V6_TW, format!("{pre}IPv6 也是台灣節點，照常回 AAAA。"));
+        }
+        if alias
+            && pools.has(provider)
+            && pools.pool_size(provider, 6) == 0
+            && pools.pool_size(provider, 4) > 0
+            && self.cfg.v6_policy_of(provider) == "drop"
+        {
+            return (
+                tf::V6_DROPPED,
+                format!("{pre}這家 CDN 沒有台灣 IPv6 節點，照「沒有台灣 IPv6 節點時丟棄」本來就不回這家的 IPv6。"),
+            );
+        }
+        match self.tw_first_v4(st, e, provider, now) {
+            V4::Tw { .. } => (
+                tf::SUPPRESS,
+                format!(
+                    "{pre}IPv6 不是台灣節點，先不回 AAAA（HTTPS 記錄也拿掉 ipv6hint），讓裝置走 IPv4 的台灣節點（TTL {} 秒）。",
+                    crate::twfirst::TW_FIRST_TTL
+                ),
+            ),
+            V4::Busy(b) => (tf::V4_BUSY, format!("{pre}{}，IPv4 很塞，照常回 IPv6。", b.text())),
+            V4::Unmeasured => (
+                tf::UNMEASURED,
+                format!("{pre}這家的 IPv4 台灣節點還沒量過塞不塞（開機後的第一輪健檢還沒跑完），先照常回 IPv6。"),
+            ),
+            V4::Trial => (tf::V4_TRIAL, format!("{pre}IPv4 的台灣節點還在驗證中，先照常回 IPv6。")),
+            V4::NotTw => (
+                tf::V4_NOT_TW,
+                format!("{pre}IPv4 也沒有換到台灣節點，照常回 IPv6（捨棄了也沒有好處）。"),
+            ),
+        }
     }
 
     /// 依資料庫紀錄判斷（跟 `apply_locked` 的順序一致：手動策略 → 跨 CDN 最佳 → IP 置換型 → ECS 型 → 只能用 CNAME 認的）。

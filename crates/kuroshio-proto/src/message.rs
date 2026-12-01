@@ -32,6 +32,9 @@ pub mod opt_code {
     /// 黑潮的私有選項（RFC 6891 的本地／實驗用範圍）：下游黑潮自己關掉 CDN 置換時帶著，
     /// 請上游黑潮照原樣回答、不換台灣節點（3.4.3）。其他 DNS 伺服器會忽略
     pub const KUROSHIO_NO_CDN: u16 = 65431;
+    /// 黑潮的私有選項：串接的下游黑潮問 AAAA／HTTPS 時帶著它自己的「積極台灣節點」（`cdn.twFirst`）設定，
+    /// 內容 1 個位元組（1 = 開、0 = 關）；上游黑潮照它決定要不要先不回 IPv6（3.5.2）。其他 DNS 伺服器會忽略
+    pub const KUROSHIO_TW_FIRST: u16 = 65432;
 }
 
 pub const FLAG_QR: u16 = 0x8000;

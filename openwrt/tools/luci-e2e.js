@@ -167,6 +167,8 @@ const bad = m => { fail++; console.log(`  ✘ ${m}`); };
 
     for (const p of PAGES) {
         const text = await visit(p, 'simple');
+        // 3.5.2：積極台灣節點（簡易模式也看得到）
+        if (NAME === 'kuroshio' && p === 'cdn') /積極台灣節點/.test(text) ? ok('CDN 頁有「積極台灣節點」') : bad('CDN 頁沒有「積極台灣節點」');
         // 黑潮：共用邏輯 kuroshio/ui-core.js（data/shared/ui-core.js）用 ?v=BUILD 載入成全域的 KuroshioUiCore
         if (NAME === 'kuroshio' && p === 'status') {
             const core = await page.evaluate(() => ({ ok: !!(window.KuroshioUiCore && window.KuroshioUiCore.restorePlan),

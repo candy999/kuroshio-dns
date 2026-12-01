@@ -1,0 +1,483 @@
+//! 積極台灣節點（3.5.2，`cdn.twFirst`，預設關）。
+//!
+//! 雙協定的裝置會先走 IPv6（Happy Eyeballs）。黑潮把 IPv4 換到台灣節點了，IPv6 卻換不到（那家 CDN 沒有台灣 IPv6
+//! 節點、IPv6 驗證沒過、還在驗證）時，裝置照樣走 IPv6 出國。開了這個選項，黑潮認得的 CDN 網域在這種情況下：
+//!
+//! 1. IPv6 的答案是台灣節點（換好的、或原本就在台灣）→ 照常回。
+//! 2. IPv6 不是台灣，同一個網域的 IPv4 是驗證過的台灣節點（或原本就在台灣），而且 IPv4 不塞 →
+//!    AAAA 回空答案（NOERROR、沒有記錄）、HTTPS 記錄拿掉 `ipv6hint`，TTL 最多 [`TW_FIRST_TTL`] 秒。
+//! 3. IPv4 也不是台灣（換不到、還在驗證、驗證沒過、ECS／最近節點型這類沒有確認機房的）→ 照常回 IPv6。
+//! 4. IPv4 很塞（[`busy_reason`]）→ 照常回 IPv6。
+//!
+//! 「很塞」只用既有的量測，在背景（每一輪定時健檢結束時）算好放進原子旗標，查詢路徑只讀旗標；
+//! 剛開機還沒量過的那一家當成「不知道」，照常回 IPv6（寧可不換也不換錯）。
+//!
+//! 空答案照黑潮其他自己產生的空答案（`v6Policy = drop`、HTTPS 擋掉）的慣例不另外造 SOA：沒有 SOA 的否定回應
+//! RFC 2308 第 5 節說不該快取，裝置很快會再問；串接的下游黑潮把它當 60 秒的否定答案（`logic::negative_ttl`）。
+
+use crate::cdn::{Cdn, State};
+use crate::db::Domain;
+use crate::providers::{self, PROVIDERS};
+use crate::reach::{slower_than, POP_BAD_RATE};
+use crate::util::{now_ms, HOUR_MS};
+use crate::Cls;
+use serde_json::{json, Value};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tracing::{info, warn};
+
+/// 先不回 IPv6 的答案最多快取幾秒：關掉設定、IPv6 換成功、IPv4 變塞之後一分鐘內恢復
+pub const TW_FIRST_TTL: u32 = 60;
+/// 「很塞」解除要連續幾輪健檢都不塞（定時健檢預設 30 分鐘一輪：最快 1 小時）。進入只要一輪：
+/// 進入很塞＝照常回 IPv6（3.5.1 的行為），是保守的那一邊；離開才要確認，不在邊界來回
+pub const BUSY_CLEAR_ROUNDS: u8 = 2;
+/// 「很塞」的量測幾輪健檢沒更新就過期（照常回 IPv6，下一輪健檢自然恢復）
+pub const STALE_ROUNDS: u64 = 3;
+/// 「平常」的延遲：最近幾個小時裡每小時健檢量到的 IPv4 台灣節點延遲中位數，取最低的
+pub const USUAL_HOURS: usize = 24;
+
+/// IPv4 台灣節點「很塞」的原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// 節點池沒有可用的節點（空了、全部標壞或暫停）
+    Empty,
+    /// 這一輪健檢連不上、或機房不在台灣的比例 ≥ 20%（同 E5 判斷機房變差的門檻）
+    Loss,
+    /// 延遲中位數明顯比同一家的 IPv6 台灣節點差（同 E7「比原本慢」：× 0.7 還多 10 毫秒以上）
+    SlowerThanV6,
+    /// 延遲中位數明顯比最近 24 小時最好的時候差（同上的算法）
+    SlowerThanUsual,
+    /// 最近一小時很多網站的台灣節點驗證都比原本慢（E7 的保險絲跳了：多半是線路壅塞）
+    Fuse,
+}
+
+impl Busy {
+    pub fn code(self) -> &'static str {
+        match self {
+            Busy::Empty => "empty",
+            Busy::Loss => "loss",
+            Busy::SlowerThanV6 => "slower-than-v6",
+            Busy::SlowerThanUsual => "slower-than-usual",
+            Busy::Fuse => "slower-fuse",
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Busy::Empty => "IPv4 台灣節點池沒有可用的節點",
+            Busy::Loss => "IPv4 台灣節點這一輪健檢有兩成以上連不上",
+            Busy::SlowerThanV6 => "IPv4 台灣節點的延遲明顯比 IPv6 台灣節點高",
+            Busy::SlowerThanUsual => "IPv4 台灣節點的延遲明顯比平常高",
+            Busy::Fuse => "最近一小時很多網站的台灣節點都比原本慢",
+        }
+    }
+}
+
+/// 一輪健檢裡一家 CDN、一個家族的台灣節點結果
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FamRound {
+    /// 檢查的節點數
+    pub nodes: u32,
+    /// 連不上、或機房不在台灣的
+    pub bad: u32,
+    /// 正常節點的連線延遲中位數（毫秒）
+    pub median_ms: Option<f64>,
+}
+
+/// IPv4 台灣節點很塞嗎（純函式；`usable4` 是節點池現在可用的 IPv4 節點數，`usual4` 是平常的延遲）。
+///
+/// 門檻都是 repo 已有的數字：失敗率用 E5 的 [`POP_BAD_RATE`]（20%，節點數 ≥ 3 或壞的 ≥ 2 個才算，少量節點不因一個失敗就判），
+/// 延遲用 E7 的 [`slower_than`]（× 0.7 還多 10 毫秒以上才算慢：偏向「不塞」，也就是偏向台灣）
+pub fn busy_reason(usable4: usize, r4: Option<&FamRound>, r6: Option<&FamRound>, usual4: Option<f64>) -> Option<Busy> {
+    if usable4 == 0 {
+        return Some(Busy::Empty);
+    }
+    let r4 = r4?;
+    if r4.nodes == 0 {
+        return None;
+    }
+    let rate = r4.bad as f64 / r4.nodes as f64;
+    if rate >= POP_BAD_RATE && (r4.nodes >= 3 || r4.bad >= 2) {
+        return Some(Busy::Loss);
+    }
+    let m4 = r4.median_ms?;
+    if let Some(m6) = r6.and_then(|r| r.median_ms) {
+        if slower_than(m4, m6) {
+            return Some(Busy::SlowerThanV6);
+        }
+    }
+    if let Some(u) = usual4 {
+        if slower_than(m4, u) {
+            return Some(Busy::SlowerThanUsual);
+        }
+    }
+    None
+}
+
+/// 「平常」的延遲：每小時一格（固定大小），記那一小時量到的最低中位數
+#[derive(Debug, Clone, Default)]
+pub struct Usual {
+    /// （Unix 小時，最低的中位數）；小時 0 = 空格
+    slots: [(u32, f32); USUAL_HOURS],
+}
+
+impl Usual {
+    pub fn note(&mut self, ms: f64, now: u64) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let h = (now / HOUR_MS) as u32;
+        let s = &mut self.slots[h as usize % USUAL_HOURS];
+        if s.0 != h {
+            *s = (h, ms as f32);
+        } else if (ms as f32) < s.1 {
+            s.1 = ms as f32;
+        }
+    }
+
+    /// 最近 24 小時（不含這一小時：跟這一輪比的是「之前」）最低的；沒有資料回 None
+    pub fn get(&self, now: u64) -> Option<f64> {
+        let h = (now / HOUR_MS) as u32;
+        self.slots
+            .iter()
+            .filter(|s| s.0 != 0 && s.0 < h && h - s.0 <= USUAL_HOURS as u32)
+            .map(|s| s.1 as f64)
+            .min_by(f64::total_cmp)
+    }
+}
+
+/// 一家 CDN 的「很塞」狀態（背景用，跟著狀態鎖）
+#[derive(Debug, Clone, Default)]
+pub struct ProvWatch {
+    pub busy: Option<Busy>,
+    /// 從什麼時候開始很塞（Unix 毫秒）
+    pub since: u64,
+    /// 很塞之後連續幾輪不塞
+    clean: u8,
+    usual: Usual,
+    /// 最近一輪的（IPv4、IPv6）延遲中位數與時間（狀態頁用）
+    pub last4: Option<f64>,
+    pub last6: Option<f64>,
+    pub at: u64,
+}
+
+/// 各家 CDN 的「很塞」狀態（`Line` 裡；重新啟動清空，不存檔）
+#[derive(Debug, Clone, Default)]
+pub struct Watch {
+    provs: Vec<(&'static str, ProvWatch)>,
+}
+
+impl Watch {
+    pub fn get(&self, provider: &str) -> Option<&ProvWatch> {
+        self.provs.iter().find(|p| p.0 == provider).map(|p| &p.1)
+    }
+
+    /// 一輪健檢結束（一家 CDN 的 IPv4、IPv6 都量完）：算這一輪塞不塞、套用遲滯，回傳現在的狀態
+    pub fn round(&mut self, provider: &'static str, usable4: usize, r4: Option<FamRound>, r6: Option<FamRound>, now: u64) -> Option<Busy> {
+        let i = match self.provs.iter().position(|p| p.0 == provider) {
+            Some(i) => i,
+            None => {
+                self.provs.push((provider, ProvWatch::default()));
+                self.provs.len() - 1
+            }
+        };
+        let p = &mut self.provs[i].1;
+        let reason = busy_reason(usable4, r4.as_ref(), r6.as_ref(), p.usual.get(now));
+        if let Some(m) = r4.and_then(|r| r.median_ms) {
+            p.usual.note(m, now);
+        }
+        p.last4 = r4.and_then(|r| r.median_ms);
+        p.last6 = r6.and_then(|r| r.median_ms);
+        p.at = now;
+        let label = providers::label(provider);
+        match reason {
+            Some(r) => {
+                if p.busy.is_none() {
+                    p.since = now;
+                    warn!(
+                        "積極台灣節點：{label} {}，先照常回 IPv6（不塞之後連續 {BUSY_CLEAR_ROUNDS} 輪才恢復）",
+                        r.text()
+                    );
+                }
+                p.busy = Some(r);
+                p.clean = 0;
+            }
+            None if p.busy.is_some() => {
+                p.clean = p.clean.saturating_add(1);
+                if p.clean >= BUSY_CLEAR_ROUNDS {
+                    p.busy = None;
+                    p.clean = 0;
+                    info!("積極台灣節點：{label} 的 IPv4 台灣節點連續 {BUSY_CLEAR_ROUNDS} 輪不塞，恢復「IPv6 換不到台灣時先走 IPv4」");
+                }
+            }
+            None => {}
+        }
+        p.busy
+    }
+
+    /// WAN 變動：線路可能不一樣了，「平常」的延遲重新累積（很塞的狀態留著，下一輪健檢自然更新）
+    pub fn wan_changed(&mut self) {
+        for p in &mut self.provs {
+            p.1.usual = Usual::default();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Watch {
+    /// 測試用：最近一輪的時間往前推 `ms`（等於健檢這麼久沒跑）
+    pub(crate) fn age(&mut self, ms: u64) {
+        for p in &mut self.provs {
+            p.1.at = p.1.at.saturating_sub(ms);
+        }
+    }
+}
+
+/// 查詢路徑讀的旗標（每家 CDN 一個位元，依 [`PROVIDERS`] 的順序）：量過了沒、很塞嗎。32 位元原子操作
+#[derive(Debug, Default)]
+pub struct Flags {
+    known: AtomicU32,
+    busy: AtomicU32,
+}
+
+fn bit(provider: &str) -> Option<u32> {
+    PROVIDERS
+        .iter()
+        .position(|p| p.name == provider)
+        .filter(|i| *i < 32)
+        .map(|i| 1u32 << i)
+}
+
+impl Flags {
+    pub fn set(&self, provider: &str, busy: bool) {
+        let Some(b) = bit(provider) else { return };
+        if busy {
+            self.busy.fetch_or(b, Ordering::Relaxed);
+        } else {
+            self.busy.fetch_and(!b, Ordering::Relaxed);
+        }
+        self.known.fetch_or(b, Ordering::Release);
+    }
+
+    /// （量過了沒，很塞嗎）
+    pub fn get(&self, provider: &str) -> (bool, bool) {
+        let Some(b) = bit(provider) else { return (false, false) };
+        let known = self.known.load(Ordering::Acquire) & b != 0;
+        (known, self.busy.load(Ordering::Relaxed) & b != 0)
+    }
+}
+
+/// 這個網域的 IPv4 現在會不會回台灣節點
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V4 {
+    /// 會：驗證過的台灣節點（`orig` = 原本的答案就在台灣）
+    Tw { orig: bool },
+    /// 還在驗證（試用期）
+    Trial,
+    /// 不會：驗證沒過、節點池沒有、這家沒有確認機房的台灣節點（ECS 型、最近節點型、只認得 CNAME 的）
+    NotTw,
+    /// 會，但 IPv4 台灣節點現在很塞
+    Busy(Busy),
+    /// 會，但剛開機這一家的健檢還沒跑完，不知道塞不塞
+    Unmeasured,
+}
+
+/// IPv6 的這個位址是不是台灣節點：節點池分類是台灣（換好的節點都在台灣 /48 裡），或就是這家 IPv6 節點池的節點。
+/// 最近節點型（Fastly）的節點不在台灣，不算
+pub(crate) fn tw6(pools: &crate::pools::Pools, ip: IpAddr) -> bool {
+    match pools.classify(ip) {
+        Some(c) if !pools.is_nearest(c.provider) => {
+            c.cls == Cls::Tw || pools.p.get(c.provider).is_some_and(|d| d.pool6.iter().any(|x| x.ip == ip))
+        }
+        _ => false,
+    }
+}
+
+impl Cdn {
+    /// 這個網域的 IPv4 現在會不會回台灣節點（查詢路徑與 `explain` 共用；拿著狀態鎖時呼叫、不發請求）。
+    /// 跟 `alias_family()` 同樣的判斷：原本的答案在台灣，或驗證通過、驗證過的節點現在還能用（`verified_ips`）
+    pub(crate) fn tw_first_v4(&self, st: &State, e: &Domain, provider: &str, now: u64) -> V4 {
+        let pools = &st.pools;
+        let alias = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
+        if !alias || !pools.has(provider) {
+            return V4::NotTw;
+        }
+        let (mut tw, mut abroad) = (false, false);
+        for c in e
+            .ips4
+            .iter()
+            .filter_map(|ip| pools.classify(*ip))
+            .filter(|c| c.provider == provider)
+        {
+            match c.cls {
+                Cls::Tw => tw = true,
+                Cls::Global | Cls::Unknown => abroad = true,
+                Cls::Dead => {}
+            }
+        }
+        let orig = tw && !abroad;
+        if !orig {
+            match Self::vstate(pools, Some(e), 4, now) {
+                crate::optimizer::VState::Trial => return V4::Trial,
+                crate::optimizer::VState::Fail => return V4::NotTw,
+                crate::optimizer::VState::Ok => {}
+            }
+            let needs: Vec<IpAddr> = e
+                .ips4
+                .iter()
+                .copied()
+                .filter(|ip| {
+                    pools
+                        .classify(*ip)
+                        .is_some_and(|c| c.provider == provider && matches!(c.cls, Cls::Global | Cls::Unknown))
+                })
+                .collect();
+            let usable = match e.verdict(4).filter(|v| v.is("ok") && v.valid(now)) {
+                Some(v) => !Self::verified_ips(pools, provider, 4, v, Some(&needs)).is_empty(),
+                // 手動「一定換」：沒有驗證結果也換（同 `serve_pool`）
+                None => !pools.map_ips(provider, 4, &needs).is_empty(),
+            };
+            if !usable {
+                return V4::NotTw;
+            }
+        }
+        let (known, busy) = self.tw_flags.get(provider);
+        // 健檢太久沒跑（記憶體壓力、沒對時時定時健檢不做）：量測過期，當成不知道
+        let stale = st.line.tw.get(provider).is_none_or(|p| now.saturating_sub(p.at) > self.stale_ms());
+        if !known || stale {
+            return V4::Unmeasured;
+        }
+        if busy {
+            let why = st.line.tw.get(provider).and_then(|p| p.busy).unwrap_or(Busy::Loss);
+            return V4::Busy(why);
+        }
+        if st.line.fuse.active(now) {
+            return V4::Busy(Busy::Fuse);
+        }
+        V4::Tw { orig }
+    }
+
+    /// 「很塞」的量測多久沒更新就當成不知道：3 輪健檢再加 10 分鐘（預設 100 分鐘）
+    fn stale_ms(&self) -> u64 {
+        (STALE_ROUNDS * self.cfg.health_interval_min + 10) * 60_000
+    }
+
+    /// 一輪健檢結束（一家 CDN）：更新「很塞」的狀態與旗標。最近節點型（Fastly）沒有台灣節點，不判斷
+    pub(crate) fn tw_first_round(&self, st: &mut State, provider: &'static str, r4: Option<FamRound>, r6: Option<FamRound>) {
+        if Cdn::is_nearest(provider) {
+            return;
+        }
+        let usable4 = st.pools.pool_size(provider, 4);
+        let busy = st.line.tw.round(provider, usable4, r4, r6, now_ms());
+        self.tw_flags.set(provider, busy.is_some());
+    }
+
+    /// `/api/status` 的 `cdn.twFirst`：開了沒、各家 IPv4 台灣節點的「很塞」狀態（背景算好的，這裡只複製）
+    pub fn tw_first_json(&self) -> Value {
+        let now = now_ms();
+        let st = self.state();
+        let fuse = st.line.fuse.active(now);
+        let provs: Vec<Value> = st
+            .line
+            .tw
+            .provs
+            .iter()
+            .map(|(name, p)| {
+                json!({
+                    "provider": name, "busy": p.busy.is_some(), "reason": p.busy.map(Busy::code),
+                    "text": p.busy.map(Busy::text), "since": p.busy.map(|_| p.since),
+                    "v4MedianMs": p.last4, "v6MedianMs": p.last6, "usualMs": p.usual.get(now), "at": p.at,
+                })
+            })
+            .collect();
+        json!({ "enabled": self.cfg.tw_first, "ttl": TW_FIRST_TTL, "slowerFuse": fuse, "providers": provs })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(nodes: u32, bad: u32, ms: Option<f64>) -> FamRound {
+        FamRound { nodes, bad, median_ms: ms }
+    }
+
+    #[test]
+    fn busy_rules() {
+        // 空了
+        assert_eq!(busy_reason(0, Some(&r(4, 0, Some(3.0))), None, None), Some(Busy::Empty));
+        // 失敗率：20% 以上而且節點 ≥ 3 或壞 ≥ 2（同 E5）
+        assert_eq!(busy_reason(4, Some(&r(5, 1, Some(3.0))), None, None), Some(Busy::Loss));
+        assert_eq!(busy_reason(4, Some(&r(6, 1, Some(3.0))), None, None), None, "1/6 不到 20%");
+        assert_eq!(
+            busy_reason(1, Some(&r(2, 1, Some(3.0))), None, None),
+            None,
+            "節點太少、只壞一個不判"
+        );
+        assert_eq!(busy_reason(1, Some(&r(2, 2, None)), None, None), Some(Busy::Loss));
+        // 延遲：同 E7 的 slower_than（× 0.7 還多 10 毫秒）
+        assert_eq!(
+            busy_reason(4, Some(&r(4, 0, Some(30.0))), Some(&r(4, 0, Some(5.0))), None),
+            Some(Busy::SlowerThanV6)
+        );
+        assert_eq!(
+            busy_reason(4, Some(&r(4, 0, Some(20.0))), Some(&r(4, 0, Some(5.0))), None),
+            None,
+            "20 × 0.7 = 14，沒有多 10 毫秒"
+        );
+        assert_eq!(
+            busy_reason(4, Some(&r(4, 0, Some(40.0))), None, Some(6.0)),
+            Some(Busy::SlowerThanUsual)
+        );
+        assert_eq!(busy_reason(4, Some(&r(4, 0, Some(8.0))), None, Some(6.0)), None);
+        // 這一輪沒量到 IPv4：沒有新的資訊
+        assert_eq!(busy_reason(4, None, None, None), None);
+    }
+
+    #[test]
+    fn usual_is_previous_24h_minimum() {
+        let mut u = Usual::default();
+        let t0 = 1_000 * HOUR_MS;
+        u.note(9.0, t0);
+        u.note(5.0, t0 + 10 * 60_000);
+        assert_eq!(u.get(t0 + 30 * 60_000), None, "同一個小時的不算（跟之前比）");
+        assert_eq!(u.get(t0 + HOUR_MS), Some(5.0));
+        u.note(20.0, t0 + 3 * HOUR_MS);
+        assert_eq!(u.get(t0 + 4 * HOUR_MS), Some(5.0));
+        assert_eq!(u.get(t0 + 25 * HOUR_MS), Some(20.0), "超過 24 小時的忘掉");
+        assert_eq!(u.get(t0 + 28 * HOUR_MS), None);
+        u.note(f64::NAN, t0);
+        u.note(0.0, t0);
+    }
+
+    #[test]
+    fn hysteresis_enter_fast_leave_after_two_clean_rounds() {
+        let mut w = Watch::default();
+        let t = 2_000 * HOUR_MS;
+        let ok = Some(r(4, 0, Some(4.0)));
+        assert_eq!(w.round("cloudflare", 4, ok, None, t), None);
+        assert_eq!(
+            w.round("cloudflare", 4, Some(r(4, 2, Some(4.0))), None, t + 1),
+            Some(Busy::Loss),
+            "一輪就進入"
+        );
+        assert_eq!(w.round("cloudflare", 4, ok, None, t + 2), Some(Busy::Loss), "不塞一輪還不離開");
+        assert_eq!(w.round("cloudflare", 4, ok, None, t + 3), None, "連續兩輪不塞才離開");
+        assert_eq!(w.round("cloudflare", 0, None, None, t + 4), Some(Busy::Empty));
+        assert_eq!(w.get("cloudflare").unwrap().since, t + 4);
+        assert!(w.get("gcore").is_none());
+    }
+
+    #[test]
+    fn flags_are_per_provider() {
+        let f = Flags::default();
+        assert_eq!(f.get("cloudflare"), (false, false), "還沒量過");
+        f.set("cloudflare", true);
+        f.set("gcore", false);
+        assert_eq!(f.get("cloudflare"), (true, true));
+        assert_eq!(f.get("gcore"), (true, false));
+        f.set("cloudflare", false);
+        assert_eq!(f.get("cloudflare"), (true, false));
+        assert_eq!(f.get("no-such-cdn"), (false, false));
+    }
+}

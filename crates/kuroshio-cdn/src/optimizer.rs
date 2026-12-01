@@ -54,7 +54,7 @@ pub struct ApplyResult {
 
 /// 驗證狀態
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VState {
+pub(crate) enum VState {
     Ok,
     Fail,
     Trial,
@@ -145,7 +145,7 @@ pub struct Route {
 
 impl Cdn {
     /// 這個網域 / 家族目前的狀態
-    fn vstate(pools: &Pools, entry: Option<&Domain>, family: u8, now: u64) -> VState {
+    pub(crate) fn vstate(pools: &Pools, entry: Option<&Domain>, family: u8, now: u64) -> VState {
         let Some(e) = entry else { return VState::Trial };
         if e.policy() == Policy::Always {
             return VState::Ok;
@@ -246,6 +246,12 @@ impl Cdn {
 
     /// 在送出回應前呼叫（`msg` 是可以修改的副本）。`qtype` 只處理 A / AAAA / HTTPS
     pub fn apply(self: &Arc<Self>, msg: &mut Message, qname: &str, qtype: u16) -> ApplyResult {
+        self.apply_with(msg, qname, qtype, None)
+    }
+
+    /// 同 [`Cdn::apply`]；`tw_first` 是這筆查詢指定的「積極台灣節點」（3.5.2：串接的下游黑潮帶著它自己的設定），
+    /// `None` 用這台的 `cdn.twFirst`
+    pub fn apply_with(self: &Arc<Self>, msg: &mut Message, qname: &str, qtype: u16, tw_first: Option<bool>) -> ApplyResult {
         let mut res = ApplyResult::default();
         if !self.cfg.enabled || msg.answers.is_empty() {
             return res;
@@ -293,7 +299,12 @@ impl Cdn {
                 res.tags.push(why.into());
                 return res;
             }
-            self.apply_locked(st, msg, &name, qtype, provider, via, &cname, c1, &mut res, &mut tasks);
+            let eligible = self.apply_locked(st, msg, &name, qtype, provider, via, &cname, c1, &mut res, &mut tasks);
+            // 積極台灣節點（3.5.2）：只有 AAAA／HTTPS、只有走到改寫流程的 CDN 網域（手動「不換」、App 自選節點、
+            // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。預設關：只多讀一個設定
+            if eligible && (qtype == rtype::AAAA || qtype == rtype::HTTPS) && tw_first.unwrap_or(self.cfg.tw_first) {
+                self.tw_first_locked(st, msg, &name, qtype, provider, &mut res);
+            }
             // 小機器減量（3.4.2）：只問過一次的網域先不驗證（剛註冊、只出現一次的網域不值得驗）。
             // 答案照樣是原始結果、試用期 TTL 10 秒，真的有人在用的話很快會再問，那時才排驗證。
             // 3.5.0 F12：新網域很多（減量中）時所有機器都套用，而且它的 ECS 探測、節點延遲量測、跨 CDN 探索也一起不排
@@ -350,16 +361,16 @@ impl Cdn {
         c1: &str,
         res: &mut ApplyResult,
         tasks: &mut Vec<Task>,
-    ) {
+    ) -> bool {
         res.provider = Some(provider);
         let ips4: Vec<IpAddr> = msg.answers.iter().filter(|a| a.rtype == rtype::A).filter_map(ip_of).collect();
         let ips6: Vec<IpAddr> = msg.answers.iter().filter(|a| a.rtype == rtype::AAAA).filter_map(ip_of).collect();
         let touch = st.db.touch_at(name, provider, via, &ips4, &ips6, Some(cname), c1, now_ms());
-        let Some(entry) = st.db.get(name) else { return };
+        let Some(entry) = st.db.get(name) else { return false };
         let policy = entry.policy();
         if policy == Policy::Never {
             res.tags.push("CDN-略過".into());
-            return;
+            return false;
         }
         let best = entry.best;
         let prov = providers::get(provider);
@@ -372,12 +383,12 @@ impl Cdn {
         if self.cfg.app_layer && prov.is_some_and(|p| p.app_layer) && policy != Policy::Always {
             res.tags.push(format!("{label}:App 自選節點→原始"));
             st.stats.app_layer += 1;
-            return;
+            return false;
         }
         // 台灣本地的 CDN（3.5.1，中華電信 HiNet CDN）：節點本來就在台灣，不換、不 ECS、不跨 CDN。手動設成「一定換」的照使用者的
         if prov.is_some_and(|p| p.tw_native) && policy != Policy::Always {
             res.tags.push(format!("{label}:已是台灣"));
-            return;
+            return false;
         }
         // 業者專用 IP（3.5.1 K2，GitHub Pages）：別的節點不服務它，照原本的答案，不驗證、不跨 CDN。
         // 只有有這種規則的業者（Fastly）才逐一比答案裡的 IP（幾個整數比較）
@@ -386,14 +397,14 @@ impl Cdn {
             if (!ips4.is_empty() || !ips6.is_empty()) && ips.all(|ip| providers::dedicated_ip(provider, *ip)) {
                 res.tags.push(format!("{label}:業者專用 IP→原始"));
                 st.stats.dedicated = st.stats.dedicated.saturating_add(1);
-                return;
+                return false;
             }
         }
         // 多來源（3.5.0 B3）：這一家沒有格子可以放（第三家，或太快又換一家）→ 照原始答案回，不驗證
         if touch.held {
             res.tags.push(format!("{label}:多來源→原始"));
             st.stats.multi_held += 1;
-            return;
+            return false;
         }
         // 多來源、或剛換業者還沒定下來：網站自己在多家之間選，不替它換到別家
         let no_cross = touch.no_cross;
@@ -405,7 +416,7 @@ impl Cdn {
             && !st.pools.is_nearest(provider)
             && self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true)
         {
-            return;
+            return true;
         }
 
         // ---------- IP 置換型（任播 CDN） ----------
@@ -442,10 +453,10 @@ impl Cdn {
                 let is_target = move |ip: IpAddr| t_ips.contains(&ip);
                 if qtype == rtype::HTTPS {
                     if self.cross_svcb(st, msg, name, &label, res) {
-                        return;
+                        return true;
                     }
                 } else if self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &is_target) {
-                    return;
+                    return true;
                 }
             }
             match qtype {
@@ -453,7 +464,7 @@ impl Cdn {
                 rtype::AAAA => self.alias_family(st, msg, name, provider, 6, &label, res, tasks),
                 _ => self.alias_svcb(st, msg, name, provider, &label, res, tasks),
             }
-            return;
+            return true;
         }
 
         // ---------- ECS 突破型（DNS 分流 CDN） ----------
@@ -464,7 +475,7 @@ impl Cdn {
                 Some(e) if e.until.unwrap_or(0) > now => {
                     // ECS 找不到台灣節點：試試跨 CDN
                     if !e.is("ok") && !no_cross && self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true) {
-                        return;
+                        return true;
                     }
                     if e.is("ok") {
                         let list = if qtype == rtype::A { e.ips4.clone() } else { e.ips6.clone() }.unwrap_or_default();
@@ -487,13 +498,14 @@ impl Cdn {
                     }
                 }
             }
-            return;
+            return true;
         }
 
         // ---------- 只能用 CNAME 認出來的 CDN（Edgio、BunnyCDN、CDN77…）：原本就慢才試跨 CDN ----------
         if fam_q && !no_cross {
             self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true);
         }
+        true
     }
 
     /// 跨 CDN 的狀態：none / ok / ok-recheck / wait
@@ -1015,6 +1027,64 @@ impl Cdn {
         } else if trial {
             res.tags.push(format!("{label}:驗證中→原始"));
         }
+    }
+
+    /// 積極台灣節點（3.5.2，`cdn.twFirst`；規則見 `twfirst.rs`）：`apply_locked()` 改寫完之後，IPv6 還不是台灣節點、
+    /// IPv4 是驗證過的台灣節點（或原本就在台灣）而且不塞 → AAAA 拿掉（留下 CNAME，就是 NODATA）、
+    /// HTTPS 記錄拿掉 `ipv6hint`，TTL 最多 60 秒。拿著狀態鎖；只有開了設定、AAAA／HTTPS、CDN 網域才會走到
+    fn tw_first_locked(&self, st: &mut State, msg: &mut Message, name: &str, qtype: u16, provider: &str, res: &mut ApplyResult) {
+        use crate::twfirst::{tw6, TW_FIRST_TTL, V4};
+        let pools = &st.pools;
+        // 這次要回的 IPv6（AAAA，或 HTTPS 記錄的 ipv6hint）：沒有就沒有事；有任何一個是台灣節點就照常回（規則 1）
+        let (mut any6, mut tw) = (false, false);
+        if qtype == rtype::AAAA {
+            // 這次換成了這家的 IPv6 台灣節點（不是最近節點型）
+            tw = res.rewritten == Some(Rewrite::Alias) && !pools.is_nearest(provider);
+            for ip in msg.answers.iter().filter(|a| a.rtype == rtype::AAAA).filter_map(ip_of) {
+                any6 = true;
+                tw |= tw6(pools, ip);
+            }
+        } else {
+            for a in msg.answers.iter().filter(|a| is_svcb(a)) {
+                if let RData::Raw(d) = &a.data {
+                    for ip in svcb::hints(d).1 {
+                        any6 = true;
+                        tw |= tw6(pools, IpAddr::V6(ip));
+                    }
+                }
+            }
+        }
+        if !any6 || tw {
+            return;
+        }
+        let Some(e) = st.db.get(name) else { return };
+        let label = label_of(provider);
+        match self.tw_first_v4(st, e, provider, now_ms()) {
+            V4::Tw { .. } => {}
+            V4::Busy(_) | V4::Unmeasured => {
+                st.stats.aaaa_kept_busy = st.stats.aaaa_kept_busy.saturating_add(1);
+                res.tags.push(format!("{label}:IPv4 很塞→照常回 IPv6"));
+                return;
+            }
+            // 規則 3、5：IPv4 也換不到台灣、或還在驗證 → 照常回，捨棄了也沒有好處
+            V4::Trial | V4::NotTw => return,
+        }
+        if qtype == rtype::AAAA {
+            msg.answers.retain(|a| a.rtype != rtype::AAAA);
+        } else {
+            for a in msg.answers.iter_mut().filter(|a| is_svcb(a)) {
+                if let RData::Raw(d) = &a.data {
+                    if !svcb::hints(d).1.is_empty() {
+                        if let Some(n) = svcb::rewrite(d, &Hint::Keep, &Hint::Remove) {
+                            a.data = RData::Raw(n);
+                        }
+                    }
+                }
+            }
+        }
+        res.ttl_cap = Some(res.ttl_cap.map_or(TW_FIRST_TTL, |c| c.min(TW_FIRST_TTL)));
+        res.tags.push(format!("{label}:積極台灣→不回 IPv6"));
+        st.stats.aaaa_suppressed = st.stats.aaaa_suppressed.saturating_add(1);
     }
 
     // ------------------------------------------------------------ 給解析流程用

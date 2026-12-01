@@ -75,7 +75,7 @@ fn ms_or_null(ms: u64) -> Value {
     }
 }
 
-fn median(v: &mut [f64]) -> Option<f64> {
+pub(crate) fn median(v: &mut [f64]) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
@@ -689,6 +689,8 @@ pub struct Line {
     pub(crate) fuse: SlowerFuse,
     slower_n: u32,
     slower_at: u64,
+    /// 積極台灣節點（3.5.2）：各家 IPv4 台灣節點塞不塞（每一輪健檢結束時算）
+    pub(crate) tw: crate::twfirst::Watch,
 }
 
 impl Line {
@@ -719,6 +721,7 @@ impl Line {
         self.stale = true;
         self.elig = Default::default();
         self.holds.clear();
+        self.tw.wan_changed();
         for h in &mut self.health {
             h.bad_streak = 0;
             h.clean_streak = 0;

@@ -350,6 +350,7 @@
     "popSwitch": true,
     "spreadPrefixes": true,
     "slowerFallback": true,
+    "twFirst": false,
     "dbFile": "./state/cdn-domains.json",
     "maxEntries": 200000,
     "dbDiskBudgetKB": "auto",

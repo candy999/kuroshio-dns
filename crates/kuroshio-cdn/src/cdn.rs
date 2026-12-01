@@ -129,6 +129,11 @@ pub struct Stats {
     /// 不再收新網域的期間（記憶體不能長大、或筆數超過磁碟預算的 [`ADMIT_BUDGET_FACTOR`] 倍），新網域照上游答案回、
     /// 不記進資料庫的次數（3.5.1 K4）
     pub new_held: u32,
+    /// 積極台灣節點（3.5.2，`cdn.twFirst`）：IPv6 不是台灣節點、IPv4 是，先不回 IPv6 的次數
+    /// （AAAA 回空答案、或 HTTPS 記錄拿掉 `ipv6hint`；32 位元，到上限就停）
+    pub aaaa_suppressed: u32,
+    /// 同上，但 IPv4 台灣節點很塞（或剛開機還沒量過）、照常回 IPv6 的次數
+    pub aaaa_kept_busy: u32,
 }
 
 /// 網域資料（記憶體＋移出的）超過磁碟預算換算筆數的這麼多倍時，先不收新網域（3.5.1 K4）：淘汰是一輪一輪做的，
@@ -338,6 +343,8 @@ pub struct Cdn {
     /// 分片目錄裡檔案長度的合計（KB；3.5.0 F8 之前的 `dbDiskKB`）、整個 `cdn/` 目錄實際佔用（KB，只顯示）。`u32::MAX` = 還沒量
     file_kb: AtomicU32,
     cdn_dir_kb: AtomicU32,
+    /// 積極台灣節點（3.5.2）：各家 IPv4 台灣節點量過了沒、很塞嗎（每一輪健檢結束時更新；查詢路徑只讀）
+    pub(crate) tw_flags: crate::twfirst::Flags,
 }
 
 /// 一輪磁碟預算淘汰的結果（[`Cdn::budget_round`]）
@@ -517,6 +524,7 @@ impl Cdn {
             pace_tick: AtomicU32::new(0),
             pace_waited: AtomicU32::new(0),
             essential_kept: AtomicU32::new(0),
+            tw_flags: Default::default(),
             bg_started: Default::default(),
             bg_done: Default::default(),
             ecs_sem: Arc::new(Semaphore::new(c.ecs.concurrency.max(1))),
@@ -1920,6 +1928,8 @@ impl Cdn {
         self.budget_json(&mut v);
         v["pace"] = self.pace_json();
         v["bg"] = self.bg_json();
+        // 3.5.2：積極台灣節點（開了沒、各家 IPv4 台灣節點塞不塞；背景算好的）
+        v["twFirst"] = self.tw_first_json();
         // 3.5.0 E3～E5、E7：reach、popHealth、popSwitch、popAudit、slowerFuseUntil（背景算好的，這裡只複製）
         if let (Some(m), Value::Object(o)) = (v.as_object_mut(), self.observe_json()) {
             m.extend(o);

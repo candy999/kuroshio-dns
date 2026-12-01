@@ -67,6 +67,12 @@ return view.extend({
 		o.value('keep', _('保留'));
 		o.default = common.def('cdn.v6Policy') || 'drop';
 
+		// 積極台灣節點（3.5.2，預設關）
+		o = add(form.Flag, 'tw_first', _('積極台灣節點'),
+			_('盡可能轉向台灣節點：CDN 網站的 IPv6 換不到台灣節點、IPv4 已經是驗證過的台灣節點時，先不回 IPv6 的位址（AAAA 回空答案、HTTPS 記錄拿掉 IPv6 提示，60 秒後重新判斷），讓裝置改走 IPv4 的台灣節點；手機、電腦有 IPv6 時會先走 IPv6，不這樣做會繞去國外。IPv4 也換不到台灣、還在驗證，或 IPv4 的台灣節點很塞（健檢量到兩成以上連不上、延遲明顯比平常或比 IPv6 高、節點池空了）時照常回 IPv6。只影響黑潮認得的 CDN 網域，只有 IPv6 的服務不受影響。'));
+		o.default = common.def('cdn.twFirst') === true ? '1' : '0';
+		o.rmempty = false;
+
 		if (pro) {
 			var t = function(tab, name, title, path, desc, dt) { return common.num(s, tab, name, title, path, desc, dt); };
 			t('verify', 'trial_ttl', _('未驗證時的 TTL（秒）'), 'cdn.trialTtl');

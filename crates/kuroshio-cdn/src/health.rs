@@ -127,6 +127,8 @@ impl Cdn {
             let Some(prov) = providers::get(name) else { continue };
             let Some((host, path)) = prov.probe else { continue };
             let nearest = prov.nearest;
+            // 積極台灣節點（3.5.2）：這一輪 IPv4、IPv6 台灣節點的結果（兩個家族都量完才判斷塞不塞）
+            let mut rounds: [Option<crate::twfirst::FamRound>; 2] = [None, None];
             for family in [4u8, 6] {
                 let list: Vec<(IpAddr, String)> = {
                     let st = self.state();
@@ -169,6 +171,18 @@ impl Cdn {
                 })
                 .await;
                 let results: Vec<HResult> = results.into_iter().flatten().collect();
+                {
+                    let mut ok_ms: Vec<f64> = results
+                        .iter()
+                        .filter(|r| r.status == HStatus::Tw && r.ms.is_finite())
+                        .map(|r| r.ms)
+                        .collect();
+                    rounds[(family == 6) as usize] = Some(crate::twfirst::FamRound {
+                        nodes: results.len() as u32,
+                        bad: results.iter().filter(|r| r.status != HStatus::Tw).count() as u32,
+                        median_ms: crate::reach::median(&mut ok_ms),
+                    });
+                }
                 let now = now_ms();
                 let peak = self.cfg.is_peak(now);
                 let w = self.cfg.peak_weight;
@@ -300,6 +314,7 @@ impl Cdn {
                     changed
                 });
             }
+            self.with_state(|st| self.tw_first_round(st, name, rounds[0], rounds[1]));
         }
         let now = now_ms();
         self.with_state(|st| {

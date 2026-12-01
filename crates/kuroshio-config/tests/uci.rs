@@ -859,6 +859,22 @@ fn cdn_multi_cdn_and_app_layer_from_uci() {
     assert_eq!(g(&c, "cdn.appLayer"), &json!(false));
 }
 
+/// 3.5.2：`cdn.twFirst`（積極台灣節點）預設關；UCI（OpenWrt、Padavan）是 `config cdn` 的 `option tw_first '1'`。
+/// 附帶的預設 UCI 只寫註解
+#[test]
+fn cdn_tw_first_from_uci() {
+    let c = load("config cdn 'cdn'\n", &env());
+    assert_eq!(g(&c, "cdn.twFirst"), &json!(false));
+    let c = load("config cdn 'cdn'\n\toption tw_first '1'\n", &env());
+    assert_eq!(g(&c, "cdn.twFirst"), &json!(true));
+    let c = load("config cdn 'cdn'\n\toption tw_first '0'\n", &env());
+    assert_eq!(g(&c, "cdn.twFirst"), &json!(false));
+    let shipped = shipped_text();
+    assert!(shipped.contains("# option tw_first '0'"), "預設 UCI 要有註解");
+    let raw = overrides(&parse_text(&shipped).unwrap(), &env());
+    assert!(get(&raw, "cdn.twFirst").is_none(), "預設 UCI 只寫註解");
+}
+
 /// 3.5.0 B1：`pool.relativeSpeed` 預設開；UCI 的 `config pool` `option relative_speed '0'` 回到 3.4.x 的測速規則
 #[test]
 fn pool_relative_speed_from_uci() {

@@ -1134,6 +1134,80 @@ async fn chained_answers_skip_cdn_and_ranking() {
     assert_eq!(r.stats.summary()["today"]["cdn"]["fastly"], 3, "還是統計是哪家 CDN");
 }
 
+// ---------------------------------------------------------------- 3.5.2 積極台灣節點：下游的設定帶給上游黑潮
+
+/// 假的上游黑潮：記下每一筆查詢（類型，EDNS 選項），回一筆 A／AAAA
+async fn option_upstream() -> (SocketAddr, Arc<std::sync::Mutex<Vec<(u16, Vec<(u16, Vec<u8>)>)>>>) {
+    let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = s.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (len, peer) = s.recv_from(&mut buf).await.unwrap();
+            let q = Message::parse(&buf[..len]).unwrap();
+            let (name, t) = (q.questions[0].name.clone(), q.questions[0].qtype);
+            seen2
+                .lock()
+                .unwrap()
+                .push((t, q.opt.as_ref().map(|o| o.options.clone()).unwrap_or_default()));
+            let mut r = Message::response_to(&q, 0);
+            r.opt = None;
+            if t == rtype::AAAA {
+                r.answers.push(Record::aaaa(&name, 300, "2001:db8::1".parse().unwrap()));
+            } else {
+                r.answers.push(a(&name, 300, [192, 0, 2, 1]));
+            }
+            let _ = s.send_to(&r.encode(), peer).await;
+        }
+    });
+    (addr, seen)
+}
+
+/// 下游開著 CDN 置換：問上游黑潮的 AAAA（與 HTTPS）帶這台的 `cdn.twFirst`（選項 65432，1 個位元組），A 不帶；
+/// 下游關掉 CDN 置換時照舊只帶 65431
+#[tokio::test]
+async fn chained_queries_carry_tw_first_setting() {
+    use kuroshio_proto::message::opt_code::{KUROSHIO_NO_CDN, KUROSHIO_TW_FIRST};
+    for (tw_first, want) in [(true, 1u8), (false, 0u8)] {
+        let (chain, seen) = option_upstream().await;
+        // 備援（自己的上游的替身）：串接上游正常時不會被問
+        let (own, _) = upstream(0, answer).await;
+        let c = cfg(
+            &[],
+            json!({ "cdn": { "twFirst": tw_first }, "upstream": { "fallback": [format!("udp://{own}")] } }),
+        );
+        let r = kuroshio::app::build_resolver(&c).unwrap();
+        r.upstreams
+            .set_chain(Some(kuroshio::upstream::Upstream::parse(&format!("udp://{chain}")).unwrap()));
+        let _cdn = recording_cdn(&r, &c, &format!("twfirst-{tw_first}"));
+        r.handle(&q(1, "v6.example.com", rtype::AAAA), &CTX).await.unwrap();
+        r.handle(&q(2, "v4.example.com", 1), &CTX).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let opt = |t: u16| seen.iter().find(|x| x.0 == t).map(|x| x.1.clone()).unwrap_or_default();
+        assert_eq!(
+            opt(rtype::AAAA).iter().find(|o| o.0 == KUROSHIO_TW_FIRST).map(|o| o.1.clone()),
+            Some(vec![want]),
+            "AAAA 帶下游的設定：{seen:?}"
+        );
+        assert!(opt(1).iter().all(|o| o.0 != KUROSHIO_TW_FIRST), "A 不帶：{seen:?}");
+        assert!(seen.iter().all(|x| x.1.iter().all(|o| o.0 != KUROSHIO_NO_CDN)));
+    }
+    // 下游沒有開 CDN 置換：只帶「不要換」
+    let (chain, seen) = option_upstream().await;
+    let (own, _) = upstream(0, answer).await;
+    let r = kuroshio::app::build_resolver(&cfg(&[], json!({ "upstream": { "fallback": [format!("udp://{own}")] } }))).unwrap();
+    r.upstreams
+        .set_chain(Some(kuroshio::upstream::Upstream::parse(&format!("udp://{chain}")).unwrap()));
+    r.handle(&q(1, "v6.example.com", rtype::AAAA), &CTX).await.unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen[0].1.iter().any(|o| o.0 == KUROSHIO_NO_CDN) && seen[0].1.iter().all(|o| o.0 != KUROSHIO_TW_FIRST),
+        "{seen:?}"
+    );
+}
+
 // ---------------------------------------------------------------- 串接上游的 SERVFAIL／擋掉：下游自己再解析一次（3.4.3）
 
 fn servfail(_name: &str, _t: u16) -> (u16, Vec<Record>, u32) {

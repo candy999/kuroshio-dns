@@ -725,7 +725,13 @@ impl Resolver {
             }
         } else if let Some(cdn) = self.steer_cdn().filter(|_| !verbatim) {
             let (qname, qtype) = (&query.questions[0].name, query.questions[0].qtype);
-            let res = cdn.apply(&mut r, qname, qtype);
+            // 串接的下游黑潮帶著它自己的「積極台灣節點」設定（3.5.2）：照下游的決定。只有 AAAA／HTTPS 才看
+            let tw_first = if qtype == rtype::AAAA || qtype == rtype::HTTPS {
+                tw_first_of(query)
+            } else {
+                None
+            };
+            let res = cdn.apply_with(&mut r, qname, qtype, tw_first);
             if let Some(cap) = res.ttl_cap {
                 ttl = ttl.min(cap.max(1));
             }
@@ -1182,8 +1188,18 @@ impl Resolver {
         }
         let list = &ordered[..];
         let mut set = JoinSet::new();
-        // 這台自己沒開 CDN 置換：問上游黑潮時請它照原樣回答（3.4.3）
-        let no_cdn = self.steer_cdn().is_none().then(|| with_no_cdn(q)).flatten();
+        // 這台自己沒開 CDN 置換：問上游黑潮時請它照原樣回答（3.4.3）。
+        // 開著時，AAAA／HTTPS 帶這台的「積極台灣節點」設定，上游黑潮照下游的設定決定要不要先不回 IPv6（3.5.2）。
+        // 名單裡有串接上游才做（重新編碼一次查詢）
+        let chain_q = if list.iter().any(|u| u.role == Role::Chain) {
+            match self.steer_cdn() {
+                None => with_no_cdn(q),
+                Some(c) if qtype == rtype::AAAA || qtype == rtype::HTTPS => with_tw_first(q, c.cfg.tw_first),
+                Some(_) => None,
+            }
+        } else {
+            None
+        };
         // 3.5.0 F4：哪幾台已經送出、什麼時候送的、回來了沒（list 裡的位置；固定大小、在堆疊上，不配置）。
         // 這一輪結束時還沒回來的就是「來不及回答」
         let round_aware = p.round_aware_failures;
@@ -1191,7 +1207,7 @@ impl Resolver {
         let mut sent_at = [t_round; LATE_TRACK];
         let mut back: u32 = 0;
         let spawn = |set: &mut JoinSet<_>, sent_at: &mut [Instant; LATE_TRACK], i: usize, up: Arc<Up>| {
-            let q = match &no_cdn {
+            let q = match &chain_q {
                 Some(nq) if up.role == Role::Chain => nq.clone(),
                 _ => q.to_vec(),
             };
@@ -1573,6 +1589,27 @@ fn with_no_cdn(q: &[u8]) -> Option<Vec<u8>> {
     Some(m.encode())
 }
 
+/// 查詢帶著的「積極台灣節點」選項（串接的下游黑潮的設定；3.5.2）：沒帶、格式不對回 None（用這台自己的設定）
+fn tw_first_of(q: &Message) -> Option<bool> {
+    q.opt
+        .as_ref()?
+        .options
+        .iter()
+        .find_map(|(c, d)| (*c == kuroshio_proto::message::opt_code::KUROSHIO_TW_FIRST && d.len() == 1).then(|| d[0] != 0))
+}
+
+/// 在查詢加上「積極台灣節點」選項（沒有 OPT 就加一個）；解析不了 → None（照原樣送）
+fn with_tw_first(q: &[u8], on: bool) -> Option<Vec<u8>> {
+    let mut m = Message::parse(q).ok()?;
+    let o = m.opt.get_or_insert_with(|| kuroshio_proto::message::Opt {
+        udp_size: 1232,
+        ..Default::default()
+    });
+    o.options
+        .push((kuroshio_proto::message::opt_code::KUROSHIO_TW_FIRST, vec![on as u8]));
+    Some(m.encode())
+}
+
 /// 回應帶著 EDE 15（被擋）或 17（被過濾）：上游的過濾擋掉的（RFC 8914）
 fn blocked_by_ede(msg: &Message) -> bool {
     msg.opt.as_ref().is_some_and(|o| {
@@ -1832,6 +1869,22 @@ mod tests {
         assert!(wants_no_cdn(&m));
         assert_eq!(m.questions[0].name, "www.example.com");
         assert!(with_no_cdn(b"bad").is_none());
+    }
+
+    /// 3.5.2：「積極台灣節點」選項的往返（1 = 開、0 = 關；沒帶或格式不對 = 照這台的設定）
+    #[test]
+    fn tw_first_option_roundtrip() {
+        let q = kuroshio_proto::build_query(7, "www.example.com", rtype::AAAA);
+        assert_eq!(tw_first_of(&Message::parse(&q).unwrap()), None);
+        for on in [true, false] {
+            let m = Message::parse(&with_tw_first(&q, on).unwrap()).unwrap();
+            assert_eq!(tw_first_of(&m), Some(on));
+            assert_eq!(m.questions[0].name, "www.example.com");
+        }
+        let mut bad = Message::parse(&with_tw_first(&q, true).unwrap()).unwrap();
+        bad.opt.as_mut().unwrap().options[0].1 = vec![1, 1];
+        assert_eq!(tw_first_of(&bad), None, "長度不對不採用");
+        assert!(with_tw_first(b"bad", true).is_none());
     }
 
     #[test]

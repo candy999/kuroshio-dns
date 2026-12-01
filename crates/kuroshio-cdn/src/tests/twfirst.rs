@@ -1,0 +1,371 @@
+//! 積極台灣節點（3.5.2，`cdn.twFirst`）：IPv6 換不到台灣、IPv4 是台灣節點而且不塞時，AAAA 先回空答案、
+//! HTTPS 記錄拿掉 ipv6hint。假的網路、文件用 IP（Cloudflare 的範圍換成 198.51.100.0/24、2001:db8::/33；
+//! 2001:db8:8000::/33 當成不是 CDN 的位址）
+
+use super::*;
+use crate::explain::Context;
+use crate::pools::{cidr, PoolNode};
+use crate::svcb;
+use crate::util::{intern, now_ms, Num};
+use kuroshio_net::iprank::Latency;
+use kuroshio_proto::message::{rtype, RData};
+
+/// 已經在台灣的 IPv4（範圍 198.51.100.0/25）、國外的 IPv4（198.51.100.128/25）
+const TW4: &str = "198.51.100.10";
+const ABROAD4: &str = "198.51.100.200";
+/// 台灣的 IPv6 節點（2001:db8:10::/48）、國外的 IPv6（例如新加坡）
+const TW6: &str = "2001:db8:10::1";
+const ABROAD6: &str = "2001:db8:99::1";
+const SITE: &str = "www.example.com";
+
+fn node(i: &str, ms: f64) -> PoolNode {
+    let mut n = PoolNode::new(ip(i));
+    n.ms = Num::V(ms);
+    n.pop = Some(intern("TPE"));
+    n
+}
+
+fn setup(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
+    let (c, net) = setup_unmeasured(over);
+    // 健檢量過、不塞
+    measured(&c, false);
+    (c, net)
+}
+
+/// 一輪健檢量完（兩輪：從很塞恢復要連續兩輪不塞）
+fn measured(c: &Arc<Cdn>, busy: bool) {
+    use crate::twfirst::FamRound;
+    let r = if busy {
+        FamRound {
+            nodes: 4,
+            bad: 4,
+            median_ms: None,
+        }
+    } else {
+        FamRound {
+            nodes: 4,
+            bad: 0,
+            median_ms: Some(3.0),
+        }
+    };
+    c.with_state(|st| {
+        for _ in 0..2 {
+            c.tw_first_round(st, "cloudflare", Some(r), None);
+        }
+    });
+}
+
+/// 剛開機：健檢還沒跑完，不知道 IPv4 台灣節點塞不塞
+fn setup_unmeasured(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
+    let net = MockNet::new();
+    let mut cfg = json!({
+        "enabled": true, "trialTtl": 10, "v6Policy": "keep", "twFirst": true,
+        "providers": { "cloudflare": { "enabled": true }, "fastly": { "enabled": true } },
+        "ecs": { "twSubnets": [] }
+    });
+    kuroshio_config::merge(&mut cfg, &over);
+    let c = cdn_with(cfg, paths_no_seed("twfirst"), net.clone());
+    c.with_state(|st| {
+        let cf = st.pools.p.get_mut("cloudflare").unwrap();
+        cf.pool4 = vec![node(TW4, 3.0), node("198.51.100.11", 4.0)];
+        cf.pool6 = vec![node(TW6, 3.0)];
+        cf.bad.clear();
+        cf.range4 = cidr(&["198.51.100.0/24"]);
+        cf.range6 = cidr(&["2001:db8::/33"]);
+        cf.tw = cidr(&["198.51.100.0/25"]);
+        cf.global = cidr(&["198.51.100.128/25"]);
+        cf.dead = cidr(&[]);
+        cf.tw48 = cidr(&["2001:db8:10::/48"]);
+        let f = st.pools.p.get_mut("fastly").unwrap();
+        f.pool4 = vec![];
+        f.pool6 = vec![];
+        f.bad.clear();
+    });
+    (c, net)
+}
+
+fn verdict(c: &Cdn, name: &str, fam: u8, v: &str, ipx: Option<&str>) {
+    c.with_state(|st| {
+        st.db.set_verdict(name, fam, |x| {
+            x.verdict = Some(intern(v));
+            x.until = Some(now_ms() + 3_600_000);
+            x.ip = ipx.map(ip);
+        })
+    });
+}
+
+/// 先問一次 A（記下這個網域的 IPv4 答案），IPv4 驗證通過（台灣節點）
+fn v4_ok(c: &Arc<Cdn>, name: &str) {
+    let mut m = msg(name, 1, &[ABROAD4], vec![]);
+    c.apply(&mut m, name, 1);
+    verdict(c, name, 4, "ok", Some(TW4));
+    let mut m = msg(name, 1, &[ABROAD4], vec![]);
+    c.apply(&mut m, name, 1);
+    assert_eq!(answer_ips(&m, 1)[0], TW4, "IPv4 換成台灣節點");
+}
+
+fn aaaa(c: &Arc<Cdn>, name: &str, v6: &str) -> (Message, crate::ApplyResult) {
+    let mut m = msg("edge.example.net", 28, &[v6], vec![cname(name, "edge.example.net", 300)]);
+    let r = c.apply(&mut m, name, rtype::AAAA);
+    (m, r)
+}
+
+fn https(name: &str, v4: &str, v6: &str) -> Message {
+    let mut d = vec![0, 1, 0];
+    let mut p = |k: u16, v: &[u8]| {
+        d.extend_from_slice(&k.to_be_bytes());
+        d.extend_from_slice(&(v.len() as u16).to_be_bytes());
+        d.extend_from_slice(v);
+    };
+    p(1, &[2, b'h', b'2']);
+    p(4, &v4.parse::<std::net::Ipv4Addr>().unwrap().octets());
+    p(6, &v6.parse::<std::net::Ipv6Addr>().unwrap().octets());
+    let mut m = Message::default();
+    m.answers.push(Record {
+        name: name.into(),
+        rtype: rtype::HTTPS,
+        class: 1,
+        ttl: 300,
+        data: RData::Raw(d),
+    });
+    m
+}
+
+fn hints(m: &Message) -> (Vec<String>, Vec<String>) {
+    let RData::Raw(d) = &m.answers[0].data else { panic!() };
+    let (a, b) = svcb::hints(d);
+    (a.iter().map(|x| x.to_string()).collect(), b.iter().map(|x| x.to_string()).collect())
+}
+
+fn explain_tw(c: &Cdn, name: &str) -> (String, String) {
+    let v = c.explain(name, Context::default());
+    (
+        v["twFirst"]["decision"].as_str().unwrap_or("").to_string(),
+        v["text"].as_str().unwrap_or("").to_string(),
+    )
+}
+
+/// 開啟、IPv4 是台灣、IPv6 不是 → AAAA 空答案（CNAME 留著）、TTL 60、計數；HTTPS 拿掉 ipv6hint；explain 說明
+#[test]
+fn suppress_when_v4_tw_and_v6_abroad() {
+    let (c, _) = setup(json!({}));
+    v4_ok(&c, SITE);
+    verdict(&c, SITE, 6, "fail", Some(TW6));
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty(), "AAAA 回空答案");
+    assert_eq!(m.answers.len(), 1, "CNAME 留著（NOERROR、沒有 AAAA 記錄）");
+    assert_eq!(m.answers[0].rtype, rtype::CNAME);
+    assert!(m.authorities.is_empty(), "照黑潮其他空答案的慣例不造 SOA");
+    assert_eq!(r.ttl_cap, Some(60));
+    assert!(r.tags.iter().any(|t| t.contains("積極台灣")), "{:?}", r.tags);
+    assert_eq!(c.stats().aaaa_suppressed, 1);
+    let (d, text) = explain_tw(&c, SITE);
+    assert_eq!(d, "suppress");
+    assert!(text.contains("積極台灣節點：IPv6 不是台灣節點，先不回 AAAA"), "{text}");
+    assert!(text.contains("讓裝置走 IPv4 的台灣節點"), "{text}");
+
+    // HTTPS 記錄：ipv4hint 換成台灣節點、ipv6hint 拿掉
+    let mut h = https(SITE, ABROAD4, ABROAD6);
+    let r = c.apply(&mut h, SITE, rtype::HTTPS);
+    let (h4, h6) = hints(&h);
+    assert_eq!(h4[0], TW4);
+    assert!(h6.is_empty(), "ipv6hint 拿掉，瀏覽器不會照提示走 IPv6");
+    assert_eq!(r.ttl_cap, Some(60));
+    assert_eq!(c.stats().aaaa_suppressed, 2);
+    let st = c.status_lite();
+    assert_eq!(st["stats"]["aaaaSuppressed"], 2);
+    assert_eq!(st["twFirst"]["enabled"], true);
+
+    // IPv6 還在驗證（試用期，`v6Policy` 預設的 drop 也一樣）：IPv4 是台灣就先不回，TTL 照試用期的 10 秒
+    let (c, _) = setup(json!({ "v6Policy": "drop" }));
+    v4_ok(&c, SITE);
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty());
+    assert_eq!(r.ttl_cap, Some(10), "比 60 短的照短的");
+    assert!(
+        c.take_tasks()
+            .iter()
+            .any(|t| matches!(t, crate::cdn::Task::Verify { family: 6, .. })),
+        "IPv6 照樣排驗證"
+    );
+
+    // 原本的 IPv4 答案就在台灣（沒有驗證結果）
+    let (c, _) = setup(json!({}));
+    let mut m = msg("tw.example.com", 1, &[TW4], vec![]);
+    c.apply(&mut m, "tw.example.com", 1);
+    let (m, _) = aaaa(&c, "tw.example.com", ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty(), "原本就在台灣的 IPv4 也算");
+}
+
+/// IPv6 是台灣節點（換好的、或原本就是）→ 照常回
+#[test]
+fn keep_when_v6_is_tw() {
+    let (c, _) = setup(json!({}));
+    v4_ok(&c, SITE);
+    verdict(&c, SITE, 6, "ok", Some(TW6));
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [TW6], "IPv6 換成台灣節點，照常回");
+    assert_eq!(r.ttl_cap, None);
+    let (m, _) = aaaa(&c, "tw6.example.com", "2001:db8:10::99");
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:10::99"], "原本就在台灣");
+    assert_eq!(c.stats().aaaa_suppressed, 0);
+    assert_eq!(explain_tw(&c, SITE).0, "v6-tw");
+}
+
+/// IPv4 不是台灣（驗證沒過、還在驗證）→ 照常回
+#[test]
+fn keep_when_v4_not_tw() {
+    let (c, _) = setup(json!({}));
+    // 第一次查到、還在驗證（試用期）
+    let mut m = msg(SITE, 1, &[ABROAD4], vec![]);
+    c.apply(&mut m, SITE, 1);
+    verdict(&c, SITE, 6, "fail", Some(TW6));
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6], "IPv4 還在驗證：不捨棄");
+    let (d, text) = explain_tw(&c, SITE);
+    assert_eq!(d, "v4-trial", "{text}");
+    // 驗證沒過
+    verdict(&c, SITE, 4, "fail", Some(TW4));
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6], "IPv4 也換不到：捨棄了也沒有好處");
+    assert_eq!(explain_tw(&c, SITE).0, "v4-not-tw");
+    // 驗證過的 IPv4 節點已經不在節點池（查詢路徑這時先回原本的答案）
+    verdict(&c, SITE, 4, "ok", Some("198.51.100.99"));
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6]);
+    assert_eq!(c.stats().aaaa_suppressed, 0);
+}
+
+/// IPv4 很塞（或剛開機還沒量過）→ 照常回
+#[test]
+fn keep_when_v4_busy_or_unmeasured() {
+    let (c, _) = setup(json!({}));
+    v4_ok(&c, SITE);
+    verdict(&c, SITE, 6, "fail", Some(TW6));
+    measured(&c, true);
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6], "IPv4 很塞：照常回 IPv6");
+    assert!(r.tags.iter().any(|t| t.contains("IPv4 很塞")), "{:?}", r.tags);
+    assert_eq!((c.stats().aaaa_suppressed, c.stats().aaaa_kept_busy), (0, 1));
+    let (d, text) = explain_tw(&c, SITE);
+    assert_eq!(d, "v4-busy");
+    assert!(text.contains("IPv4 很塞，照常回 IPv6"), "{text}");
+    // 不塞了：先不回
+    measured(&c, false);
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty());
+    // E7 的保險絲跳了（很多網站的台灣節點都比原本慢）：也當成很塞
+    c.with_state(|st| {
+        let now = now_ms();
+        for _ in 0..crate::reach::FUSE_MIN {
+            st.line.fuse.note(true, now);
+        }
+    });
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6], "保險絲跳了：照常回");
+
+    // 剛開機、健檢還沒跑完：不知道塞不塞，照常回
+    let (c, _) = setup_unmeasured(json!({}));
+    v4_ok(&c, SITE);
+    verdict(&c, SITE, 6, "fail", Some(TW6));
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6], "還沒量過：照常回");
+    assert_eq!(explain_tw(&c, SITE).0, "unmeasured");
+    // 量過、不塞，但健檢太久沒跑（3 輪再加 10 分鐘，預設 100 分鐘）：量測過期，當成不知道
+    measured(&c, false);
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty());
+    c.with_state(|st| st.line.tw.age(101 * 60_000));
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6], "量測過期：照常回");
+}
+
+/// 非 CDN 網域、設定關閉 → 照常；串接的下游指定的設定優先
+#[test]
+fn untouched_when_not_cdn_or_off() {
+    let (c, _) = setup(json!({}));
+    v4_ok(&c, SITE);
+    verdict(&c, SITE, 6, "fail", Some(TW6));
+    // 非 CDN 網域（位址不在任何 CDN 的範圍）
+    let mut m = msg("plain.example.net", 28, &["2001:db8:ffff::1"], vec![]);
+    let r = c.apply(&mut m, "plain.example.net", rtype::AAAA);
+    assert_eq!(answer_ips(&m, 28), ["2001:db8:ffff::1"]);
+    assert_eq!(r, crate::ApplyResult::default());
+    // 串接的下游黑潮說它關著：照常回
+    let mut m = msg("edge.example.net", 28, &[ABROAD6], vec![cname(SITE, "edge.example.net", 300)]);
+    c.apply_with(&mut m, SITE, rtype::AAAA, Some(false));
+    assert_eq!(answer_ips(&m, 28), [ABROAD6]);
+    assert_eq!(c.stats().aaaa_suppressed, 0);
+
+    // 設定關閉（預設）：照常
+    let (c, _) = setup(json!({ "twFirst": false }));
+    v4_ok(&c, SITE);
+    verdict(&c, SITE, 6, "fail", Some(TW6));
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6]);
+    assert_eq!(r.ttl_cap, None);
+    let mut h = https(SITE, ABROAD4, ABROAD6);
+    c.apply(&mut h, SITE, rtype::HTTPS);
+    assert_eq!(hints(&h).1, [ABROAD6], "ipv6hint 留著");
+    assert!(c.explain(SITE, Context::default()).get("twFirst").is_none());
+    assert_eq!(c.status_lite()["twFirst"]["enabled"], false);
+    // 串接的下游黑潮說它開著：照下游的
+    let mut m = msg("edge.example.net", 28, &[ABROAD6], vec![cname(SITE, "edge.example.net", 300)]);
+    c.apply_with(&mut m, SITE, rtype::AAAA, Some(true));
+    assert!(answer_ips(&m, 28).is_empty());
+    // A 查詢不受影響
+    let mut m = msg(SITE, 1, &[ABROAD4], vec![]);
+    c.apply_with(&mut m, SITE, 1, Some(true));
+    assert_eq!(answer_ips(&m, 1)[0], TW4);
+    // 手動「不換」的網域不碰
+    let (c, _) = setup(json!({}));
+    v4_ok(&c, SITE);
+    c.with_state(|st| {
+        st.db.set_policy(SITE, crate::db::Policy::Never);
+    });
+    let (m, _) = aaaa(&c, SITE, ABROAD6);
+    assert_eq!(answer_ips(&m, 28), [ABROAD6]);
+    assert_eq!(explain_tw(&c, SITE).0, "not-applicable");
+}
+
+/// 健檢量到的結果更新「很塞」：連不上兩成以上 → 很塞；連續兩輪正常才恢復
+#[tokio::test]
+async fn health_round_sets_busy_flag() {
+    let (c, net) = setup_unmeasured(json!({}));
+    assert_eq!(c.tw_flags.get("cloudflare"), (false, false));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = down.clone();
+    net.on_http(|_, _| resp(200, &[("cf-ray", "8a-TPE"), ("server", "cloudflare")], ""));
+    net.on_ping(move |i| {
+        if d2.load(std::sync::atomic::Ordering::Relaxed) && i.is_ipv4() && i.to_string() == TW4 {
+            Latency {
+                ok: false,
+                ms: f64::INFINITY,
+            }
+        } else {
+            lat(3.0)
+        }
+    });
+    c.health_check().await;
+    assert_eq!(c.tw_flags.get("cloudflare"), (true, false));
+    // 三個 IPv4 節點壞一個（33%，節點 ≥ 3）
+    down.store(true, std::sync::atomic::Ordering::Relaxed);
+    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().pool4.push(node("198.51.100.12", 5.0)));
+    c.health_check().await;
+    assert_eq!(c.tw_flags.get("cloudflare"), (true, true), "這一輪就進入很塞");
+    let j = c.tw_first_json();
+    let p = j["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "cloudflare")
+        .unwrap()
+        .clone();
+    assert_eq!(p["reason"], "loss");
+    down.store(false, std::sync::atomic::Ordering::Relaxed);
+    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().bad.clear());
+    c.health_check().await;
+    assert_eq!(c.tw_flags.get("cloudflare"), (true, true), "正常一輪還不恢復");
+    c.health_check().await;
+    assert_eq!(c.tw_flags.get("cloudflare"), (true, false), "連續兩輪正常才恢復");
+}

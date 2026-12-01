@@ -677,6 +677,11 @@ mod tests {
             Some(&json!(true)),
             "App 自己選節點的服務不改寫（3.5.0 B3）"
         );
+        assert_eq!(
+            get(&d, "cdn.twFirst"),
+            Some(&json!(false)),
+            "積極台灣節點預設關：不改變 3.5.1 的行為（3.5.2）"
+        );
         // 3.5.0 E 組（規格 11 第 5 節）：行為改變的四包預設開，關掉＝沒有這一包時的行為
         for (k, why) in [
             ("cdn.popAudit", "機房以本機量到的為準（E4）"),
