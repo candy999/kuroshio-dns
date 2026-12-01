@@ -217,25 +217,23 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             };
             const addSite = j => { if (j && Array.isArray(j.topSites)) j.topSites.unshift({ site: 'xss.example.com/' + XSS, count: 1e9 }); };
             await page.route(/\/api\/public(\/stats)?\?range=/, r => patch(r, addSite));
-            await page.route(/\/detail\/api\/status/, r => patch(r, j => {
+            // 對外開放時詳細頁在隨機路徑（DP，只有十六進位字元）；網域排行是匿名排行（stats.topDomains），沒有 CDN 網域資料庫
+            await page.route(new RegExp(DP + '/api/status'), r => patch(r, j => {
                 if (j && Array.isArray(j.upstreams)) j.upstreams.unshift(Object.assign({}, j.upstreams[0] || {}, { id: 'https://xss.example.net/' + XSS, reason: XSS }));
-            }));
-            await page.route(/\/detail\/api\/cdn\/domains/, r => patch(r, j => {
-                const list = Array.isArray(j) ? j : j && Array.isArray(j.domains) ? j.domains : null;
-                if (list && list.length) list.unshift(Object.assign({}, list[0], { name: 'xss.example.com' + XSS }));
+                if (j && j.stats) j.stats.topDomains = [{ name: 'xss.example.com' + XSS, count: 1e9 }].concat(j.stats.topDomains || []);
             }));
             await page.goto(`${BASE}/`);
             await page.waitForSelector('#siteRank .rank-row', { timeout: 20000 });
             await page.waitForTimeout(1000);
             check((await page.textContent('#siteRank')).includes('xss.example.com/' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
                 '公開頁：熱門網站的網域名稱裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
-            await page.goto(`${BASE}/detail/`);
+            await page.goto(`${BASE}${DP}/`);
             await page.waitForSelector('#overview .tiles .tile', { timeout: 20000 });
-            await page.waitForSelector('#domains table tr:nth-child(3)', { timeout: 20000 });
+            await page.waitForFunction(() => (document.querySelector('main') || document.body).textContent.includes('xss.example.com'), null, { timeout: 20000 });
             await page.waitForTimeout(1000);
             const dt = await page.locator('main').textContent();
             check(dt.includes('https://xss.example.net/' + XSS_TEXT) && dt.includes('xss.example.com' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
-                '詳細頁：上游名稱、CDN 網域名稱裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
+                '詳細頁：上游名稱、網域排行裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
             await page.close();
         }
     } catch (e) {
