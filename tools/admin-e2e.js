@@ -175,7 +175,17 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         check(/cmd 直接執行/.test(tiles), '狀態：執行方式');
         check(/硬體/.test(tiles) && !/硬體等級/.test(tiles) && /系統記憶體/.test(tiles) && /拉回台灣/.test(tiles) && /p50/.test(tiles), '狀態：硬體（沒有等級）、記憶體、拉回台灣、回應時間');
         check(/最久未存/.test(tiles) && /上限 (\d+ 分鐘|\d+(\.\d)? 小時)(?![\d.])/.test(tiles) && !/上限 \d+\.\d{2,}/.test(tiles), '狀態：最久未存與上限', tiles.slice(-200));
-        check(/保留 [\d,]+ MB（自動）/.test(tiles) && /寬裕/.test(tiles), '狀態：記憶體控制（系統保留量、狀態）', tiles.slice(0, 400));
+        // 狀態要是「寬裕」；只有可用記憶體在保留量以上、狀態是 PSI（別的程式在等記憶體）造成的「吃緊」也算對：
+        // CI 機器剛裝完瀏覽器時 PSI 還高，吃緊要 PSI 平靜一段時間才放鬆，啟動一秒就看狀態不一定寬裕（3.5.2 發布 CI）
+        const memOk = (() => {
+            if (/寬裕/.test(tiles)) return true;
+            const num = re => { const m = tiles.match(re); return m ? Number(m[1].replace(/,/g, '')) : NaN; };
+            const avail = num(/可用 ([\d,]+) MB/), reserve = num(/保留 ([\d,]+) MB（自動）/);
+            const psiTight = /吃緊/.test(tiles) && /PSI [\d.]+%/.test(tiles) && avail > reserve;
+            if (psiTight) console.log('     （這台機器 PSI 偏高：狀態是吃緊，可用記憶體在保留量以上，照預期）');
+            return psiTight;
+        })();
+        check(/保留 [\d,]+ MB（自動）/.test(tiles) && memOk, '狀態：記憶體控制（系統保留量、狀態）', tiles.slice(0, 400));
         check(/快取 [\d,]+ \/ [\d,]+ 筆/.test(tiles), '狀態：動態大小（快取）', tiles.slice(0, 500));
         check(/儲存空間/.test(tiles) && /保留 .*（自動）/.test(tiles), '狀態：儲存保留空間', tiles.slice(-300));
         const lst = await page.textContent('#st-listen');
