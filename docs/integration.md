@@ -931,6 +931,51 @@ DDNS 與內建 ACME 從「只有 Cloudflare」改成「DNS 業者」：`ddns.pro
 
 token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token 在網址的查詢字串，錯誤訊息只寫 `/update`）。
 
+### 在設定頁註冊 deSEC（3.6.0 起）
+
+設定頁直接註冊 `<名稱>.dedyn.io`：核心代替使用者跟 deSEC 註冊、等使用者點驗證信的連結、自己建立 token（規格見 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 7A 節，使用說明見[在設定頁註冊 deSEC](guide/domain-acme-ddns.md#在設定頁註冊-desec)）。要登入的管理 API 才能呼叫；會改東西的只收 POST（跨站的照樣擋下）。參數可以放在網址（`application/x-www-form-urlencoded` 的寫法），也可以放在 JSON 內容（網址的優先；LuCI 經 rpcd 只能用網址）。
+
+| API | 參數 | 成功（200） |
+|---|---|---|
+| `POST /api/ddns/desec/captcha` | — | `{ "id": "…", "image": "<base64 PNG>" }`。`image` 只有 base64 的字元、不超過 200 KB，放進 `<img src="data:image/png;base64,…">`；10 秒內最多一張 |
+| `POST /api/ddns/desec/signup` | `email`、`name`（只填名稱，`.dedyn.io` 可有可無；大寫轉小寫）、`captchaId`、`solution`、`agree`（`true` 或 `1`，其他一律拒絕） | 註冊的狀態（同下，`state: "pending"`） |
+| `GET /api/ddns/desec/signup` | — | 註冊的狀態，**不含** token 與密碼（見下表） |
+| `POST /api/ddns/desec/signup/check` | — | 馬上檢查一次（30 秒內最多一次）之後的狀態 |
+| `POST /api/ddns/desec/signup/apply` | — | `{ "domain": "<名稱>.dedyn.io", "token": "…" }`：只有完成時；唯一會回 token 的地方，設定頁拿到就寫進設定（業者 deSEC、記錄名稱、綁定網域、token），照平常的方式存檔 |
+| `POST /api/ddns/desec/signup/cancel` | — | 取消（刪掉等待中或完成的狀態、清掉放棄的原因）之後的狀態（`state: "none"`） |
+
+註冊的狀態：
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `state` | string | `none`（沒有）／`pending`（等驗證信）／`done`（拿到 token，等「套用」）／`failed`（放棄了；只留在記憶體，重新啟動後回到 `none`） |
+| `domain` | string \| null | `<名稱>.dedyn.io` |
+| `email` | string \| null | 註冊用的 email |
+| `startedAt` | number \| null | 送出註冊的時間（Unix 毫秒） |
+| `nextCheckAt` | number \| null | 等待中：下一次自動檢查（Unix 毫秒） |
+| `tries` | number | 已經試著登入幾次 |
+| `error` | string \| null | 等待中：上一次檢查的狀況（例如「還沒完成信箱驗證…」「deSEC 業者限制請求頻率，N 秒後再試」）；放棄：原因的整段文字 |
+| `deadlineAt` | number | 只有等待中：到這個時間（開始後 13 小時）還登入不了就放棄 |
+| `checkAfterMs` | number | 只有等待中：「我已經點了驗證連結」還要等幾毫秒才能再按（0 = 現在就可以） |
+| `doneAt` | number | 只有完成：拿到 token 的時間 |
+| `reasons` | string[] | 只有放棄：可能的原因（三條，給介面逐條列出） |
+
+失敗回 `{ "error": "…", "retryAfter"?: 秒, "newCaptcha"?: true }`；`error` 是給人看的文字（含 deSEC 回的訊息時已經整理過），介面請當純文字顯示：
+
+| 狀態碼 | 什麼時候 |
+|---|---|
+| `400` | 沒勾同意、email 或名稱格式不對、名稱已經被用走（用黑潮自己的解析查到 `<名稱>.dedyn.io` 有 NS）、驗證碼錯（`newCaptcha: true`）、deSEC 拒絕（`registration_denied`：「deSEC 拒絕這次註冊（防濫用），請稍後再試或到 desec.io 註冊」） |
+| `405` | 用 GET 呼叫只收 POST 的（帶 `allow: POST`） |
+| `409` | 已經有一個註冊在等或已經完成（要重新註冊先取消）；沒有等待中的註冊卻要檢查；還沒完成就要套用 |
+| `429` | 驗證碼 10 秒內第二張、檢查 30 秒內第二次、deSEC 限制請求頻率；有 `retryAfter` 與 `retry-after` 標頭 |
+| `502` | 連不上 deSEC、deSEC 回其他錯誤、驗證碼圖片格式不對（送出註冊時的 502 也帶 `newCaptcha: true`） |
+| `503` | 系統時間還沒對時 |
+
+- 送出註冊之後，核心在背景試著登入 deSEC（前 15 分鐘每 1 分鐘、之後每 10 分鐘，13 小時放棄；系統時間沒對時延後；被限制請求頻率時照 `Retry-After`）。登入成功就建立名稱 `kuroshio` 的 token、登出、丟掉密碼。日誌：INFO「deSEC 註冊已送出：<名稱>.dedyn.io…」「deSEC 註冊完成：<名稱>.dedyn.io…」、WARN「deSEC 註冊放棄：<名稱>.dedyn.io…」（不寫 email、密碼與 token）。
+- 狀態在狀態目錄的 `desec-signup.json`（Linux 0600）：等待中有密碼，完成後只有 token。重新載入、重新啟動照樣接著等。不進備份、不進分享檔。
+- 還沒套用時，`ddns.provider`（或 `acme.provider`）是 `desec`、token 是空的、而且 `ddns.records`、`acme.domains` 或綁定網域裡有這個名稱（或底下的名稱）時，DDNS 與內建 ACME 先用註冊拿到的 token；背景拿到 token 時如果目前的設定正等著它，核心自己重新載入一次。設定裡的 token 跟它一樣之後，核心刪掉這個檔。
+- OpenWrt 的 `rpcd.sh`：`api` 開放 `/api/ddns/desec/signup`（看狀態），`action` 開放 `/api/ddns/desec/captcha`、`/api/ddns/desec/signup`、`/api/ddns/desec/signup/check`、`/api/ddns/desec/signup/apply`、`/api/ddns/desec/signup/cancel`。參數照 `query` 傳（email 的 `@` 寫成 `%40`；`+` 寫成 `%2B`）。
+
 ## 重新載入不斷線（3.4.0 起）
 
 重新載入設定（SIGHUP、設定頁存檔）時，舊的一輪要完全結束才建新的一輪，中間有 0.2～0.4 秒沒有人在聽。3.4.0 起監聽 socket 留在程式裡，不跟著舊的一輪關掉：

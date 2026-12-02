@@ -165,7 +165,13 @@ pub fn is_action(path: &str, q: &HashMap<String, String>) -> bool {
         | "/api/chain/recheck"
         | "/api/chain/accept-key"
         | "/api/site/regenerate-detail"
-        | "/api/querylog/enable" => true,
+        | "/api/querylog/enable"
+        | "/api/ddns/desec/captcha"
+        | "/api/ddns/desec/signup/check"
+        | "/api/ddns/desec/signup/apply"
+        | "/api/ddns/desec/signup/cancel" => true,
+        // 設定頁直接註冊 deSEC（3.6.0 P7）：GET 是看狀態，帶了註冊內容（email）是送出註冊
+        "/api/ddns/desec/signup" => q.contains_key("email"),
         // 帶 date 是改標記（動作）；不帶是看目前標了哪些
         "/api/stats/exclude" => q.contains_key("date"),
         p => match p.strip_prefix("/api/community/") {
@@ -431,7 +437,11 @@ async fn conn(st: Arc<AppState>, mut s: TcpStream) -> anyhow::Result<()> {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let mut head = format!(
@@ -546,6 +556,7 @@ async fn handle(st: &Arc<AppState>, req: &Req) -> Out {
                         .unwrap_or(200usize);
                     Out::json(200, &json!({ "lines": crate::logring::lines(n) }))
                 }
+                (_, p) if p.starts_with(DESEC_SIGNUP) => desec_signup(st, m, p, req).await,
                 ("GET" | "POST" | "HEAD", _) => {
                     let mut q = parse_query(&req.query);
                     // 貼上邀請碼也可以放在 JSON 內容 {"code": "..."}（網址參數優先）
@@ -577,6 +588,97 @@ async fn handle(st: &Arc<AppState>, req: &Req) -> Out {
             None => Out::from_response(bad("not found", 404)),
         },
         _ => Out::from_response(bad("不支援這個方法", 405)),
+    }
+}
+
+/// 設定頁直接註冊 deSEC 的 API（3.6.0 P7，規格 12 第 7A.3 節）
+const DESEC_SIGNUP: &str = "/api/ddns/desec/";
+
+/// 參數：網址參數，加上 JSON 內容裡的欄位（網址參數優先；LuCI 經 rpcd 只能用網址參數）
+fn params_with_body(req: &Req) -> HashMap<String, String> {
+    let mut q = parse_query(&req.query);
+    if let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&req.body) {
+        for (k, v) in o {
+            let v = match v {
+                Value::String(s) => s,
+                Value::Bool(b) => b.to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            q.entry(k).or_insert(v);
+        }
+    }
+    q
+}
+
+/// - `POST /api/ddns/desec/captcha` → `{ id, image }`
+/// - `POST /api/ddns/desec/signup`（`email`、`name`、`captchaId`、`solution`、`agree`）→ 註冊的狀態
+/// - `GET /api/ddns/desec/signup` → 註冊的狀態（不含 token 與密碼）
+/// - `POST /api/ddns/desec/signup/check` → 馬上檢查一次之後的狀態
+/// - `POST /api/ddns/desec/signup/apply` → `{ domain, token }`（唯一會回 token 的地方）
+/// - `POST /api/ddns/desec/signup/cancel` → 取消之後的狀態
+///
+/// 失敗回 `{ error, retryAfter?, newCaptcha? }`（400 / 409 / 429 / 502 / 503）
+async fn desec_signup(st: &Arc<AppState>, m: &str, p: &str, req: &Req) -> Out {
+    use crate::dnsprov::desec_signup::{check_name, name_taken, waiting_for_token, Form, Outcome, Signup, SUFFIX};
+    let q = params_with_body(req);
+    let known = matches!(
+        p,
+        "/api/ddns/desec/captcha"
+            | "/api/ddns/desec/signup"
+            | "/api/ddns/desec/signup/check"
+            | "/api/ddns/desec/signup/apply"
+            | "/api/ddns/desec/signup/cancel"
+    );
+    if !known {
+        return Out::from_response(bad("not found", 404));
+    }
+    let read = matches!(m, "GET" | "HEAD") && p == "/api/ddns/desec/signup" && !is_action(p, &q);
+    if m != "POST" && !read {
+        let mut out = Out::from_response(bad("這個動作只接受 POST", 405));
+        out.headers.push("allow: POST".into());
+        return out;
+    }
+    let s = Signup::from_cfg(&st.cfg);
+    let now = kuroshio_net::fetch::now_ms();
+    let r = match p {
+        _ if read => Ok(s.status()),
+        "/api/ddns/desec/captcha" => s.captcha().await,
+        "/api/ddns/desec/signup" => {
+            let f = Form::from_params(&q);
+            // 名稱格式對了才查 NS（用自己的解析；只是提早提示）
+            let taken = match check_name(&f.name) {
+                Ok(n) => name_taken(&st.resolver, &format!("{n}.{SUFFIX}")).await,
+                Err(_) => None,
+            };
+            s.start(&f, taken, now).await
+        }
+        "/api/ddns/desec/signup/check" => match s.check_now(now).await {
+            Ok(o) => {
+                if o == Outcome::Done && waiting_for_token(&st.cfg) {
+                    info!("設定已經選 deSEC、token 空白：重新載入，讓 DDNS 與憑證用註冊拿到的 token");
+                    let r = st.reload.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        r.notify_one();
+                    });
+                }
+                Ok(s.status())
+            }
+            Err(e) => Err(e),
+        },
+        "/api/ddns/desec/signup/apply" => s.apply().await,
+        _ => Ok(s.cancel().await),
+    };
+    match r {
+        Ok(v) => Out::json(200, &v),
+        Err(e) => {
+            let mut out = Out::json(e.code, &e.json());
+            if let Some(secs) = e.retry_after {
+                out.headers.push(format!("retry-after: {secs}"));
+            }
+            out
+        }
     }
 }
 
@@ -1351,12 +1453,27 @@ mod tests {
                 .filter(|p| p.starts_with("/api/"))
                 .collect()
         };
-        let q: HashMap<String, String> = [("channel".to_string(), "x".to_string())].into_iter().collect();
+        // 動作那一段用的參數：社群的指定管道帶 channel、deSEC 的送出註冊帶 email
+        let q: HashMap<String, String> = [("channel", "x"), ("email", "user@example.com")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         let empty = HashMap::new();
         let read = section("api");
         let act = section("action");
         assert!(read.iter().any(|p| p == "/api/chain"), "LuCI 讀得到串接狀態");
         assert!(act.iter().any(|p| p == "/api/chain/recheck"), "LuCI 可以重新檢查串接");
+        // 設定頁直接註冊 deSEC（3.6.0 P7）：LuCI 看狀態走唯讀那一段，其他走動作那一段
+        assert!(read.iter().any(|p| p == "/api/ddns/desec/signup"));
+        for p in [
+            "/api/ddns/desec/captcha",
+            "/api/ddns/desec/signup",
+            "/api/ddns/desec/signup/check",
+            "/api/ddns/desec/signup/apply",
+            "/api/ddns/desec/signup/cancel",
+        ] {
+            assert!(act.iter().any(|a| a == p), "LuCI 的動作白名單要有 {p}");
+        }
         for p in &read {
             assert!(!is_action(p, &empty), "{p} 會改變狀態，不能放在唯讀白名單");
         }
@@ -1464,6 +1581,10 @@ mod tests {
             "/api/community/sync",
             "/api/community/invite/refresh",
             "/api/community/invite/use",
+            "/api/ddns/desec/captcha",
+            "/api/ddns/desec/signup/check",
+            "/api/ddns/desec/signup/apply",
+            "/api/ddns/desec/signup/cancel",
         ] {
             assert!(is_action(p, &none), "{p}");
         }
@@ -1484,9 +1605,14 @@ mod tests {
             "/api/community/scores",
             "/api/community/channel",
             "/api/community/invite",
+            "/api/ddns/desec/signup",
         ] {
             assert!(!is_action(p, &none), "{p}");
         }
+        assert!(is_action(
+            "/api/ddns/desec/signup",
+            &parse_query("email=user%40example.com&name=example")
+        ));
         assert!(is_action("/api/community/channel", &parse_query("domain=a.example&channel=doq")));
         // 查詢參數裡的換行不能進到 content-disposition
         let evil = parse_query("provider=x%0d%0aSet-Cookie:%20a=b");

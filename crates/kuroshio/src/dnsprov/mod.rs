@@ -8,6 +8,7 @@
 
 pub mod cloudflare;
 pub mod desec;
+pub mod desec_signup;
 pub mod duckdns;
 
 use anyhow::Result;
@@ -64,7 +65,7 @@ pub fn default_propagation(id: &str) -> Duration {
 }
 
 /// 設定裡的 token 交給業者之前都經過這裡（DDNS 與 ACME 共用）。
-/// deSEC 之後會多一個退路（設定頁註冊完成、還沒套用時用狀態目錄裡的 token，規格 12 第 7A 節），集中在 [`desec::token`]
+/// deSEC 多一個退路（設定頁註冊完成、還沒套用時用狀態目錄裡的 token，規格 12 第 7A 節），集中在 [`desec::token`]
 pub fn resolve_token(cfg: &Value, provider: &str, configured: &str) -> String {
     match provider {
         "desec" => desec::token(cfg, configured),

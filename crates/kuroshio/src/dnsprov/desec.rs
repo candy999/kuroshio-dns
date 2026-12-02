@@ -4,7 +4,7 @@
 //! - 記錄以 RRset（一個名稱、一種類型的一整組）為單位：計畫算成最後的一整組，一次 `PUT`；空的就 `DELETE`
 //! - 沒有記錄註解：`ddns.records` 裡的名稱，它的 A / AAAA **整組由黑潮管理**；其他名稱、其他類型一律不碰
 //! - 寫入之間至少隔 600 ms（deSEC 每個網域每秒最多 2 次寫入）
-//! - HTTP 呼叫（[`call`]）寫成可以重用的：之後設定頁直接註冊 deSEC（規格 12 第 7A 節）也用它
+//! - HTTP 呼叫（[`call`]）寫成可以重用的：設定頁直接註冊 deSEC（規格 12 第 7A 節，`desec_signup.rs`）也用它
 
 use super::{Applied, ApplyError, Caps, DnsProvider, Plan, RType, Rec, TxtHandle};
 use anyhow::{anyhow, bail, Result};
@@ -19,9 +19,10 @@ pub const API: &str = "https://desec.io/api/v1";
 /// 兩次寫入之間至少隔多久
 pub const WRITE_GAP: Duration = Duration::from_millis(600);
 
-/// DDNS 與 ACME 取 deSEC token 的地方（之後要加「設定沒填時用 `state/desec-signup.json` 的 token」的退路）
-pub fn token(_cfg: &Value, configured: &str) -> String {
-    configured.to_string()
+/// DDNS 與 ACME 取 deSEC token 的地方：設定沒填、名稱對得上時，用設定頁註冊拿到、還沒套用的 token
+/// （`state/desec-signup.json`，規格 12 第 7A.2 節）；設定填的跟它一樣時刪掉那個檔
+pub fn token(cfg: &Value, configured: &str) -> String {
+    super::desec_signup::fallback_token(cfg, configured)
 }
 
 /// 限制請求頻率的記錄用哪個鍵（同一個網址的 DDNS、ACME、註冊共用）
