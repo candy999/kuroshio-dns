@@ -271,7 +271,7 @@ kuroshio/
 ├─ openwrt/
 │  ├─ kuroshio/               Makefile、files/（init、takeover.sh、lan.sh、acme.sh、rpcd.sh、uci-defaults）
 │  ├─ luci-app-kuroshio/
-│  └─ tools/                  gen-uci、CI 用腳本
+│  └─ tools/                  CI 用腳本（LuCI 檢查、端對端測試、UCI 預設檔檢查）
 ├─ windows/                   服務安裝說明、MSI 設定
 ├─ data/
 │  ├─ seed/                   種子資料
