@@ -22,6 +22,17 @@ pub use responder::Responder;
 
 use std::sync::{Arc, Mutex};
 
+/// 對方回報的版本字串最多幾個字元（同路徑檢查的版本文字，3.6.0 F1）
+pub const VERSION_MAX: usize = 64;
+/// 對方回報的能力名稱（`caps`）最多幾個字元
+pub const CAP_MAX: usize = 16;
+
+/// 整理對方（上游的 `version.kuroshio` 與 auth 回應、下游的登記）回報的版本字串：去掉控制字元與看不見的字元、
+/// 最多 [`VERSION_MAX`] 個字元，才存進狀態、放進 `/api/chain` 與日誌（3.6.0 F1；以前只在前端當純文字顯示）
+pub fn clean_version(s: &str) -> String {
+    kuroshio_net::text::clean_text(s, VERSION_MAX)
+}
+
 /// 行程層級的下游狀態（跨重新載入；做法同 `app.rs` 的 `CACHE_HANDOFF`）。不存檔、不跨重開機
 static CURRENT: Mutex<Option<Arc<client::Client>>> = Mutex::new(None);
 

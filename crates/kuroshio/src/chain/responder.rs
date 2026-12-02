@@ -342,7 +342,10 @@ impl Responder {
         // 3. peer = 實際來源（錄下別人的登記封包、從別的位址重送）
         let peer = ip.to_string();
         if body.peer != peer {
-            tracing::debug!("串接：{ip} 的登記 peer（{}）跟來源不同", body.peer);
+            tracing::debug!(
+                "串接：{ip} 的登記 peer（{}）跟來源不同",
+                kuroshio_net::text::clean_text(&body.peer, 64)
+            );
             return refused();
         }
         // 4. tok 對這個來源有效（目前或前一個時間窗）

@@ -327,6 +327,50 @@ async fn register_roundtrip_and_listed() {
     assert_eq!(st["serving"]["text"], v["text"]);
 }
 
+/// 3.6.0 F1：下游登記時帶的版本（`app`）在核心整理過才進登記表、`/api/chain` 的 `serving.downstreams`
+#[tokio::test]
+async fn registered_version_text_is_cleaned() {
+    let u = start("dirty-app", true, false).await;
+    let r = &u.s.resolver;
+    let key = KeyPair::generate();
+    let auth = auth_from(r, ip(DOWN)).await;
+    let mut b = reg_body(&key, &auth, &["dns.example.net"]);
+    b.app = format!(
+        "3.6.0\u{1b}[2J\u{0}\u{8}\u{202E}\u{2066}\u{200D}\u{FEFF} \r\n beta\t{}",
+        "x".repeat(300)
+    );
+    assert_eq!(send_reg(r, ip(DOWN), &reg_query(1, Some(sealed_reg(&key, &b)))).await.rcode, 0);
+    let d = u.serving()["downstreams"].as_array().unwrap().clone();
+    assert_eq!(d.len(), 1);
+    let v = d[0]["version"].as_str().unwrap();
+    assert!(v.starts_with("3.6.0[2J beta xxx"), "{v:?}");
+    assert_eq!(v.chars().count(), kuroshio::chain::VERSION_MAX);
+    assert!(!v
+        .chars()
+        .any(|c| c.is_control() || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF)));
+    // /api/chain（下游狀態機的 status_json）帶的 serving 也是整理過的
+    let c = Client::new(
+        ChainSettings::from_cfg(&json!({})),
+        Arc::new(NodeKey::new(u.dir.join("down-keys"))),
+        Timing::default(),
+    );
+    c.attach(
+        ChainSettings::from_cfg(&json!({})),
+        &u.s.resolver.upstreams.clone(),
+        Some(&u.responder()),
+    );
+    let st = c.status_json();
+    assert_eq!(st["serving"]["downstreams"][0]["version"], v);
+    // 只有空白與看不見的字元：整理完是空字串
+    let key2 = KeyPair::generate();
+    let auth = auth_from(r, ip(OTHER)).await;
+    let mut b = reg_body(&key2, &auth, &["dns.example.net"]);
+    b.app = "\u{200B}\u{7} \t".into();
+    assert_eq!(send_reg(r, ip(OTHER), &reg_query(2, Some(sealed_reg(&key2, &b)))).await.rcode, 0);
+    let d = u.serving()["downstreams"].as_array().unwrap().clone();
+    assert_eq!(d[1]["version"], "");
+}
+
 #[tokio::test]
 async fn allow_downstream_off_means_no_reg() {
     let u = start("off", false, true).await;
