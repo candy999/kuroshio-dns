@@ -513,6 +513,85 @@ const XSS_TEXT = '<img src=x onerror=';
         if (errors.length) bad(`設定頁：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
     }
 
+    // 黑潮 3.6.0：DNS 業者（選 DuckDNS：註冊步驟、token 標題、多出口與代理的原因、名稱檢查；憑證另外選 Cloudflare），
+    // 每家的 token 存在自己的 UCI 選項，換回 Cloudflare 時不會蓋掉 DuckDNS 的（專業模式）
+    if (NAME === 'kuroshio') {
+        errors = [];
+        await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+        await page.waitForLoadState('networkidle');
+        const w = (sec, opt) => page.locator(`[id="widget.cbid.${NAME}.${sec}.${opt}"]`);
+        const field = (sec, opt) => page.locator(`[id="cbi-${NAME}-${sec}-${opt}"]`);
+        const save = async () => {
+            await page.locator('.cbi-page-actions .cbi-button-apply, .cbi-page-actions button:has-text("Save & Apply")').first().click();
+            await page.waitForTimeout(6000);
+        };
+        const want = async (key, v, label) => {
+            let got;
+            try { got = await uciGet(`${NAME}.${key}`); } catch (e) { got = `（${e.message.split('\n')[0]}）`; }
+            got === v ? ok(`${label}：${key} = ${v}`) : bad(`${label}：${key} 應該是 ${v}，實際 ${got}`);
+        };
+        try {
+            const info = async () => (await page.locator('#kuroshio-ddns-provider-info').innerText().catch(() => '')).replace(/\s+/g, ' ');
+            /區域 → DNS → 編輯/.test(await info()) && await field('ddns', '_token_cloudflare').isVisible() && !(await field('ddns', '_token_duckdns').isVisible())
+                ? ok('DNS 業者預設 Cloudflare：註冊步驟與 Cloudflare API Token') : bad(`DNS 業者預設不對\n     ${await info()}`);
+            await w('ddns', 'provider').selectOption('duckdns');
+            await w('ddns', 'enabled').selectOption('1');
+            await page.waitForTimeout(300);
+            const di = await info();
+            /add domain/.test(di) && await page.getAttribute('#kuroshio-ddns-provider-info .kuroshio-prov-site a', 'href') === 'https://www.duckdns.org/'
+                && /DuckDNS 不支援 HTTPS 記錄/.test(di) && /沒有代理功能/.test(di)
+                ? ok('選 DuckDNS：註冊步驟、官網連結、這家沒有的功能') : bad(`選 DuckDNS：說明不對\n     ${di}`);
+            const tokTitle = await field('ddns', '_token_duckdns').locator('.cbi-value-title').innerText().catch(() => '');
+            /DuckDNS Token/.test(tokTitle) && !(await field('ddns', '_token_cloudflare').isVisible())
+                ? ok('選 DuckDNS：token 欄位標題跟著換') : bad(`選 DuckDNS：token 欄位不對（${tokTitle}）`);
+            !(await field('ddns', 'proxied').isVisible()) && /DuckDNS 只能放一個 IP/.test(await page.locator('#kuroshio-ddns-multiip').innerText().catch(() => ''))
+                ? ok('選 DuckDNS：不顯示代理，出口寫原因') : bad('選 DuckDNS：代理還在、或出口沒有原因');
+            const recBox = page.locator(`[id="cbid.${NAME}.ddns.record"]`).first();
+            const recInput = recBox.locator('.add-item input[type=text]').first();
+            await recInput.fill('dns.example.com');
+            await recInput.press('End');
+            await recInput.press('Enter');
+            (await field('ddns', 'record').locator('.cbi-input-invalid').count()) && !/dns\.example\.com/.test(await recBox.innerText())
+                ? ok('選 DuckDNS：記錄不在 duckdns.org 底下時擋下來') : bad('選 DuckDNS：不在 duckdns.org 底下的記錄沒有擋');
+            await recInput.fill('example.duckdns.org');
+            await recInput.press('End');
+            await recInput.press('Enter');
+            await w('ddns', '_token_duckdns').fill('example-duck-token');
+            await w('tls', 'cert_mode').selectOption('acme');
+            await w('tls', 'acme_provider').selectOption('cloudflare');
+            await page.waitForTimeout(300);
+            (await field('tls', '_acme_token_cloudflare').isVisible()) && !(await field('tls', '_acme_token_duckdns').isVisible())
+                ? ok('憑證另外選 Cloudflare：顯示 Cloudflare API Token') : bad('憑證另外選 Cloudflare：沒有顯示那一家的 token');
+            await w('tls', '_acme_token_cloudflare').fill('example-cf-token');
+            await page.screenshot({ path: `${SHOTS}/settings-provider.png`, fullPage: true });
+            await save();
+            await want('ddns.provider', 'duckdns', 'DNS 業者');
+            await want('ddns.record', 'example.duckdns.org', 'DNS 業者');
+            await want('dns_account.duckdns_token', 'example-duck-token', 'DNS 業者');
+            await want('tls.acme_provider', 'cloudflare', 'DNS 業者');
+            await want('cf_account.api_token', 'example-cf-token', 'DNS 業者');
+            // 狀態：業者、略過的功能（mock 的 note 有 HTML，要當純文字）、業者限制請求頻率
+            if (MOCK) {
+                await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+                await page.waitForLoadState('networkidle');
+                await page.waitForSelector('#kuroshio-ddns', { timeout: 10000 }).catch(() => {});
+                const sk = await page.locator('#kuroshio-ddns-skipped').innerText().catch(() => '');
+                /DNS 業者：DuckDNS/.test(await page.locator('#kuroshio-ddns').innerText().catch(() => '')) && /前不呼叫它的 API/.test(await page.locator('#kuroshio-ddns-throttled').innerText().catch(() => ''))
+                    && /多出口：DuckDNS 只能放一個 IPv4/.test(sk) && sk.includes('不支援 ' + XSS_TEXT)
+                    ? ok('DDNS 結果：業者、略過的功能、限制請求頻率') : bad(`DDNS 結果：沒有業者或略過的功能\n     ${sk}`);
+                await noScript('DDNS 結果的略過說明');
+            }
+            // 換回 Cloudflare、固定網域、自備憑證：DuckDNS 的 token 留著
+            await w('ddns', 'provider').selectOption('cloudflare');
+            await w('ddns', 'enabled').selectOption('0');
+            await w('tls', 'cert_mode').selectOption('manual');
+            await save();
+            await want('ddns.provider', 'cloudflare', '換回 Cloudflare');
+            await want('dns_account.duckdns_token', 'example-duck-token', '換回 Cloudflare（DuckDNS 的 token 保留）');
+        } catch (e) { bad(`DNS 業者操作中斷：${e.message.split('\n')[0]}`); }
+        if (errors.length) bad(`設定頁（DNS 業者）：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
+    }
+
     // 黑潮：連線來源（自訂 ISP、取消一組、允許 / 封鎖名單、測試 IP），儲存後寫進 UCI
     if (NAME === 'kuroshio') {
         errors = [];

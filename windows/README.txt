@@ -45,7 +45,7 @@
   - data\ 是程式附帶的唯讀資料（種子、評測名單、CDN 範圍、設定頁、公開頁），不要刪
 
 憑證：
-  kuroshio.exe acme issue                    立即申請 / 續期（需要 acme.enabled 與 Cloudflare API Token）
+  kuroshio.exe acme issue                    立即申請 / 續期（需要 acme.enabled 與 DNS 業者的 token）
 
 IIS 已經占用 443 時（建議：HTTP.sys 共用，模式 B）：
   設定 domain、listen.doh.enabled = true、listen.doh.port = 443、

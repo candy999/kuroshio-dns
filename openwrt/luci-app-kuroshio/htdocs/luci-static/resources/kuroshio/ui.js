@@ -263,6 +263,8 @@ return baseclass.extend({
 	T: T,
 	text: text,
 	esc: esc,
+	/** 外部連結（只接受 http / https，另開分頁、不帶 referrer；文字當純文字） */
+	link: link,
 
 	/** 日期時間（固定格式，見上方 fmtTime） */
 	time: fmtTime,
@@ -335,6 +337,32 @@ return baseclass.extend({
 	ispGroupText: function(ig) {
 		var x = core();
 		return x && typeof x.ispGroupText === 'function' ? x.ispGroupText(ig, function(s) { return _(s); }) : null;
+	},
+
+	/**
+	 * 3.6.0 DNS 業者：名稱、註冊步驟、token 欄位標題、能力不足的說明（ui-core.js 的 dnsProvider，三個介面同一份）。
+	 * ui-core.js 是舊的（瀏覽器快取）時回最基本的資料（沒有步驟與限制）
+	 */
+	dnsProvider: function(id) {
+		var x = core();
+		if (x && typeof x.dnsProvider === 'function') return x.dnsProvider(id, function(s) { return _(s); });
+		var p = id || 'cloudflare';
+		return { id: p, known: true, label: p, option: p, tokenLabel: 'API Token', zone: null, site: null, siteText: null, steps: [], notes: [], caps: {}, limits: [] };
+	},
+	dnsProviders: function() {
+		var x = core(), self = this;
+		if (x && typeof x.dnsProviders === 'function') return x.dnsProviders(function(s) { return _(s); });
+		return ['cloudflare', 'desec', 'duckdns'].map(function(id) { return self.dnsProvider(id); });
+	},
+	/** 記錄名稱 / 憑證網域跟業者對不上時的提示：[{ name, block, text }]（block = 一定做不到，要擋下來） */
+	dnsNameHints: function(provider, names, kind) {
+		var x = core();
+		return x && typeof x.dnsNameHints === 'function' ? x.dnsNameHints(provider, names, kind, function(s) { return _(s); }) : [];
+	},
+	/** /api/ddns 的 provider、skipped、throttledUntil → { provider, skipped: [{ what, label, note }], throttled }；舊的 ui-core.js 回 null */
+	ddnsView: function(st) {
+		var x = core();
+		return x && typeof x.ddnsView === 'function' ? x.ddnsView(st, function(s) { return _(s); }) : null;
 	},
 
 	/** 小標籤（狀態用）：kind = ok / warn / err / off */

@@ -91,7 +91,7 @@
 
 - **內建 ACME**：Windows 版用內建的（`kuroshio acme issue [--force]` 立即申請 / 續期）；OpenWrt 用 acme.sh；其他平台自備憑證，或交給前面的反向代理（見 [Docker 使用說明](../docker.md)）。
 - **自備憑證**：放在 `tls.cert` / `tls.key`，程式只讀不寫。
-- 設定頁顯示憑證主體、到期日、是否涵蓋網域；指令列是 `kuroshio cert-info`（`--json` 的輸出有剩幾天 `daysLeft` 與效期天數 `lifetimeDays`）。
+- 設定頁顯示憑證主體、到期日、是否涵蓋網域；指令列是 `kuroshio cert-info <憑證檔>`（輸出 JSON，`cert` 裡有剩幾天 `daysLeft` 與效期天數 `lifetimeDays`）。
 - Windows 的 IIS／HTTP.sys 憑證匯入與綁定見 [Windows 使用說明](../windows.md)。
 
 ### 續期時間
@@ -105,6 +105,24 @@ Let's Encrypt 的憑證效期會變短（2027 年 2 月起 64 天、2028 年 2 �
 | 45 天 | 15 天 |
 
 `acme.renewDays` 填數字就照填。續期失敗 1 小時後再試。
+
+OpenWrt 的 acme.sh 用同一套規則（3.6.0 起）：每天的檢查由黑潮的腳本用 `kuroshio cert-info` 讀剩幾天與效期，到了才叫 acme.sh 續期，沒到就不呼叫（不再用 acme.sh 自己的「發出後 60 天」）。要固定天數時設 `tls.acme_renew_days`（UCI，沒寫 = 自動）。換過驗證用的業者時，續期照現在的業者重新申請。
+
+## 在設定頁選業者（3.6.0 起）
+
+Windows／Linux 的設定頁（「設定 → DDNS」）與 OpenWrt 的 LuCI（「服務 → 黑潮 DNS → 基本設定」的 DDNS 區塊）用法一樣：
+
+1. **DNS 業者**：DDNS 區塊最上面的下拉選單，選 Cloudflare（自己的網域）、deSEC（免費 `<名稱>.dedyn.io`）或 DuckDNS（免費 `<名稱>.duckdns.org`）。
+2. 選了之後下面會列出：
+   - **註冊步驟**與官網連結；
+   - 要特別注意的（例如 deSEC「這個名稱的 A／AAAA 整組由黑潮管理」）；
+   - **這家沒有的功能**與原因。DuckDNS 的 HTTPS 記錄、代理，deSEC 的代理，在設定頁會停用（LuCI 不顯示）；DuckDNS 的「要發布的出口」還是可以勾（決定用哪一個出口，有勾好幾個時用第一個偵測成功的），旁邊寫著只能放一個 IP。
+3. **token**：欄位標題跟著業者換（「Cloudflare API Token」「deSEC Token」「DuckDNS Token」）。
+   - LuCI 每家的 token 分開存（`cf_account.api_token`、`dns_account.desec_token`、`dns_account.duckdns_token`），換業者時不會蓋掉另一家的，換回來也不用重填。
+   - Windows／Linux 的設定檔只有一個 `ddns.apiToken`：換了業者、token 還是原本那一家的時候設定頁不讓你存，要改填新的業者的 token（或清空），原本那一家的 token 不會被送到別家。
+4. **記錄名稱**：選 DuckDNS 時，不在 `duckdns.org` 底下的名稱不能存；選 deSEC 時，不在 `dedyn.io` 底下的名稱只提示（deSEC 也能管自己的網域）；選 Cloudflare 卻填了 `dedyn.io`／`duckdns.org` 的名稱時提示要換業者。
+5. **憑證**（Windows 是「設定 → 憑證」，LuCI 是「網域與憑證」區塊）：「驗證用的 DNS 業者」預設「跟 DDNS 同一家」。另外選時要填那一家的 token（Windows 沒填不能存；LuCI 會多出那一家的 token 欄位，跟 DDNS 區塊的是同一個）。DuckDNS 的網域本身與萬用字元不能放在同一張憑證。
+6. **狀態**：DDNS 區塊的「目前發布的結果」多顯示目前用哪一家、因為業者能力不足而略過的功能（例如「多出口：DuckDNS 只能放一個 IPv4，其他出口沒有發布」），以及業者限制請求頻率時要等到什麼時候。
 
 ## DDNS
 

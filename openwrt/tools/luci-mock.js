@@ -79,7 +79,11 @@ const PATHS = {
     acme: { enabled: false, account: '/etc/kuroshio/state/acme-account.json', domains: ['dns.example.com'] },
     adminToken: null, customRules: '/etc/kuroshio/custom-rules.txt', benchmarkDir: '/tmp/kuroshio/benchmark', communityKeyDir: '/etc/kuroshio/community', logFile: null
 };
-const DDNS = () => (uci.kuroshio.ddns.enabled === '1' ? { enabled: true, lastRun: Date.now() - 60000, error: 'wan2：取不到公網 IPv4（逾時）',
+// 3.6.0：業者、因為業者能力不足而略過的功能（note 放 HTML，要當純文字）、業者限制請求頻率
+const DDNS = () => (uci.kuroshio.ddns.enabled === '1' ? { enabled: true, provider: uci.kuroshio.ddns.provider || 'cloudflare', lastRun: Date.now() - 60000, error: 'wan2：取不到公網 IPv4（逾時）',
+    caps: { multiIp: false, httpsRecord: false, txt: true, ownerMark: false, proxied: false, readBack: false },
+    skipped: [{ what: 'multiIp', note: 'DuckDNS 只能放一個 IPv4，其他出口沒有發布（只發布 203.0.113.25）' }, { what: 'httpsRecord', note: '不支援 ' + XSS }],
+    throttledUntil: Date.now() + 600000,
     sources: [{ interface: 'pppoe-wan', family: 4, ip: '203.0.113.25', ok: true, error: null }, { interface: 'wan2', family: 4, ip: null, ok: false, error: '取不到公網 IPv4（逾時）' }],
     records: [{ name: 'dns.example.com', type: 'A', content: '203.0.113.25', ip: '203.0.113.25', ok: true, action: 'unchanged' },
         { name: 'dns.example.com', type: 'A', content: '198.51.100.7', ip: '198.51.100.7', ok: true, action: 'kept' },

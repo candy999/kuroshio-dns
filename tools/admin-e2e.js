@@ -594,6 +594,107 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             await page.goto(`${BASE}/#settings`);
             await page.waitForSelector('#cfg-groups button');
         } else ok('（沒有 openssl：略過加密監聽的綁定結果檢查）');
+
+        // ---------------- DNS 業者（3.6.0 P4，規格 12 第 5.2、5.3 節）
+        // DDNS 與 ACME 都不開著存（不對真的業者、Let's Encrypt 送請求），只檢查畫面與存進去的設定
+        console.log('DNS 業者（3.6.0）');
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.waitForSelector('#dns-provider-info[data-provider]');
+        const lab = async k => (await page.textContent(`${field(k)} .lab`)).replace(await page.textContent(`${field(k)} .lab .key`), '').trim();
+        const provSel = `${field('ddns.provider')} select`;
+        const provText = async () => (await page.textContent('#dns-provider-info')).replace(/\s+/g, ' ');
+        check(await page.inputValue(provSel) === '' && await lab('ddns.apiToken') === 'Cloudflare API Token' && /區域 → DNS → 編輯/.test(await provText())
+            && !(await page.isDisabled(`${field('ddns.httpsRecord')} input`)) && !(await page.isDisabled(`${field('ddns.proxied')} input`)),
+            '業者預設 Cloudflare：token 標題、註冊步驟，HTTPS 記錄與代理可以選', `${await lab('ddns.apiToken')} / ${await provText()}`);
+        const provOpts = await page.$$eval(`${provSel} option`, os => os.map(o => o.textContent));
+        check(provOpts.some(o => /deSEC（免費 <名稱>\.dedyn\.io）/.test(o)) && provOpts.some(o => /DuckDNS（免費 <名稱>\.duckdns\.org）/.test(o)), '業者下拉選單：三家', provOpts.join(' / '));
+        await page.selectOption(provSel, 'duckdns');
+        const duckInfo = await provText();
+        check(await lab('ddns.apiToken') === 'DuckDNS Token', '選 DuckDNS：token 欄位標題跟著換', await lab('ddns.apiToken'));
+        check(/add domain/.test(duckInfo) && await page.getAttribute('#dns-provider-info .prov-site a', 'href') === 'https://www.duckdns.org/'
+            && await page.getAttribute('#dns-provider-info .prov-site a', 'rel') === 'noopener noreferrer', '選 DuckDNS：註冊步驟與官網連結', duckInfo);
+        check(await page.isDisabled(`${field('ddns.httpsRecord')} input`) && /DuckDNS 不支援 HTTPS 記錄：瀏覽器第一次連線先走 HTTP\/2/.test(await page.textContent(`${field('ddns.httpsRecord')} .cap-note`)),
+            '選 DuckDNS：HTTPS 記錄停用並寫原因');
+        check(await page.isDisabled(`${field('ddns.proxied')} input`) && /沒有代理功能/.test(await page.textContent(`${field('ddns.proxied')} .cap-note`)), '選 DuckDNS：代理停用並寫原因');
+        check(/DuckDNS 只能放一個 IP，多出口時只發布預設路由的/.test(await page.textContent(`${field('ddns.interfaces')} .cap-note`)), '選 DuckDNS：多出口寫原因');
+        check(await page.isHidden(field('ddns.zone')), 'Zone 只有 Cloudflare 顯示');
+        await page.check(`${field('ddns.enabled')} input[type=checkbox]`);
+        await page.fill(`${field('ddns.records')} textarea`, 'dns.example.com');
+        check(/DuckDNS 只能更新 duckdns\.org 底下的名稱/.test(await page.textContent(`${field('ddns.records')} .err-text`)) && await page.isDisabled('#btn-save'),
+            '選 DuckDNS：記錄不在 duckdns.org 底下時擋下來');
+        await page.fill(`${field('ddns.records')} textarea`, 'example.duckdns.org');
+        check(!(await page.isVisible(`${field('ddns.records')} .err-text`)) && !(await page.isDisabled('#btn-save')), '選 DuckDNS：<名稱>.duckdns.org 可以儲存');
+        await shot('06e-provider-duckdns');
+        await page.selectOption(provSel, 'desec');
+        check(await lab('ddns.apiToken') === 'deSEC Token' && /整組由黑潮管理/.test(await provText()) && /desec\.io/.test(await provText()), '選 deSEC：token 標題、註冊步驟、整組由黑潮管理');
+        check(!(await page.isDisabled(`${field('ddns.httpsRecord')} input`)) && !(await page.locator(`${field('ddns.httpsRecord')} .cap-note`).count())
+            && await page.isDisabled(`${field('ddns.proxied')} input`), '選 deSEC：HTTPS 記錄可以選，代理停用');
+        await page.fill(`${field('ddns.records')} textarea`, 'dns.example.com');
+        check(/不在 dedyn\.io 底下/.test(await page.textContent(`${field('ddns.records')} .name-hint`)) && !(await page.isVisible(`${field('ddns.records')} .err-text`))
+            && !(await page.isDisabled('#btn-save')), '選 deSEC：不在 dedyn.io 底下只提示、不擋');
+        await page.fill(`${field('ddns.records')} textarea`, 'example.dedyn.io');
+        check(!(await page.locator(`${field('ddns.records')} .name-hint`).count()), '選 deSEC：<名稱>.dedyn.io 沒有提示');
+        await page.uncheck(`${field('ddns.enabled')} input[type=checkbox]`);
+        await page.fill(`${field('ddns.apiToken')} input`, 'example-desec-token');
+        // 憑證：驗證用的業者另外選時要填那一家的 token；renewDays / propagationSec 的 0 = 自動
+        await page.click('#cfg-groups button[data-group=acme]');
+        await page.waitForSelector(field('acme.provider'));
+        check(/目前用：deSEC（跟 DDNS 同一家）/.test(await page.textContent(field('acme.provider'))) && /預設（跟 DDNS 同一家）/.test(await page.textContent(`${field('acme.provider')} select`))
+            && await lab('acme.apiToken') === 'deSEC Token（空白 = 用 DDNS 的）', '憑證：驗證用的業者預設跟 DDNS 同一家', await lab('acme.apiToken'));
+        check(await page.isHidden(field('acme.zone')), '憑證：跟 DDNS 同一家（deSEC）時不顯示 Zone');
+        await page.check(`${field('acme.enabled')} input[type=checkbox]`);
+        await page.selectOption(`${field('acme.provider')} select`, 'cloudflare');
+        check(await lab('acme.apiToken') === 'Cloudflare API Token' && /要填 Cloudflare API Token/.test(await page.textContent(`${field('acme.apiToken')} .err-text`))
+            && await page.isDisabled('#btn-save') && await page.isVisible(field('acme.zone')), '憑證：另外選 Cloudflare 時要填那一家的 token（沒填不能存）');
+        await page.fill(`${field('acme.apiToken')} input`, 'example-cf-token');
+        check(!(await page.isVisible(`${field('acme.apiToken')} .err-text`)), '憑證：填了 token 就可以存');
+        check(/預設：自動（效期的 1\/3）/.test(await page.textContent(`${field('acme.renewDays')} .meta`)) && /預設：業者預設/.test(await page.textContent(`${field('acme.propagationSec')} .meta`))
+            && /1\/3/.test(await page.textContent(`${field('acme.renewDays')} .help`)) && /deSEC 與 DuckDNS 60 秒/.test(await page.textContent(`${field('acme.propagationSec')} .help`)),
+            '憑證：續期天數與等待秒數的 0 = 自動');
+        await page.fill(`${field('acme.renewDays')} input`, '0');
+        check(!(await page.isVisible(`${field('acme.renewDays')} .err-text`)), '憑證：續期天數可以填 0');
+        await page.selectOption(`${field('acme.provider')} select`, 'duckdns');
+        await page.fill(`${field('acme.domains')} textarea`, 'example.duckdns.org\n*.example.duckdns.org');
+        check(/不能同時申請 example\.duckdns\.org 與 \*\.example\.duckdns\.org/.test(await page.textContent(`${field('acme.domains')} .err-text`)), '憑證：DuckDNS 網域本身與萬用字元不能同時申請');
+        await page.fill(`${field('acme.domains')} textarea`, '');
+        await page.selectOption(`${field('acme.provider')} select`, 'cloudflare');
+        await page.uncheck(`${field('acme.enabled')} input[type=checkbox]`);
+        await shot('06f-acme-provider');
+        await page.click('#btn-save');
+        await page.waitForFunction(() => /已儲存並套用|失敗|沒有在 30 秒/.test(document.getElementById('save-msg').textContent) || !document.getElementById('login').hidden, null, { timeout: 40000 });
+        check(/已儲存並套用/.test(await page.textContent('#save-msg')), '儲存 DNS 業者', await page.textContent('#save-msg'));
+        // /api/config 把 token 遮起來（********），token 本身看設定檔
+        const u3 = (await page.evaluate(() => fetch('/api/config').then(r => r.json()))).user, f3 = JSON.parse(fs.readFileSync(cfgFile, 'utf-8'));
+        check(u3.ddns.apiToken === '********' && f3.ddns.apiToken === 'example-desec-token' && f3.acme.apiToken === 'example-cf-token', '設定：兩家的 token 分開存（設定頁讀回來是遮起來的）');
+        check(u3.ddns && u3.ddns.provider === 'desec' && JSON.stringify(u3.ddns.records) === '["example.dedyn.io"]' && !('enabled' in u3.ddns)
+            && u3.acme && u3.acme.provider === 'cloudflare' && !('renewDays' in u3.acme) && !('enabled' in u3.acme),
+            '設定：ddns.provider = desec、acme.provider = cloudflare 與各自的 token', JSON.stringify({ ddns: u3.ddns, acme: u3.acme }));
+        // 換業者時 token 還是原本那一家的：不能存（不把 deSEC 的 token 送給 DuckDNS）
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.waitForSelector(provSel);
+        await page.selectOption(provSel, 'duckdns');
+        check(/換了業者：這一欄還是 deSEC 的 token，請改填 DuckDNS Token/.test(await page.textContent(`${field('ddns.apiToken')} .err-text`)) && await page.isDisabled('#btn-save'),
+            '換業者沒改 token：不能存', await page.textContent(`${field('ddns.apiToken')} .err-text`));
+        await page.fill(`${field('ddns.apiToken')} input`, 'example-duck-token');
+        check(!(await page.isVisible(`${field('ddns.apiToken')} .err-text`)), '換業者並填了新的 token：可以存');
+        await page.click('#btn-discard');
+        check(await page.inputValue(provSel) === 'desec', '放棄變更：業者回到 deSEC');
+        // 狀態：業者、略過的功能（核心給的文字當純文字）、業者限制請求頻率
+        await page.route('**/api/ddns', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({
+            enabled: true, provider: 'duckdns', lastRun: Date.now() - 60000, error: '業者限制請求頻率，600 秒後再試', throttledUntil: Date.now() + 600000,
+            caps: { multiIp: false, httpsRecord: false, txt: true, ownerMark: false, proxied: false, readBack: false },
+            skipped: [{ what: 'multiIp', note: 'DuckDNS 只能放一個 IPv4，其他出口沒有發布 ' + XSS }, { what: 'httpsRecord', note: XSS }],
+            sources: [], records: [] }) }));
+        await page.click('#cfg-groups button[data-group=acme]');
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.waitForSelector('#panel-ddns[data-ready]');
+        const dp = await page.textContent('#panel-ddns');
+        check(/DNS 業者：DuckDNS/.test(dp) && /業者限制請求頻率：.*前不呼叫它的 API/.test(await page.textContent('#ddns-throttled')), 'DDNS 結果：業者與限制請求頻率', dp.slice(0, 300));
+        const sk = await page.textContent('#ddns-skipped');
+        check(/多出口：DuckDNS 只能放一個 IPv4/.test(sk) && sk.includes('HTTPS 記錄：' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
+            'DDNS 結果：略過的功能（核心給的文字當純文字，3.5.3）', sk);
+        await shot('06g-ddns-skipped');
+        await page.unroute('**/api/ddns');
         console.log('連線來源');
         await page.click('#cfg-groups button[data-group=access]');
         await page.waitForSelector('#panel-access[data-ready]');

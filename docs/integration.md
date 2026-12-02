@@ -927,9 +927,32 @@ DDNS 與內建 ACME 從「只有 Cloudflare」改成「DNS 業者」：`ddns.pro
 - `records[]` 的 `action: "kept"` 多一種 `note`：「這一輪的寫入次數到上限，下一輪再處理」（每個名稱每一族一輪最多寫入「這一組的筆數 + 4」次）。
 - 連續失敗第 3 次起，背景的 DDNS 間隔加倍（10、20、40 分鐘，最多 1 小時），成功一次就回到 `ddns.intervalMin`；`POST /api/ddns/update` 照樣立刻執行。
 
-`GET /api/acme` 多 `provider`（這次驗證用的業者）。`acme.renewDays` 的預設從 `30` 改成 `0`：剩下的天數少於效期的 1/3 就續期；`kuroshio cert-info --json` 的 `cert` 多 `lifetimeDays`（效期天數，四捨五入到天），`/api/acme` 的 `certInfo` 也是。
+`GET /api/acme` 多 `provider`（這次驗證用的業者）。`acme.renewDays` 的預設從 `30` 改成 `0`：剩下的天數少於效期的 1/3 就續期；`kuroshio cert-info <憑證檔>`（輸出 JSON）的 `cert` 多 `lifetimeDays`（效期天數，四捨五入到天），`/api/acme` 的 `certInfo` 也是。
 
 token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token 在網址的查詢字串，錯誤訊息只寫 `/update`）。
+
+### UCI（OpenWrt、Padavan 等用 UCI 文字檔的韌體）
+
+| UCI 鍵 | 對應 | 說明 |
+|---|---|---|
+| `ddns.provider` | `ddns.provider` | `cloudflare`（不寫 = 這個，舊設定行為不變）／`desec`／`duckdns` |
+| `cf_account.api_token` | Cloudflare 的 token | 沿用 |
+| `dns_account.desec_token` | deSEC 的 token | 3.6.0 新增的區段 `config dns_account 'dns_account'`（套件升級時自動補上） |
+| `dns_account.duckdns_token` | DuckDNS 的 token | 同上 |
+| `tls.acme_provider` | `acme.provider` | 憑證驗證用的業者；空白 = 跟 DDNS 同一家 |
+| `tls.acme_renew_days` | （只有 acme.sh 用） | 剩幾天續期；沒寫或 `0` = 自動（效期的 1/3） |
+
+- `ddns.apiToken` 照 `ddns.provider` 取對應的那一個 token；`acme.apiToken` 照 `tls.acme_provider` 取（空白就跟 DDNS 同一家）。每家的 token 分開存，換業者時不會蓋掉另一家的。
+- LuCI 呼叫的管理 API 白名單（`rpcd.sh`）：`/api/ddns`、`POST /api/ddns/update` 本來就在裡面；在設定頁註冊 deSEC 的 API 見下一節。OpenWrt 的憑證由 acme.sh 申請，不用 `/api/acme`。
+- OpenWrt 的 `acme.sh`（`/usr/libexec/kuroshio/acme.sh`）照下表呼叫 acme.sh，token 放在環境變數（不寫進指令列）：
+
+  | 業者 | acme.sh 參數 | 環境變數 |
+  |---|---|---|
+  | Cloudflare | `--dns dns_cf` | `CF_Token` |
+  | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN` |
+  | DuckDNS | `--dns dns_duckdns --dnssleep 60` | `DuckDNS_Token` |
+
+  `acme.sh cron`（每天一次）用 `kuroshio cert-info` 讀剩幾天與效期，剩下的天數少於效期的 1/3 才 `--renew --force`，沒到就不呼叫 acme.sh；讀不到憑證時照 `issue` 申請；憑證沒有涵蓋綁定網域、或 acme.sh 記錄的驗證方式跟現在的業者不同時，照現在的設定重新申請。結果記在 `/tmp/kuroshio-acme.log`。`acme.sh status` 照舊。第三方韌體的做法見 [PORTING.md](../PORTING.md#padavanpadavan-twdns-業者與憑證360-起)。
 
 ### 在設定頁註冊 deSEC（3.6.0 起）
 
