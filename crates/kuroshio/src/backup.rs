@@ -1563,6 +1563,27 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// deSEC 註冊的狀態（3.6.0 P7：等待中有密碼、完成後有 token）不進完整備份、不進分享檔，也匯入不了
+    #[test]
+    fn desec_signup_state_is_never_exported() {
+        let d = tmp("desec");
+        let loc = fill(&d);
+        let f = crate::dnsprov::desec_signup::FILE;
+        wj(
+            &d.join(f),
+            json!({ "state": "done", "domain": "example.dedyn.io", "token": "TOKEN-never-exported" }),
+        );
+        for kind in [Kind::Full, Kind::Share] {
+            let b = export(&loc, kind);
+            assert!(!b.files.contains_key(f), "{}", kind.name());
+            assert!(!String::from_utf8_lossy(&b.encode()).contains("TOKEN-never-exported"));
+            let raw = decompress(&b.encode(), MAX_BYTES).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("TOKEN-never-exported"), "{}", kind.name());
+            assert!(!allowed(kind, f), "匯入時也不收");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn round_trip_full_and_share() {
         let d = tmp("rt");

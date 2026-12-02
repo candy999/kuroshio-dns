@@ -6,7 +6,7 @@
 //! | 日誌（`Log`） | 日誌檔、`.log.old`、殘留的暫存檔 | 最先刪 |
 //! | 可省略（`Optional`） | 過濾清單的本機副本（`filter-lists/`） | 其次：只是少了「不用重新下載」 |
 //! | 可重建（`Rebuildable`） | 候選 IP、IP 網段分類、統計、常用網域、評測報表、下載的 CDN 範圍 | 其次（舊的、大的先刪），之後會重新學習 / 下載 |
-//! | 核心（`Core`） | CDN 網域驗證紀錄、節點池、永久 IPv6 節點、社群身分 / 金鑰 / 好友、設定、自訂規則、黑名單、憑證、其他不認識的檔案 | 絕不自動刪除 |
+//! | 核心（`Core`） | CDN 網域驗證紀錄、節點池、永久 IPv6 節點、社群身分 / 金鑰 / 好友、設定、自訂規則、黑名單、憑證、deSEC 註冊的狀態（`desec-signup.json`，不能重建的小檔）、其他不認識的檔案 | 絕不自動刪除 |
 
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -283,6 +283,8 @@ mod tests {
             "blacklist.txt",
             "custom-rules.txt",
             "acme/cert.pem",
+            // 3.6.0 P7：等驗證信時的密碼、註冊拿到的 token。刪掉就要重新註冊
+            "desec-signup.json",
             "something-new.bin",
         ] {
             assert_eq!(tier_of(core), Tier::Core, "{core}");

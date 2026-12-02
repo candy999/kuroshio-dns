@@ -2607,6 +2607,8 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         site.spawn();
         let _ = resolver.site.set(site);
     }
+    // 設定頁直接註冊 deSEC（3.6.0 P7）：等待中的註冊接著等（狀態在檔案裡，重新載入、重新啟動都一樣）
+    crate::dnsprov::desec_signup::Signup::from_cfg(cfg).spawn(state.cfg.clone(), state.reload.clone());
     // 憑證續期後自動重新匯入並更新綁定（只有 Windows）：IIS 站台（設定了 listen.doh.iisSite）、HTTP.sys 共用模式
     crate::iiscert::spawn_auto_sync(cfg, base_dir.clone(), persist_dir(cfg), encrypted.httpsys_port);
     let mut admin = None;
