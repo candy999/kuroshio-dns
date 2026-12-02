@@ -1,12 +1,14 @@
-//! 內建 ACME（Let's Encrypt，Cloudflare DNS-01，規格 07 第 3 節）
+//! 內建 ACME（Let's Encrypt，DNS-01，規格 07 第 3 節、規格 12 第 2～4、7 節）
 //!
 //! - 不用開 80 埠：在 `_acme-challenge.<網域>` 加 TXT 記錄驗證，完成後刪掉
+//! - DNS 業者：`acme.provider`（空白 = 跟著 `ddns.provider`）：Cloudflare、deSEC、DuckDNS
 //! - 憑證存成 PEM（DoT / DoQ / DoH / DoH3 用），CertStore 10 秒內自動換上，不用重啟
-//! - 開機時憑證不存在或快到期（`acme.renewDays`）就先申請，之後每天檢查一次
-//! - Cloudflare API Token 預設跟 DDNS 共用（權限：Zone → DNS → Edit、Zone → Zone → Read）
+//! - 開機時憑證不存在或快到期就先申請，之後每天檢查一次。`acme.renewDays = 0`（預設）= 剩下的天數少於
+//!   這張憑證效期的 1/3 就續期（90 天的是 30 天、64 天的是 21 天、45 天的是 15 天）
+//! - token 預設跟 DDNS 共用（同一家業者時；Cloudflare 的權限：Zone → DNS → Edit、Zone → Zone → Read）
 //! - OpenWrt 用 acme.sh（`/usr/libexec/kuroshio/acme.sh`）；ACME 用戶端只編進 `acme` 功能（Windows 版）
 
-use crate::cloudflare::Cloudflare;
+use crate::dnsprov::{self, Provider, TxtHandle};
 use anyhow::{bail, Result};
 use kuroshio_config::get;
 use serde_json::{json, Value};
@@ -20,9 +22,12 @@ pub const LETSENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.
 
 #[derive(Debug, Clone)]
 pub struct AcmeConfig {
+    /// DNS 業者：`cloudflare` / `desec` / `duckdns`
+    pub provider: String,
     pub directory: String,
     pub email: String,
     pub domains: Vec<String>,
+    /// 剩幾天續期；`0` = 自動（效期的 1/3）
     pub renew_days: i64,
     pub token: String,
     pub api: String,
@@ -31,7 +36,7 @@ pub struct AcmeConfig {
     pub key: PathBuf,
     /// ACME 帳號金鑰（只寫一次）
     pub account: PathBuf,
-    /// 加完 TXT 記錄後等多久再通知 CA（Cloudflare 通常幾秒就生效）
+    /// 加完 TXT 記錄後等多久再通知 CA（`acme.propagationSec = 0` = 業者預設：Cloudflare 15 秒、deSEC / DuckDNS 60 秒）
     pub propagation: Duration,
 }
 
@@ -97,21 +102,28 @@ impl AcmeConfig {
             "letsencrypt-staging" | "staging" => LETSENCRYPT_STAGING.to_string(),
             url => url.to_string(),
         };
-        let token = [s("acme.apiToken"), s("ddns.apiToken")]
-            .into_iter()
-            .find(|t| !t.is_empty())
-            .unwrap_or_default();
+        // 業者：空白 = 跟著 DDNS；token 與 API 網址只有同一家業者時才沿用 DDNS 的
+        let ddns_provider = Some(s("ddns.provider"))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "cloudflare".into());
+        let provider = Some(s("acme.provider"))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| ddns_provider.clone());
+        let same = provider == ddns_provider;
+        let pick = |own: &str, shared: &str| {
+            Some(s(own))
+                .filter(|t| !t.is_empty())
+                .or_else(|| Some(s(shared)).filter(|t| same && !t.is_empty()))
+        };
+        let token = dnsprov::resolve_token(cfg, &provider, &pick("acme.apiToken", "ddns.apiToken").unwrap_or_default());
         let (cert, key) = cert_paths(cfg, base);
         Some(AcmeConfig {
             directory,
             email: s("acme.email"),
             domains,
-            renew_days: get(cfg, "acme.renewDays").and_then(Value::as_i64).unwrap_or(30),
+            renew_days: get(cfg, "acme.renewDays").and_then(Value::as_i64).unwrap_or(0).max(0),
             token,
-            api: [s("acme.api"), s("ddns.api")]
-                .into_iter()
-                .find(|t| !t.is_empty())
-                .unwrap_or_else(|| "https://api.cloudflare.com/client/v4".into()),
+            api: pick("acme.api", "ddns.api").unwrap_or_else(|| dnsprov::default_api(&provider).into()),
             zone: [s("acme.zone"), s("ddns.zone")]
                 .into_iter()
                 .find(|t| !t.is_empty())
@@ -119,7 +131,11 @@ impl AcmeConfig {
             cert,
             key,
             account: state_dir.join("acme-account.json"),
-            propagation: Duration::from_secs(get(cfg, "acme.propagationSec").and_then(Value::as_u64).unwrap_or(15)),
+            propagation: match get(cfg, "acme.propagationSec").and_then(Value::as_u64).unwrap_or(0) {
+                0 => dnsprov::default_propagation(&provider),
+                n => Duration::from_secs(n),
+            },
+            provider,
         })
     }
 
@@ -127,21 +143,66 @@ impl AcmeConfig {
         if self.domains.is_empty() {
             bail!("沒有設定網域（domain，或 acme.domains / site.hostname / ddns.records）");
         }
+        if !dnsprov::PROVIDERS.contains(&self.provider.as_str()) {
+            bail!(
+                "不認識的 DNS 業者「{}」（acme.provider 只支援 cloudflare / desec / duckdns）",
+                kuroshio_net::text::clean_text(&self.provider, 32)
+            );
+        }
         if self.token.is_empty() {
-            bail!("沒有設定 Cloudflare API Token（acme.apiToken 或 ddns.apiToken）");
+            bail!(
+                "沒有設定 {}（acme.apiToken 或 ddns.apiToken）",
+                dnsprov::token_label(&self.provider)
+            );
+        }
+        if self.provider == "duckdns" {
+            dnsprov::duckdns::check_acme(&self.domains)?;
         }
         Ok(())
     }
 }
 
-/// 要不要申請：檔案不存在、讀不出來、剩不到 renew_days 天、或網域沒涵蓋全部 → 要
+/// 剩幾天就續期：`renew_days` 有填（> 0）照填；`0` = 自動，效期的 1/3（無條件捨去，至少 1 天）。
+/// 讀不到效期時用 30 天（3.5 的預設）
+pub fn renew_threshold(renew_days: i64, lifetime_days: Option<i64>) -> i64 {
+    if renew_days > 0 {
+        return renew_days;
+    }
+    match lifetime_days {
+        Some(l) if l > 0 => (l / 3).max(1),
+        _ => 30,
+    }
+}
+
+/// 同 [`renewal_reason`]，對已經讀出來的憑證資訊（[`crate::certinfo::read`] 的結果）判斷
+pub fn renewal_reason_info(info: &Value, domains: &[String], renew_days: i64) -> Option<String> {
+    let left = info["daysLeft"].as_i64().unwrap_or(-1);
+    let threshold = renew_threshold(renew_days, info["lifetimeDays"].as_i64());
+    if left < threshold {
+        return Some(format!("剩 {left} 天到期"));
+    }
+    if let Some(d) = domains.iter().find(|d| !crate::certinfo::covers(info, d)) {
+        return Some(format!("憑證沒有涵蓋 {d}"));
+    }
+    None
+}
+
+/// 要不要申請：檔案不存在、讀不出來、快到期（見 [`renew_threshold`]）、或網域沒涵蓋全部 → 要
 pub fn renewal_reason(cert: &Path, domains: &[String], renew_days: i64) -> Option<String> {
+    match crate::certinfo::read(cert) {
+        Err(e) => Some(e),
+        Ok(info) => renewal_reason_info(&info, domains, renew_days),
+    }
+}
+
+/// 憑證能不能用：檔案不存在、讀不出來、已經過期、或網域沒涵蓋全部 → 回傳原因（DDR、IIS / HTTP.sys 綁定用；不看續期）
+pub fn unusable_reason(cert: &Path, domains: &[String]) -> Option<String> {
     let info = match crate::certinfo::read(cert) {
         Err(e) => return Some(e),
         Ok(v) => v,
     };
     let left = info["daysLeft"].as_i64().unwrap_or(-1);
-    if left < renew_days {
+    if left < 0 {
         return Some(format!("剩 {left} 天到期"));
     }
     if let Some(d) = domains.iter().find(|d| !crate::certinfo::covers(&info, d)) {
@@ -157,19 +218,20 @@ pub fn challenge_name(domain: &str) -> String {
 
 pub struct Acme {
     pub cfg: AcmeConfig,
+    /// DNS 業者（不認識的業者：錯誤訊息，申請前就失敗）
     #[cfg_attr(not(feature = "acme"), allow(dead_code))]
-    cf: Cloudflare,
+    prov: std::result::Result<Provider, String>,
     status: Mutex<Value>,
     busy: tokio::sync::Mutex<()>,
 }
 
 impl Acme {
     pub fn new(cfg: AcmeConfig) -> Arc<Acme> {
-        let cf = Cloudflare::new(&cfg.api, &cfg.token, &cfg.zone);
+        let prov = Provider::new(&cfg.provider, &cfg.api, &cfg.token, &cfg.zone, None);
         Arc::new(Acme {
-            status: Mutex::new(json!({ "enabled": true, "domains": cfg.domains, "cert": cfg.cert })),
+            status: Mutex::new(json!({ "enabled": true, "provider": cfg.provider, "domains": cfg.domains, "cert": cfg.cert })),
             cfg,
-            cf,
+            prov,
             busy: tokio::sync::Mutex::new(()),
         })
     }
@@ -233,18 +295,22 @@ impl Acme {
         });
     }
 
-    /// 在 Cloudflare 加 TXT，回傳要清掉的 (名稱, id)
+    /// 在 DNS 業者加 TXT，回傳之後刪除要用的憑據
     #[cfg_attr(not(feature = "acme"), allow(dead_code))]
-    async fn publish(&self, name: &str, value: &str) -> Result<(String, String)> {
-        let id = self.cf.add_txt(name, value).await?;
-        Ok((name.to_string(), id))
+    pub async fn publish(&self, name: &str, value: &str) -> Result<TxtHandle> {
+        match &self.prov {
+            Ok(p) => p.add_txt(name, value).await,
+            Err(e) => bail!("{e}"),
+        }
     }
 
+    /// 刪掉驗證記錄（失敗只記 WARN）
     #[cfg_attr(not(feature = "acme"), allow(dead_code))]
-    async fn cleanup(&self, recs: &[(String, String)]) {
-        for (name, id) in recs {
-            if let Err(e) = self.cf.delete_record(name, id).await {
-                warn!("刪除驗證記錄 {name} 失敗：{e:#}");
+    pub async fn cleanup(&self, recs: &[TxtHandle]) {
+        let Ok(p) = &self.prov else { return };
+        for h in recs {
+            if let Err(e) = p.remove_txt(h).await {
+                warn!("刪除驗證記錄 {} 失敗：{e:#}", h.name);
             }
         }
     }
@@ -405,6 +471,131 @@ mod tests {
     fn challenge_names() {
         assert_eq!(challenge_name("a.example.net"), "_acme-challenge.a.example.net");
         assert_eq!(challenge_name("*.example.net"), "_acme-challenge.example.net");
+    }
+
+    /// 規格 12 第 7.3 節：`renewDays = 0` = 效期的 1/3（90 天的 30、64 天的 21、45 天的 15）；有填照填
+    #[test]
+    fn renewal_follows_lifetime() {
+        let info = |left: i64, life: i64| json!({ "daysLeft": left, "lifetimeDays": life, "san": "DNS:a.example.net" });
+        let d = ["a.example.net".to_string()];
+        for (life, keep, renew) in [(90, 31, 29), (64, 22, 20), (45, 16, 14)] {
+            assert!(
+                renewal_reason_info(&info(keep, life), &d, 0).is_none(),
+                "{life} 天的憑證剩 {keep} 天：不續"
+            );
+            assert_eq!(
+                renewal_reason_info(&info(renew, life), &d, 0),
+                Some(format!("剩 {renew} 天到期")),
+                "{life} 天的憑證剩 {renew} 天：續"
+            );
+        }
+        assert_eq!(renew_threshold(0, Some(90)), 30);
+        assert_eq!(renew_threshold(0, Some(64)), 21);
+        assert_eq!(renew_threshold(0, Some(45)), 15);
+        assert_eq!(renew_threshold(0, Some(2)), 1, "至少 1 天");
+        assert_eq!(renew_threshold(0, None), 30, "讀不到效期：30 天");
+        // 有填照填
+        assert!(renewal_reason_info(&info(29, 90), &d, 20).is_none());
+        assert!(renewal_reason_info(&info(19, 90), &d, 20).is_some());
+        assert!(renewal_reason_info(&info(40, 45), &d, 50).is_some());
+        // 網域沒涵蓋
+        assert_eq!(
+            renewal_reason_info(&info(60, 90), &["b.example.net".into()], 0),
+            Some("憑證沒有涵蓋 b.example.net".into())
+        );
+        // 預設是 0（自動）
+        let a = AcmeConfig::from_cfg(
+            &kuroshio_config::with_overrides(&json!({ "domain": "dns.example.com", "acme": { "enabled": true } })),
+            Path::new("/etc/kuroshio"),
+            Path::new("/etc/kuroshio/state"),
+        )
+        .unwrap();
+        assert_eq!(a.renew_days, 0);
+    }
+
+    /// 用真的憑證：`lifetimeDays` 從開始與到期日算；DDR / IIS 用的「能不能用」不看續期
+    #[test]
+    fn lifetime_from_real_cert() {
+        let dir = std::env::temp_dir().join(format!("kuroshio-acme-life-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, days_left: i64, life: i64| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let end = now + days_left * 86400 + 43200;
+            let mut p = rcgen::CertificateParams::new(vec!["a.example.net".to_string()]).unwrap();
+            p.not_after = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(end as u64);
+            p.not_before = p.not_after - std::time::Duration::from_secs(life as u64 * 86400 - 1);
+            let k = rcgen::KeyPair::generate().unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, p.self_signed(&k).unwrap().pem()).unwrap();
+            path
+        };
+        let d = ["a.example.net".to_string()];
+        let c = make("64.pem", 20, 64);
+        let info = crate::certinfo::read(&c).unwrap();
+        assert_eq!((info["daysLeft"].as_i64(), info["lifetimeDays"].as_i64()), (Some(20), Some(64)));
+        assert!(renewal_reason(&c, &d, 0).is_some(), "64 天的憑證剩 20 天：續");
+        assert!(unusable_reason(&c, &d).is_none(), "還沒過期：DDR / IIS 照樣能用");
+        let c = make("90.pem", 31, 90);
+        assert!(renewal_reason(&c, &d, 0).is_none(), "90 天的憑證剩 31 天：不續");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `acme.provider` 空白跟著 `ddns.provider`；token 與 API 網址只有同一家才沿用 DDNS 的；`propagationSec = 0` 用業者預設
+    #[test]
+    fn provider_selection() {
+        let base = Path::new("/etc/kuroshio");
+        let state = Path::new("/etc/kuroshio/state");
+        let a = |v: Value| AcmeConfig::from_cfg(&kuroshio_config::with_overrides(&v), base, state).unwrap();
+        let c = a(json!({ "domain": "dns.example.com", "acme": { "enabled": true }, "ddns": { "apiToken": "t" } }));
+        assert_eq!(
+            (c.provider.as_str(), c.token.as_str(), c.api.as_str()),
+            ("cloudflare", "t", dnsprov::cloudflare::API)
+        );
+        assert_eq!(c.propagation, Duration::from_secs(15));
+        let c = a(json!({ "domain": "example.dedyn.io", "acme": { "enabled": true }, "ddns": { "provider": "desec", "apiToken": "t" } }));
+        assert_eq!(
+            (c.provider.as_str(), c.token.as_str(), c.api.as_str()),
+            ("desec", "t", dnsprov::desec::API)
+        );
+        assert_eq!(c.propagation, Duration::from_secs(60));
+        // DDNS 用 DuckDNS、憑證用 Cloudflare 的自己網域：token 要另外填，不沿用 DuckDNS 的
+        let mut v = json!({ "domain": "dns.example.com", "acme": { "enabled": true, "provider": "cloudflare" },
+                            "ddns": { "provider": "duckdns", "apiToken": "d", "api": "http://192.0.2.1/update" } });
+        let c = a(v.clone());
+        assert_eq!(
+            (c.provider.as_str(), c.token.as_str(), c.api.as_str()),
+            ("cloudflare", "", dnsprov::cloudflare::API)
+        );
+        assert_eq!(
+            c.check().unwrap_err().to_string(),
+            "沒有設定 Cloudflare API Token（acme.apiToken 或 ddns.apiToken）"
+        );
+        v["acme"]["apiToken"] = json!("c");
+        v["acme"]["propagationSec"] = json!(5);
+        let c = a(v);
+        assert_eq!(c.token, "c");
+        assert_eq!(c.propagation, Duration::from_secs(5), "有填照填");
+        // DuckDNS：網域本身加萬用字元提早失敗；不在 duckdns.org 底下也失敗
+        let c = a(
+            json!({ "acme": { "enabled": true, "domains": ["example.duckdns.org", "*.example.duckdns.org"] },
+                           "ddns": { "provider": "duckdns", "apiToken": "d" } }),
+        );
+        assert_eq!(c.propagation, Duration::from_secs(60));
+        assert!(c.check().unwrap_err().to_string().contains("DuckDNS 一次只能放一筆驗證記錄"));
+        let c =
+            a(json!({ "acme": { "enabled": true, "domains": ["dns.example.com"] }, "ddns": { "provider": "duckdns", "apiToken": "d" } }));
+        assert_eq!(c.check().unwrap_err().to_string(), "DuckDNS 只能更新 duckdns.org 底下的名稱");
+        let c = a(json!({ "domain": "dns.example.com", "acme": { "enabled": true, "provider": "dynv6", "apiToken": "x" } }));
+        assert!(c.check().unwrap_err().to_string().contains("不認識的 DNS 業者"));
+        let acme = Acme::new(a(
+            json!({ "domain": "example.dedyn.io", "acme": { "enabled": true }, "ddns": { "provider": "desec", "apiToken": "secret-token" } }),
+        ));
+        let st = acme.status();
+        assert_eq!(st["provider"], "desec");
+        assert!(!st.to_string().contains("secret-token"), "狀態不含 token");
     }
 
     #[test]

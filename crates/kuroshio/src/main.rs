@@ -68,7 +68,7 @@ enum Cmd {
         #[arg(short, long, default_value_os_t = default_config_path())]
         config: PathBuf,
     },
-    /// 內建 ACME：`kuroshio acme issue [--force]` 立即申請 / 續期（Cloudflare DNS 驗證）
+    /// 內建 ACME：`kuroshio acme issue [--force]` 立即申請 / 續期（DNS 驗證：Cloudflare、deSEC、DuckDNS）
     Acme {
         /// issue（需要時申請）或 status
         action: String,

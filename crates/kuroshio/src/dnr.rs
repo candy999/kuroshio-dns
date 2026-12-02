@@ -91,7 +91,7 @@ pub fn plan(cfg: &Value, lan: &[IpAddr], base: &Path) -> Plan {
     // 憑證要存在、沒過期、而且涵蓋這個網域：否則裝置連得上也會驗證失敗
     let cert_ok = |proto: &str| -> Result<(), String> {
         let c = cert_of(cfg, proto, base).ok_or("沒有憑證")?;
-        match crate::acme::renewal_reason(&c, std::slice::from_ref(&adn), 0) {
+        match crate::acme::unusable_reason(&c, std::slice::from_ref(&adn)) {
             None => Ok(()),
             Some(why) => Err(format!("憑證 {}：{why}", c.display())),
         }

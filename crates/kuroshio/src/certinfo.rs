@@ -3,7 +3,8 @@
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// 讀 PEM 憑證（第一張），回傳主體、簽發者、網域、有效期間、剩幾天
+/// 讀 PEM 憑證（第一張），回傳主體、簽發者、網域、有效期間、剩幾天、效期幾天（`lifetimeDays`，四捨五入到天：
+/// Let's Encrypt 的 90 天憑證實際是 90 天少 1 秒）
 pub fn read(path: &Path) -> Result<Value, String> {
     let pem = match std::fs::read(path) {
         Ok(b) => b,
@@ -34,6 +35,7 @@ pub fn read(path: &Path) -> Result<Value, String> {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let days_left = (v.not_after.timestamp() - now).div_euclid(86400);
+    let lifetime = (v.not_after.timestamp() - v.not_before.timestamp() + 43200).div_euclid(86400);
     Ok(json!({
         "subject": cert.subject().to_string(),
         "issuer": cert.issuer().to_string(),
@@ -41,6 +43,7 @@ pub fn read(path: &Path) -> Result<Value, String> {
         "validFrom": v.not_before.to_rfc2822().unwrap_or_default(),
         "validTo": v.not_after.to_rfc2822().unwrap_or_default(),
         "daysLeft": days_left,
+        "lifetimeDays": lifetime,
     }))
 }
 

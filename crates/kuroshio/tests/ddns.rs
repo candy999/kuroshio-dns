@@ -24,6 +24,10 @@ struct Cf {
     records: Vec<Value>,
     calls: Vec<String>,
     next_id: u32,
+    /// API 回 429（帶這個 Retry-After 秒數）
+    throttle: Option<u32>,
+    /// 會改記錄的 API 回 500
+    fail_writes: bool,
 }
 
 impl Cf {
@@ -84,10 +88,19 @@ async fn mock(state: Arc<Mutex<Cf>>) -> SocketAddr {
                 let (method, path) = (p.next().unwrap().to_string(), p.next().unwrap().to_string());
                 assert!(path == "/trace" || head.contains("Authorization: Bearer TOKEN"), "API 要帶權杖");
                 let mut code = 200;
+                let mut extra = String::new();
                 let resp = {
                     let mut st = st.lock().unwrap();
                     st.calls.push(format!("{method} {}", path.split('?').next().unwrap()));
-                    if path == "/trace" {
+                    if let (Some(t), false) = (st.throttle, path == "/trace") {
+                        code = 429;
+                        extra = format!("Retry-After: {t}\r\n");
+                        json!({ "success": false, "errors": [{ "code": 971, "message": "Please wait and consider throttling your request speed" }] })
+                            .to_string()
+                    } else if path != "/trace" && method != "GET" && st.fail_writes {
+                        code = 500;
+                        json!({ "success": false, "errors": [{ "code": 1000, "message": "internal error" }] }).to_string()
+                    } else if path == "/trace" {
                         if st.fail_all || st.fail_peers.contains(&peer.ip()) {
                             code = 500;
                             String::new()
@@ -132,7 +145,7 @@ async fn mock(state: Arc<Mutex<Cf>>) -> SocketAddr {
                     }
                 };
                 let out = format!(
-                    "HTTP/1.1 {code} {}\r\nContent-Length: {}\r\n\r\n{resp}",
+                    "HTTP/1.1 {code} {}\r\n{extra}Content-Length: {}\r\n\r\n{resp}",
                     if code == 200 { "OK" } else { "Error" },
                     resp.len()
                 );
@@ -647,4 +660,145 @@ async fn legacy_takeover_and_foreign_records() {
     let r = d.update(false).await;
     assert_eq!(actions(&r, "A"), vec![pair("192.0.2.50", "kept"), pair("203.0.113.9", "updated")]);
     assert_eq!(st.lock().unwrap().contents("A", NAME), vec!["192.0.2.50", "203.0.113.9"]);
+}
+
+// ---------------- 3.6.0 P1：DNS 業者介面（規格 12 第 2 節） ----------------
+
+/// 拆成「計畫」與「執行」之後，Cloudflare 的 API 呼叫順序跟 3.5 一樣
+#[tokio::test]
+async fn cloudflare_call_order_unchanged() {
+    let st = state("203.0.113.5");
+    let addr = mock(st.clone()).await;
+    let d = Ddns::new(cfg(addr, None));
+    let r = d.update(false).await;
+    assert_eq!(r["provider"], "cloudflare");
+    assert_eq!(r["caps"]["multiIp"], true);
+    assert_eq!(r["skipped"], json!([]));
+    assert_eq!(r["throttledUntil"], Value::Null);
+    assert_eq!(
+        st.lock().unwrap().calls,
+        [
+            "GET /trace",
+            "GET /zones",
+            "GET /zones",
+            "GET /zones/Z1/dns_records",
+            "POST /zones/Z1/dns_records",
+            "GET /zones",
+            "GET /zones/Z1/dns_records",
+        ],
+        "偵測 → 找 zone → 讀 A → 建立 → 檢查沒開的 AAAA"
+    );
+    st.lock().unwrap().calls.clear();
+    st.lock().unwrap().ip = "203.0.113.77".into();
+    d.update(false).await;
+    assert_eq!(
+        st.lock().unwrap().calls,
+        [
+            "GET /trace",
+            "GET /zones",
+            "GET /zones/Z1/dns_records",
+            "PATCH /zones/Z1/dns_records/R1"
+        ],
+        "（3.5 每次對帳都從記錄名稱開始找 zone：沒有快取的那一層會再問一次）"
+    );
+}
+
+/// 429 + Retry-After：這段期間不再呼叫業者的 API，狀態有 throttledUntil
+#[tokio::test]
+async fn throttle_follows_retry_after() {
+    let st = state("203.0.113.5");
+    st.lock().unwrap().throttle = Some(120);
+    let addr = mock(st.clone()).await;
+    let d = Ddns::new(cfg(addr, None));
+    let before = kuroshio::fetch::now_ms();
+    let r = d.update(false).await;
+    let until = r["throttledUntil"].as_u64().expect("有 throttledUntil");
+    assert!(until >= before + 119_000 && until <= kuroshio::fetch::now_ms() + 120_000, "{r}");
+    assert_eq!(r["records"][0]["action"], "error");
+    assert!(
+        r["records"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("業者限制請求頻率，120 秒後再試"),
+        "{r}"
+    );
+    assert_eq!(
+        st.lock().unwrap().calls.iter().filter(|c| c.starts_with("GET /zones")).count(),
+        1,
+        "被限制之後同一輪也不再呼叫"
+    );
+    assert!(d.next_wait() >= std::time::Duration::from_secs(118), "下一輪至少等到限制結束");
+
+    // 限制期間（伺服器已經恢復也一樣）：完全不呼叫，狀態保留 throttledUntil
+    st.lock().unwrap().throttle = None;
+    let n = st.lock().unwrap().calls.len();
+    for force in [false, true] {
+        let r = d.update(force).await;
+        assert_eq!(r["throttledUntil"].as_u64(), Some(until));
+        assert!(r["error"].as_str().unwrap().contains("業者限制請求頻率"), "{r}");
+    }
+    assert_eq!(st.lock().unwrap().calls.len(), n, "120 秒內沒有任何請求");
+}
+
+/// 連續失敗：第 3 次起間隔加倍（10、20、40 分鐘），最多 1 小時；成功一次就回到 intervalMin
+#[tokio::test]
+async fn backoff_after_consecutive_failures() {
+    let st = state("203.0.113.5");
+    st.lock().unwrap().fail_writes = true;
+    let addr = mock(st.clone()).await;
+    let d = Ddns::new(cfg(addr, None));
+    assert_eq!(d.next_wait(), std::time::Duration::from_secs(300));
+    let mut got = Vec::new();
+    for _ in 0..7 {
+        let r = d.update(false).await;
+        assert_eq!(r["records"][0]["action"], "error", "{r}");
+        got.push(d.next_wait().as_secs() / 60);
+    }
+    assert_eq!(got, [5, 5, 10, 20, 40, 60, 60]);
+    st.lock().unwrap().fail_writes = false;
+    let r = d.update(false).await;
+    assert_eq!(r["records"][0]["action"], "created");
+    assert_eq!(d.next_wait(), std::time::Duration::from_secs(300), "成功一次就回到 intervalMin");
+}
+
+/// 每個名稱每一族一輪最多寫入「這一組的筆數 + 4」次，超過的留到下一輪
+#[tokio::test]
+async fn write_limit_per_run() {
+    let st = state("203.0.113.5");
+    {
+        let mut s = st.lock().unwrap();
+        for i in 1..=10 {
+            s.add("A", NAME, &format!("192.0.2.{i}"), Some(MARK));
+        }
+    }
+    let addr = mock(st.clone()).await;
+    let mut c = cfg(addr, None);
+    c.gone_runs = 1;
+    let d = Ddns::new(c);
+    let r = d.update(false).await;
+    assert_eq!(st.lock().unwrap().mutations(), 1 + 4, "1 筆改寫 + 4 筆刪除");
+    assert!(r["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["note"] == "這一輪的寫入次數到上限，下一輪再處理"));
+    assert_eq!(st.lock().unwrap().contents("A", NAME).len(), 6);
+    let n = st.lock().unwrap().mutations();
+    d.update(false).await;
+    assert!(st.lock().unwrap().mutations() - n <= 5);
+    assert_eq!(st.lock().unwrap().contents("A", NAME), vec!["203.0.113.5"]);
+}
+
+/// 不認識的業者：不猜，DDNS 停用並寫原因
+#[tokio::test]
+async fn unknown_provider_is_an_error() {
+    let st = state("203.0.113.5");
+    let addr = mock(st.clone()).await;
+    let mut c = cfg(addr, None);
+    c.provider = "dynv6".into();
+    let d = Ddns::new(c);
+    assert!(d.status()["error"].as_str().unwrap().contains("不認識的 DNS 業者"));
+    let r = d.update(true).await;
+    assert!(r["error"].as_str().unwrap().contains("不認識的 DNS 業者"));
+    assert!(st.lock().unwrap().calls.is_empty());
 }

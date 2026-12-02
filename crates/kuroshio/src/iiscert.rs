@@ -424,7 +424,7 @@ mod imp {
         }
         let (cert, key) = cert_files(cfg, base);
         let m = load(&cert, &key)?;
-        if let Some(why) = crate::acme::renewal_reason(&cert, std::slice::from_ref(&domain), 0) {
+        if let Some(why) = crate::acme::unusable_reason(&cert, std::slice::from_ref(&domain)) {
             if !force {
                 bail!("憑證 {} 不能用在 {domain}：{why}（確定要用請加 --force）", cert.display());
             }

@@ -658,6 +658,20 @@ mod tests {
             assert_eq!(get(&d, k), Some(&json!([])), "{k}");
         }
         assert_eq!(get(&d, "ddns.ipv4"), Some(&json!(true)));
+        // 3.6.0 P1～P3、P6（規格 12 第 2.3、7.1 節）：DNS 業者、續期跟著效期走
+        assert_eq!(
+            get(&d, "ddns.provider"),
+            Some(&json!("cloudflare")),
+            "沒寫業者 = Cloudflare（舊設定行為不變）"
+        );
+        assert_eq!(get(&d, "acme.provider"), Some(&json!("")), "空白 = 跟著 ddns.provider");
+        assert_eq!(get(&d, "acme.apiToken"), Some(&json!("")), "空白 = 同一家業者時用 ddns.apiToken");
+        assert_eq!(
+            get(&d, "acme.propagationSec"),
+            Some(&json!(0)),
+            "0 = 業者預設（Cloudflare 15、deSEC / DuckDNS 60 秒）"
+        );
+        assert_eq!(get(&d, "acme.renewDays"), Some(&json!(0)), "0 = 剩下的天數少於效期的 1/3 就續期");
         assert_eq!(get(&d, "ddns.ipv6"), Some(&json!(false)), "中華電信常擋 IPv6 連入：AAAA 預設不發布");
         assert_eq!(get(&d, "system.testHooks"), Some(&json!(false)), "測試開關預設關（3.5.0 C9）");
         assert_eq!(

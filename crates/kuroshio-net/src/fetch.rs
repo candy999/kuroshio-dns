@@ -174,7 +174,7 @@ pub async fn get_status(
         &Validators::default(),
         max,
         timeout,
-        true,
+        false,
         None,
         Some(&mut st),
         &mut Each(on_chunk),
@@ -189,6 +189,36 @@ pub async fn get_status(
 /// 送出請求並把整個回應讀進記憶體（API 用，回應小）；任何狀態碼都回傳
 pub async fn request(url: &str, req: &Request<'_>, max: u64, timeout: Duration) -> Result<(u16, Vec<u8>)> {
     request_from(url, req, max, timeout, None).await
+}
+
+/// [`request_meta`] 的結果：狀態碼、內容與 `Retry-After`
+#[derive(Debug, Clone, Default)]
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub retry_after: Option<String>,
+}
+
+/// 同 `request`，另外回傳 `Retry-After`（API 被限制請求頻率時照對方要求的時間再試）
+pub async fn request_meta(url: &str, req: &Request<'_>, max: u64, timeout: Duration) -> Result<Response> {
+    let mut body = Vec::new();
+    let mut st = Status {
+        code: 0,
+        retry_after: None,
+    };
+    let mut sink = Each(|c: &[u8]| {
+        body.extend_from_slice(c);
+        Ok(())
+    });
+    let status = match stream(url, req, &Validators::default(), max, timeout, true, None, Some(&mut st), &mut sink).await? {
+        Outcome::Done { status, .. } => status,
+        Outcome::NotModified => 304,
+    };
+    Ok(Response {
+        status,
+        body,
+        retry_after: st.retry_after,
+    })
 }
 
 /// 同 `request`，但指定從哪個本機位址 / 網卡連出去（`None` = 系統預設路由）。
@@ -272,6 +302,9 @@ async fn stream(
                 k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
             })
         };
+        if let Some(st) = early.as_deref_mut() {
+            st.retry_after = header("retry-after");
+        }
         match status {
             301 | 302 | 303 | 307 | 308 if r.method == "GET" => {
                 let loc = header("location").ok_or_else(|| anyhow!("轉址沒有 Location"))?;
@@ -287,10 +320,8 @@ async fn stream(
             304 => return Ok(Outcome::NotModified),
             200 => {}
             // `get_status`：不是 200 就不讀內容，把狀態碼與 Retry-After 交回去
-            _ if early.is_some() => {
-                if let Some(st) = early.as_deref_mut() {
-                    st.retry_after = header("retry-after");
-                }
+            // （`request_meta` 是任何狀態碼都讀內容，Retry-After 上面已經記下來）
+            _ if early.is_some() && !any_status => {
                 return Ok(Outcome::Done {
                     status,
                     bytes: 0,
