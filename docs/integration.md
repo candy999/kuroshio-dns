@@ -908,6 +908,28 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 - 重新載入設定時排隊中的工作與執行中被中斷的工作排回新的一輪（60 秒內有效；手動的照樣優先），日誌「重新載入：保留排隊中的工作 N 個（…）」「…重新載入時中斷，重新執行」。被中斷的那一次重跑時原因保留原本的在前面（例如「手動 (管理介面)；重新載入時中斷，重新執行」，`/api/jobs` 的 `running.reason`、`state.<名稱>.reason` 也是這個），工作照樣看得出是手動（tw-ip 手動時不看清單幾天、一定重新產生；3.5.0 第一階段後修正，Windows W23），但重排的那一筆不標手動優先（`priority: false`）；同一個工作連續因為重新載入中斷 2 次就不再自動排回（WARN）；保留不了的寫「重新載入：取消排隊中的 `<名稱>`（工作已停用）」。程式結束時不交接（F14）。
 - 查詢紀錄開、關各一行 INFO（F6）。節點池測速的日誌：被限流時 WARN「[cloudflare] 測速被對方限流（HTTP 429）：這一輪不再對它測速，沿用上一輪的速度與參考值；排序照延遲」，其他失敗印「沒量到（HTTP 403）」「沒量到（連線失敗）」，不再印「0 MB/s」；快測那一行印實際量到的速度（F6、F15）。
 
+## DNS 業者（3.6.0 起）
+
+DDNS 與內建 ACME 從「只有 Cloudflare」改成「DNS 業者」：`ddns.provider` 是 `cloudflare`（預設）、`desec` 或 `duckdns`，`acme.provider` 空白 = 跟 DDNS 同一家。規格見 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 2～4 節，使用說明見[網域、憑證與 DDNS](guide/domain-acme-ddns.md)。
+
+`GET /api/ddns`（與 `POST /api/ddns/update` 的回應）多：
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `provider` | string | `cloudflare`／`desec`／`duckdns`；設定的值不認識時照原樣，`error` 寫「不認識的 DNS 業者…」，DDNS 停用 |
+| `caps` | object | 這家業者的能力：`multiIp`（同一個名稱多個 IP）、`httpsRecord`、`txt`、`ownerMark`（能標記黑潮建立的記錄）、`proxied`、`readBack`（讀得到目前的記錄） |
+| `skipped` | array | 因為業者能力不足而略過的功能：`[{ "what": "multiIp"｜"httpsRecord"｜"proxied", "note": 說明 }]`；`note` 是給人看的文字，介面請當純文字顯示 |
+| `throttledUntil` | number \| null | 業者限制請求頻率（HTTP 429）時，到什麼時候（Unix 毫秒）不再呼叫它的 API；這段期間 `error` 是「業者限制請求頻率，N 秒後再試」，`records`、`sources` 保留上次的結果 |
+
+- deSEC 的 `records[]` 多 `ttl`（實際用的 TTL：`ddns.ttl = 1` 時是網域的最小 TTL）。
+- DuckDNS 的 `records[].action` 照業者的回應：`updated`（UPDATED）或 `unchanged`（NOCHANGE）。
+- `records[]` 的 `action: "kept"` 多一種 `note`：「這一輪的寫入次數到上限，下一輪再處理」（每個名稱每一族一輪最多寫入「這一組的筆數 + 4」次）。
+- 連續失敗第 3 次起，背景的 DDNS 間隔加倍（10、20、40 分鐘，最多 1 小時），成功一次就回到 `ddns.intervalMin`；`POST /api/ddns/update` 照樣立刻執行。
+
+`GET /api/acme` 多 `provider`（這次驗證用的業者）。`acme.renewDays` 的預設從 `30` 改成 `0`：剩下的天數少於效期的 1/3 就續期；`kuroshio cert-info --json` 的 `cert` 多 `lifetimeDays`（效期天數，四捨五入到天），`/api/acme` 的 `certInfo` 也是。
+
+token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token 在網址的查詢字串，錯誤訊息只寫 `/update`）。
+
 ## 重新載入不斷線（3.4.0 起）
 
 重新載入設定（SIGHUP、設定頁存檔）時，舊的一輪要完全結束才建新的一輪，中間有 0.2～0.4 秒沒有人在聽。3.4.0 起監聽 socket 留在程式裡，不跟著舊的一輪關掉：

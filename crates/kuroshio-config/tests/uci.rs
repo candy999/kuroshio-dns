@@ -1050,3 +1050,80 @@ fn uci_filter_list_probe() {
     assert_eq!(sampled.len(), 1, "{sampled:?}");
     assert!(sampled[0].ends_with("/tif.mini.txt"), "{sampled:?}");
 }
+
+// ---------------- 3.6.0 DNS 業者（規格 12 第 5.1 節） ----------------
+
+fn with_accounts(provider: Option<&str>, acme_provider: Option<&str>) -> String {
+    let mut t = default_text()
+        .replace(
+            "config cf_account 'cf_account'\n\toption api_token ''",
+            "config cf_account 'cf_account'\n\toption api_token 'cf-token'",
+        )
+        .replace(
+            "config ddns 'ddns'\n\toption enabled '0'",
+            &format!(
+                "config ddns 'ddns'\n\toption enabled '1'{}",
+                provider.map(|p| format!("\n\toption provider '{p}'")).unwrap_or_default()
+            ),
+        );
+    if let Some(a) = acme_provider {
+        t = t.replace("config tls 'tls'\n", &format!("config tls 'tls'\n\toption acme_provider '{a}'\n"));
+    }
+    t + "\nconfig dns_account 'dns_account'\n\toption desec_token 'desec-token'\n\toption duckdns_token 'duck-token'\n"
+}
+
+/// 三家各自取對的 token；沒有 `provider` 的舊設定 = Cloudflare；`acme_provider` 另外選時取那一家的 token
+#[test]
+fn dns_provider_tokens() {
+    assert!(default_text().contains("config cf_account 'cf_account'\n\toption api_token ''"));
+    assert!(default_text().contains("config tls 'tls'\n"));
+    for (p, token) in [
+        (None, "cf-token"),
+        (Some("cloudflare"), "cf-token"),
+        (Some("desec"), "desec-token"),
+        (Some("duckdns"), "duck-token"),
+    ] {
+        let c = load(&with_accounts(p, None), &env());
+        assert_eq!(g(&c, "ddns.provider"), &json!(p.unwrap_or("cloudflare")), "{p:?}");
+        assert_eq!(g(&c, "ddns.apiToken"), &json!(token), "{p:?}");
+        // 跟 DDNS 同一家：不另外輸出（核心沿用 ddns 的業者與 token）
+        let raw = overrides(&parse_text(&with_accounts(p, None)).unwrap(), &env());
+        assert!(get(&raw, "acme").is_none(), "{p:?}");
+        assert_eq!(g(&c, "acme.provider"), &json!(""));
+        assert_eq!(g(&c, "acme.apiToken"), &json!(""));
+    }
+    // DDNS 用 DuckDNS、憑證用 Cloudflare：取 Cloudflare 的 token
+    let c = load(&with_accounts(Some("duckdns"), Some("cloudflare")), &env());
+    assert_eq!(g(&c, "ddns.apiToken"), &json!("duck-token"));
+    assert_eq!(g(&c, "acme.provider"), &json!("cloudflare"));
+    assert_eq!(g(&c, "acme.apiToken"), &json!("cf-token"));
+    assert_eq!(g(&c, "acme.enabled"), &json!(false), "OpenWrt 用 acme.sh，不啟用內建 ACME");
+    let c = load(&with_accounts(None, Some("desec")), &env());
+    assert_eq!(g(&c, "acme.apiToken"), &json!("desec-token"));
+    // 沒有 dns_account 區段（舊設定）：deSEC 的 token 是空的，不會拿到 Cloudflare 的
+    let old = default_text().replace(
+        "config ddns 'ddns'\n\toption enabled '0'",
+        "config ddns 'ddns'\n\toption enabled '1'\n\toption provider 'desec'",
+    );
+    assert_eq!(g(&load(&old, &env()), "ddns.apiToken"), &json!(""));
+    // 不認識的業者：照原樣交給核心（核心記錯誤並停用 DDNS），token 不猜
+    let c = load(&with_accounts(Some("dynv6"), None), &env());
+    assert_eq!(g(&c, "ddns.provider"), &json!("dynv6"));
+    assert_eq!(g(&c, "ddns.apiToken"), &json!(""));
+}
+
+/// 附帶的 OpenWrt 預設設定檔：寫明 provider 與 dns_account 區段，轉換後跟 defaults.json 一樣
+#[test]
+fn shipped_uci_config_dns_provider() {
+    let shipped = shipped_text();
+    assert!(shipped.contains("option provider 'cloudflare'"));
+    assert!(shipped.contains("config dns_account 'dns_account'"));
+    let v = parse_text(&shipped).unwrap();
+    assert_eq!(v["values"]["dns_account"]["desec_token"], json!(""));
+    assert_eq!(v["values"]["dns_account"]["duckdns_token"], json!(""));
+    assert_eq!(v["values"]["tls"]["acme_provider"], json!(""));
+    let c = load(&shipped, &env());
+    for k in ["ddns.provider", "acme.provider", "acme.apiToken"] {
+        assert_eq!(g(&c, k), g(&defaults(), k), "{k}");
+    }
+}

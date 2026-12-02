@@ -1,32 +1,35 @@
-//! DDNS（對齊 2.x 的 lib/ddns.js）：公網 IP 變了就用 Cloudflare API 更新 DNS 記錄
+//! DDNS（對齊 2.x 的 lib/ddns.js）：公網 IP 變了就透過 DNS 業者（Cloudflare / deSEC / DuckDNS）更新 DNS 記錄
 //!
 //! - IP 來源：`web` = 問 Cloudflare 的 /cdn-cgi/trace（用 IP 位址連線，分得出 IPv4 / IPv6）；`interface` = 讀本機網卡
 //! - 多網卡 / 多出口（`ddns.interfaces`）：每張網卡各偵測一次（`web` 會從那張網卡連出去問），
-//!   一個名稱可以同時有好幾筆 A / AAAA 記錄；沒有指定網卡 = 系統預設路由
+//!   一個名稱可以同時有好幾筆 A / AAAA 記錄；沒有指定網卡 = 系統預設路由。
+//!   業者只能放一個 IP（DuckDNS）時只發布預設路由的（有指定網卡時用清單裡第一個偵測成功的），其他寫進狀態的 `skipped`
 //! - IPv6 預設不發布（`ddns.ipv6 = false`）：中華電信的線路常常擋掉連入的 IPv6
-//! - 只在 IP 變了、或距上次確認超過 forceHours 才呼叫 API（Cloudflare API 有頻率限制）
-//! - 記錄以「一組 IP」對帳：少的建立、內容要換的就地更新、不再使用的刪除。
-//!   **正確優先**：
+//! - 只在 IP 變了、或距上次確認超過 forceHours 才呼叫 API（業者 API 有頻率限制）；
+//!   連續失敗第 3 次起間隔加倍（最多 1 小時），被限制請求頻率（429）時照 `Retry-After` 延後
+//! - 記錄以「一組 IP」對帳：先算計畫（[`dnsprov::plan`]，純函式），再交給業者執行。**正確優先**：
 //!   - 偵測失敗（問不到）不代表出口不見了：保留上次的記錄，整族都問不到時完全不動
 //!   - 只有在同一族還有其他出口偵測成功、而且這個 IP 連續 `GONE_RUNS` 次都確定不在了，才刪除
-//!   - 只刪除黑潮 DNS 自己建立 / 接手的記錄（記錄的 comment 有 `kuroshio-ddns`）；
-//!     其他類型、其他名稱、別人手動加的記錄一律不動
+//!   - 只刪除黑潮 DNS 自己建立 / 接手的記錄（Cloudflare：記錄的 comment 有 `kuroshio-ddns`；
+//!     deSEC：`ddns.records` 裡的名稱的 A / AAAA 整組由黑潮管理）；其他類型、其他名稱、別人手動加的記錄一律不動
 //!   - 關掉某一族（例如 `ddns.ipv6 = false`）：下次執行時刪掉自己發布的那一族記錄並記到日誌
+//!   - 每個名稱每一族一輪的寫入次數有上限，超過的留到下一輪
 //! - 選用：發布網域的 HTTPS 記錄（`alpn="h3,h2"`），讓瀏覽器第一次連線就用 HTTP/3（規格 07 第 2.3 節）
 
-use crate::cloudflare::Cloudflare;
+use crate::dnsprov::{self, ApplyError, Op, Provider, RType, Settings, UpdKind, Why};
 use crate::netif::{self, Iface};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use kuroshio_net::fetch::{request_from, LocalBind, Request};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// 黑潮 DNS 建立 / 接手的記錄在 Cloudflare 上的註解（comment）：只有帶這個標記的記錄才會被刪除
-pub const MARK: &str = "kuroshio-ddns";
+pub use crate::dnsprov::MARK;
 
 /// 一個 IP 連續幾次「確定不在任何出口上」才刪除它的記錄
 pub const GONE_RUNS: u32 = 3;
@@ -51,6 +54,8 @@ impl IfaceSel {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// DNS 業者：`cloudflare` / `desec` / `duckdns`（其他值：記錯誤並停用 DDNS，不猜）
+    pub provider: String,
     pub api_token: String,
     pub records: Vec<String>,
     pub zone: String,
@@ -72,11 +77,14 @@ pub struct Config {
     pub https_ports: (u16, u16),
     /// 連續幾次確定不在了才刪除（預設 `GONE_RUNS`）
     pub gone_runs: u32,
+    /// 狀態目錄（DuckDNS 讀不到目前的記錄，發布過什麼記在這裡）；None = 只記在記憶體
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
+            provider: "cloudflare".into(),
             api_token: String::new(),
             records: Vec::new(),
             zone: String::new(),
@@ -90,10 +98,11 @@ impl Default for Config {
             interfaces: Vec::new(),
             url4: "https://1.1.1.1/cdn-cgi/trace".into(),
             url6: "https://[2606:4700:4700::1111]/cdn-cgi/trace".into(),
-            api: "https://api.cloudflare.com/client/v4".into(),
+            api: dnsprov::cloudflare::API.into(),
             https_record: None,
             https_ports: (443, 443),
             gone_runs: GONE_RUNS,
+            state_dir: None,
         }
     }
 }
@@ -182,8 +191,9 @@ impl Config {
             && kuroshio_config::get(cfg, "listen.doh.enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let provider = s("provider", "cloudflare").trim().to_string();
         Some(Config {
-            api_token: s("apiToken", ""),
+            api_token: dnsprov::resolve_token(cfg, &provider, s("apiToken", "").trim()),
             records: g("records")
                 .and_then(Value::as_array)
                 .map(|a| {
@@ -205,14 +215,21 @@ impl Config {
             interfaces: interfaces_from_cfg(cfg),
             url4: s("url4", &d.url4),
             url6: s("url6", &d.url6),
-            api: s("api", &d.api),
+            api: s("api", dnsprov::default_api(&provider)),
             https_record: (b("httpsRecord", true) && h3 && !domain.is_empty()).then_some(domain),
             https_ports: {
                 let tls = crate::app::doh_uses_tls(cfg, &crate::app::config_dir(cfg));
                 (crate::app::public_doh_port(cfg, tls), crate::app::public_doh3_port(cfg, tls))
             },
             gone_runs: GONE_RUNS,
+            state_dir: Some(crate::app::persist_dir(cfg)),
+            provider,
         })
+    }
+
+    /// 這個業者用的 TTL 設定值（`1` = 業者自動）
+    fn ttl32(&self) -> u32 {
+        self.ttl.min(u32::MAX as u64) as u32
     }
 }
 
@@ -307,39 +324,133 @@ pub async fn trace(url: &str, from: Option<&LocalBind>) -> Result<(Option<IpAddr
 
 type NetifFn = Arc<dyn Fn() -> Vec<Iface> + Send + Sync>;
 
-/// 對帳用的狀態（只在記憶體裡；重新啟動後從 Cloudflare 上的記錄重新對一次）
+/// 連續失敗幾次之後開始拉長間隔
+pub const BACKOFF_FROM: u32 = 3;
+/// 拉長之後最多隔多久
+pub const BACKOFF_MAX: Duration = Duration::from_secs(3600);
+
+/// 對帳用的狀態（只在記憶體裡；重新啟動後從業者上的記錄重新對一次）
 #[derive(Default)]
 struct Memory {
     /// `類型|名稱` → （上次對帳的 IP 組合, 時間, 還有待處理的記錄）
     last: HashMap<String, (String, Instant, bool)>,
-    /// `類型|名稱|內容` → 連續幾次確定不在了
-    misses: HashMap<String, u32>,
+    /// `類型|名稱` → （內容 → 連續幾次確定不在了）
+    misses: HashMap<String, HashMap<String, u32>>,
     /// （網卡, 是不是 IPv6）→ 上次偵測到的 IP
     last_src: HashMap<(String, bool), Vec<IpAddr>>,
     /// 已經清過的「關掉的那一族」：`類型|名稱`
     off_done: HashSet<String>,
     /// 已經提醒過的「不是黑潮 DNS 建立的記錄」
     foreign_warned: HashSet<String>,
+    /// 連續失敗的次數（業者 API 錯誤；被限制請求頻率不算）
+    fails: u32,
 }
 
 pub struct Ddns {
     pub cfg: Config,
-    cf: Cloudflare,
+    /// 設定選到的業者（不認識的業者：錯誤訊息，DDNS 停用）
+    prov: std::result::Result<Provider, String>,
     mem: Mutex<Memory>,
     status: Mutex<Value>,
     netif: NetifFn,
 }
 
-fn rtype(v6: bool) -> &'static str {
-    if v6 {
-        "AAAA"
+fn fam_of(rtype: &str) -> u8 {
+    if rtype == "AAAA" {
+        6
     } else {
-        "A"
+        4
     }
 }
 
-fn owned(r: &Value) -> bool {
-    r["comment"].as_str().is_some_and(|c| c.contains(MARK))
+/// 計畫裡每一筆的結果（`/api/ddns` 的 `records`；格式同 3.5）
+fn result_of(name: &str, rtype: &str, op: &Op, action: Option<&'static str>) -> Value {
+    let res = |ip: &str, action: &str| json!({ "name": name, "type": rtype, "content": ip, "ip": ip, "ok": true, "action": action });
+    let mut v = match op {
+        Op::Keep { content } => res(content, "unchanged"),
+        Op::Update {
+            content,
+            kind: UpdKind::Mark,
+            ..
+        } => res(content, "unchanged"),
+        Op::Update {
+            content,
+            kind: UpdKind::Settings,
+            ..
+        } => {
+            let mut v = res(content, "updated");
+            v["previous"] = json!(content);
+            v
+        }
+        Op::Update { rec, content, .. } => {
+            let mut v = res(content, "updated");
+            v["previous"] = json!(rec.content);
+            v
+        }
+        Op::Create { content } => {
+            let mut v = res(content, "created");
+            v["previous"] = Value::Null;
+            v
+        }
+        Op::Delete { rec, .. } => res(&rec.content, "deleted"),
+        Op::Kept { rec, note } => {
+            let mut v = res(&rec.content, "kept");
+            v["note"] = json!(note);
+            v
+        }
+        Op::Foreign { rec } => {
+            let mut v = res(&rec.content, "kept");
+            v["note"] = json!("不是黑潮 DNS 建立的記錄，沒有更動");
+            v
+        }
+        Op::Deferred(o) => {
+            let mut v = res(o.content(), "kept");
+            v["note"] = json!("這一輪的寫入次數到上限，下一輪再處理");
+            v
+        }
+    };
+    if let (Some(a), true) = (action, op.writes()) {
+        v["action"] = json!(a);
+    }
+    v
+}
+
+/// 寫入成功之後的日誌（文字同 3.5）
+fn log_op(name: &str, rtype: &str, op: &Op, action: Option<&'static str>) {
+    let fam = fam_of(rtype);
+    if let Some(a) = action {
+        // 業者自己回報結果（DuckDNS）：沒變就不寫
+        if a == "updated" && op.writes() {
+            info!("DDNS {name} {rtype} → {}（已更新）", op.content());
+        }
+        return;
+    }
+    match op {
+        Op::Update {
+            content,
+            kind: UpdKind::Settings,
+            ..
+        } => info!("DDNS {name} {rtype} {content}：更新代理 / TTL 設定"),
+        Op::Update {
+            rec,
+            content,
+            kind: UpdKind::Content,
+        } => info!("DDNS {name} {rtype} → {content}（更新，原本是 {}）", rec.content),
+        Op::Create { content } => info!("DDNS {name} {rtype} → {content}（建立）"),
+        Op::Delete { rec, why: Why::Gone(n) } => {
+            info!(
+                "DDNS {name} {rtype} {}：這個 IP 已經不在任何出口上（連續 {n} 次），刪除記錄",
+                rec.content
+            )
+        }
+        Op::Delete { rec, why: Why::Off } => {
+            info!(
+                "DDNS：IPv{fam} 已關閉（ddns.ipv{fam} = false），刪除 {name} 的 {rtype} 記錄 {}",
+                rec.content
+            )
+        }
+        _ => {}
+    }
 }
 
 impl Ddns {
@@ -349,11 +460,22 @@ impl Ddns {
 
     /// 測試用：自訂「本機有哪些網卡」
     pub fn with_netif(cfg: Config, netif: NetifFn) -> Arc<Ddns> {
+        let state = cfg
+            .state_dir
+            .as_ref()
+            .filter(|_| cfg.provider == "duckdns")
+            .map(|d| d.join("ddns-duckdns.json"));
+        let prov = Provider::new(&cfg.provider, &cfg.api, &cfg.api_token, &cfg.zone, state);
+        let mut st = json!({ "enabled": true, "provider": cfg.provider });
+        match &prov {
+            Ok(p) => st["caps"] = p.caps().json(),
+            Err(e) => st["error"] = json!(e),
+        }
         Arc::new(Ddns {
-            cf: Cloudflare::new(&cfg.api, &cfg.api_token, &cfg.zone),
+            prov,
             cfg,
             mem: Mutex::new(Memory::default()),
-            status: Mutex::new(json!({ "enabled": true })),
+            status: Mutex::new(st),
             netif,
         })
     }
@@ -362,7 +484,23 @@ impl Ddns {
         self.status.lock().unwrap().clone()
     }
 
-    /// 偵測這一族每個出口的公網 IP
+    /// 下一次執行之前等多久：平常是 `ddns.intervalMin`；連續失敗第 3 次起加倍（10、20、40 分鐘…），最多 1 小時；
+    /// 被業者限制請求頻率時至少等到限制結束
+    pub fn next_wait(&self) -> Duration {
+        let base = self.cfg.interval;
+        let f = self.mem.lock().unwrap().fails;
+        let mut wait = if f < BACKOFF_FROM {
+            base
+        } else {
+            base.saturating_mul(1u32 << (f - BACKOFF_FROM + 1).min(16))
+                .min(BACKOFF_MAX.max(base))
+        };
+        if let Some((left, _)) = self.prov.as_ref().ok().and_then(Provider::throttled) {
+            wait = wait.max(left);
+        }
+        wait
+    }
+
     async fn detect(&self, v6: bool, ifs: &[Iface]) -> Vec<Source> {
         let c = &self.cfg;
         let fam = if v6 { 6 } else { 4 };
@@ -433,27 +571,7 @@ impl Ddns {
         out
     }
 
-    async fn upsert(&self, name: &str, rtype: &str, body: Value, same: impl Fn(&Value) -> bool) -> Result<(&'static str, Option<String>)> {
-        let zid = self.cf.zone_id(name).await?;
-        let recs = self
-            .cf
-            .api("GET", &format!("/zones/{zid}/dns_records?type={rtype}&name={name}"), None)
-            .await?;
-        match recs.get(0) {
-            None => {
-                self.cf.api("POST", &format!("/zones/{zid}/dns_records"), Some(&body)).await?;
-                Ok(("created", None))
-            }
-            Some(r) if same(r) => Ok(("unchanged", r["content"].as_str().map(str::to_string))),
-            Some(r) => {
-                let id = r["id"].as_str().ok_or_else(|| anyhow!("記錄沒有 id"))?;
-                self.cf.api("PATCH", &format!("/zones/{zid}/dns_records/{id}"), Some(&body)).await?;
-                Ok(("updated", r["content"].as_str().map(str::to_string)))
-            }
-        }
-    }
-
-    /// 把 `name` 的 `rtype` 記錄對成 `want` 這一組 IP。
+    /// 把 `name` 的 `rtype` 記錄對成 `want` 這一組 IP：讀 → 算計畫（[`dnsprov::plan`]）→ 業者執行。
     ///
     /// - `determinate`：這一族每個出口這次都有明確結果（成功，或確定沒有）。有出口偵測失敗時不刪除、不改寫別的記錄。
     /// - `prev`：新 IP → 同一個出口上次的 IP（就地更新時優先改那一筆）
@@ -461,142 +579,68 @@ impl Ddns {
     /// 回傳（每筆記錄的結果, 還有沒有待處理的記錄）
     async fn reconcile(
         &self,
+        prov: &Provider,
         name: &str,
-        rtype: &'static str,
+        rt: RType,
         want: &BTreeSet<String>,
         determinate: bool,
         prev: &HashMap<String, String>,
     ) -> Result<(Vec<Value>, bool)> {
         let c = &self.cfg;
-        let zid = self.cf.zone_id(name).await?;
-        let recs = self.cf.list_records(&zid, rtype, name).await?;
-        let content = |r: &Value| r["content"].as_str().unwrap_or("").to_string();
-        let id_of = |r: &Value| r["id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("記錄沒有 id"));
-        let body = |ip: &str| json!({ "type": rtype, "name": name, "content": ip, "ttl": c.ttl, "proxied": c.proxied, "comment": MARK });
-        let res = |ip: &str, action: &str| json!({ "name": name, "type": rtype, "content": ip, "ip": ip, "ok": true, "action": action });
-        let any_owned = recs.iter().any(owned);
-        let mut results = Vec::new();
-        let mut pending = false;
-
-        // 1. 已經有的：設定一樣就不動；代理 / TTL 不同、或還沒標記成自己的，就地更新
-        let mut have: BTreeSet<String> = BTreeSet::new();
-        let mut stale: Vec<&Value> = Vec::new();
-        for r in &recs {
-            let ip = content(r);
-            if !want.contains(&ip) || !have.insert(ip.clone()) {
-                stale.push(r); // 不在這一組裡，或同一個 IP 重複的記錄
-                continue;
-            }
-            let same_settings = r["proxied"].as_bool().unwrap_or(false) == c.proxied && r["ttl"].as_u64() == Some(c.ttl);
-            if same_settings && owned(r) {
-                results.push(res(&ip, "unchanged"));
-                continue;
-            }
-            self.cf
-                .api("PATCH", &format!("/zones/{zid}/dns_records/{}", id_of(r)?), Some(&body(&ip)))
-                .await?;
-            if same_settings {
-                // 內容沒變，只是標記成黑潮 DNS 管理（以後這個出口不用了才知道可以刪）
-                results.push(res(&ip, "unchanged"));
+        let rtype = rt.as_str();
+        let ttl = prov.effective_ttl(name, c.ttl32()).await?;
+        let existing = prov.read(name, rt).await?.unwrap_or_default();
+        let key = format!("{rtype}|{name}");
+        let misses = self.mem.lock().unwrap().misses.get(&key).cloned().unwrap_or_default();
+        let settings = Settings {
+            ttl,
+            proxied: prov.caps().proxied.then_some(c.proxied),
+        };
+        let mut plan = dnsprov::plan(&existing, want, determinate, prev, &misses, c.gone_runs, settings);
+        plan.limit(prov.write_limit(want.len()));
+        let r = prov.apply(name, rt, &plan).await;
+        let (done, action) = match &r {
+            Ok(a) => (a.done, a.action),
+            Err(e) => (e.done, None),
+        };
+        for op in plan.ops.iter().take(done) {
+            log_op(name, rtype, op, action);
+        }
+        r.map_err(|e: ApplyError| e.error)?;
+        {
+            let mut m = self.mem.lock().unwrap();
+            if plan.misses.is_empty() {
+                m.misses.remove(&key);
             } else {
-                info!("DDNS {name} {rtype} {ip}：更新代理 / TTL 設定");
-                let mut v = res(&ip, "updated");
-                v["previous"] = json!(ip);
-                results.push(v);
+                m.misses.insert(key, plan.misses.clone());
             }
         }
-
-        // 2. 可以改寫的舊記錄：自己的；這個名稱還沒有任何自己的記錄時（舊版建立的、第一次接手）也包含沒標記的
-        let (mut pool, foreign): (Vec<&Value>, Vec<&Value>) = stale.into_iter().partition(|r| owned(r) || !any_owned);
-
-        // 3. 缺的：有舊記錄可以改就就地更新（同一個出口換 IP），否則建立。
-        //    知道是哪個出口換了 IP 就改它原本那一筆；不知道時，只有在每個出口都有明確結果才拿別的舊記錄來改
-        //    （有出口這次問不到：舊記錄可能就是那個出口的，不能拿來改）
-        for ip in want.iter().filter(|ip| !have.contains(*ip)) {
-            let pick = prev
-                .get(ip)
-                .and_then(|p| pool.iter().position(|r| content(r) == *p))
-                .or(if determinate && !pool.is_empty() { Some(0) } else { None });
-            match pick {
-                Some(i) => {
-                    let old = pool.remove(i);
-                    self.cf
-                        .api("PATCH", &format!("/zones/{zid}/dns_records/{}", id_of(old)?), Some(&body(ip)))
-                        .await?;
-                    info!("DDNS {name} {rtype} → {ip}（更新，原本是 {}）", content(old));
-                    let mut v = res(ip, "updated");
-                    v["previous"] = json!(content(old));
-                    results.push(v);
-                }
-                None => {
-                    self.cf.api("POST", &format!("/zones/{zid}/dns_records"), Some(&body(ip))).await?;
-                    info!("DDNS {name} {rtype} → {ip}（建立）");
-                    let mut v = res(ip, "created");
-                    v["previous"] = Value::Null;
-                    results.push(v);
+        // 別人的記錄：不動，只提醒一次
+        for op in &plan.ops {
+            if let Op::Foreign { rec } = op {
+                let ip = &rec.content;
+                if self.mem.lock().unwrap().foreign_warned.insert(format!("{rtype}|{name}|{ip}")) {
+                    warn!(
+                        "DDNS {name} {rtype} {ip}：這筆記錄不是黑潮 DNS 建立的，沒有更動（不需要的話請到 {} 手動刪除）",
+                        prov.label()
+                    );
                 }
             }
         }
-
-        // 4. 多出來的舊記錄：連續 gone_runs 次都確定不在任何出口上才刪除
-        let mut live_keys: HashSet<String> = HashSet::new();
-        for r in pool {
-            let ip = content(r);
-            let key = format!("{rtype}|{name}|{ip}");
-            if !determinate {
-                // 有出口這次問不到：不確定這筆是不是它的，先保留（計數不變）
-                live_keys.insert(key);
-                let mut v = res(&ip, "kept");
-                v["note"] = json!("有出口這次偵測失敗，先保留");
-                results.push(v);
-                pending = true;
-                continue;
-            }
-            let n = {
-                let mut m = self.mem.lock().unwrap();
-                let n = m.misses.entry(key.clone()).or_insert(0);
-                *n += 1;
-                *n
-            };
-            if n >= c.gone_runs.max(1) {
-                self.cf
-                    .api("DELETE", &format!("/zones/{zid}/dns_records/{}", id_of(r)?), None)
-                    .await?;
-                self.mem.lock().unwrap().misses.remove(&key);
-                info!("DDNS {name} {rtype} {ip}：這個 IP 已經不在任何出口上（連續 {n} 次），刪除記錄");
-                results.push(res(&ip, "deleted"));
-            } else {
-                live_keys.insert(key);
-                let mut v = res(&ip, "kept");
-                v["note"] = json!(format!("不在目前的出口上（{n} / {} 次後刪除）", c.gone_runs.max(1)));
-                results.push(v);
-                pending = true;
+        let mut results: Vec<Value> = plan.ops.iter().map(|op| result_of(name, rtype, op, action)).collect();
+        if prov.id() == "desec" {
+            // deSEC：寫出實際用的 TTL（網域的最小 TTL）
+            for v in results.iter_mut() {
+                v["ttl"] = json!(ttl);
             }
         }
-        // 回到出口上、或已經不存在的記錄：計數歸零
-        let prefix = format!("{rtype}|{name}|");
-        self.mem
-            .lock()
-            .unwrap()
-            .misses
-            .retain(|k, _| !k.starts_with(&prefix) || live_keys.contains(k));
-
-        // 5. 別人的記錄：不動，只提醒一次
-        for r in foreign {
-            let ip = content(r);
-            if self.mem.lock().unwrap().foreign_warned.insert(format!("{rtype}|{name}|{ip}")) {
-                warn!("DDNS {name} {rtype} {ip}：這筆記錄不是黑潮 DNS 建立的，沒有更動（不需要的話請到 Cloudflare 手動刪除）");
-            }
-            let mut v = res(&ip, "kept");
-            v["note"] = json!("不是黑潮 DNS 建立的記錄，沒有更動");
-            results.push(v);
-        }
-        Ok((results, pending))
+        Ok((results, plan.pending))
     }
 
     /// 關掉的那一族：刪掉自己發布過的記錄（每次啟動、每個名稱檢查一次；force 時再檢查一次）
-    async fn cleanup_off(&self, v6: bool, force: bool) -> Vec<Value> {
-        let rtype = rtype(v6);
+    async fn cleanup_off(&self, prov: &Provider, v6: bool, force: bool) -> Vec<Value> {
+        let rt = RType::of(v6);
+        let rtype = rt.as_str();
         let fam = if v6 { 6 } else { 4 };
         let mut results = Vec::new();
         for name in &self.cfg.records {
@@ -604,35 +648,63 @@ impl Ddns {
             if !force && self.mem.lock().unwrap().off_done.contains(&key) {
                 continue;
             }
-            let r: Result<()> = async {
-                let zid = self.cf.zone_id(name).await?;
-                let recs = self.cf.list_records(&zid, rtype, name).await?;
-                let mut others = Vec::new();
-                for r in &recs {
-                    let ip = r["content"].as_str().unwrap_or("").to_string();
-                    if !owned(r) {
-                        others.push(ip);
-                        continue;
+            let r: Result<bool> = async {
+                if let Provider::Duckdns(d) = prov {
+                    // DuckDNS 不能只清一族：上次是黑潮發布的才清（清掉兩筆，緊接著寫回另一族）
+                    if let Some(ip) = d.clear_family(name, rt).await? {
+                        info!("DDNS：IPv{fam} 已關閉（ddns.ipv{fam} = false），清掉 DuckDNS 上 {name} 的 {rtype} 記錄 {ip}（DuckDNS 只能兩筆一起清，另一族已經寫回）");
+                        results.push(json!({ "name": name, "type": rtype, "content": ip, "ip": ip, "ok": true, "action": "deleted" }));
                     }
-                    let id = r["id"].as_str().ok_or_else(|| anyhow!("記錄沒有 id"))?;
-                    self.cf.api("DELETE", &format!("/zones/{zid}/dns_records/{id}"), None).await?;
-                    info!("DDNS：IPv{fam} 已關閉（ddns.ipv{fam} = false），刪除 {name} 的 {rtype} 記錄 {ip}");
-                    results.push(json!({ "name": name, "type": rtype, "content": ip, "ip": ip, "ok": true, "action": "deleted" }));
+                    return Ok(true);
                 }
+                let existing = prov.read(name, rt).await?.unwrap_or_default();
+                let mut plan = dnsprov::plan_off(
+                    &existing,
+                    Settings {
+                        ttl: self.cfg.ttl32(),
+                        proxied: None,
+                    },
+                );
+                plan.limit(prov.write_limit(0));
+                let r = prov.apply(name, rt, &plan).await;
+                let done = match &r {
+                    Ok(a) => a.done,
+                    Err(e) => e.done,
+                };
+                for op in plan.ops.iter().take(done) {
+                    log_op(name, rtype, op, None);
+                    if matches!(op, Op::Delete { .. }) {
+                        results.push(result_of(name, rtype, op, None));
+                    }
+                }
+                r.map_err(|e| e.error)?;
+                for op in plan.ops.iter().filter(|o| matches!(o, Op::Deferred(_))) {
+                    results.push(result_of(name, rtype, op, None));
+                }
+                let others: Vec<&str> = plan
+                    .ops
+                    .iter()
+                    .filter_map(|o| match o {
+                        Op::Foreign { rec } => Some(rec.content.as_str()),
+                        _ => None,
+                    })
+                    .collect();
                 if !others.is_empty() && self.mem.lock().unwrap().foreign_warned.insert(format!("{key}|off")) {
                     warn!(
-                        "DDNS：IPv{fam} 已關閉，但 {name} 還有 {} 筆不是黑潮 DNS 建立的 {rtype} 記錄（{}），沒有更動；不需要的話請到 Cloudflare 手動刪除",
+                        "DDNS：IPv{fam} 已關閉，但 {name} 還有 {} 筆不是黑潮 DNS 建立的 {rtype} 記錄（{}），沒有更動；不需要的話請到 {} 手動刪除",
                         others.len(),
-                        others.join(", ")
+                        others.join(", "),
+                        prov.label()
                     );
                 }
-                Ok(())
+                Ok(!plan.pending)
             }
             .await;
             match r {
-                Ok(()) => {
+                Ok(true) => {
                     self.mem.lock().unwrap().off_done.insert(key);
                 }
+                Ok(false) => {}
                 Err(e) => warn!("DDNS {name} {rtype}（清除已關閉的 IPv{fam} 記錄）：{e:#}"),
             }
         }
@@ -649,12 +721,35 @@ impl Ddns {
             st["note"] = json!("系統時間還沒對時，DDNS 延後到對時之後");
             return st;
         }
+        let prov = match &self.prov {
+            Ok(p) => p,
+            Err(e) => {
+                let st = json!({ "enabled": true, "provider": c.provider, "lastRun": kuroshio_net::fetch::now_ms(), "error": e });
+                *self.status.lock().unwrap() = st.clone();
+                return st;
+            }
+        };
+        let caps = prov.caps();
+        // 業者限制請求頻率中：這段期間不呼叫它的 API，狀態保留上次的結果
+        if let Some((left, until)) = prov.throttled() {
+            let mut st = self.status();
+            st["lastRun"] = json!(kuroshio_net::fetch::now_ms());
+            st["error"] = json!(dnsprov::Throttled {
+                secs: left.as_secs().max(1)
+            }
+            .to_string());
+            st["throttledUntil"] = json!(until);
+            *self.status.lock().unwrap() = st.clone();
+            return st;
+        }
         let mut st = json!({
-            "enabled": true, "lastRun": kuroshio_net::fetch::now_ms(), "ip4": null, "ip6": null,
-            "ips4": [], "ips6": [], "sources": [], "records": [], "error": null,
+            "enabled": true, "provider": prov.id(), "caps": caps.json(), "lastRun": kuroshio_net::fetch::now_ms(), "ip4": null, "ip6": null,
+            "ips4": [], "ips6": [], "sources": [], "records": [], "skipped": [], "throttledUntil": null, "error": null,
         });
+        let mut skipped: Vec<Value> = Vec::new();
+        let (mut had_err, mut throttle_hit) = (false, false);
         if c.api_token.is_empty() {
-            st["error"] = json!("沒有設定 Cloudflare API Token");
+            st["error"] = json!(format!("沒有設定 {}", dnsprov::token_label(prov.id())));
         } else if c.records.is_empty() {
             st["error"] = json!("沒有設定要更新的記錄");
         } else {
@@ -667,15 +762,29 @@ impl Ddns {
                 (self.netif)()
             };
             for v6 in [false, true] {
-                let rtype = rtype(v6);
+                let rt = RType::of(v6);
+                let rtype = rt.as_str();
                 let fam = if v6 { 6 } else { 4 };
                 if (!v6 && !c.ipv4) || (v6 && !c.ipv6) {
-                    results.extend(self.cleanup_off(v6, force).await);
+                    results.extend(self.cleanup_off(prov, v6, force).await);
                     continue;
                 }
                 let srcs = self.detect(v6, &ifs).await;
                 sources.extend(srcs.iter().map(Source::json));
-                let ok: BTreeSet<IpAddr> = srcs.iter().filter(|s| s.state == State::Ok).filter_map(|s| s.ip).collect();
+                let mut ok: BTreeSet<IpAddr> = srcs.iter().filter(|s| s.state == State::Ok).filter_map(|s| s.ip).collect();
+                // 只能放一個 IP 的業者：預設路由的那個出口（有指定網卡時是清單裡第一個偵測成功的）
+                let single = (!caps.multi_ip)
+                    .then(|| srcs.iter().find(|s| s.state == State::Ok).and_then(|s| s.ip))
+                    .flatten();
+                if let Some(ip) = single {
+                    if ok.len() > 1 {
+                        skipped.push(json!({
+                            "what": "multiIp",
+                            "note": format!("{} 只能放一個 IPv{fam}，其他出口沒有發布（只發布 {ip}）", prov.label()),
+                        }));
+                    }
+                    ok = BTreeSet::from([ip]);
+                }
                 st[if v6 { "ip6" } else { "ip4" }] = json!(ok.iter().next().map(|i| i.to_string()));
                 st[if v6 { "ips6" } else { "ips4" }] = json!(ok.iter().map(|i| i.to_string()).collect::<Vec<_>>());
                 if ok.is_empty() {
@@ -710,7 +819,9 @@ impl Ddns {
                         let key = (iface.to_string(), v6);
                         match state {
                             State::Failed => {
-                                want.extend(m.last_src.get(&key).into_iter().flatten().map(|i| i.to_string()));
+                                if caps.multi_ip {
+                                    want.extend(m.last_src.get(&key).into_iter().flatten().map(|i| i.to_string()));
+                                }
                             }
                             State::Gone => {
                                 m.last_src.remove(&key);
@@ -746,13 +857,18 @@ impl Ddns {
                         );
                         continue;
                     }
-                    match self.reconcile(name, rtype, &want, determinate, &prev).await {
+                    match self.reconcile(prov, name, rt, &want, determinate, &prev).await {
                         Ok((r, pending)) => {
                             self.mem.lock().unwrap().last.insert(key, (finger.clone(), Instant::now(), pending));
                             results.extend(r);
                         }
                         Err(e) => {
                             warn!("DDNS {name} {rtype}：{e:#}");
+                            if dnsprov::is_throttled(&e) {
+                                throttle_hit = true;
+                            } else {
+                                had_err = true;
+                            }
                             self.mem.lock().unwrap().last.remove(&key);
                             let ip = want.iter().next().cloned();
                             results.push(
@@ -764,34 +880,37 @@ impl Ddns {
             }
             // HTTPS 記錄：一天確認一次
             if let Some(domain) = &c.https_record {
-                let (name, target, value) = https_record(domain, c.https_ports.0, c.https_ports.1);
-                let key = format!("HTTPS|{name}|{value}");
-                let fresh = self
-                    .mem
-                    .lock()
-                    .unwrap()
-                    .last
-                    .get(&key)
-                    .map(|(_, at, _)| at.elapsed() < Duration::from_secs(86400))
-                    .unwrap_or(false);
-                if force || !fresh {
-                    let body =
-                        json!({ "type": "HTTPS", "name": name, "ttl": 300, "data": { "priority": 1, "target": target, "value": value } });
-                    // Cloudflare 可能把參數整理成別的寫法（加引號、空白）：去掉引號與空白再比
-                    let norm = |v: &str| v.chars().filter(|c| *c != '"' && !c.is_whitespace()).collect::<String>();
-                    match self
-                        .upsert(&name, "HTTPS", body, |r| {
-                            r["data"]["value"].as_str().map(norm) == Some(norm(&value))
-                                && r["data"]["target"].as_str().map(|t| t.trim_end_matches('.')) == Some(target.trim_end_matches('.'))
-                        })
-                        .await
-                    {
-                        Ok((action, _)) => {
-                            self.mem.lock().unwrap().last.insert(key, (String::new(), Instant::now(), false));
-                            results.push(json!({ "name": name, "type": "HTTPS", "ok": true, "action": action }));
-                        }
-                        Err(e) => {
-                            results.push(json!({ "name": name, "type": "HTTPS", "ok": false, "action": "error", "error": e.to_string() }))
+                if !caps.https_record {
+                    skipped.push(json!({
+                        "what": "httpsRecord",
+                        "note": format!("{} 不支援 HTTPS 記錄：瀏覽器第一次連線先走 HTTP/2，之後照常換成 HTTP/3", prov.label()),
+                    }));
+                } else {
+                    let (name, target, value) = https_record(domain, c.https_ports.0, c.https_ports.1);
+                    let key = format!("HTTPS|{name}|{value}");
+                    let fresh = self
+                        .mem
+                        .lock()
+                        .unwrap()
+                        .last
+                        .get(&key)
+                        .map(|(_, at, _)| at.elapsed() < Duration::from_secs(86400))
+                        .unwrap_or(false);
+                    if force || !fresh {
+                        match prov.https(&name, &target, &value).await {
+                            Ok(action) => {
+                                self.mem.lock().unwrap().last.insert(key, (String::new(), Instant::now(), false));
+                                results.push(json!({ "name": name, "type": "HTTPS", "ok": true, "action": action }));
+                            }
+                            Err(e) => {
+                                if dnsprov::is_throttled(&e) {
+                                    throttle_hit = true;
+                                } else {
+                                    had_err = true;
+                                }
+                                results
+                                    .push(json!({ "name": name, "type": "HTTPS", "ok": false, "action": "error", "error": e.to_string() }))
+                            }
                         }
                     }
                 }
@@ -799,19 +918,45 @@ impl Ddns {
             st["sources"] = Value::Array(sources);
             st["records"] = Value::Array(results);
         }
+        if c.proxied && !caps.proxied {
+            skipped.push(json!({ "what": "proxied", "note": format!("{} 沒有代理功能，已略過", prov.label()) }));
+        }
+        st["skipped"] = Value::Array(skipped);
+        if let Some((left, until)) = prov.throttled() {
+            st["throttledUntil"] = json!(until);
+            if st["error"].is_null() {
+                st["error"] = json!(dnsprov::Throttled {
+                    secs: left.as_secs().max(1)
+                }
+                .to_string());
+            }
+        }
+        {
+            // 連續失敗的次數（被限制請求頻率另外照 Retry-After，不算）
+            let mut m = self.mem.lock().unwrap();
+            if had_err {
+                m.fails = m.fails.saturating_add(1);
+            } else if !throttle_hit {
+                m.fails = 0;
+            }
+        }
         *self.status.lock().unwrap() = st.clone();
         st
     }
 
     pub fn spawn(self: &Arc<Self>) {
+        if let Err(e) = &self.prov {
+            error!("DDNS 停用：{e}");
+            return;
+        }
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             loop {
-                // Cloudflare API 與 web 偵測都是 TLS：系統時間對時之後才做（不記成失敗）
+                // 業者 API 與 web 偵測都是 TLS：系統時間對時之後才做（不記成失敗）
                 crate::clock::wait_synced().await;
                 me.update(false).await;
-                tokio::time::sleep(me.cfg.interval).await;
+                tokio::time::sleep(me.next_wait()).await;
             }
         });
     }

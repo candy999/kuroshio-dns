@@ -579,15 +579,15 @@
   },
   "acme": {
     "enabled": false,
-    "provider": "cloudflare",
+    "provider": "",
     "server": "letsencrypt",
     "email": "",
     "domains": [],
     "keyType": "ec-256",
-    "renewDays": 30,
+    "renewDays": 0,
     "apiToken": "",
     "zone": "",
-    "propagationSec": 15,
+    "propagationSec": 0,
     "certFile": "",
     "keyFile": ""
   },

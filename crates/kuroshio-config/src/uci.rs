@@ -636,8 +636,19 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
 
     // ---------------- DDNS ----------------
     let dd = |k: &str| s("ddns", k);
+    // DNS 業者（3.6.0）：沒寫 = cloudflare（舊設定行為不變）。每家的 token 分開存，換業者時不會蓋掉另一家的
+    let provider = match dd("provider").trim() {
+        "" => "cloudflare".to_string(),
+        p => p.to_string(),
+    };
+    let token_of = |p: &str| match p {
+        "cloudflare" => s("cf_account", "api_token"),
+        "desec" => s("dns_account", "desec_token"),
+        "duckdns" => s("dns_account", "duckdns_token"),
+        _ => String::new(),
+    };
     let mut ddns = json!({
-        "enabled": flag("ddns", "enabled", false), "provider": "cloudflare", "apiToken": s("cf_account", "api_token"),
+        "enabled": flag("ddns", "enabled", false), "provider": provider, "apiToken": token_of(&provider),
         "records": list(sec("ddns").and_then(|x| x.get("record"))), "zone": dd("zone"),
         "ipv4": flag("ddns", "ipv4", true), "ipv6": flag("ddns", "ipv6", false), "proxied": flag("ddns", "proxied", false),
         "ttl": uint(&dd("ttl"), "ddns.ttl", 1, w), "intervalMin": uint(&dd("interval"), "ddns.interval", 5, w),
@@ -655,6 +666,14 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         ddns["interfaces"] = json!(ifaces);
     }
     out.insert("ddns".into(), ddns);
+    // 憑證驗證用的 DNS 業者：`tls.acme_provider` 空白 = 跟 DDNS 同一家（不輸出，核心沿用 ddns 的業者與 token）
+    let acme_provider = s("tls", "acme_provider").trim().to_string();
+    if !acme_provider.is_empty() {
+        out.insert(
+            "acme".into(),
+            json!({ "provider": acme_provider, "apiToken": token_of(&acme_provider) }),
+        );
+    }
 
     // ---------------- 社群共享 ----------------
     // 對外網址：DoH 開放外網時用外網埠（443 就不寫埠），否則用本機埠
