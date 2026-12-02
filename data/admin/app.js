@@ -951,6 +951,7 @@
 		renderGroupNav();
 		renderGroup();
 		updateSaveBar();
+		refreshDesecBanner();
 	}
 
 	function renderGroupNav() {
@@ -1022,6 +1023,188 @@
 		'ddns.interfaces': { what: 'multiIp', disable: false } };
 	/** 業者專屬的區塊：PROVIDER_EXTRA[id] = function (info) → 節點（P7 的 deSEC 註冊放這裡） */
 	var PROVIDER_EXTRA = {};
+
+	// ---------------------------------------------------------------- 在設定頁註冊 deSEC（3.6.0 P7，規格 12 第 7A.4 節）
+	// 表單檢查與顯示文字在 ui-core.js 的 desecForm、desecSignupView（LuCI 同一份）。從 deSEC、核心來的文字一律當純文字；
+	// 驗證碼圖片只放 data:image/png;base64（只收 base64 的字元）。打開「還沒有帳號？」才跟 deSEC 拿驗證碼（不白白呼叫 deSEC）
+	var DESEC_API = '/api/ddns/desec/';
+	var B64 = /^[A-Za-z0-9+/=]+$/;
+	PROVIDER_EXTRA.desec = function () {
+		var box = el('div', { class: 'desec-signup', id: 'desec-signup' }, el('p', { class: 'muted', text: '讀取 deSEC 註冊狀態中…' }));
+		var timer = null, tick = null;
+		var alive = function () { return document.body.contains(box); };
+		var stop = function () { clearTimeout(timer); clearInterval(tick); };
+		var load = function () {
+			return api(DESEC_API + 'signup').then(function (r) { draw(r.ok ? r.data : null, r.ok ? null : errText(r)); });
+		};
+		// 等驗證信時每 20 秒重新讀一次狀態（本機 API；核心自己照 1／10 分鐘跟 deSEC 確認）；區塊不在頁面上就停
+		var schedule = function (ms) { clearTimeout(timer); timer = setTimeout(function () { if (alive()) load(); }, ms); };
+		var draw = function (st, loadErr) {
+			stop();
+			clear(box);
+			if (loadErr) { box.appendChild(el('p', { class: 'msg warn', text: '讀不到 deSEC 註冊的狀態：' + loadErr })); return; }
+			var v = core.desecSignupView(st);
+			box.setAttribute('data-state', v.state);
+			if (v.state === 'pending') drawPending(v);
+			else if (v.state === 'done') drawDone(v);
+			else {
+				if (v.state === 'failed') {
+					box.appendChild(el('div', { class: 'msg err', id: 'desec-failed' }, [el('strong', { text: v.title }),
+						v.error ? el('p', { text: v.error }) : null,
+						v.reasons.length ? el('p', { text: '可能的原因：' }) : null,
+						v.reasons.length ? el('ul', {}, v.reasons.map(function (x) { return el('li', { text: x }); })) : null]));
+				}
+				box.appendChild(signupForm(v));
+			}
+		};
+		var drawPending = function (v) {
+			var msg = el('p', { class: 'msg', id: 'desec-msg', hidden: true });
+			var say = function (t, kind) { msg.textContent = t; msg.className = 'msg ' + kind; msg.hidden = false; };
+			var until = Date.now() + v.checkWaitSec * 1000;
+			var check = el('button', { type: 'button', class: 'btn small', id: 'desec-check' });
+			var label = function () {
+				var left = Math.ceil((until - Date.now()) / 1000);
+				check.disabled = left > 0;
+				check.textContent = '我已經點了驗證連結' + (left > 0 ? '（' + left + ' 秒後可以再按）' : '');
+			};
+			check.addEventListener('click', function () {
+				if (check.disabled) return;
+				check.disabled = true;
+				say('檢查中…', 'info');
+				api(DESEC_API + 'signup/check', { method: 'POST' }).then(function (r) {
+					if (r.ok) {
+						draw(r.data);
+						// 重畫之後訊息放在新的區塊裡
+						var m2 = box.querySelector('#desec-msg');
+						if (m2 && r.data && r.data.state === 'pending') { m2.textContent = '還沒有完成信箱驗證：請確認點了信裡的連結（看上面「上一次檢查」）'; m2.className = 'msg warn'; m2.hidden = false; }
+						return;
+					}
+					if (r.data && r.data.retryAfter) until = Date.now() + r.data.retryAfter * 1000;
+					say('檢查失敗：' + errText(r), 'err');
+					label();
+				});
+			});
+			append(box, [el('p', { class: 'msg info', id: 'desec-pending-title', text: v.title }),
+				el('ul', { class: 'desec-lines' }, v.lines.map(function (x) { return el('li', { text: x }); })),
+				el('div', { class: 'tbl-actions' }, [check, actBtn('取消註冊', 'small', function () {
+					if (!window.confirm('取消這次 deSEC 註冊？之後點信裡的連結也不會完成，要重新註冊。')) return;
+					return api(DESEC_API + 'signup/cancel', { method: 'POST' }).then(function (r) {
+						if (r.ok) draw(r.data); else say('取消失敗：' + errText(r), 'err');
+					});
+				})]), msg]);
+			label();
+			tick = setInterval(function () { if (alive()) label(); else stop(); }, 1000);
+			schedule(20000);
+		};
+		var drawDone = function (v) {
+			var msg = el('p', { class: 'msg', id: 'desec-apply-msg', hidden: true });
+			append(box, [el('p', { class: 'msg ok', id: 'desec-done-title' }, [el('strong', { text: v.title })]),
+				el('ul', { class: 'desec-lines' }, v.lines.map(function (x) { return el('li', { text: x }); })),
+				el('div', { class: 'tbl-actions' }, [actBtn('套用', 'primary', function () { return applyDesec(msg); })]), msg]);
+		};
+		var signupForm = function (v) {
+			var det = el('details', { id: 'desec-register', open: v.state === 'failed' ? true : null });
+			var email = el('input', { type: 'email', id: 'desec-email', autocomplete: 'email', spellcheck: 'false', placeholder: 'you@example.com' });
+			var name = el('input', { type: 'text', id: 'desec-name', autocomplete: 'off', spellcheck: 'false', placeholder: 'example', maxlength: '72' });
+			var img = el('img', { id: 'desec-captcha', alt: '驗證碼', hidden: true });
+			var capMsg = el('span', { class: 'muted', id: 'desec-captcha-msg', text: '' });
+			var sol = el('input', { type: 'text', id: 'desec-solution', autocomplete: 'off', spellcheck: 'false' });
+			var agree = el('input', { type: 'checkbox', id: 'desec-agree' });
+			var msg = el('div', { class: 'msg', id: 'desec-msg', hidden: true });
+			var submit = el('button', { type: 'button', class: 'btn primary', id: 'desec-submit', text: '送出註冊', disabled: true });
+			var captchaId = null, capTimer = null, loaded = false;
+			var say = function (lines, kind) { clear(msg); [].concat(lines).forEach(function (t) { msg.appendChild(el('div', { text: t })); }); msg.className = 'msg ' + kind; msg.hidden = false; };
+			// 驗證碼：10 秒內最多一張（核心限制）；被擋時照 retryAfter 自動再拿一次
+			var captcha = function () {
+				clearTimeout(capTimer);
+				captchaId = null;
+				sol.value = '';
+				capMsg.textContent = '拿驗證碼中…';
+				return api(DESEC_API + 'captcha', { method: 'POST' }).then(function (r) {
+					var d = r.data || {};
+					if (r.ok && typeof d.image === 'string' && B64.test(d.image) && d.id) {
+						captchaId = String(d.id);
+						img.src = 'data:image/png;base64,' + d.image;
+						img.hidden = false;
+						capMsg.textContent = '';
+						return;
+					}
+					img.hidden = true;
+					capMsg.textContent = '拿不到驗證碼：' + (r.ok ? '格式不對' : errText(r));
+					if (r.status === 429 && d.retryAfter && alive()) capTimer = setTimeout(function () { if (alive()) captcha(); }, d.retryAfter * 1000 + 200);
+				});
+			};
+			det.addEventListener('toggle', function () { if (det.open && !loaded) { loaded = true; captcha(); } });
+			agree.addEventListener('change', function () { submit.disabled = !agree.checked; });
+			submit.addEventListener('click', function () {
+				if (submit.disabled) return;
+				var f = core.desecForm({ email: email.value, name: name.value, solution: sol.value, agree: agree.checked });
+				if (!captchaId && !f.errors.solution) f.errors.solution = '還沒有驗證碼：請按「換一張」';
+				var errs = Object.keys(f.errors).map(function (k) { return f.errors[k]; });
+				if (errs.length) { say(errs, 'err'); return; }
+				submit.disabled = true;
+				say('送出中…', 'info');
+				api(DESEC_API + 'signup', { method: 'POST', body: { email: f.email, name: f.name, captchaId: captchaId, solution: sol.value.trim(), agree: true } }).then(function (r) {
+					if (r.ok) { draw(r.data); return; }
+					submit.disabled = !agree.checked;
+					say(['送出失敗：' + errText(r)].concat(r.data && r.data.retryAfter ? ['請 ' + r.data.retryAfter + ' 秒後再試。'] : []), 'err');
+					// 驗證碼用過一次就失效：送出失敗一律換新的
+					captcha();
+				});
+			});
+			append(det, [el('summary', { text: v.state === 'failed' ? '重新註冊' : v.title }),
+				el('p', { class: 'muted', text: '黑潮替你跟 deSEC 註冊免費的 <名稱>.dedyn.io：填 email 與想要的名稱，到信箱點驗證連結，黑潮就自己拿到 token。註冊用的密碼由黑潮產生，拿到 token 就丟掉（之後要用 deSEC 網站，用「忘記密碼」設定自己的）。已經有 deSEC 帳號的，照上面的步驟手動貼 token。' }),
+				el('div', { class: 'desec-row' }, [el('label', { for: 'desec-email', text: 'email' }), email]),
+				el('div', { class: 'desec-row' }, [el('label', { for: 'desec-name', text: '想要的名稱' }), el('span', { class: 'desec-name' }, [name, el('span', { class: 'mono', text: '.dedyn.io' })])]),
+				el('div', { class: 'desec-row' }, [el('span', { class: 'lab', text: '驗證碼圖片' }), el('span', { class: 'desec-captcha' }, [img,
+					actBtn('換一張', 'small', captcha), capMsg])]),
+				el('div', { class: 'desec-row' }, [el('label', { for: 'desec-solution', text: '驗證碼' }), sol]),
+				el('label', { class: 'chk' }, [agree, el('span', {}, ['我同意 deSEC 的', el('a', { href: v.terms, target: '_blank', rel: 'noopener noreferrer', text: '使用條款' })])]),
+				el('div', { class: 'tbl-actions' }, [submit]), msg]);
+			return det;
+		};
+		load();
+		return box;
+	};
+
+	/**
+	 * 「套用」：跟核心拿一次 token（只有這裡會回 token），把 DNS 業者改成 deSEC、記錄名稱與綁定網域改成這個名稱、
+	 * token 填進設定、打開 DDNS，照平常的方式存檔。憑證跟著 DDNS 的業者（acme.provider 空白）時，原本那一家的
+	 * acme.apiToken 不再適用，一起清掉。存檔失敗（例如別的欄位有錯）時設定留在畫面上，修好再存；狀態沒變，可以再按一次
+	 */
+	function applyDesec(msg) {
+		var say = function (t, kind) { if (msg) { msg.textContent = t; msg.className = 'msg ' + kind; msg.hidden = false; } else toast(t, kind === 'err'); };
+		return api(DESEC_API + 'signup/apply', { method: 'POST' }).then(function (r) {
+			var d = r.data || {};
+			if (!r.ok || !d.domain || !d.token) { say('套用失敗：' + (r.ok ? '核心沒有回 token' : errText(r)), 'err'); return; }
+			setPath(S.work, 'ddns.provider', 'desec');
+			setPath(S.work, 'ddns.records', [String(d.domain)]);
+			setPath(S.work, 'ddns.apiToken', String(d.token));
+			setPath(S.work, 'ddns.enabled', true);
+			setPath(S.work, 'domain', String(d.domain));
+			if (!getPath(S.work, 'acme.provider')) delPath(S.work, 'acme.apiToken');
+			S.errors = {};
+			S.group = 'ddns';
+			renderSettings();
+			toast('已填進設定：DNS 業者 deSEC、' + d.domain + '，儲存中…');
+			saveForm();
+		});
+	}
+	/** 設定頁上方：註冊完成但還沒套用時醒目提示（沒套用前核心先用註冊拿到的 token，但設定裡還沒有） */
+	function refreshDesecBanner() {
+		var body = $('cfg-body');
+		if (!body || !S.cfg) return;
+		api(DESEC_API + 'signup').then(function (r) {
+			var old = $('desec-done-banner');
+			if (old) old.parentNode.removeChild(old);
+			if (!r.ok || !r.data || r.data.state !== 'done' || typeof core.desecSignupView !== 'function') return;
+			var v = core.desecSignupView(r.data), msg = el('p', { class: 'msg', hidden: true });
+			body.parentNode.insertBefore(el('div', { class: 'msg ok desec-banner', id: 'desec-done-banner' }, [
+				el('strong', { text: v.title + '，還沒有套用' }),
+				el('p', { text: '按「套用」把 DNS 業者（deSEC）、記錄名稱、綁定網域與 token 寫進設定並儲存。' }),
+				actBtn('套用', 'primary', function () { return applyDesec(msg); }), msg]), body);
+		});
+	}
 	function provInfo(id) {
 		return typeof core.dnsProvider === 'function' ? core.dnsProvider(id) : null;
 	}

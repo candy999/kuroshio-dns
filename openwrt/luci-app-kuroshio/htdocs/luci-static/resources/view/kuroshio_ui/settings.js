@@ -80,6 +80,206 @@ function ddnsPanel(st) {
  * 業者專屬的區塊（P7 在這裡註冊 deSEC）加在 PROVIDER_EXTRA[業者]
  */
 var PROVIDER_EXTRA = {};
+
+/*
+ * 在設定頁註冊 deSEC（3.6.0 P7，規格 12 第 7A.4 節）：表單檢查與顯示文字在 ui-core.js 的 desecForm、desecSignupView
+ * （Windows 設定頁同一份）。經 rpcd 呼叫，參數放 query（帶 rpcd=1：uclient-fetch 碰到 4xx／5xx 不輸出內容，
+ * 核心這時把錯誤用 200 回、狀態碼放 status）。從 deSEC、核心來的文字一律當純文字；驗證碼圖片只放 data:image/png;base64。
+ * 打開「還沒有帳號？」才跟 deSEC 拿驗證碼。「套用」由 render() 設定的 desecApply 把結果填進表單、儲存並套用
+ */
+var DESEC = '/api/ddns/desec/';
+var B64 = /^[A-Za-z0-9+/=]+$/;
+var desecApply = null, desecNode = null;
+
+function desecCall(path, params) {
+	return common.action(DESEC + path, Object.assign({ rpcd: 1 }, params || {})).then(function(r) {
+		if (!r || r.ok === false) return { ok: false, error: (r && r.error) || _('服務沒有回應') };
+		var x = r.result || {};
+		// 錯誤（rpcd=1）：有 status（原本的狀態碼）。等待中的狀態也有 error（上一次檢查的狀況），不是錯誤
+		if (typeof x.status === 'number' && x.status >= 400) return { ok: false, error: String(x.error || ('HTTP ' + x.status)), retryAfter: x.retryAfter, status: x.status };
+		return { ok: true, data: x };
+	}, function(e) { return { ok: false, error: String((e && e.message) || e) }; });
+}
+
+function desecStatus() {
+	return L.resolveDefault(common.api(DESEC + 'signup'), null).then(function(r) {
+		return (r && r.ok !== false && r.result && typeof r.result === 'object') ? r.result : null;
+	});
+}
+
+function desecBlock() {
+	var box = E('div', { 'id': 'kuroshio-desec', 'style': 'margin-top:.6em' }, T('em', {}, _('讀取 deSEC 註冊狀態中…')));
+	var core = window.KuroshioUiCore, timer = null, tick = null, last = null;
+	var alive = function() { return document.body.contains(box); };
+	var stop = function() { window.clearTimeout(timer); window.clearInterval(tick); };
+	var fill = function(nodes) {
+		while (box.firstChild) box.removeChild(box.firstChild);
+		nodes.forEach(function(n) { if (n) box.appendChild(n); });
+	};
+	var msgNode = function(id) { return E('div', { 'id': id, 'class': 'alert-message', 'style': 'display:none;margin:.4em 0' }); };
+	var say = function(n, lines, kind) {
+		while (n.firstChild) n.removeChild(n.firstChild);
+		[].concat(lines).forEach(function(t) { n.appendChild(T('div', {}, t)); });
+		n.className = 'alert-message ' + (kind || 'notice');
+		n.style.display = '';
+	};
+	var btn = function(id, text, cls, fn) {
+		var b = T('button', { 'type': 'button', 'id': id, 'class': 'btn cbi-button' + (cls ? ' ' + cls : '') }, text);
+		b.addEventListener('click', function(ev) {
+			ev.preventDefault();
+			if (b.disabled) return;
+			b.disabled = true;
+			Promise.resolve(fn(b)).then(function() { b.disabled = false; }, function() { b.disabled = false; });
+		});
+		return b;
+	};
+	var lines = function(v) { return E('ul', { 'style': 'margin:.2em 0 .4em 1.4em' }, v.lines.map(function(x) { return T('li', {}, x); })); };
+	var load = function() {
+		return desecStatus().then(function(st) {
+			if (!st || !core || typeof core.desecSignupView !== 'function') {
+				stop();
+				last = null;
+				fill([T('p', { 'class': 'alert-message warning' }, _('讀不到 deSEC 註冊的狀態（服務沒有執行？）'))]);
+				return;
+			}
+			// 沒有註冊、放棄：狀態沒變就不重畫（不清掉正在填的表單）
+			if (last && st.state === last && (st.state === 'none' || st.state === 'failed')) return;
+			draw(st);
+		});
+	};
+	var draw = function(st) {
+		stop();
+		var v = core.desecSignupView(st, function(s) { return _(s); });
+		last = v.state;
+		box.setAttribute('data-state', v.state);
+		if (v.state === 'pending') return drawPending(v);
+		if (v.state === 'done') return drawDone(v);
+		var nodes = [];
+		if (v.state === 'failed') {
+			nodes.push(E('div', { 'class': 'alert-message error', 'id': 'kuroshio-desec-failed' }, [T('strong', {}, v.title),
+				v.error ? T('p', {}, v.error) : '',
+				v.reasons.length ? T('p', {}, _('可能的原因：')) : '',
+				v.reasons.length ? E('ul', { 'style': 'margin:.2em 0 .2em 1.4em' }, v.reasons.map(function(x) { return T('li', {}, x); })) : '']));
+		}
+		nodes.push(form(v));
+		fill(nodes);
+	};
+	var drawPending = function(v) {
+		var msg = msgNode('kuroshio-desec-msg'), until = Date.now() + v.checkWaitSec * 1000;
+		var check = btn('kuroshio-desec-check', '', '', function() {
+			say(msg, _('檢查中…'));
+			return desecCall('signup/check').then(function(r) {
+				if (r.ok) {
+					draw(r.data);
+					var m2 = document.getElementById('kuroshio-desec-msg');
+					if (m2 && r.data.state === 'pending') say(m2, _('還沒有完成信箱驗證：請確認點了信裡的連結（看上面「上一次檢查」）'), 'warning');
+					return;
+				}
+				if (r.retryAfter) until = Date.now() + r.retryAfter * 1000;
+				say(msg, _('檢查失敗：') + r.error, 'error');
+			});
+		});
+		var label = function() {
+			var left = Math.ceil((until - Date.now()) / 1000);
+			check.disabled = left > 0;
+			check.textContent = _('我已經點了驗證連結') + (left > 0 ? _('（%d 秒後可以再按）').format(left) : '');
+		};
+		var cancel = btn('kuroshio-desec-cancel', _('取消註冊'), 'cbi-button-negative', function() {
+			if (!window.confirm(_('取消這次 deSEC 註冊？之後點信裡的連結也不會完成，要重新註冊。'))) return;
+			return desecCall('signup/cancel').then(function(r) { if (r.ok) draw(r.data); else say(msg, _('取消失敗：') + r.error, 'error'); });
+		});
+		fill([T('p', { 'class': 'alert-message notice', 'id': 'kuroshio-desec-pending' }, v.title), lines(v),
+			E('div', { 'class': 'kuroshio-row' }, [check, cancel]), msg]);
+		label();
+		tick = window.setInterval(function() { if (alive()) label(); else stop(); }, 1000);
+		// 等驗證信時每 20 秒重新讀一次狀態（本機 API；核心自己照 1／10 分鐘跟 deSEC 確認）；區塊不在頁面上就停
+		timer = window.setTimeout(function() { if (alive()) load(); }, 20000);
+	};
+	var drawDone = function(v) {
+		var msg = msgNode('kuroshio-desec-apply-msg');
+		fill([E('p', { 'class': 'alert-message success', 'id': 'kuroshio-desec-done' }, [T('strong', {}, v.title)]), lines(v),
+			E('div', { 'class': 'kuroshio-row' }, [btn('kuroshio-desec-apply', _('套用'), 'cbi-button-apply', function() {
+				return desecApply ? desecApply(function(t) { say(msg, t, 'error'); }) : null;
+			})]), msg]);
+	};
+	var form = function(v) {
+		var det = E('details', { 'id': 'kuroshio-desec-register' });
+		if (v.state === 'failed') det.open = true;
+		var input = function(id, type, ph) { return E('input', { 'id': id, 'type': type, 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'placeholder': ph || '' }); };
+		var email = input('kuroshio-desec-email', 'email', 'you@example.com');
+		var name = input('kuroshio-desec-name', 'text', 'example');
+		var sol = input('kuroshio-desec-solution', 'text');
+		var img = E('img', { 'id': 'kuroshio-desec-captcha', 'alt': _('驗證碼'), 'style': 'display:none;max-width:100%;background:#fff;border-radius:4px' });
+		var capMsg = T('span', { 'id': 'kuroshio-desec-captcha-msg', 'style': 'opacity:.75' }, '');
+		var agree = E('input', { 'type': 'checkbox', 'id': 'kuroshio-desec-agree' });
+		var msg = msgNode('kuroshio-desec-msg');
+		var captchaId = null, capTimer = null, loaded = false;
+		var submit = T('button', { 'type': 'button', 'id': 'kuroshio-desec-submit', 'class': 'btn cbi-button cbi-button-apply', 'disabled': '' }, _('送出註冊'));
+		// 驗證碼：10 秒內最多一張（核心限制）；被擋時照 retryAfter 自動再拿一次
+		var captcha = function() {
+			window.clearTimeout(capTimer);
+			captchaId = null;
+			sol.value = '';
+			capMsg.textContent = _('拿驗證碼中…');
+			return desecCall('captcha').then(function(r) {
+				var d = r.data || {};
+				if (r.ok && typeof d.image === 'string' && B64.test(d.image) && d.id) {
+					captchaId = String(d.id);
+					img.src = 'data:image/png;base64,' + d.image;
+					img.style.display = '';
+					capMsg.textContent = '';
+					return;
+				}
+				img.style.display = 'none';
+				capMsg.textContent = _('拿不到驗證碼：') + (r.ok ? _('格式不對') : r.error);
+				if (r.retryAfter && alive()) capTimer = window.setTimeout(function() { if (alive()) captcha(); }, r.retryAfter * 1000 + 200);
+			});
+		};
+		det.addEventListener('toggle', function() { if (det.open && !loaded) { loaded = true; captcha(); } });
+		agree.addEventListener('change', function() { submit.disabled = !agree.checked; });
+		submit.addEventListener('click', function(ev) {
+			ev.preventDefault();
+			if (submit.disabled) return;
+			var f = core.desecForm({ email: email.value, name: name.value, solution: sol.value, agree: agree.checked }, function(s) { return _(s); });
+			if (!captchaId && !f.errors.solution) f.errors.solution = _('還沒有驗證碼：請按「換一張」');
+			var errs = Object.keys(f.errors).map(function(k) { return f.errors[k]; });
+			if (errs.length) return say(msg, errs, 'error');
+			submit.disabled = true;
+			say(msg, _('送出中…'));
+			desecCall('signup', { email: f.email, name: f.name, captchaId: captchaId, solution: sol.value.trim(), agree: 1 }).then(function(r) {
+				if (r.ok) return draw(r.data);
+				submit.disabled = !agree.checked;
+				say(msg, [_('送出失敗：') + r.error].concat(r.retryAfter ? [_('請 %d 秒後再試。').format(r.retryAfter)] : []), 'error');
+				// 驗證碼用過一次就失效：送出失敗一律換新的
+				captcha();
+			});
+		});
+		var newCaptcha = T('button', { 'type': 'button', 'id': 'kuroshio-desec-captcha-new', 'class': 'btn cbi-button' }, _('換一張'));
+		newCaptcha.addEventListener('click', function(ev) { ev.preventDefault(); captcha(); });
+		var row = function(label, field) {
+			return E('div', { 'class': 'kuroshio-row', 'style': 'margin:.4em 0' }, [T('span', { 'style': 'min-width:7em' }, label), field]);
+		};
+		[T('summary', { 'style': 'cursor:pointer;font-weight:600' }, v.state === 'failed' ? _('重新註冊') : v.title),
+			T('p', { 'style': 'opacity:.8' }, _('黑潮替你跟 deSEC 註冊免費的 <名稱>.dedyn.io：填 email 與想要的名稱，到信箱點驗證連結，黑潮就自己拿到 token。註冊用的密碼由黑潮產生，拿到 token 就丟掉（之後要用 deSEC 網站，用「忘記密碼」設定自己的）。已經有 deSEC 帳號的，照上面的步驟手動貼 token。')),
+			row(_('email'), email),
+			row(_('想要的名稱'), E('span', { 'class': 'kuroshio-row', 'style': 'gap:.2em' }, [name, T('code', {}, '.dedyn.io')])),
+			row(_('驗證碼圖片'), E('span', { 'class': 'kuroshio-row' }, [img, newCaptcha, capMsg])),
+			row(_('驗證碼'), sol),
+			E('label', { 'id': 'kuroshio-desec-agree-label', 'style': 'display:block;margin:.4em 0' }, [agree, common.text(' ' + _('我同意 deSEC 的')), common.link(v.terms, _('使用條款'))]),
+			E('div', { 'class': 'kuroshio-row' }, [submit]), msg].forEach(function(n) { det.appendChild(n); });
+		return det;
+	};
+	box.kuroshioLoad = load;
+	load();
+	return box;
+}
+
+PROVIDER_EXTRA.desec = function() {
+	// 同一個節點重複用：業者、記錄改了重畫「註冊與限制」時，正在填的表單與倒數不會不見
+	if (!desecNode) desecNode = desecBlock();
+	else window.setTimeout(desecNode.kuroshioLoad, 0);
+	return desecNode;
+};
 function providerInfo(id, names) {
 	var info = common.dnsProvider(id), nodes = [];
 	if (!info.known) return E('div', { 'id': 'kuroshio-ddns-provider-info', 'data-provider': info.id }, info.notes.map(function(n) { return T('p', { 'class': 'alert-message error' }, n); }));
@@ -200,16 +400,18 @@ return view.extend({
 			uci.load('kuroshio'),
 			L.resolveDefault(uci.load('dhcp'), null),
 			L.resolveDefault(callDnr(), null),
-			common.ready
+			common.ready,
+			// 在設定頁註冊 deSEC（3.6.0）：完成但還沒套用時頁面上方提示
+			desecStatus()
 		]);
 	},
 
 	render: function(data) {
 		var acme = data[1];
 		var ifaces = (data[2] && Array.isArray(data[2].interfaces)) ? data[2].interfaces : [];
-		var paths = data[3], ddnsStatus = data[4], status = data[5], dnr = data[8];
+		var paths = data[3], ddnsStatus = data[4], status = data[5], dnr = data[8], signup = data[10];
 		var pro = common.isPro();
-		var m, s, o;
+		var m, s, o, self = this;
 
 		// DNS 業者（3.6.0）：每家的 token 分開存（cf_account.api_token、dns_account.desec_token、dns_account.duckdns_token）
 		var providers = common.dnsProviders();
@@ -634,6 +836,49 @@ return view.extend({
 			o.depends('enabled', '1');
 		}
 
-		return m.render().then(function(node) { return E([], [common.modeBar(), node, pathsSection(paths), common.footer()]); });
+		/**
+		 * deSEC 註冊的「套用」：跟核心拿一次 token（只有這裡會回 token），把 DNS 業者改成 deSEC、打開 DDNS、
+		 * 記錄名稱與綁定網域改成這個名稱、token 填進 dns_account.desec_token，再照平常的方式「儲存並套用」
+		 * （OpenWrt 的 acme.sh 讀 UCI，要套用才拿得到 token）。只改表單上的值：其他還沒儲存的修改照樣一起存
+		 */
+		var widget = function(sec, opt) {
+			var x = m.lookupOption(opt, sec);
+			return x ? x[0].getUIElement(x[1]) : null;
+		};
+		desecApply = function(fail) {
+			return desecCall('signup/apply').then(function(r) {
+				var d = r.data || {};
+				if (!r.ok || !d.domain || !d.token) return fail(_('套用失敗：') + (r.ok ? _('核心沒有回 token') : r.error));
+				var set = function(sec, opt, v) { var w = widget(sec, opt); if (w) w.setValue(v); return !!w; };
+				set('ddns', 'provider', 'desec');
+				set('ddns', 'enabled', '1');
+				ddnsProvider = 'desec';
+				records = [String(d.domain)];
+				return Promise.resolve(m.checkDepends()).then(function() {
+					var ok = set('ddns', 'record', [String(d.domain)]) & set('ddns', '_token_desec', String(d.token)) & set('tls', 'domain', String(d.domain));
+					if (!ok) return fail(_('套用失敗：找不到要填的欄位（請重新整理頁面再按一次）'));
+					m.checkDepends();
+					refreshProvider();
+					return self.handleSaveApply(null, '0');
+				});
+			});
+		};
+		var banner = '';
+		if (signup && signup.state === 'done' && window.KuroshioUiCore && typeof window.KuroshioUiCore.desecSignupView === 'function') {
+			var sv = window.KuroshioUiCore.desecSignupView(signup, function(x) { return _(x); });
+			var bmsg = E('div', { 'class': 'alert-message error', 'style': 'display:none' });
+			var bbtn = T('button', { 'type': 'button', 'id': 'kuroshio-desec-banner-apply', 'class': 'btn cbi-button cbi-button-apply' }, _('套用'));
+			bbtn.addEventListener('click', function(ev) {
+				ev.preventDefault();
+				bbtn.disabled = true;
+				desecApply(function(t) { bmsg.textContent = t; bmsg.style.display = ''; }).then(function() { bbtn.disabled = false; }, function() { bbtn.disabled = false; });
+			});
+			banner = E('div', { 'class': 'alert-message warning', 'id': 'kuroshio-desec-banner' }, [
+				T('strong', {}, sv.title + _('，還沒有套用')),
+				T('p', {}, _('按「套用」把 DNS 業者（deSEC）、記錄名稱、綁定網域與 token 寫進設定並儲存套用。憑證（acme.sh）讀的是 UCI 的設定，沒有套用就拿不到 token。')),
+				bbtn, bmsg]);
+		}
+
+		return m.render().then(function(node) { return E([], [common.modeBar(), banner, node, pathsSection(paths), common.footer()]); });
 	}
 });

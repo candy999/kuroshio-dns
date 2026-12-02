@@ -224,7 +224,7 @@ WantedBy=multi-user.target
   | 業者 | acme.sh 參數 | 環境變數 | token 的 UCI 鍵 |
   |---|---|---|---|
   | Cloudflare | `--dns dns_cf` | `CF_Token` | `cf_account.api_token` |
-  | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN` | `dns_account.desec_token` |
+  | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN`（`dedyn.io` 底下的名稱另外帶 `DEDYN_NAME=<名稱>.dedyn.io`） | `dns_account.desec_token` |
   | DuckDNS | `--dns dns_duckdns --dnssleep 60` | `DuckDNS_Token` | `dns_account.duckdns_token` |
 
   沒有 token 時的錯誤訊息照業者寫（「沒有設定 deSEC Token」）。DuckDNS 只能申請 `duckdns.org` 底下的名稱，而且同一張憑證不能同時申請 `<名稱>.duckdns.org` 與 `*.<名稱>.duckdns.org`（一個名稱一次只能放一筆驗證記錄）。

@@ -683,6 +683,11 @@ async fn admin_api() {
     let q = format!("email=user%40example.com&name=other&captchaId={id2}&solution=abc2&agree=1");
     let (code, _, v) = http(admin, "POST", &format!("/api/ddns/desec/signup?{q}"), &o, q.as_bytes()).await;
     assert_eq!(code, 409, "同時只有一個註冊：{v}");
+    // rpcd=1：uclient-fetch 碰到 4xx 不輸出內容，錯誤一律回 200、原本的狀態碼放在 status
+    let q = format!("{q}&rpcd=1");
+    let (code, _, v) = http(admin, "POST", &format!("/api/ddns/desec/signup?{q}"), &o, q.as_bytes()).await;
+    assert_eq!((code, v["status"].clone()), (200, json!(409)), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
 
     let (_, _, v) = http(admin, "GET", "/api/ddns/desec/signup", &[], b"").await;
     seen.push(v.to_string());

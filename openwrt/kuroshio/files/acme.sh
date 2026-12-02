@@ -52,7 +52,13 @@ dns_setup() {
 acme_run() {
 	case "$DNS_ENV" in
 	CF_Token) CF_Token="$DNS_TOKEN" "$ACME" "$@" ;;
-	DEDYN_TOKEN) DEDYN_TOKEN="$DNS_TOKEN" "$ACME" "$@" ;;
+	DEDYN_TOKEN)
+		# <名稱>.dedyn.io 另外帶 DEDYN_NAME（較舊版的 dns_desec.sh 需要；新版自己找所屬的網域，多給無害）
+		if [ -n "$DNS_DEDYN_NAME" ]; then
+			DEDYN_NAME="$DNS_DEDYN_NAME" DEDYN_TOKEN="$DNS_TOKEN" "$ACME" "$@"
+		else
+			DEDYN_TOKEN="$DNS_TOKEN" "$ACME" "$@"
+		fi ;;
 	DuckDNS_Token) DuckDNS_Token="$DNS_TOKEN" "$ACME" "$@" ;;
 	*) return 1 ;;
 	esac
@@ -65,6 +71,10 @@ precheck() { # <業者> <網域>
 	[ -n "$domain" ] || { echo "沒有設定網域"; return 1; }
 	dns_setup "$p" || { echo "不認識的 DNS 業者「$p」（tls.acme_provider 或 ddns.provider 要是 cloudflare、desec、duckdns）"; return 1; }
 	[ -n "$DNS_TOKEN" ] || { echo "沒有設定 $DNS_LABEL"; return 1; }
+	DNS_DEDYN_NAME=
+	case "$p:$domain" in
+	desec:*.dedyn.io) DNS_DEDYN_NAME=$(echo "$domain" | awk -F. '{ print $(NF-2) "." $(NF-1) "." $NF }') ;;
+	esac
 	if [ "$p" = duckdns ]; then
 		case "$domain" in
 		*.duckdns.org) ;;

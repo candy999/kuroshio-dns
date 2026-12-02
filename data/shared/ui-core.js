@@ -27,6 +27,8 @@
  *   dnsProviders(tr)                三家業者（下拉選單用）
  *   dnsNameHints(p, names, kind, tr)  記錄名稱 / 憑證網域跟業者對不上時的提示（DuckDNS 要擋下來的標 block）
  *   ddnsView(st, tr, now)           /api/ddns 的 provider、skipped、throttledUntil（3.6.0）→ 狀態區塊顯示用
+ *   desecForm(f, tr)                在設定頁註冊 deSEC：表單檢查（email、名稱、驗證碼、同意條款）
+ *   desecSignupView(st, tr, now)    /api/ddns/desec/signup 的狀態 → 顯示用（等待中、完成、放棄的原因）
  *   format(template, args)          %s / %d 代換
  * 每個函式的輸入與預期輸出在 data/shared/ui-core.tests.json（CI 用 tools/ui-core-test.js 檢查）。
  *
@@ -763,6 +765,68 @@
 		return { provider: prov, skipped: skipped, throttled: throttled };
 	}
 
+	/*
+	 * 在設定頁註冊 deSEC（3.6.0 P7，規格 12 第 7A.4 節）：表單檢查與狀態的顯示文字（Windows 設定頁、LuCI 同一份）。
+	 * 規則跟核心 dnsprov::desec_signup 一樣：名稱只能小寫英文、數字、-，1～63 字元，不能以 - 開頭或結尾
+	 */
+	var DESEC_ZONE = 'dedyn.io';
+	var DESEC_TERMS = 'https://desec.io/terms';
+	var DESEC_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+	var EMAIL = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
+
+	/**
+	 * 註冊表單的檢查：f = { email, name, solution, agree }。名稱後面的 .dedyn.io 可有可無、大寫轉小寫。
+	 * 回 { ok, email, name, domain, errors: { email?, name?, solution?, agree? } }（errors 是給人看的文字）
+	 */
+	function desecForm(f, tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		f = f || {};
+		var email = String(f.email == null ? '' : f.email).trim();
+		var name = String(f.name == null ? '' : f.name).trim().toLowerCase().replace(/\.$/, '');
+		if (name.slice(-(DESEC_ZONE.length + 1)) === '.' + DESEC_ZONE) name = name.slice(0, -(DESEC_ZONE.length + 1));
+		var solution = String(f.solution == null ? '' : f.solution).trim(), errors = {};
+		if (!email) errors.email = t('請填 email（deSEC 會寄驗證信到這裡）');
+		else if (!EMAIL.test(email) || email.length > 254) errors.email = t('email 格式不對');
+		if (!name) errors.name = t('請填想要的名稱');
+		else if (name.indexOf('.') >= 0) errors.name = t('名稱只能是一層（不能有「.」），後面固定是 .dedyn.io');
+		else if (!DESEC_NAME.test(name)) errors.name = t('名稱只能用小寫英文、數字與 -，1～63 字元，不能以 - 開頭或結尾');
+		if (!solution) errors.solution = t('請輸入驗證碼圖片裡的字');
+		if (f.agree !== true) errors.agree = t('要先勾選同意 deSEC 的使用條款');
+		return { ok: !Object.keys(errors).length, email: email, name: name, domain: name ? name + '.' + DESEC_ZONE : '', errors: errors };
+	}
+
+	/**
+	 * GET /api/ddns/desec/signup 的狀態 → 顯示用：{ state, domain, title, lines[], error, reasons[], checkWaitSec, terms }。
+	 * state：none（顯示註冊表單）／pending（等驗證信）／done（等「套用」）／failed（放棄了：error 與 reasons 逐條列）。
+	 * 核心給的文字（email、domain、error、reasons）原樣放進來，介面一律當純文字
+	 */
+	function desecSignupView(st, tr, now) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		if (typeof now !== 'number') now = Date.now();
+		st = st || {};
+		var state = ['pending', 'done', 'failed'].indexOf(st.state) >= 0 ? st.state : 'none';
+		var domain = st.domain ? String(st.domain) : '', out = { state: state, domain: domain, title: '', lines: [], error: null, reasons: [], checkWaitSec: 0, terms: DESEC_TERMS };
+		if (state === 'none') {
+			out.title = t('還沒有帳號？在這裡註冊');
+		} else if (state === 'pending') {
+			out.title = format(t('已經寄驗證信到 %s，請在 12 小時內點信裡的連結'), [st.email ? String(st.email) : '-']);
+			if (st.nextCheckAt) out.lines.push(format(t('下次自動檢查：%s（%s）'), [fmtTime(st.nextCheckAt), agoText(st.nextCheckAt, now, t)]));
+			out.lines.push(format(t('名稱：%s；已經檢查 %d 次'), [domain || '-', st.tries || 0]));
+			if (st.deadlineAt) out.lines.push(format(t('到 %s 還沒完成就放棄'), [fmtTime(st.deadlineAt)]));
+			if (st.error) out.lines.push(format(t('上一次檢查：%s'), [String(st.error)]));
+			out.checkWaitSec = typeof st.checkAfterMs === 'number' && st.checkAfterMs > 0 ? Math.ceil(st.checkAfterMs / 1000) : 0;
+		} else if (state === 'done') {
+			out.title = format(t('註冊完成：%s'), [domain]);
+			out.lines.push(t('按「套用」：DNS 業者改成 deSEC，記錄名稱、綁定網域改成這個名稱，token 填進設定並儲存。'));
+			if (st.doneAt) out.lines.push(format(t('拿到 token 的時間：%s'), [fmtTime(st.doneAt)]));
+		} else {
+			out.title = domain ? format(t('沒有完成 %s 的註冊'), [domain]) : t('註冊沒有完成');
+			out.error = st.error ? String(st.error) : null;
+			out.reasons = [].concat(st.reasons || []).map(function (x) { return String(x); });
+		}
+		return out;
+	}
+
 	var core = {
 		fmtTime: fmtTime,
 		fmtBytes: fmtBytes,
@@ -788,7 +852,9 @@
 		dnsProvider: dnsProvider,
 		dnsProviders: dnsProviders,
 		dnsNameHints: dnsNameHints,
-		ddnsView: ddnsView
+		ddnsView: ddnsView,
+		desecForm: desecForm,
+		desecSignupView: desecSignupView
 	};
 
 	if (root) root.KuroshioUiCore = core;

@@ -408,7 +408,36 @@ function setScene(name) {
     return true;
 }
 if (process.env.MOCK_SCENE) setScene(process.env.MOCK_SCENE);
-const API = { '/api/access': ACCESS, '/api/community/status': COMMUNITY_STATUS, '/api/community/peers': () => community.peers, '/api/community/events': COMMUNITY_EVENTS, '/api/community/invite': INVITE, '/api/status': () => STATUS, '/api/interfaces': () => IFACES, '/api/paths': () => PATHS, '/api/ddns': DDNS,
+
+// 在設定頁註冊 deSEC（3.6.0 P7）：/api/ddns/desec/*。rpcd 的寫法（參數在 query、帶 rpcd=1 時錯誤也回 200，狀態碼放 status）。
+// luci-e2e.js 用 /__mock/desec?state=none|pending|done|failed 直接切換狀態（不帶 state = 只看目前的狀態與拿過幾張驗證碼）；錯誤訊息與放棄的原因放 HTML（要當純文字）
+const DESEC_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+let desec = { state: 'none', domain: null, email: null, startedAt: null, nextCheckAt: null, tries: 0, error: null }, desecCaptchas = 0;
+function desecState(state) {
+    const now = Date.now();
+    if (state === 'pending') desec = { state, domain: 'example.dedyn.io', email: 'user@example.com', startedAt: now - 120000, nextCheckAt: now + 60000, tries: 1, error: null, deadlineAt: now + 46680000, checkAfterMs: 0 };
+    else if (state === 'done') desec = { state, domain: 'example.dedyn.io', email: 'user@example.com', startedAt: now - 600000, nextCheckAt: null, tries: 3, error: null, doneAt: now - 60000 };
+    else if (state === 'failed') desec = { state, domain: 'example.dedyn.io', email: 'user@example.com', startedAt: now - 47000000, nextCheckAt: null, tries: 90, error: '13 小時內沒有完成信箱驗證 ' + XSS, reasons: ['沒有點驗證信裡的連結', '這個 email 已經註冊過 deSEC', XSS] };
+    else desec = { state: 'none', domain: null, email: null, startedAt: null, nextCheckAt: null, tries: 0, error: null };
+}
+function DESEC_ACTION(path, query) {
+    const q = new URLSearchParams(query || ''), p = path.replace('/api/ddns/desec/', '');
+    const fail = (status, o) => (q.get('rpcd') === '1' ? Object.assign({ status }, o) : o);
+    if (p === 'captcha') { desecCaptchas++; return { id: 'cap-' + desecCaptchas, image: DESEC_PNG }; }
+    if (p === 'signup') {
+        if (desec.state === 'pending' || desec.state === 'done') return fail(409, { error: '已經有一個註冊在等（要重新註冊先取消）' });
+        if (q.get('agree') !== '1') return fail(400, { error: '要先同意 deSEC 的使用條款' });
+        if (q.get('solution') === 'wrong') return fail(400, { error: '驗證碼不對或過期，請換一張 ' + XSS, newCaptcha: true });
+        const now = Date.now();
+        desec = { state: 'pending', domain: q.get('name') + '.dedyn.io', email: q.get('email'), startedAt: now, nextCheckAt: now + 60000, tries: 0, error: null, deadlineAt: now + 46800000, checkAfterMs: 0 };
+        return desec;
+    }
+    if (p === 'signup/check') { desec = Object.assign({}, desec, { tries: desec.tries + 1, error: '還沒完成信箱驗證 ' + XSS, checkAfterMs: 30000 }); return desec; }
+    if (p === 'signup/apply') return desec.state === 'done' ? { domain: desec.domain, token: 'example-signup-token' } : fail(409, { error: '還沒有完成註冊' });
+    if (p === 'signup/cancel') { desecState('none'); return desec; }
+    return fail(404, { error: 'not found' });
+}
+const API = { '/api/ddns/desec/signup': () => desec, '/api/access': ACCESS, '/api/community/status': COMMUNITY_STATUS, '/api/community/peers': () => community.peers, '/api/community/events': COMMUNITY_EVENTS, '/api/community/invite': INVITE, '/api/status': () => STATUS, '/api/interfaces': () => IFACES, '/api/paths': () => PATHS, '/api/ddns': DDNS,
     '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/domains': DOMAINS_API,
     '/api/filter/check': query => (/ads\./.test(new URLSearchParams(query || '').get('name') || '') ? { action: 'block', rule: '||ads.example.com^', cat: 'ads', tier: 'list' } : { action: 'none' }),
     '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80', 'www.example.com 300 IN TXT "' + XSS + '"'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };
@@ -429,6 +458,7 @@ function kuroshio(method, args) {
         calls.push({ path: args.path, query: args.query || '' });
         if (/^\/api\/community\/(check|add|accept|reject|block|unblock|delete|sync|rotate|accept-key|channel)$/.test(args.path)) return { ok: true, result: COMMUNITY_ACTION(args.path, args.query) };
         if (args.path === '/api/ddns/update') return wrap('/api/ddns');
+        if (/^\/api\/ddns\/desec\//.test(args.path)) return DOWN ? wrap(args.path) : { ok: true, result: DESEC_ACTION(args.path, args.query) };
         if (args.path === '/api/community/invite/refresh') { inviteN++; return wrap('/api/community/invite'); }
         if (args.path === '/api/community/invite/use') return { ok: true, result: INVITE_USE(args.query) };
         if (args.path === '/api/persist/flush') return DOWN ? wrap(args.path) : { ok: true, result: { ok: true, files: 7, bytes: 345678, at: Date.now(), dir: '/etc/kuroshio/state' } };
@@ -594,6 +624,10 @@ http.createServer((req, res) => {
     // 給 luci-e2e.js（MOCK=1）讀結果
     // kuroshio action 呼叫紀錄（?since=N 只回第 N 筆之後的）
     if (url.pathname === '/__mock/calls') return send(200, MIME['.json'], JSON.stringify(calls.slice(+(url.searchParams.get('since') || 0))));
+    if (url.pathname === '/__mock/desec') {
+        if (url.searchParams.get('state')) desecState(url.searchParams.get('state'));
+        return send(200, MIME['.json'], JSON.stringify({ desec, captchas: desecCaptchas }));
+    }
     if (url.pathname === '/__mock/chain') {
         const mode = url.searchParams.get('mode') || 'chained';
         if (!CHAIN[mode]) return send(404, 'text/plain; charset=utf-8', 'mode: chained / released / off');

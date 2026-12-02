@@ -949,7 +949,7 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
   | 業者 | acme.sh 參數 | 環境變數 |
   |---|---|---|
   | Cloudflare | `--dns dns_cf` | `CF_Token` |
-  | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN` |
+  | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN`（網域在 `dedyn.io` 底下時另外帶 `DEDYN_NAME=<名稱>.dedyn.io`：較舊版的 `dns_desec.sh` 需要，新版忽略） |
   | DuckDNS | `--dns dns_duckdns --dnssleep 60` | `DuckDNS_Token` |
 
   `acme.sh cron`（每天一次）用 `kuroshio cert-info` 讀剩幾天與效期，剩下的天數少於效期的 1/3 才 `--renew --force`，沒到就不呼叫 acme.sh；讀不到憑證時照 `issue` 申請；憑證沒有涵蓋綁定網域、或 acme.sh 記錄的驗證方式跟現在的業者不同時，照現在的設定重新申請。結果記在 `/tmp/kuroshio-acme.log`。`acme.sh status` 照舊。第三方韌體的做法見 [PORTING.md](../PORTING.md#padavanpadavan-twdns-業者與憑證360-起)。
@@ -998,6 +998,7 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 - 狀態在狀態目錄的 `desec-signup.json`（Linux 0600）：等待中有密碼，完成後只有 token。重新載入、重新啟動照樣接著等。不進備份、不進分享檔。
 - 還沒套用時，`ddns.provider`（或 `acme.provider`）是 `desec`、token 是空的、而且 `ddns.records`、`acme.domains` 或綁定網域裡有這個名稱（或底下的名稱）時，DDNS 與內建 ACME 先用註冊拿到的 token；背景拿到 token 時如果目前的設定正等著它，核心自己重新載入一次。設定裡的 token 跟它一樣之後，核心刪掉這個檔。
 - OpenWrt 的 `rpcd.sh`：`api` 開放 `/api/ddns/desec/signup`（看狀態），`action` 開放 `/api/ddns/desec/captcha`、`/api/ddns/desec/signup`、`/api/ddns/desec/signup/check`、`/api/ddns/desec/signup/apply`、`/api/ddns/desec/signup/cancel`。參數照 `query` 傳（email 的 `@` 寫成 `%40`；`+` 寫成 `%2B`）。
+- **`rpcd=1`**：rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的內容，錯誤原因會不見。這幾個 API 的參數多帶 `rpcd=1` 時，錯誤一律回 `200`，內容是 `{ "error": "…", "status": 原本的狀態碼, "retryAfter"?, "newCaptcha"? }`（等待中的狀態本來就有 `error` 欄位，要用 `status` 分辨是不是錯誤）。LuCI 一律帶；直接呼叫 HTTP 的不用帶。
 
 ## 重新載入不斷線（3.4.0 起）
 
