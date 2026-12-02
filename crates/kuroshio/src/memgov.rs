@@ -920,6 +920,20 @@ struct Inner {
     restart_blocked_until: u64,
     /// 下一次可以寫「6 小時內做過」說明的時間（[`steady_secs`]）
     restart_note_at: u64,
+    /// 配置器的整理（mimalloc 版，3.6.0 F3）
+    alloc: AllocStat,
+}
+
+/// 配置器的整理紀錄（mimalloc 版，3.6.0 F3；[`Governor::set_allocator`] 沒有設定時一直是空的）
+#[derive(Debug, Clone, Copy, Default)]
+struct AllocStat {
+    /// 上一次整理之後的「其他」（RSS − 分項加總）：估計配置器留著多少的基準（[`allocator_retained`]）
+    base: Option<u64>,
+    /// 上一次整理的時間（[`steady_secs`]；0 = 還沒整理過）
+    at: u64,
+    /// 上一次整理量到還給系統的量、啟動以來合計（[`allocator_released`]）
+    released: u64,
+    released_total: u64,
 }
 
 /// 讓出這麼多以上才算「還有東西可以讓」（判斷記憶體回不來用；3.5.1 N1）
@@ -936,6 +950,48 @@ pub const RESTART_OWN_PERCENT: u64 = 30;
 pub const RESTART_ENV: &str = "KUROSHIO_MEMORY_RESTART_AT";
 /// 「本來會原地重新啟動、但 6 小時內做過」的說明多久最多寫一次（秒）
 pub const RESTART_GAP_NOTE_SECS: u64 = 3600;
+
+// ------------------------------------------------------------ 配置器（mimalloc 版，3.6.0 F3，規格 09 第 15 節）
+//
+// mimalloc 把空出來的整頁先留著（延遲歸還、每個執行緒手上的空頁），閒置時一直不還給系統（3.5.1 壓測）。
+// 記憶體控制要讓出時先整理配置器（`mi_collect(true)`：不用丟掉任何資料），每讓出一步之後也整理一次
+// （`sysinfo::trim_heap`）；寬裕時每 10 分鐘整理一次，順便重算「配置器留著多少」的基準。
+// 正式版沒有設定配置器的整理（[`Governor::set_allocator`]），這些都不做，`memory.sizes` 也沒有這個欄位。
+
+/// 寬裕時多久整理一次配置器（秒）：重算 [`allocator_retained`] 的基準，順便把閒置留著的空頁還給系統
+pub const ALLOC_REFRESH_SECS: u64 = 600;
+/// 不寬裕、但這一輪沒有讓出（沒有能做的步驟、在等）時多久整理一次（秒）。讓出的那一輪每一輪都先整理
+pub const ALLOC_PRESSED_SECS: u64 = 60;
+
+/// 配置器留著、沒在用的估計（bytes）。mimalloc 沒有便宜又不必停下其他執行緒的「正在用」的總量
+/// （正式建置不維護配置量的統計；走訪全部的頁要其他執行緒都停下來），所以用近似：
+/// 上一次整理（`mi_collect(true)`）之後「其他」（RSS − 分項加總）多出來的，都算配置器留著的。
+/// 剛整理完是 0；連線、背景工作用掉的也會算進來，所以是偏高的估計（上限是「其他」本身）。
+/// 還沒整理過（`base` 是 None）或量不到 RSS 時是 0
+pub fn allocator_retained(rss: Option<u64>, accounted: u64, base: Option<u64>) -> u64 {
+    match (rss, base) {
+        (Some(rss), Some(base)) => rss.saturating_sub(accounted).saturating_sub(base),
+        _ => 0,
+    }
+}
+
+/// 一次整理實際還給系統的量（bytes）：自己的 RSS 少了多少、系統可用多了多少，取小的（兩邊都看得到才算；
+/// 只量得到一邊時用那一邊）。模擬記憶體不足（[`simulate`]）時系統可用是假的、不會變多，就算 0
+pub fn allocator_released(before: &Reading, after: &Reading) -> u64 {
+    let rss = match (before.rss, after.rss) {
+        (Some(b), Some(a)) => Some(b.saturating_sub(a)),
+        _ => None,
+    };
+    let avail = match (before.avail, after.avail) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+    match (rss, avail) {
+        (Some(x), Some(y)) => x.min(y),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => 0,
+    }
+}
 
 /// [`Governor::restart_check`] 的結果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1019,6 +1075,8 @@ pub struct Governor {
     pub restart: AtomicBool,
     /// 最近 15 分鐘的查詢數（離峰判斷；沒有設定時不重新啟動）
     load_probe: Mutex<Option<Box<dyn Fn() -> u64 + Send + Sync>>>,
+    /// 整理配置器（mimalloc 版，3.6.0 F3；[`set_allocator`](Self::set_allocator)）。沒有設定時（正式版、測試）不整理、不估計
+    allocator: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 const MAX_EVENTS: usize = 20;
@@ -1051,13 +1109,82 @@ impl Governor {
                 last_useful_shed: 0,
                 restart_blocked_until: 0,
                 restart_note_at: 0,
+                alloc: AllocStat::default(),
             }),
             gap: 5,
             dwell: 180,
             reader: Mutex::new(Box::new(Reading::now)),
             restart: AtomicBool::new(false),
             load_probe: Mutex::new(None),
+            allocator: Mutex::new(None),
         }
+    }
+
+    /// 怎麼整理配置器（mimalloc 版，3.6.0 F3：`sysinfo::trim_heap`，裡面是 `mi_collect(true)`）。設定之後：
+    /// 讓出的那一輪先整理一次、量到的效果算進「讓得出多少」；寬裕時每 [`ALLOC_REFRESH_SECS`] 秒、
+    /// 不寬裕而沒有讓出時每 [`ALLOC_PRESSED_SECS`] 秒整理一次；`/api/status.memory` 多配置器的欄位
+    pub fn set_allocator(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.allocator.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn has_allocator(&self) -> bool {
+        self.allocator.lock().unwrap().is_some()
+    }
+
+    /// 各步驟目前的大小（`memory.sizes`）與其中以 `Bytes` 結尾的加總（分項加總，`accountedBytes`）
+    fn sizes(&self) -> (serde_json::Map<String, Value>, u64) {
+        let mut sizes = serde_json::Map::new();
+        for s in &self.steps {
+            s.sizes(&mut sizes);
+        }
+        let accounted = sizes
+            .iter()
+            .filter(|(k, _)| k.ends_with("Bytes"))
+            .filter_map(|(_, v)| v.as_u64())
+            .sum();
+        (sizes, accounted)
+    }
+
+    /// 剛整理完配置器：重算「配置器留著多少」的基準（[`allocator_retained`]）。`after` 是整理之後的量測
+    fn rebase_allocator(&self, after: &Reading, now: u64) {
+        let (_, accounted) = self.sizes();
+        let mut i = self.inner.lock().unwrap();
+        i.alloc.base = after.rss.map(|rss| rss.saturating_sub(accounted));
+        i.alloc.at = now;
+    }
+
+    /// 整理配置器一次並量效果（有設定 [`set_allocator`](Self::set_allocator) 才做）：回傳實際還給系統的量
+    /// （[`allocator_released`]）；沒有設定是 None
+    fn collect_allocator(&self, now: u64) -> Option<u64> {
+        if !self.has_allocator() {
+            return None;
+        }
+        let before = self.read();
+        if let Some(f) = self.allocator.lock().unwrap().as_ref() {
+            f();
+        }
+        let after = self.read();
+        let released = allocator_released(&before, &after);
+        self.rebase_allocator(&after, now);
+        let mut i = self.inner.lock().unwrap();
+        i.alloc.released = released;
+        i.alloc.released_total = i.alloc.released_total.saturating_add(released);
+        Some(released)
+    }
+
+    /// 該不該順便整理配置器（這一輪沒有讓出時）：寬裕時每 [`ALLOC_REFRESH_SECS`] 秒、不寬裕時每 [`ALLOC_PRESSED_SECS`] 秒；
+    /// 還沒整理過就整理（第一次量基準）
+    fn allocator_due(&self, now: u64) -> bool {
+        if !self.has_allocator() {
+            return false;
+        }
+        let i = self.inner.lock().unwrap();
+        let every = if i.hyst.state == State::Comfortable {
+            ALLOC_REFRESH_SECS
+        } else {
+            ALLOC_PRESSED_SECS
+        };
+        i.alloc.at == 0 || now.saturating_sub(i.alloc.at) >= every
     }
 
     /// 不寬裕的時候也可以先恢復的一步（3.5.1 N1）：只在「真的不足」時才做的步驟（[`Step::min_state`] 是不足：
@@ -1390,10 +1517,31 @@ impl Governor {
                 s.set_growth(on);
             }
         }
-        match plan? {
+        let Some(plan) = plan else {
+            // 這一輪沒有讓出、沒有恢復：配置器（mimalloc 版）到時間就整理一次（寬裕 10 分鐘、不寬裕 1 分鐘）
+            if self.allocator_due(now) {
+                if let Some(b) = self.collect_allocator(now) {
+                    debug!("記憶體控制：整理配置器，還給系統約 {} KB", b / 1024);
+                }
+            }
+            return None;
+        };
+        match plan {
             Plan::Shed { far, deficit } => {
                 let mut done = Vec::new();
-                let mut freed = 0u64;
+                // 3.6.0 F3（mimalloc 版）：先整理配置器——不用丟掉任何資料。量到還給系統的量算進這一輪讓出的：
+                // 離保留量遠時少做幾步（第一步照做：下一輪量到的才準）
+                let mut freed = match self.collect_allocator(now) {
+                    Some(b) => {
+                        if b >= USEFUL_SHED_BYTES {
+                            let msg = format!("配置器把空出來的記憶體還給系統（約 {} KB）", b / 1024);
+                            info!("記憶體控制：{msg}");
+                            Self::event(&mut self.inner.lock().unwrap(), now, msg);
+                        }
+                        b
+                    }
+                    None => 0,
+                };
                 for _ in 0..16 {
                     let k = {
                         let i = self.inner.lock().unwrap();
@@ -1454,6 +1602,11 @@ impl Governor {
                     if !far || (deficit > 0 && freed >= deficit) {
                         break;
                     }
+                }
+                // 每一步之後都整理過配置器（`trim_heap`），步驟的大小也變了：重算配置器留著多少的基準
+                if self.has_allocator() && !done.is_empty() {
+                    let after = self.read();
+                    self.rebase_allocator(&after, now);
                 }
                 (!done.is_empty()).then(|| done.join(","))
             }
@@ -1542,6 +1695,10 @@ impl Governor {
         }
         sysinfo::trim_heap();
         let after = self.read();
+        if self.has_allocator() {
+            // 上面已經整理過配置器（mimalloc 版的 `trim_heap`）：重算配置器留著多少的基準
+            self.rebase_allocator(&after, now);
+        }
         {
             let mut g = self.inner.lock().unwrap();
             let i = &mut *g;
@@ -1564,25 +1721,30 @@ impl Governor {
 
     /// `/api/status.memory`
     pub fn status_json(&self) -> Value {
-        let mut sizes = serde_json::Map::new();
-        for s in &self.steps {
-            s.sizes(&mut sizes);
-        }
-        let floor = self.at_floor();
-        let protected = self.steps.iter().any(|s| s.key() == "protected" && s.is_shed());
-        let i = self.inner.lock().unwrap();
-        let r = i.last;
         // 3.4.1：分項加總與「其他」（程式本身、連線與背景工作、配置器還沒還給系統的空間）。
         // 「其他」很大而且讓出記憶體後也不降，多半是配置器沒把空出來的記憶體還給系統
-        let accounted: u64 = sizes
-            .iter()
-            .filter(|(k, _)| k.ends_with("Bytes"))
-            .filter_map(|(_, v)| v.as_u64())
-            .sum();
+        let (mut sizes, accounted) = self.sizes();
+        let floor = self.at_floor();
+        let protected = self.steps.iter().any(|s| s.key() == "protected" && s.is_shed());
+        let has_alloc = self.has_allocator();
+        let i = self.inner.lock().unwrap();
+        let r = i.last;
         sizes.insert("accountedBytes".into(), json!(accounted));
-        sizes.insert("otherBytes".into(), json!(r.rss.map(|rss| rss.saturating_sub(accounted))));
+        // 3.6.0 F3（mimalloc 版才有）：配置器留著、沒在用的估計（[`allocator_retained`]），從「其他」扣掉。
+        // 正式版沒有這個欄位，「其他」照舊
+        let retained = if has_alloc {
+            let b = allocator_retained(r.rss, accounted, i.alloc.base);
+            sizes.insert("allocatorRetainedBytes".into(), json!(b));
+            b
+        } else {
+            0
+        };
+        sizes.insert(
+            "otherBytes".into(),
+            json!(r.rss.map(|rss| rss.saturating_sub(accounted).saturating_sub(retained))),
+        );
         let kb = |x: Option<u64>| x.map(|v| v / 1024);
-        json!({
+        let mut out = json!({
             "enabled": true,
             "state": i.hyst.state.as_str(),
             "stateLabel": i.hyst.state.label(),
@@ -1622,7 +1784,18 @@ impl Governor {
             "events": i.events.iter().rev().map(|e| json!({ "at": steady_to_wall_ms(e.at), "msg": e.msg })).collect::<Vec<_>>(),
             // 測試開關（3.5.0 C9）：模擬可用記憶體中（null = 沒開）
             "simulated": simulation_json(simulation(steady_secs()), steady_secs()),
-        })
+        });
+        // 配置器（3.6.0 F3）：mimalloc 版才有這個欄位；正式版的輸出照舊
+        if has_alloc {
+            out["allocator"] = json!({
+                "name": crate::allocator::NAME,
+                "purgeDelayMs": crate::allocator::purge_delay_ms(),
+                "lastCollectAt": (i.alloc.at > 0).then(|| steady_to_wall_ms(i.alloc.at)),
+                "lastReleasedBytes": i.alloc.released,
+                "releasedTotalBytes": i.alloc.released_total,
+            });
+        }
+        out
     }
 }
 
@@ -3727,5 +3900,198 @@ mod tests {
         assert_eq!(g.state(), State::Comfortable);
         assert_eq!(max(), 48_793, "{:?}", log.lock().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ 配置器（mimalloc 版，3.6.0 F3）
+
+    /// 狀態頁用的步驟：只回報大小（`fooBytes`）
+    struct Sized(Arc<Mutex<u64>>);
+
+    impl Step for Sized {
+        fn key(&self) -> &'static str {
+            "sized"
+        }
+        fn label(&self) -> &'static str {
+            "sized"
+        }
+        fn can_shed(&self) -> bool {
+            false
+        }
+        fn is_shed(&self) -> bool {
+            false
+        }
+        fn sizes(&self, out: &mut serde_json::Map<String, Value>) {
+            out.insert("fooBytes".into(), json!(*self.0.lock().unwrap()));
+        }
+        fn shed<'a>(&'a self, _r: &'a Reading) -> BoxFut<'a, anyhow::Result<Outcome>> {
+            Box::pin(async { anyhow::bail!("不讓出") })
+        }
+        fn restore(&self) -> BoxFut<'_, anyhow::Result<Outcome>> {
+            Box::pin(async { Ok(Outcome::default()) })
+        }
+    }
+
+    fn mem(rss_mb: u64, avail_mb: u64) -> Reading {
+        Reading {
+            rss: Some(rss_mb * MB),
+            total: Some(1000 * MB),
+            avail: Some(avail_mb * MB),
+            psi: None,
+        }
+    }
+
+    /// 量測可以改的假機器，與一個「整理配置器」：呼叫一次 RSS 少 `give`、系統可用多 `give`，並記次數
+    fn fake_allocator(g: &Governor, start: Reading, give: u64) -> (Arc<Mutex<Reading>>, Arc<AtomicU32>) {
+        let now = Arc::new(Mutex::new(start));
+        let calls = Arc::new(AtomicU32::new(0));
+        let r = now.clone();
+        g.set_reader(move || *r.lock().unwrap());
+        let (r, c) = (now.clone(), calls.clone());
+        g.set_allocator(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            let mut x = r.lock().unwrap();
+            x.rss = x.rss.map(|v| v.saturating_sub(give));
+            x.avail = x.avail.map(|v| v + give);
+        });
+        (now, calls)
+    }
+
+    #[test]
+    fn allocator_retained_is_growth_of_other_since_last_collect() {
+        // 剛整理完：「其他」= 30 MB 是基準
+        assert_eq!(allocator_retained(Some(80 * MB), 50 * MB, Some(30 * MB)), 0);
+        // 之後 RSS 多 6 MB、分項多 2 MB：配置器留著（估計）4 MB
+        assert_eq!(allocator_retained(Some(86 * MB), 52 * MB, Some(30 * MB)), 4 * MB);
+        // 分項長得比 RSS 快（估計值偏高、或讓出之後）：不會是負的
+        assert_eq!(allocator_retained(Some(80 * MB), 60 * MB, Some(30 * MB)), 0);
+        assert_eq!(allocator_retained(Some(10 * MB), 60 * MB, Some(30 * MB)), 0);
+        // 還沒整理過、量不到 RSS：0
+        assert_eq!(allocator_retained(Some(80 * MB), 50 * MB, None), 0);
+        assert_eq!(allocator_retained(None, 50 * MB, Some(30 * MB)), 0);
+    }
+
+    #[test]
+    fn allocator_released_takes_the_smaller_side() {
+        // RSS 少 8 MB、系統可用多 6 MB（別的程式同時用掉一點）：算 6 MB
+        assert_eq!(allocator_released(&mem(100, 40), &mem(92, 46)), 6 * MB);
+        // 系統可用多得比 RSS 少的還多（別的程式剛好放掉）：只算自己少的
+        assert_eq!(allocator_released(&mem(100, 40), &mem(97, 60)), 3 * MB);
+        // 變多了（同時有配置）：0
+        assert_eq!(allocator_released(&mem(100, 40), &mem(101, 39)), 0);
+        // 模擬記憶體不足：系統可用是假的、不變：0（不把模擬的缺口當成補上了）
+        assert_eq!(allocator_released(&mem(100, 20), &mem(90, 20)), 0);
+        // 只量得到一邊
+        let no_rss = |a| Reading { rss: None, ..mem(0, a) };
+        assert_eq!(allocator_released(&no_rss(40), &no_rss(45)), 5 * MB);
+        assert_eq!(allocator_released(&Reading::default(), &Reading::default()), 0);
+    }
+
+    #[test]
+    fn plain_build_status_has_no_allocator_fields() {
+        // 正式版（沒有設定配置器的整理）：沒有 allocatorRetainedBytes，「其他」照 3.4.1 的算法
+        let size = Arc::new(Mutex::new(30 * MB));
+        let g = Governor::new(res100(), vec![Box::new(Sized(size)) as Box<dyn Step>], 0);
+        g.inner.lock().unwrap().last = mem(80, 900);
+        let st = g.status_json();
+        let z = &st["sizes"];
+        assert!(z.get("allocatorRetainedBytes").is_none(), "{z}");
+        assert_eq!(z["accountedBytes"], 30 * MB);
+        assert_eq!(z["otherBytes"], 50 * MB);
+        assert!(st.get("allocator").is_none(), "正式版沒有 memory.allocator");
+    }
+
+    #[tokio::test]
+    async fn allocator_retained_in_status_and_subtracted_from_other() {
+        let size = Arc::new(Mutex::new(30 * MB));
+        let g = Governor::new(res100(), vec![Box::new(Sized(size.clone())) as Box<dyn Step>], 0);
+        let (m, calls) = fake_allocator(&g, mem(82, 900), 2 * MB);
+        // 寬裕：第一輪就整理一次，量基準（整理後 RSS 80 MB − 分項 30 MB = 50 MB）
+        assert_eq!(g.tick(mem(82, 900), 1000).await, None, "寬裕時不讓出");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        g.inner.lock().unwrap().last = *m.lock().unwrap();
+        let st = g.status_json();
+        assert_eq!(st["sizes"]["allocatorRetainedBytes"], 0, "剛整理完");
+        assert_eq!(st["sizes"]["otherBytes"], 50 * MB);
+        assert_eq!(st["allocator"]["lastReleasedBytes"], 2 * MB);
+        assert_eq!(st["allocator"]["releasedTotalBytes"], 2 * MB);
+        assert_eq!(st["allocator"]["name"], crate::allocator::NAME);
+        // 之後 RSS 長到 89 MB、分項長了 3 MB：配置器留著（估計）6 MB，「其他」扣掉它
+        *size.lock().unwrap() = 33 * MB;
+        *m.lock().unwrap() = mem(89, 900);
+        assert_eq!(g.tick(mem(89, 900), 1100).await, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "寬裕時 10 分鐘才整理一次");
+        let z = g.status_json()["sizes"].clone();
+        assert_eq!(z["allocatorRetainedBytes"], 6 * MB);
+        assert_eq!(z["accountedBytes"], 33 * MB, "分項加總不含配置器留著的");
+        assert_eq!(z["otherBytes"], 50 * MB);
+        // 10 分鐘到了：再整理一次（還 2 MB），基準重算：留著的歸零
+        assert_eq!(g.tick(mem(89, 900), 1000 + ALLOC_REFRESH_SECS).await, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        g.inner.lock().unwrap().last = *m.lock().unwrap();
+        assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 0);
+        assert_eq!(g.status_json()["allocator"]["releasedTotalBytes"], 4 * MB);
+    }
+
+    #[tokio::test]
+    async fn allocator_collected_first_and_counted_toward_the_deficit() {
+        // 離保留量遠（可用 60 MB、保留 100 MB，缺 40 MB）：沒有配置器時同一輪一路讓到補足為止
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let g = Governor::new(res100(), ladder(&log, 2 * MB), 0);
+        g.tick(mem(200, 60), 1000).await;
+        assert_eq!(*log.lock().unwrap(), ["shed:diagnostics", "shed:cache", "shed:cdn"]);
+
+        // 配置器整理之後還了 45 MB（比缺口多）：先整理、算進讓出的，第一步照做（下一輪量到的才準），不再往下讓
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let g = Governor::new(res100(), ladder(&log, 2 * MB), 0);
+        let (_, calls) = fake_allocator(&g, mem(200, 60), 45 * MB);
+        g.tick(mem(200, 60), 1000).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(*log.lock().unwrap(), ["shed:diagnostics"]);
+        let st = g.status_json();
+        let events = st["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["msg"].as_str().unwrap().contains("配置器把空出來的記憶體還給系統")),
+            "{st}"
+        );
+        assert_eq!(st["allocator"]["lastReleasedBytes"], 45 * MB);
+
+        // 配置器還的少（1 MB）：照舊一路讓
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let g = Governor::new(res100(), ladder(&log, 2 * MB), 0);
+        fake_allocator(&g, mem(200, 60), MB);
+        g.tick(mem(200, 60), 1000).await;
+        assert_eq!(*log.lock().unwrap(), ["shed:diagnostics", "shed:cache", "shed:cdn"]);
+    }
+
+    #[tokio::test]
+    async fn allocator_collected_every_minute_while_pressed_without_shedding() {
+        // 吃緊、但沒有能讓的步驟：每 1 分鐘整理一次配置器（不是每一輪）
+        let g = Governor::new(res100(), Vec::new(), 0);
+        let (_, calls) = fake_allocator(&g, mem(80, 90), 0);
+        let mut now = 1000;
+        for _ in 0..30 {
+            g.tick(mem(80, 90), now).await;
+            now += 3;
+        }
+        assert_eq!(g.state(), State::Tight);
+        // 90 秒：第 0 秒、第 60 秒
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn trim_rebases_allocator() {
+        let size = Arc::new(Mutex::new(10 * MB));
+        let g = Governor::new(res100(), vec![Box::new(Sized(size)) as Box<dyn Step>], 0);
+        let (m, _) = fake_allocator(&g, mem(60, 900), 0);
+        g.tick(mem(60, 900), 1000).await;
+        *m.lock().unwrap() = mem(70, 900);
+        g.inner.lock().unwrap().last = mem(70, 900);
+        assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 10 * MB);
+        // `kuroshio notify trim`：整理過配置器（trim_heap），基準重算
+        g.trim(60, 1010).await;
+        g.inner.lock().unwrap().last = mem(70, 900);
+        assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 0);
     }
 }

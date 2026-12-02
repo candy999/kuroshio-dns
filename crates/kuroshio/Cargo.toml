@@ -17,10 +17,12 @@ path = "src/main.rs"
 [features]
 acme = ["dep:instant-acme"]
 # 實驗（3.4.1）：改用 mimalloc 配置記憶體（預設不開；musl 內建的配置器較慢、空出來的記憶體不太還給系統）
-mimalloc = ["dep:mimalloc"]
+# 3.6.0 F3：mimalloc 的選項與整理（mi_option_set、mi_collect）要 libmimalloc-sys 的 extended（跟 mimalloc 同一份 C 程式）
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 
 [dependencies]
 mimalloc = { version = "0.1", optional = true, default-features = false }
+libmimalloc-sys = { version = "0.1.49", optional = true, default-features = false, features = ["extended"] }
 kuroshio-config = { path = "../kuroshio-config" }
 kuroshio-proto = { path = "../kuroshio-proto" }
 kuroshio-filter = { path = "../kuroshio-filter" }

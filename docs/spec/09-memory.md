@@ -274,13 +274,14 @@ Windows 3.5.0 前後對照（以前是 max(512 MB, min(10%, 4 GB))）：
 | `growth` | 記憶體結構現在可不可以長大 |
 | `floor`、`protectedSuspended` | 到了只轉送、保護清單也暫停了（狀態頁紅色提示） |
 | `futile`、`deficitBytes`、`ownBytes` | 退讓於事無補（3.5.0，第 12 節）中；缺口（保留量 − 可用，沒有缺是 0）、本程式的用量（RSS／工作集）；量不到是 null |
-| `sizes` | 動態大小：`cacheEntries`、`cacheMax`、`cacheConfiguredMax`、`cdnInRam`、`cdnOnDiskOnly`、`filterListsBytes`、`filterListRules`、`filterListsUnloaded` |
+| `sizes` | 動態大小：`cacheEntries`、`cacheMax`、`cacheConfiguredMax`、`cdnInRam`、`cdnOnDiskOnly`、`filterListsBytes`、`filterListRules`、`filterListsUnloaded`；分項加總 `accountedBytes`、其他 `otherBytes`（3.4.1）；mimalloc 版多 `allocatorRetainedBytes`（3.6.0，第 15 節，正式版沒有這個欄位） |
 | `shed[]` | 釋出中的項目：`step`（`diagnostics` / `cache` / `cdn` / `filter` / `floor` / `protected`）、`label`、`detail`、`freedBytes`（估計）、`availDeltaKB`（下一輪量到的可用記憶體差）、`at` |
 | `freedBytes` / `freedTotalBytes` | 目前釋出中合計 / 啟動以來合計 |
 | `lastChange`、`waiting`、`nextRestoreAt`、`events[]` | 最近一次狀態變化、在等什麼、下次可以恢復的時間、最近 20 筆事件 |
 | `restartBlockedUntil` | 3.5.1：原地重新啟動的其他條件都成立、只差「6 小時最多一次」時，最快會再做的時間（Unix 毫秒）；沒有在等是 null。這段期間每小時最多寫一行 info |
 
 | `simulated` | 測試開關（3.5.0，第 11 節）：`{ availMB, until, remainingSec }`，沒開是 null |
+| `allocator` | mimalloc 版（3.6.0，第 15 節）：`{ name, purgeDelayMs, lastCollectAt, lastReleasedBytes, releasedTotalBytes }`；正式版沒有這個欄位 |
 
 `/api/status.filter`：`unloaded[]`（`name`、`rules`、`bytes`、`reason`：`memory` / `budget`、`at`）、`notice`、`suspended`（全部暫停中）、
 `sources[].protect`、`sources[].hits`。
@@ -478,3 +479,61 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
 目前不做；之後要做的話比照清單層的交接。「重新載入之後 RSS 回不來」也沒有算進離峰原地重新啟動的條件（第 13 節）：
 寬裕的時候不讓出任何東西，RSS 大但可用記憶體夠就沒有功能受影響；真的變成不寬裕時照第 13 節的條件處理。
 
+## 15. mimalloc 版的調整（3.6.0 F3）
+
+**只在 `--features mimalloc` 的實驗執行檔**（`kuroshio-mipsel-unknown-linux-musl-mimalloc`，自己編：`cargo build --release -p kuroshio --features mimalloc`）。
+正式版（musl／glibc／Windows 內建的配置器）的行為、效能、`/api/status` 都不變。這一版**不**把 mimalloc 改成預設：等 D3 用同一套方法跑完 128 MB 對照再決定（規格 12 第 9 節 T2）。
+實作：`allocator.rs`（選項與整理）、`memgov.rs`（`Governor::set_allocator`、`allocator_retained`、`allocator_released`）、`sysinfo::trim_heap`。
+
+**情境**：3.5.1 的壓測，mimalloc 版碎片少很多，但閒置時一樣不把空出來的記憶體還給系統。原因在 mimalloc 3.x 的設計：整頁空出來時不馬上還，
+而是排進「延遲歸還」（`purge_delay`，預設 1 秒），**而且要等之後某個執行緒再配置或釋放整頁時才真的去還**。閒置、或只有零星的小配置時
+（用得到的頁都還在手上），排隊中的歸還就一直不做。x86_64 上重現（4 條執行緒配置 320 萬個字串、約 440 MB，放掉之後只留 1/50 分散的小塊）：
+
+| 設定 | 放掉之後 | 閒置 7 秒（每 50 ms 還有一點小配置） | `mi_collect(true)` 之後 |
+|---|---|---|---|
+| mimalloc 預設（`purge_delay` 1000 ms） | 446.6 MB | 446.6 MB | 18.3 MB |
+| `purge_delay` 100 ms | 446.6 MB | 446.6 MB | 18.3 MB |
+| `purge_delay` 0（立刻歸還） | 17.9 MB | 17.9～25.0 MB | 17.9～24.9 MB |
+
+（RSS；起始 6.3 MB，最高約 446 MB；留下的 1/50 約 4 MB，散在各頁裡的碎片整理也還不回去。延遲 100 ms 跟 1000 ms 一樣閒置時不還：
+排隊中的歸還沒有人去做；整理一次就回來。重現程式不在 repo 裡，只用 `libmimalloc-sys` 0.1.49（mimalloc 3.3.2）、`/proc/self/statm`。）
+
+**1. 啟動時設定選項**（`allocator::configure`，`main` 的第一行、還沒建立其他執行緒之前；`mi_option_set` 不是執行緒安全的）：
+
+| 實體記憶體（cgroup 有上限時看上限） | `purge_delay` | 理由 |
+|---|---|---|
+| ≤ 256 MB | 0：整頁空出來就立刻還給系統 | 小機器上留著幾 MB 就會讓記憶體控制讓出別的東西 |
+| > 256 MB、量不到 | 100 ms（mimalloc 預設 1000） | 立刻歸還在大量進出時會多很多 `madvise`／缺頁；閒置時留著的由記憶體控制定時整理（下面第 2 點） |
+
+- 使用者自己設了環境變數 `MIMALLOC_PURGE_DELAY` 時照他的（對照實驗用）。
+- 其他選項不動：每個執行緒每種大小留 2 個空頁（`page_full_retain`）讓查詢進出時不必每次向系統要；立刻歸還只發生在整頁空出來、
+  而且那種大小已經留滿的時候，不是每一筆查詢。
+- 啟動日誌一行，例如「配置器：mimalloc（實驗版），實體記憶體 128 MB ≤ 256 MB，空頁立刻還給系統」。
+
+**2. 記憶體控制整理配置器**（`mi_collect(true)`：這個執行緒手上的空頁、所有排隊中的歸還一次做完；都在記憶體監看的背景工作裡，不在查詢路徑上）：
+
+- **讓出的那一輪先整理一次**：不用丟掉任何資料。量到的效果（自己的 RSS 少的、系統可用多的，取小的；模擬記憶體不足時系統可用是假的，算 0）
+  算進「這一輪讓出了多少」：離保留量遠、一輪連做好幾步時少做幾步；第一步照做（下一輪量到的才準）。還了 256 KB 以上時記一筆事件
+  「配置器把空出來的記憶體還給系統（約 N KB）」。
+- **每讓出一步之後再整理一次**（`sysinfo::trim_heap`，glibc 的 `malloc_trim` 也在這裡）；`kuroshio notify trim` 也一樣。
+- **沒有讓出的時候定時整理**：寬裕時每 10 分鐘（`ALLOC_REFRESH_SECS`），不寬裕但沒有步驟可以做時每 1 分鐘（`ALLOC_PRESSED_SECS`）。
+  大記憶體的機器閒置時留著的空頁最多 10 分鐘就還；不寬裕時原地重新啟動（第 13 節）之前，配置器已經每分鐘整理過，
+  所以「讓得出的都讓了」包括配置器。配置器整理不算進「10 分鐘內有沒有讓出 256 KB 以上」：一直有東西進出時每次整理都還得出一點，
+  不能因此永遠不做原地重新啟動。
+
+**3. `memory.sizes.allocatorRetainedBytes`：配置器留著、沒在用的（估計）**
+
+- mimalloc 拿不到便宜又準確的「正在用」的總量：正式建置不維護配置量的統計；走訪全部的頁（`mi_heap_visit_blocks`）要其他執行緒都停下來，
+  黑潮做不到；mimalloc 自己的 `committed` 在歸還之後不會變小（實測放掉 440 MB 之後還是 442.8 MB），不能用。
+- **近似法**：每次整理之後記下「其他」（RSS − 分項加總）當基準；之後「其他」比基準多出來的，都算配置器留著的：
+  `allocatorRetainedBytes = max(0, RSS − accountedBytes − 基準)`。剛整理完是 0；連線、背景工作多用的也會算進來，所以是**偏高的估計**
+  （最多就是整個「其他」）。基準在每次整理時重算（讓出的每一輪、`notify trim`、每 1／10 分鐘），所以不會一直累積。還沒整理過是 0。
+- `otherBytes` 扣掉它：`otherBytes = RSS − accountedBytes − allocatorRetainedBytes`。`accountedBytes` 不含它。
+- 正式版**沒有這個欄位**（`otherBytes` 照 3.4.1 的算法）。設定頁與 LuCI 都沒有讀 `sizes` 裡的 `*Bytes` 欄位，不受影響。
+- `memory.allocator`（只有 mimalloc 版，正式版沒有這個欄位）：`name`（`mimalloc`）、`purgeDelayMs`、`lastCollectAt`（Unix 毫秒）、
+  `lastReleasedBytes`（上一次整理量到還給系統的）、`releasedTotalBytes`（啟動以來合計）。T2 對照時看「讓出後回不回得來」用。
+
+**上限與恢復**：整理一次只是把 mimalloc 手上的空頁還回去，不丟資料、不改任何結構的大小；讓出的那一輪（最快 5 秒一輪）先一次、
+每一步之後各一次，沒有讓出時 1 分鐘或 10 分鐘一次。整理後很快又要用的頁，mimalloc 照常再向系統要（多幾次缺頁），不會形成迴圈。
+
+**還沒驗證**：MT7621 實機上 `purge_delay` 0 的 CPU 代價（每筆查詢的延遲、`madvise` 次數）、128 MB 機器上讓出後可用記憶體回不回得來——由 T2 對照。
