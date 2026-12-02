@@ -4,6 +4,7 @@ pub mod about;
 pub mod acl;
 pub mod acme;
 pub mod admin;
+pub mod allocator;
 pub mod app;
 pub mod backup;
 pub mod benchjob;

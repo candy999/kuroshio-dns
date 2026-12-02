@@ -578,6 +578,9 @@ pub async fn serve(
         env!("CARGO_PKG_VERSION"),
         if mode == "service" { "，Windows 服務" } else { "" }
     );
+    if let Some(line) = kuroshio::allocator::description() {
+        info!("{line}");
+    }
     tokio::pin!(stop);
     // cmd 執行：可以在視窗裡輸入 help、url、site…（標準輸入是終端機時才讀）
     let console: ConsoleSlot = Default::default();
@@ -967,6 +970,8 @@ async fn generation(
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    // mimalloc 版（3.6.0 F3）：空頁較快還給系統。選項要在建立其他執行緒之前設定；正式版什麼都不做
+    kuroshio::allocator::configure();
     let cli = Cli::parse();
     // 容器：設定檔不存在時從 KUROSHIO_INIT_CONFIG 複製映像附的預設設定（之後使用者可以自己改）
     if let Cmd::Run { config, uci: false } = &cli.cmd {
