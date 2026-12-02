@@ -4,7 +4,8 @@
 //!
 //! - **較快歸還空頁**（[`configure`]，啟動時、還沒有其他執行緒之前呼叫）：mimalloc 把整頁空出來的記憶體排進
 //!   「延遲歸還」，預設 1 秒後、而且要等之後某個執行緒再配置／釋放整頁時才真的還給系統；閒置的時候就一直留著
-//!   （3.5.1 壓測：閒置時不還）。實體記憶體 ≤ 256 MB 的機器設成立刻歸還（`purge_delay` = 0），其他縮短成 100 ms。
+//!   （3.5.1 壓測：閒置時不還）。實體記憶體 ≤ 256 MB 的機器縮短成 10 ms（幾乎立刻歸還；設成 0 時每次整頁空出來都要呼叫一次系統，
+//!   大量進出時可能拖慢查詢），其他縮短成 100 ms。閒置時留著的由記憶體控制定時整理。
 //!   使用者自己設了環境變數 `MIMALLOC_PURGE_DELAY` 時照他的。
 //! - **整理**（[`collect`]）：`mi_collect(true)`，把這個執行緒手上的空頁與所有排隊中的延遲歸還一次做完。
 //!   只在記憶體控制（背景工作）裡呼叫，不在查詢路徑上。
@@ -17,16 +18,19 @@ pub const ACTIVE: bool = cfg!(feature = "mimalloc");
 /// 配置器的名稱（`/api/status.memory.allocator.name`）
 pub const NAME: &str = if ACTIVE { "mimalloc" } else { "system" };
 
-/// 實體記憶體不超過這麼多的機器：空頁立刻還給系統
+/// 實體記憶體不超過這麼多的機器：空頁幾乎立刻還給系統（[`SMALL_PURGE_DELAY_MS`]）
 pub const SMALL_MEM: u64 = 256 << 20;
 
 /// 其他機器的延遲歸還時間（毫秒；mimalloc 3.3 預設 1000）
 pub const PURGE_DELAY_MS: i64 = 100;
 
-/// 依實體記憶體決定 mimalloc 的 `purge_delay`（毫秒；0 = 立刻歸還）。量不到實體記憶體時照一般機器
+/// 小機器的延遲歸還時間（毫秒）：0 會讓每次整頁空出來都呼叫一次系統，MT7621 上可能拖慢查詢
+pub const SMALL_PURGE_DELAY_MS: i64 = 10;
+
+/// 依實體記憶體決定 mimalloc 的 `purge_delay`（毫秒）。量不到實體記憶體時照一般機器
 pub fn purge_delay_for(total: Option<u64>) -> i64 {
     match total {
-        Some(t) if t > 0 && t <= SMALL_MEM => 0,
+        Some(t) if t > 0 && t <= SMALL_MEM => SMALL_PURGE_DELAY_MS,
         _ => PURGE_DELAY_MS,
     }
 }
@@ -52,7 +56,7 @@ pub fn configure() {
             let delay = purge_delay_for(total);
             mi::set_purge_delay(delay);
             let why = match total.map(|t| t.saturating_add(1 << 19) >> 20) {
-                Some(m) if delay == 0 => format!("實體記憶體 {m} MB ≤ 256 MB，空頁立刻還給系統"),
+                Some(m) if delay == SMALL_PURGE_DELAY_MS => format!("實體記憶體 {m} MB ≤ 256 MB，空頁 {delay} ms 後就還給系統"),
                 Some(m) => format!("實體記憶體 {m} MB，空頁 {delay} ms 後還給系統"),
                 None => format!("量不到實體記憶體，空頁 {delay} ms 後還給系統"),
             };
@@ -115,9 +119,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn small_machines_return_pages_at_once() {
-        assert_eq!(purge_delay_for(Some(128 << 20)), 0);
-        assert_eq!(purge_delay_for(Some(SMALL_MEM)), 0, "256 MB 也算小機器");
+    fn small_machines_return_pages_quickly() {
+        assert_eq!(purge_delay_for(Some(128 << 20)), SMALL_PURGE_DELAY_MS);
+        assert_eq!(purge_delay_for(Some(SMALL_MEM)), SMALL_PURGE_DELAY_MS, "256 MB 也算小機器");
         assert_eq!(purge_delay_for(Some(SMALL_MEM + (1 << 20))), PURGE_DELAY_MS);
         assert_eq!(purge_delay_for(Some(512 << 20)), PURGE_DELAY_MS);
         assert_eq!(purge_delay_for(Some(16 << 30)), PURGE_DELAY_MS);
