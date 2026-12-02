@@ -55,7 +55,9 @@ jobs:
         with:
           node-version: 22
       - name: LuCI 語法
-        run: node openwrt/tools/check-luci.js luci-app-kuroshio
+        run: |
+          node openwrt/tools/check-luci.js luci-app-kuroshio
+          node openwrt/tools/test-uci-config.js
       # data/ 的 .js / .css 不能有 Padavan httpd 會解析的模板標記；介面共用邏輯（data/shared/ui-core.js）的測試向量
       - name: 共用網頁檔（Padavan 相容、ui-core 測試向量）
         run: |

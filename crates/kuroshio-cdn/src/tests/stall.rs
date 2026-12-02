@@ -56,28 +56,84 @@ pub(super) fn flush(c: &Cdn, all: bool) -> usize {
     ch.changed.len()
 }
 
-/// 跑 `f` 的同時，另一個執行緒每 1 ms 拿一次狀態鎖（查詢路徑的 `apply()` 一樣要拿這把鎖），記下最久等了多久。
-/// 回（`f` 的結果，`f` 花的時間，最久等鎖）
-pub(super) fn with_probe<R>(c: &Cdn, f: impl FnOnce() -> R) -> (R, Duration, Duration) {
+/// 探測的結果：最久等鎖多久，與同一段時間裡最久的排程延遲（執行緒該醒來了、卻沒被排到 CPU 上的時間）
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Wait {
+    /// 探測執行緒最久等鎖（含它自己被叫醒之後沒被排到的時間）
+    pub worst: Duration,
+    /// 探測執行緒與對照執行緒每次睡 1 ms 實際多睡的時間，取最大（F4：機器忙的程度）
+    pub sched: Duration,
+}
+
+impl Wait {
+    /// 扣掉排程延遲之後「真的拿著鎖不放」的時間（3.6.0 F4）。
+    ///
+    /// 整套測試平行跑、機器很忙時，等鎖的時間裡有兩段跟鎖無關的排程延遲：拿著鎖的那條執行緒做到一半被搶走、
+    /// 等它再被排到；鎖放開之後等鎖的這條被叫醒、等它被排到。兩段都跟「睡 1 ms 之後等著被排到」是同一種等待
+    /// （在執行佇列裡排隊），所以各扣掉一次同一段時間裡量到的最大值。機器閒的時候排程延遲不到 1～2 ms，
+    /// 真的一次拿著鎖做完（3.5.1 修正前 60～100 ms）照樣超過門檻
+    pub fn held(&self) -> Duration {
+        self.worst.saturating_sub(self.sched * 2)
+    }
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "最久等鎖 {:.1} ms、排程延遲最多 {:.1} ms，扣掉之後 {:.1} ms",
+            ms(self.worst),
+            ms(self.sched),
+            ms(self.held())
+        )
+    }
+}
+
+/// 睡 1 ms，回傳實際多睡了多久（排程延遲）
+fn nap() -> Duration {
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_millis(1));
+    t.elapsed().saturating_sub(Duration::from_millis(1))
+}
+
+/// 跑 `f` 的同時，另一個執行緒每 1 ms 拿一次狀態鎖（查詢路徑的 `apply()` 一樣要拿這把鎖），記下最久等了多久；
+/// 再加兩個不拿鎖、只睡 1 ms 的對照執行緒，跟探測執行緒自己的睡眠一起量同一段時間裡的排程延遲（3.6.0 F4）。
+/// 回（`f` 的結果，`f` 花的時間，等鎖與排程延遲）
+pub(super) fn with_probe<R>(c: &Cdn, f: impl FnOnce() -> R) -> (R, Duration, Wait) {
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
-        let h = s.spawn(|| {
-            let mut worst = Duration::ZERO;
+        let probe = s.spawn(|| {
+            let (mut worst, mut sched) = (Duration::ZERO, Duration::ZERO);
             while !stop.load(Ordering::Relaxed) {
                 let t = Instant::now();
                 drop(std::hint::black_box(c.state()));
                 worst = worst.max(t.elapsed());
-                std::thread::sleep(Duration::from_millis(1));
+                sched = sched.max(nap());
             }
-            worst
+            (worst, sched)
         });
+        let control: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut sched = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        sched = sched.max(nap());
+                    }
+                    sched
+                })
+            })
+            .collect();
         std::thread::sleep(Duration::from_millis(5));
         let t = Instant::now();
         let r = f();
         let spent = t.elapsed();
         std::thread::sleep(Duration::from_millis(5));
         stop.store(true, Ordering::Relaxed);
-        (r, spent, h.join().unwrap())
+        let (worst, mut sched) = probe.join().unwrap();
+        for h in control {
+            sched = sched.max(h.join().unwrap());
+        }
+        (r, spent, Wait { worst, sched })
     })
 }
 
@@ -94,7 +150,7 @@ fn stall_bench() {
     println!("建立 {n} 筆：{:.0} ms（{} 片）", ms(t.elapsed()), c.state().db.shards);
 
     let (k, spent, worst) = with_probe(&c, || flush(&c, true));
-    println!("寫出全部分片（{k} 片）：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst));
+    println!("寫出全部分片（{k} 片）：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst.worst));
 
     // 單一階段：拿著鎖做的部分
     let (_, spent, _) = with_probe(&c, || {
@@ -117,7 +173,7 @@ fn stall_bench() {
         r.entries,
         r.bytes / 1024,
         ms(spent),
-        ms(worst)
+        ms(worst.worst)
     );
 
     // 有冷資料時寫分片（從舊檔接回去）
@@ -127,7 +183,7 @@ fn stall_bench() {
         }
     });
     let (k, spent, worst) = with_probe(&c, || flush(&c, false));
-    println!("有冷資料時寫 {k} 片：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst));
+    println!("有冷資料時寫 {k} 片：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst.worst));
 
     // 讀回一部分（restore 32 片）
     let (r, spent, worst) = with_probe(&c, || {
@@ -138,14 +194,19 @@ fn stall_bench() {
         }
         out
     });
-    println!("讀回 32 片（{r} 筆）：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst));
+    println!("讀回 32 片（{r} 筆）：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst.worst));
 
     let (r, spent, worst) = with_probe(&c, || c.restore_cold());
-    println!("讀回全部（{} 筆）：{:.0} ms，最久等鎖 {:.1} ms", r.entries, ms(spent), ms(worst));
+    println!(
+        "讀回全部（{} 筆）：{:.0} ms，最久等鎖 {:.1} ms",
+        r.entries,
+        ms(spent),
+        ms(worst.worst)
+    );
 
     // 一次性網域清理
     let (r, spent, worst) = with_probe(&c, || c.state().db.forget_one_shot(now_ms(), true));
-    println!("一次性網域清理 {r} 筆：{:.1} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst));
+    println!("一次性網域清理 {r} 筆：{:.1} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst.worst));
 
     // 筆數上限淘汰：上限設成目前的 80%（背景的整理分批做）
     let len = c.state().db.domains.len();
@@ -155,7 +216,7 @@ fn stall_bench() {
         "筆數上限淘汰 {} 筆：{:.0} ms，最久等鎖 {:.1} ms",
         len - c.state().db.domains.len(),
         ms(spent),
-        ms(worst)
+        ms(worst.worst)
     );
     // 同樣的事一次做完（修正前查詢路徑上的做法）
     let len = c.state().db.domains.len();
@@ -190,10 +251,10 @@ fn stall_bench() {
         r.shards,
         r.forced,
         ms(spent),
-        ms(worst)
+        ms(worst.worst)
     );
     let (k, spent, worst) = with_probe(&c2, || flush(&c2, false));
-    println!("接著寫 {k} 片：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst));
+    println!("接著寫 {k} 片：{:.0} ms，最久等鎖 {:.1} ms", ms(spent), ms(worst.worst));
 
     // 唯讀的全表掃描：定時複驗、統計（一次拿著鎖做完 → 分批）
     let c4 = big_cdn("stall-bench-scan", n, kuroshio_config::defaults());
@@ -212,7 +273,7 @@ fn stall_bench() {
         "定時複驗：一次做完拿著鎖 {:.1} ms；分批 {:.0} ms，最久等鎖 {:.2} ms",
         ms(spent),
         ms(spent2),
-        ms(worst)
+        ms(worst.worst)
     );
     let (_, spent, _) = with_probe(&c4, || c4.state().db.cross_summary());
     let (_, spent2, worst) = with_probe(&c4, || {
@@ -224,7 +285,7 @@ fn stall_bench() {
         "統計（掃一遍）：一次做完拿著鎖 {:.1} ms；分批 {:.0} ms，最久等鎖 {:.2} ms",
         ms(spent),
         ms(spent2),
-        ms(worst)
+        ms(worst.worst)
     );
 
     // 載入（整理、淘汰）
@@ -312,7 +373,9 @@ fn stall_bench_batch() {
 }
 
 /// 查詢等鎖的門檻：修正後 x86 上每批不到 1 ms（除錯版也差不多：花時間的是已經最佳化的標準函式庫雜湊表）；
-/// CI 機器忙、Windows 的計時器粗，抓寬一點。修正前 7 萬筆一次拿著鎖做完：冷資料移出約 100 ms、淘汰約 60 ms
+/// CI 機器忙、Windows 的計時器粗，抓寬一點。修正前 7 萬筆一次拿著鎖做完：冷資料移出約 100 ms、淘汰約 60 ms。
+/// 比的是扣掉排程延遲之後的時間（[`Wait::held`]，3.6.0 F4）：以前比的是等鎖的時間本身，整套測試平行跑、
+/// 機器很忙時偶爾超過（3.5.3 發布前跑到過一次，單獨跑都過）
 const STALL_LIMIT: Duration = Duration::from_millis(40);
 
 #[test]
@@ -324,27 +387,27 @@ fn bulk_work_does_not_hold_the_state_lock() {
     assert_eq!(c.state().db.shards, 256);
     let (k, _, worst) = with_probe(&c, || flush(&c, true));
     assert_eq!(k, 256);
-    assert!(worst < STALL_LIMIT, "寫出全部分片：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "寫出全部分片：{worst}");
 
     // 冷資料移出（記憶體吃緊）：約 8.6 MB，同 D3 那一次
     let (r, _, worst) = with_probe(&c, || c.evict_coldest(8_681 * 1024, 120_000, &|_| true));
     assert!(r.entries > n / 4 && r.bytes >= 8_681 * 1024, "{r:?}");
-    assert!(worst < STALL_LIMIT, "冷資料移出 {} 筆：最久等鎖 {worst:?}", r.entries);
+    assert!(worst.held() < STALL_LIMIT, "冷資料移出 {} 筆：{worst}", r.entries);
 
     // 有冷資料時寫分片、讀回全部
     c.with_state(|st| (0..64).for_each(|i| st.db.mark(&format!("w{i:x}.s{}.example.com", i % 977))));
     let (_, _, worst) = with_probe(&c, || flush(&c, false));
-    assert!(worst < STALL_LIMIT, "有冷資料時寫分片：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "有冷資料時寫分片：{worst}");
     let (r, _, worst) = with_probe(&c, || c.restore_cold());
     assert!(r.entries + r.forgotten > n / 4, "{r:?}");
-    assert!(worst < STALL_LIMIT, "讀回：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "讀回：{worst}");
     flush(&c, true);
 
     // 筆數上限淘汰（記憶體不足時的看門狗也走這裡）：刪到剩 8 成
     let before = c.state().db.domains.len();
     let (_, _, worst) = with_probe(&c, || c.shrink(0.8));
     assert_eq!(c.state().db.domains.len(), before * 8 / 10);
-    assert!(worst < STALL_LIMIT, "筆數上限淘汰：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "筆數上限淘汰：{worst}");
     flush(&c, true);
 
     // 磁碟預算淘汰（同 D3 第二次：整理 32 片）與一次性網域清理
@@ -356,24 +419,24 @@ fn bulk_work_does_not_hold_the_state_lock() {
     c2.with_state(|st| (0..20_000).for_each(|i| st.db.mark(&format!("w{i:x}.s{}.example.com", i % 977))));
     let (r, _, worst) = with_probe(&c2, || c2.budget_round());
     assert!(r.dropped > 0 && r.shards == 32, "{r:?}");
-    assert!(worst < STALL_LIMIT, "磁碟預算淘汰 {} 筆：最久等鎖 {worst:?}", r.dropped);
+    assert!(worst.held() < STALL_LIMIT, "磁碟預算淘汰 {} 筆：{worst}", r.dropped);
     let (_, _, worst) = with_probe(&c2, || flush(&c2, false));
-    assert!(worst < STALL_LIMIT, "淘汰後寫分片：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "淘汰後寫分片：{worst}");
 
     // 唯讀的全表掃描（3.5.1）：每小時的定時複驗、儀表板與公開頁的統計、社群分享、跨 CDN 統計
     let c = big_cdn("stall-scan", n, kuroshio_config::defaults());
     let ((tasks, _), _, worst) = with_probe(&c, || c.recheck_tasks(now_ms()));
     assert!(!tasks.is_empty());
-    assert!(worst < STALL_LIMIT, "定時複驗：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "定時複驗：{worst}");
     let (k, _, worst) = with_probe(&c, || {
         let mut k = 0usize;
         c.scan_domains(|_, d| k += usize::from(d.v4.is_some()));
         k
     });
     assert_eq!(k, n / 4);
-    assert!(worst < STALL_LIMIT, "統計（scan_domains）：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "統計（scan_domains）：{worst}");
     let (_, _, worst) = with_probe(&c, || c.cross_summary());
-    assert!(worst < STALL_LIMIT, "跨 CDN 統計：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "跨 CDN 統計：{worst}");
     // 管理介面：CDN 網域列表、整份匯出 CSV、各家摘要
     let all = crate::db::Query {
         limit: Some(200_000),
@@ -381,12 +444,12 @@ fn bulk_work_does_not_hold_the_state_lock() {
     };
     let (csv, _, worst) = with_probe(&c, || c.query_csv(&all));
     assert_eq!(csv.lines().count(), n + 1);
-    assert!(worst < STALL_LIMIT, "整份匯出 CSV：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "整份匯出 CSV：{worst}");
     let (v, _, worst) = with_probe(&c, || c.query(&all));
     assert_eq!(v.as_array().unwrap().len(), n);
-    assert!(worst < STALL_LIMIT, "網域列表：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "網域列表：{worst}");
     let (_, _, worst) = with_probe(&c, || c.summary());
-    assert!(worst < STALL_LIMIT, "各家摘要：最久等鎖 {worst:?}");
+    assert!(worst.held() < STALL_LIMIT, "各家摘要：{worst}");
 }
 
 /// 3.5.1 以前的 `Db::summary`（先依第一次出現排序整份再累計）：比對分批累計的結果

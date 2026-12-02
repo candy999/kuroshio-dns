@@ -1,6 +1,6 @@
 'use strict';
 // 測試用：把 UCI 設定檔文字轉成 `ubus call uci get` 的 JSON 格式
-//   node openwrt/tools/uci-to-json.js /etc/config/candydns
+//   node openwrt/tools/uci-to-json.js /etc/config/kuroshio
 const fs = require('fs');
 
 function parse(text) {
