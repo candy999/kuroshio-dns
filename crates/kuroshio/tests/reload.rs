@@ -789,3 +789,113 @@ fn ended_generation_is_dropped_after_traffic() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------- CDN 網域資料庫的交接（3.6.0 F2）----------------
+
+/// 一輪啟動之後的 CDN 網域資料庫
+struct CdnSeen {
+    /// 接手上一輪的（沒有讀檔）
+    adopted: bool,
+    len: usize,
+    /// 移出記憶體、留在磁碟上的冷資料
+    evicted: usize,
+    /// 每一筆的內容（排序）
+    content: Vec<String>,
+    /// 名稱（同一份記憶體才會是同一個 `Arc`）
+    keys: Vec<Arc<str>>,
+}
+
+fn cdn_seen(c: &kuroshio_cdn::Cdn) -> CdnSeen {
+    c.with_state(|st| {
+        let mut content: Vec<String> = st.db.domains.values().map(|d| serde_json::to_string(d).unwrap()).collect();
+        content.sort();
+        CdnSeen {
+            adopted: c.adopted_db(),
+            len: st.db.domains.len(),
+            evicted: st.db.evicted_count(),
+            content,
+            keys: st.db.domains.keys().take(200).cloned().collect(),
+        }
+    })
+}
+
+/// 跑一輪：啟動之後看 CDN 網域資料庫，再照正式的重新載入結束（`shutdown_reload`）。CDN 沒開是 None
+fn cdn_round(cfg: &Value) -> Option<CdnSeen> {
+    let rt = runtime();
+    let seen = rt.block_on(async {
+        let s = kuroshio::app::start(cfg).await.unwrap();
+        let seen = s.resolver.cdn().map(|c| cdn_seen(&c));
+        s.shutdown_reload().await;
+        seen
+    });
+    rt.shutdown_timeout(Duration::from_secs(3));
+    seen
+}
+
+/// CDN 開著（種子資料），公開頁與 DoH 關掉
+fn cdn_config(dir: &Path, over: Value) -> Value {
+    let mut base = json!({ "site": { "enabled": false }, "listen": { "doh": { "enabled": false } } });
+    kuroshio_config::merge(&mut base, &over);
+    config(dir, base)
+}
+
+/// 3.6.0 F2：重新載入時 CDN 網域資料庫整個交給下一輪，不重新讀檔（D3 每次重讀約 11 MB、musl 上每次多留約 0.45 MB）。
+/// CDN 的設定改了也照樣交接（資料是同一份）；快照目錄換了、關掉 CDN 時不交接
+#[test]
+fn reload_hands_over_cdn_db() {
+    let _g = serial();
+    let dir = tmp("cdn-handoff");
+    let cfg = cdn_config(&dir, json!({}));
+    // 第一輪：種子資料帶入
+    let first = cdn_round(&cfg).expect("CDN 開著");
+    assert!(!first.adopted && first.len > 1000, "第一輪從種子帶入：{} 筆", first.len);
+    assert!(kuroshio::app::cdn_handoff_pending(), "交給下一輪");
+
+    // 第二輪（改了 CDN 的設定）：接手，內容一樣、是同一份記憶體（沒有讀檔）
+    let cfg2 = cdn_config(&dir, json!({ "cdn": { "verifyPerMin": 7, "lite": true } }));
+    let second = cdn_round(&cfg2).unwrap();
+    assert!(second.adopted, "接手上一輪的 CDN 網域資料庫");
+    assert_eq!((second.len, second.evicted), (first.len, first.evicted));
+    assert!(second.content == first.content, "內容一樣");
+    assert!(!second.keys.is_empty());
+    for k in &second.keys {
+        assert!(
+            first.keys.iter().any(|a| Arc::ptr_eq(a, k)) || !first.keys.iter().any(|a| a == k),
+            "同一份記憶體：{k}"
+        );
+    }
+    let same = second.keys.iter().filter(|k| first.keys.iter().any(|a| Arc::ptr_eq(a, k))).count();
+    assert!(same > 0, "名稱是同一份記憶體（沒有重新讀檔）");
+
+    // 快照目錄換了：不交接（新的目錄從種子帶入），交出的那一份丟掉
+    let other = tmp("cdn-handoff-other");
+    let third = cdn_round(&cdn_config(&other, json!({}))).unwrap();
+    assert!(!third.adopted, "快照目錄換了不交接");
+
+    // 關掉 CDN：不交接、交出的那一份丟掉
+    assert!(kuroshio::app::cdn_handoff_pending(), "第三輪結束時交出它自己的");
+    assert!(cdn_round(&cdn_config(&other, json!({ "cdn": { "enabled": false } }))).is_none());
+    assert!(!kuroshio::app::cdn_handoff_pending(), "關掉 CDN：交出的那一份丟掉");
+
+    // 再開回來：從磁碟讀（第二輪結束時寫出的），筆數一樣
+    let fourth = cdn_round(&cfg).unwrap();
+    assert!(!fourth.adopted);
+    assert_eq!(fourth.len + fourth.evicted, first.len + first.evicted, "磁碟上的一筆不少");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// 3.6.0 F2：連續重新載入 20 次，CDN 網域資料庫的筆數不變、每一次都是接手的
+#[test]
+fn reload_20_times_keeps_cdn_db() {
+    let _g = serial();
+    let dir = tmp("cdn-20");
+    let first = cdn_round(&cdn_config(&dir, json!({}))).unwrap();
+    for i in 1..=20 {
+        // 每次改一個不相干的小設定（同 D3 的做法）
+        let s = cdn_round(&cdn_config(&dir, json!({ "filter": { "blockedTtl": 30 + i } }))).unwrap();
+        assert!(s.adopted, "第 {i} 次重新載入沒有接手");
+        assert_eq!((s.len, s.evicted), (first.len, first.evicted), "第 {i} 次重新載入筆數變了");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

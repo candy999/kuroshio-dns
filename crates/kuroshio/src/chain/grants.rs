@@ -98,7 +98,8 @@ impl Grants {
                 names.push(n);
             }
         }
-        let app: String = reg.app.chars().take(32).collect();
+        // 下游自己報的版本：整理過才進登記表與 `serving.downstreams`（3.6.0 F1）
+        let app = super::clean_version(&reg.app);
         let expires = now + self.ttl;
         let mut t = self.table.write().unwrap();
         let before = t.len();

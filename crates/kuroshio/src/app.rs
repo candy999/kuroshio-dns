@@ -153,6 +153,49 @@ fn adopt_upstreams(cfg: &Value, ups: &Manager) {
     }
 }
 
+/// 重新載入設定時交給下一輪的 CDN 網域資料庫（3.6.0 F2）：快照目錄、交出的時間、資料庫本身，
+/// 與快照寫入器對這些檔的紀錄（上次什麼時候寫、多大）。下一輪接手就不讀檔（D3：每次重讀約 11 MB，musl 上每次多留約 0.45 MB）
+struct CdnHandoff {
+    dir: PathBuf,
+    at: Instant,
+    db: kuroshio_cdn::db::Db,
+    files: Vec<(String, crate::persist::Written)>,
+}
+static CDN_HANDOFF: Mutex<Option<CdnHandoff>> = Mutex::new(None);
+
+/// 交出的 CDN 網域資料庫多久沒人接手就丟掉（同快取、過濾清單的交接）
+const CDN_HANDOFF_TTL: Duration = Duration::from_secs(60);
+
+/// 網域資料庫的檔（分片、分片清單、舊版單一檔案、候選 IP）：跟著資料庫交給下一輪，下一輪不讀
+fn cdn_db_file(name: &str) -> bool {
+    use kuroshio_cdn::db;
+    name.strip_prefix(db::SHARD_DIR).is_some_and(|r| r.starts_with('/')) || name == db::FILE || name == db::HARVEST_FILE
+}
+
+/// 新的一輪：拿上一輪交出的 CDN 網域資料庫（同一個快照目錄、60 秒內才拿得到；其他情況丟掉）
+fn take_cdn_handoff(cfg: &Value) -> Option<CdnHandoff> {
+    let h = CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    if h.dir != persist_dir(cfg) {
+        info!("重新載入：快照目錄換了，上一輪的 CDN 網域資料庫不沿用");
+        return None;
+    }
+    if h.at.elapsed() > CDN_HANDOFF_TTL {
+        return None;
+    }
+    Some(h)
+}
+
+/// 新的一輪沒有開 CDN：上一輪交出的網域資料庫直接丟掉，不留在記憶體裡
+pub fn drop_cdn_handoff() {
+    CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+/// 有沒有等下一輪接手的 CDN 網域資料庫（測試用）
+#[doc(hidden)]
+pub fn cdn_handoff_pending() -> bool {
+    CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// 有沒有等下一輪接手的背景工作（3.5.0 F14；測試用）
 #[doc(hidden)]
 pub fn job_handoff_pending() -> bool {
@@ -1227,8 +1270,11 @@ const LITE_BELOW_MB: u64 = 160;
 /// CDN 網域資料庫：在背景執行緒載入（大的分片要解壓、解析），DNS 監聽已經在回答查詢了
 async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<Persister>>) -> Option<Arc<kuroshio_cdn::Cdn>> {
     if !get(cfg, "cdn.enabled").and_then(Value::as_bool).unwrap_or(true) {
+        // 關掉 CDN：上一輪交出的網域資料庫照舊丟掉（3.6.0 F2）
+        drop_cdn_handoff();
         return None;
     }
+    let handoff = take_cdn_handoff(cfg);
     let net: Arc<dyn kuroshio_cdn::Net> = Arc::new(kuroshio_cdn::RealNet::new(resolver.iprank.clone()));
     let paths = kuroshio_cdn::Paths::new(persist_dir(cfg), share_dir(cfg));
     let (mut c2, p2) = (cfg.clone(), persister.clone());
@@ -1253,9 +1299,18 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
             "CDN：網域資料的磁碟預算 {budget_kb} KB（cdn.dbDiskBudgetKB；超過時淘汰最久沒用的網域，把空間留給過濾清單的本機副本；0 = 不限）"
         );
     }
-    let cdn = tokio::task::spawn_blocking(move || kuroshio_cdn::Cdn::load_with(&c2, paths, net, &|rel| p2.lock().unwrap().load(rel)))
-        .await
-        .ok()?;
+    // 重新載入：上一輪交出的網域資料庫直接用，不讀分片（3.6.0 F2）；冷資料（已經移出記憶體的）照樣留在磁碟
+    let (db, files) = match handoff {
+        Some(h) => (Some(h.db), h.files),
+        None => (None, Vec::new()),
+    };
+    let cdn =
+        tokio::task::spawn_blocking(move || kuroshio_cdn::Cdn::load_adopting(&c2, paths, net, &|rel| p2.lock().unwrap().load(rel), db))
+            .await
+            .ok()?;
+    if cdn.adopted_db() {
+        persister.lock().unwrap().adopt_written(files);
+    }
     if !cdn.enabled() {
         return None;
     }
@@ -1760,6 +1815,7 @@ impl Started {
         self.hand_over_state();
         self.shutdown_within(crate::persist::SHUTDOWN_BUDGET);
         self.hand_over_lists();
+        self.hand_over_cdn();
     }
 
     /// 重新載入設定時結束這一輪（`main.rs` 的 `generation`；3.5.1）：
@@ -1781,7 +1837,35 @@ impl Started {
         } else {
             info!("重新載入：停止收查詢（{loops} 個監聽），處理中的都回完了（{ms} ms），把快取交給新的一輪");
         }
+        self.hand_over_cdn();
         hand_over_cache(&self.state.cfg, &self.state.resolver);
+    }
+
+    /// 3.6.0 F2：CDN 網域資料庫（記憶體裡的分片、移出記憶體的冷資料名單、候選 IP）整個交給下一輪，下一輪不讀檔。
+    /// 在停止收查詢之後（[`Started::shutdown_reload`]）：之後還進來的查詢（已經建立的 TCP／TLS 連線）、還在跑的背景工作
+    /// 碰到的是空的資料庫，照原本的答案回，這一輪也不再寫網域資料庫的快照。
+    /// 這一輪的快照寫入器裡還沒寫出去的分片（關機寫快照的時限到了、空間不夠）在交出的資料庫裡重新標成要寫，由下一輪寫
+    fn hand_over_cdn(&self) {
+        let Some(cdn) = self.state.resolver.cdn() else { return };
+        // 拿著登記快照的鎖與快照寫入器：「看哪些還沒寫 → 交出」之間不會有新的登記、也不會有寫到一半的分片
+        // （順序同記憶體控制移出冷資料：登記的鎖 → 快照寫入器 → CDN 狀態鎖）
+        let _g = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.state.persister.lock().unwrap();
+        let (files, unwritten) = p.hand_over(cdn_db_file);
+        let Some(mut db) = cdn.hand_over_db() else { return };
+        drop(p);
+        for u in &unwritten {
+            db.remark_unwritten(&u.name, u.lazy, &u.retire);
+        }
+        if !unwritten.is_empty() {
+            info!("重新載入：CDN 網域資料庫有 {} 份快照還沒寫出，交給新的一輪寫", unwritten.len());
+        }
+        *CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()) = Some(CdnHandoff {
+            dir: persist_dir(&self.state.cfg),
+            at: Instant::now(),
+            db,
+            files,
+        });
     }
 
     /// 重新載入時交給下一輪的狀態（快取、過濾清單以外）：背景工作、上游狀態
@@ -2379,7 +2463,10 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     let reserve = crate::memgov::reserve_from_cfg(cfg);
     // 設定頁 / 指令列匯入的備份：在讀取任何狀態之前合併（上一輪關機時已經把記憶體寫出）
     let backup = crate::backup::Locations::from_cfg(cfg);
-    crate::backup::apply_pending(&backup);
+    if crate::backup::apply_pending(&backup).is_some() {
+        // 磁碟上的狀態剛合併過匯入的備份：上一輪交出的 CDN 網域資料庫是合併之前的，不沿用、改從磁碟讀（3.6.0 F2）
+        drop_cdn_handoff();
+    }
     let persister = Arc::new(Mutex::new(new_persister(cfg)));
     {
         let p = persister.lock().unwrap();

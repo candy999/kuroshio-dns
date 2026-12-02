@@ -46,6 +46,10 @@ struct Upstream {
     recorded: Mutex<Option<Vec<u8>>>,
     /// 收到並接受的登記（WP6）
     regs: Mutex<Vec<proto::RegBody>>,
+    /// auth 回應裡報的版本（3.6.0 F1：測試帶控制字元、看不見的字元、超長的）
+    app: Mutex<String>,
+    /// auth 回應裡額外報的能力
+    extra_caps: Mutex<Vec<String>>,
 }
 
 impl Upstream {
@@ -61,6 +65,8 @@ impl Upstream {
             chain_tcp: AtomicUsize::new(0),
             recorded: Mutex::new(None),
             regs: Mutex::new(Vec::new()),
+            app: Mutex::new("3.4.0".into()),
+            extra_caps: Mutex::new(Vec::new()),
         })
     }
 
@@ -151,9 +157,15 @@ impl Upstream {
             ts: 1,
             kid: key.kid.to_vec(),
             public: key.public.to_vec(),
-            app: "3.4.0".into(),
+            app: self.app.lock().unwrap().clone(),
             allow,
-            caps: if allow { vec!["share".into(), "reg".into()] } else { vec![] },
+            caps: if allow {
+                let mut c: Vec<String> = vec!["share".into(), "reg".into()];
+                c.extend(self.extra_caps.lock().unwrap().iter().cloned());
+                c
+            } else {
+                vec![]
+            },
             peer: "127.0.0.1".into(),
             tok: vec![7; 16],
             path,
@@ -472,6 +484,55 @@ async fn detects_verifies_and_chains_automatically() {
     // 提早心跳之後照樣串接中
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(d.client.is_chained());
+}
+
+/// 3.6.0 F1：上游回報的版本字串（auth 回應的 `app`、路徑檢查的 `version.kuroshio`）在核心整理過才存起來、
+/// 放進 `/api/chain`（`api_json` 就是 `status_json` 加上抽查；行程層級的狀態機在平行測試裡會被別的實例接走，這裡直接看 `status_json`）
+#[tokio::test]
+async fn upstream_version_text_is_cleaned() {
+    let u = Upstream::new();
+    let long = "9".repeat(200);
+    *u.app.lock().unwrap() = format!("3.5.3\u{1b}[31m\u{0}\u{7}\u{202E}\u{200B}\u{FEFF}\r\n-test\t{long}");
+    *u.extra_caps.lock().unwrap() = vec![format!("x\u{1b}\u{200B}y{long}")];
+    let a = fake_upstream(u.clone()).await;
+    let d = down(true);
+    // 路徑檢查的版本文字也是對方給的（這裡不經過 kuroshio_net::path 的整理，直接帶髒的）
+    let r = report(
+        Some(a),
+        Some(Interceptor::Kuroshio(format!("3.4.0-rc1\u{200B}\u{1b}[0m\u{7}{long}"))),
+    );
+    d.client.on_path_report(&r).await;
+    assert_eq!(d.client.state(), (State::Chained, None));
+    let clean = |s: &str| {
+        !s.chars()
+            .any(|c| c.is_control() || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0xFEFF))
+    };
+    let p = d.client.last_probe().unwrap();
+    assert!(p.version.starts_with("3.5.3[31m -test "), "{:?}", p.version);
+    assert_eq!(p.version.chars().count(), kuroshio::chain::VERSION_MAX);
+    assert!(clean(&p.version));
+    assert!(
+        p.caps.iter().all(|c| clean(c) && c.chars().count() <= kuroshio::chain::CAP_MAX),
+        "{:?}",
+        p.caps
+    );
+    assert!(p.caps.iter().any(|c| c.starts_with("xy9")), "{:?}", p.caps);
+    let s = d.client.status_json();
+    let v = s["upstream"]["version"].as_str().unwrap();
+    assert_eq!(v, p.version);
+    assert!(clean(v) && v.chars().count() <= 64, "{v:?}");
+    let text = s["text"].as_str().unwrap();
+    assert!(clean(text), "{text:?}");
+    assert!(text.contains(&p.version), "{text}");
+    let ic = d.client.interceptor_json();
+    for c in ic["caps"].as_array().unwrap() {
+        assert!(clean(c.as_str().unwrap()), "{c}");
+    }
+    let all = serde_json::to_string(&s).unwrap();
+    assert!(
+        !all.contains("\\u001b") && !all.contains('\u{200B}') && !all.contains('\u{202E}'),
+        "{all}"
+    );
 }
 
 #[tokio::test]

@@ -900,6 +900,14 @@ pub fn shard_file(n: usize, i: usize) -> String {
     format!("{SHARD_DIR}/{n}-{i:03}.json")
 }
 
+/// [`shard_file`] 的反向：`cdn/domains/16-003.json` → `(16, 3)`（其他檔名是 None）
+pub fn parse_shard_file(name: &str) -> Option<(usize, usize)> {
+    let f = name.strip_prefix(SHARD_DIR)?.strip_prefix('/')?.strip_suffix(".json")?;
+    let (n, i) = f.split_once('-')?;
+    let (n, i) = (n.parse::<usize>().ok()?, i.parse::<usize>().ok()?);
+    ((1..=MAX_SHARDS).contains(&n) && n.is_power_of_two() && i < n).then_some((n, i))
+}
+
 /// 網域名稱的 32 位元雜湊：FNV-1a（各平台、各版本都一樣，不能用 std 的雜湊）。低位元就是分片編號
 pub fn name_hash(name: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
@@ -1451,6 +1459,66 @@ impl Db {
             cap_pruned: [0; PRUNE_GROUPS],
             cap_prune_rounds: 0,
         }
+    }
+
+    // ------------------------------------------------------------ 重新載入時交接（3.6.0 F2）
+
+    /// 交給下一輪之前：舊的一輪的快照寫入器裡還沒寫出去的檔（關機寫快照的時限到了、空間不夠），在這裡重新標成要寫。
+    /// 下一輪的快照寫入器是新的，待寫內容不會跟過去；不標回來的話磁碟上是舊的內容，下一輪卻以為這片已經寫好了
+    /// （記憶體控制會把它的冷資料移出，讀回來的就是舊的）。`name` 是相對於狀態目錄的路徑，`lazy` = 只有計數的變動，
+    /// `retire` = 分片清單寫好之後要刪掉的舊檔
+    pub fn remark_unwritten(&mut self, name: &str, lazy: bool, retire: &[String]) {
+        if name == HARVEST_FILE {
+            self.harvest_dirty = true;
+        } else if name == MANIFEST {
+            let r = self.manifest_pending.get_or_insert_with(Vec::new);
+            for f in retire {
+                if !r.contains(f) {
+                    r.push(f.clone());
+                }
+            }
+        } else if name == FILE {
+            // 整份寫成單一檔案（測試、舊的寫法）
+            self.dirty = true;
+        } else if let Some((n, i)) = parse_shard_file(name) {
+            if n != self.shards {
+                // 分片數改過的另一組：整個重寫
+                self.dirty = true;
+            } else if lazy {
+                self.mark_counters(i);
+            } else {
+                self.marks[i] = Mark::Important;
+            }
+        }
+    }
+
+    /// 下一輪接手時套用它的設定（3.6.0 F2）：筆數上限、多來源。分片數跟著筆數上限（[`shards_for`]），
+    /// 變了就在記憶體裡重新分片、整個重寫成新的一組（同載入時磁碟上的分片數不同，[`Db::plan_after_load`]）。
+    /// 有移出記憶體的冷資料時不能在記憶體裡重新分片（冷資料在舊的那一組檔案裡、不讀回來）：回傳 false，呼叫端改從磁碟讀
+    pub fn adopt_settings(&mut self, max_entries: usize, multi_cdn: bool) -> bool {
+        let max = max_entries.max(100);
+        let n = shards_for(max);
+        if n != self.shards {
+            if self.evicted_len > 0 {
+                return false;
+            }
+            let old = self.shards;
+            let mut retire = self.manifest_pending.take().unwrap_or_else(|| vec![FILE.to_string()]);
+            for f in (0..old).map(|i| shard_file(old, i)) {
+                if !retire.contains(&f) {
+                    retire.push(f);
+                }
+            }
+            self.set_shards(n);
+            self.dirty = true;
+            self.manifest_pending = Some(retire);
+        }
+        self.max_entries = max;
+        self.multi_cdn = multi_cdn;
+        if self.domains.len() > self.max_entries {
+            self.prune();
+        }
+        true
     }
 
     // ------------------------------------------------------------ 冷資料（記憶體控制，規格 09）

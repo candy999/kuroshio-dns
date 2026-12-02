@@ -5,6 +5,7 @@ mod bench;
 mod crossscore;
 mod essential;
 mod explain;
+mod handoff;
 mod jobs;
 mod line;
 mod lite;

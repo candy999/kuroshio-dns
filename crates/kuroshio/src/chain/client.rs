@@ -276,8 +276,13 @@ async fn challenge(addr: SocketAddr, tcp: bool, limit: Duration) -> Result<Probe
             allow: b.allow,
             public: b.public.as_slice().try_into().ok(),
             kid: b.kid.as_slice().try_into().ok(),
-            version: b.app.chars().take(32).collect(),
-            caps: b.caps.into_iter().take(8).map(|c| c.chars().take(16).collect()).collect(),
+            version: super::clean_version(&b.app),
+            caps: b
+                .caps
+                .iter()
+                .take(8)
+                .map(|c| kuroshio_net::text::clean_text(c, super::CAP_MAX))
+                .collect(),
             // 記憶體上限：鏈超過 MAX_DEPTH 就已經太深，留 2 倍夠判斷迴圈與太深
             path: b.path.into_iter().take(2 * proto::MAX_DEPTH).collect(),
             peer: b.peer.chars().take(64).collect(),
@@ -1590,7 +1595,8 @@ impl Client {
         View {
             intercepted: r.plain_v4.intercepted(),
             kuroshio: match &r.interceptor {
-                Some(Interceptor::Kuroshio(v)) => Some(v.clone()),
+                // 路徑檢查已經整理過（`kuroshio_net::path`）；報告也可能來自別處，這裡再整理一次（3.6.0 F1）
+                Some(Interceptor::Kuroshio(v)) => Some(super::clean_version(v)),
                 _ => None,
             },
             tampered: (!r.tampered.is_empty() && r.tampered.iter().any(|t| t.via == "interceptor"))
