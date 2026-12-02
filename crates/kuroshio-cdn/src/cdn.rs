@@ -348,6 +348,11 @@ pub struct Cdn {
     cdn_dir_kb: AtomicU32,
     /// 積極台灣節點（3.5.2）：各家 IPv4 台灣節點量過了沒、很塞嗎（每一輪健檢結束時更新；查詢路徑只讀）
     pub(crate) tw_flags: crate::twfirst::Flags,
+    /// 網域資料庫已經交給下一輪（3.6.0 F2，[`Cdn::hand_over_db`]）：這一輪不再寫網域資料庫的快照。
+    /// 只在狀態鎖裡設定與讀取（寫快照、寫分片的時候）；查詢路徑不看
+    db_handed: std::sync::atomic::AtomicBool,
+    /// 網域資料庫是接手上一輪的（重新載入，3.6.0 F2），不是從磁碟讀的
+    adopted: bool,
 }
 
 /// 一輪磁碟預算淘汰的結果（[`Cdn::budget_round`]）
@@ -423,6 +428,20 @@ impl Cdn {
     /// 同 `load`，但狀態檔由 `read`（相對路徑 → 內容）提供，例如快照寫入器的 `load()`
     /// （這樣它會記住目前的內容，沒變就不重寫）
     pub fn load_with(cfg: &Value, paths: Paths, net: Arc<dyn Net>, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Arc<Cdn> {
+        Cdn::load_adopting(cfg, paths, net, read, None)
+    }
+
+    /// 同 [`Cdn::load_with`]；`adopt` 是上一輪交出的網域資料庫（重新載入，3.6.0 F2，[`Cdn::hand_over_db`]）：
+    /// 直接用，不讀網域資料庫的分片、舊版單一檔案、候選 IP（`cdn/harvest.json`），移出記憶體的冷資料照樣留在磁碟。
+    /// 節點池、永久 IPv6 節點這些照舊讀。筆數上限、多來源照這一輪的設定（[`Db::adopt_settings`]）；
+    /// 分片數因此改變、又有冷資料在磁碟上時不能接手，丟掉改從磁碟讀（同以前）
+    pub fn load_adopting(
+        cfg: &Value,
+        paths: Paths,
+        net: Arc<dyn Net>,
+        read: &dyn Fn(&str) -> Option<Vec<u8>>,
+        adopt: Option<Db>,
+    ) -> Arc<Cdn> {
         let c = Arc::new(CdnConfig::from_value(cfg));
         let seed_ok = paths.seed_dir.join("meta.json").exists();
         let seed = |name: &str| -> Option<Vec<u8>> {
@@ -480,35 +499,61 @@ impl Cdn {
             }
         }
 
-        // 網域資料庫：分片（舊版的單一檔案也讀，之後搬進分片）
-        let mut db = Db::new(c.max_entries);
-        db.multi_cdn = c.multi_cdn;
-        let shard_dir = paths.state_dir.join(db::SHARD_DIR);
-        let list = || -> Vec<String> {
-            std::fs::read_dir(&shard_dir)
-                .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-                .unwrap_or_default()
-        };
-        let store = db.load_store(read, &list);
-        if db.domains.is_empty() {
-            // 匯入時把「最後出現時間」設成現在：每小時的複驗只處理最近 3 天出現過的網域
-            if let Some(b) = seed("cdn-domains.json") {
-                if db.load_domains(&b, true).map(|n| n > 0).unwrap_or(false) {
-                    db.dirty = true;
-                    used.push("CDN 網域驗證紀錄");
+        // 重新載入：上一輪交出的網域資料庫（3.6.0 F2）
+        let adopted = adopt.and_then(|mut db| {
+            let (shards, evicted) = (db.shards, db.evicted_count());
+            if db.adopt_settings(c.max_entries, c.multi_cdn) {
+                return Some(db);
+            }
+            info!(
+                "重新載入：cdn.maxEntries 改了、分片數要從 {shards} 片改成 {} 片，而且有 {evicted} 筆冷資料在磁碟上，CDN 網域資料庫改從磁碟重新讀",
+                db::shards_for(c.max_entries.max(100))
+            );
+            None
+        });
+        let is_adopted = adopted.is_some();
+        let db = match adopted {
+            Some(db) => {
+                info!(
+                    "重新載入：沿用上一輪的 CDN 網域資料庫（記憶體裡 {} 筆、磁碟上的冷資料 {} 筆，不重新讀檔）",
+                    db.domains.len(),
+                    db.evicted_count()
+                );
+                db
+            }
+            None => {
+                // 網域資料庫：分片（舊版的單一檔案也讀，之後搬進分片）
+                let mut db = Db::new(c.max_entries);
+                db.multi_cdn = c.multi_cdn;
+                let shard_dir = paths.state_dir.join(db::SHARD_DIR);
+                let list = || -> Vec<String> {
+                    std::fs::read_dir(&shard_dir)
+                        .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+                        .unwrap_or_default()
+                };
+                let store = db.load_store(read, &list);
+                if db.domains.is_empty() {
+                    // 匯入時把「最後出現時間」設成現在：每小時的複驗只處理最近 3 天出現過的網域
+                    if let Some(b) = seed("cdn-domains.json") {
+                        if db.load_domains(&b, true).map(|n| n > 0).unwrap_or(false) {
+                            db.dirty = true;
+                            used.push("CDN 網域驗證紀錄");
+                        }
+                    }
                 }
+                db.plan_after_load(&store);
+                if store.legacy {
+                    info!("CDN 網域資料庫搬進分片（{} 片、壓縮）：寫完之後刪掉舊的 {}", db.shards, db::FILE);
+                }
+                if let Some(b) = read(db::HARVEST_FILE) {
+                    if let Err(e) = db.load_harvest(&b) {
+                        warn!("{} 讀取失敗：{e}", db::HARVEST_FILE);
+                    }
+                }
+                info!("CDN 網域資料庫：{} 筆", db.domains.len());
+                db
             }
-        }
-        db.plan_after_load(&store);
-        if store.legacy {
-            info!("CDN 網域資料庫搬進分片（{} 片、壓縮）：寫完之後刪掉舊的 {}", db.shards, db::FILE);
-        }
-        if let Some(b) = read(db::HARVEST_FILE) {
-            if let Err(e) = db.load_harvest(&b) {
-                warn!("{} 讀取失敗：{e}", db::HARVEST_FILE);
-            }
-        }
-        info!("CDN 網域資料庫：{} 筆", db.domains.len());
+        };
         if !used.is_empty() {
             info!("第一次啟動，帶入種子資料：{}", used.join("、"));
         }
@@ -571,7 +616,11 @@ impl Cdn {
             disk_kb: AtomicU32::new(u32::MAX),
             file_kb: AtomicU32::new(u32::MAX),
             cdn_dir_kb: AtomicU32::new(u32::MAX),
+            db_handed: std::sync::atomic::AtomicBool::new(false),
+            adopted: is_adopted,
         };
+        // 冷資料（移出記憶體、還在磁碟上的）筆數：接手的資料庫可能有
+        me.sync_evicted();
         me.report_cap_pruned("載入時");
         me.reset_octet_verdicts();
         me.clean_stale_learning();
@@ -738,6 +787,27 @@ impl Cdn {
         self.cfg.enabled
     }
 
+    /// 重新載入時把網域資料庫整個交給下一輪（3.6.0 F2；下一輪用 [`Cdn::load_adopting`] 接手，不重新讀檔）。
+    /// 呼叫端要在這一輪停止收查詢之後呼叫（之後還進來的查詢、還在跑的背景工作碰到的是空的資料庫，答案照原本的回）。
+    /// 交出之後這一輪不再寫網域資料庫的快照（[`Cdn::write_shard`] 回錯誤）。已經交過、或資料庫是空的（記憶體裡與磁碟上都沒有）時 None
+    pub fn hand_over_db(&self) -> Option<Db> {
+        let db = {
+            let mut st = self.state();
+            if self.db_handed.load(Ordering::Relaxed) || st.db.total_entries() == 0 {
+                return None;
+            }
+            self.db_handed.store(true, Ordering::Relaxed);
+            std::mem::replace(&mut st.db, Db::new(self.cfg.max_entries))
+        };
+        self.evicted_n.store(0, Ordering::Relaxed);
+        Some(db)
+    }
+
+    /// 網域資料庫是接手上一輪的（重新載入，3.6.0 F2），沒有從磁碟讀
+    pub fn adopted_db(&self) -> bool {
+        self.adopted
+    }
+
     pub fn net(&self) -> &Arc<dyn Net> {
         &self.net
     }
@@ -872,7 +942,11 @@ impl Cdn {
                 st.v6.dirty = false;
                 out.push((v6store::FILE.to_string(), st.v6.to_json()));
             }
-            if stream {
+            // 網域資料庫已經交給下一輪（3.6.0 F2）：這一輪留著的是空的，不能拿它蓋掉磁碟上的分片
+            let handed = self.db_handed.load(Ordering::Relaxed);
+            if handed {
+                // 不寫網域資料庫（分片、清單、單一檔案），候選 IP 也不寫（見下面）
+            } else if stream {
                 changes.shards = st.db.shards;
                 changes.changed = st.db.take_marks(all);
                 if let Some(retire) = st.db.manifest_pending.take() {
@@ -886,7 +960,7 @@ impl Cdn {
                 st.db.take_marks(true);
                 dump = Some((out.len(), st.db.dump_begin()));
             }
-            if all || st.db.harvest_dirty {
+            if !handed && (all || st.db.harvest_dirty) {
                 st.db.harvest_dirty = false;
                 out.push((db::HARVEST_FILE.to_string(), st.db.harvest_json()));
             }
@@ -954,6 +1028,11 @@ impl Cdn {
     pub fn write_shard(&self, n: usize, i: usize, w: &mut dyn std::io::Write) -> std::io::Result<()> {
         let (mut keys, cold_hashes) = {
             let mut st = self.state();
+            if self.db_handed.load(Ordering::Relaxed) {
+                // 網域資料庫已經交給下一輪（3.6.0 F2）：不寫（寫出去的會是空的分片）。交出之前還沒寫的分片
+                // 已經在交出的資料庫裡重新標成要寫（`Db::remark_unwritten`），由下一輪寫
+                return Err(std::io::Error::other("CDN 網域資料庫已經交給下一輪"));
+            }
             (st.db.shard_keys(n, i), st.db.evicted_hashes(n, i))
         };
         // 冷資料：舊檔裡雜湊對得上、記憶體裡沒有的

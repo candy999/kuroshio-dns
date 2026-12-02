@@ -393,6 +393,25 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// 一份快照上次寫在磁碟上的紀錄（3.6.0 F2：重新載入時 CDN 網域資料庫交給下一輪、下一輪不讀檔，
+/// 這些紀錄也跟著交給下一輪的快照寫入器：照舊知道上次什麼時候寫、多大，不會把每一片都當成「從來沒寫過」馬上寫）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    hash: Option<u64>,
+    at: u64,
+    size: u64,
+}
+
+/// 還沒寫出去的一份（[`Persister::hand_over`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unwritten {
+    pub name: String,
+    /// 只有計數之類不重要的變動
+    pub lazy: bool,
+    /// 寫好之後要刪掉的舊檔
+    pub retire: Vec<String>,
+}
+
 /// 為什麼寫
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
@@ -503,6 +522,45 @@ impl Persister {
             .unwrap_or(0);
         e.written_size = l.disk_size;
         Some(l.data)
+    }
+
+    /// 重新載入時（3.6.0 F2）：`pick` 選中的那幾份，上次寫在磁碟上的紀錄，與還沒寫出去的（內容不交：
+    /// 串流的快照抓著這一輪的資料，由資料的擁有者把它們重新標成要寫，交給下一輪寫）
+    pub fn hand_over(&self, pick: impl Fn(&str) -> bool) -> (Vec<(String, Written)>, Vec<Unwritten>) {
+        let mut written = Vec::new();
+        let mut unwritten = Vec::new();
+        for (name, e) in self.entries.iter().filter(|(n, _)| pick(n)) {
+            if e.written_hash.is_some() || e.written_at > 0 || e.written_size > 0 {
+                written.push((
+                    name.clone(),
+                    Written {
+                        hash: e.written_hash,
+                        at: e.written_at,
+                        size: e.written_size,
+                    },
+                ));
+            }
+            if let Some(p) = &e.pending {
+                unwritten.push(Unwritten {
+                    name: name.clone(),
+                    lazy: p.opts.lazy,
+                    retire: p.opts.retire.clone(),
+                });
+            }
+        }
+        (written, unwritten)
+    }
+
+    /// 下一輪接手上一輪的紀錄（[`Persister::hand_over`]）：這一輪已經讀過或寫過的不蓋掉
+    pub fn adopt_written(&mut self, files: Vec<(String, Written)>) {
+        for (name, w) in files {
+            let e = self.entries.entry(name).or_default();
+            if e.written_hash.is_none() && e.written_at == 0 && e.written_size == 0 {
+                e.written_hash = w.hash;
+                e.written_at = w.at;
+                e.written_size = w.size;
+            }
+        }
     }
 
     /// 這一份還有沒寫出去的內容（記憶體控制移出 CDN 冷資料之前確認分片已經在磁碟上）
