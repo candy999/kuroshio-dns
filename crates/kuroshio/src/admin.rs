@@ -672,6 +672,13 @@ async fn desec_signup(st: &Arc<AppState>, m: &str, p: &str, req: &Req) -> Out {
     };
     match r {
         Ok(v) => Out::json(200, &v),
+        // LuCI 經 rpcd 呼叫（`rpcd=1`）：uclient-fetch 碰到 4xx／5xx 不輸出內容，錯誤原因會不見；
+        // 這時一律回 200，原本的狀態碼放在 `status`
+        Err(e) if flag(&q, "rpcd") => {
+            let mut v = e.json();
+            v["status"] = json!(e.code);
+            Out::json(200, &v)
+        }
         Err(e) => {
             let mut out = Out::json(e.code, &e.json());
             if let Some(secs) = e.retry_after {

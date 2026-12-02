@@ -592,6 +592,98 @@ const XSS_TEXT = '<img src=x onerror=';
         if (errors.length) bad(`設定頁（DNS 業者）：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
     }
 
+    // 黑潮 3.6.0 P7：在設定頁註冊 deSEC（MOCK：/api/ddns/desec/* 是 luci-mock.js 模擬的，不對真的 deSEC 送請求）。
+    // 欄位與同意勾選、驗證碼圖片、送出失敗換新的驗證碼、等待中、放棄的原因、完成時頁面上方提示「套用」、套用後的 UCI
+    if (NAME === 'kuroshio' && MOCK) {
+        errors = [];
+        const w = (sec, opt) => page.locator(`[id="widget.cbid.${NAME}.${sec}.${opt}"]`);
+        const mock = async state => JSON.parse(await mockGet('/__mock/desec' + (state ? '?state=' + state : '')));
+        const open = async () => {
+            await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+            await page.waitForLoadState('networkidle');
+            await w('ddns', 'provider').selectOption('desec');
+        };
+        const want = async (key, v) => {
+            let got;
+            try { got = await uciGet(`${NAME}.${key}`); } catch (e) { got = `（${e.message.split('\n')[0]}）`; }
+            got === v ? ok(`deSEC 註冊的套用：${key} = ${v}`) : bad(`deSEC 註冊的套用：${key} 應該是 ${v}，實際 ${got}`);
+        };
+        try {
+            await mock('none');
+            const cap0 = (await mock()).captchas;
+            await open();
+            await page.waitForSelector('#kuroshio-desec[data-state=none]', { timeout: 10000 });
+            /還沒有帳號？在這裡註冊/.test(await page.locator('#kuroshio-desec-register summary').innerText()) && (await mock()).captchas === cap0
+                ? ok('deSEC 註冊：「還沒有帳號？」收起來，還沒打開不拿驗證碼') : bad('deSEC 註冊：沒有「還沒有帳號？」或一開頁就拿驗證碼');
+            await page.click('#kuroshio-desec-register summary');
+            await page.waitForSelector('#kuroshio-desec-captcha[src^="data:image/png;base64,"]', { state: 'visible', timeout: 10000 });
+            ok('deSEC 註冊：打開後顯示驗證碼圖片（data:image/png;base64）');
+            (await page.isDisabled('#kuroshio-desec-submit')) && await page.getAttribute('#kuroshio-desec-agree-label a', 'href') === 'https://desec.io/terms'
+                && /\.dedyn\.io/.test(await page.locator('#kuroshio-desec-register').innerText())
+                ? ok('deSEC 註冊：沒勾同意使用條款不能送出（連到 desec.io/terms），名稱後面固定 .dedyn.io') : bad('deSEC 註冊：同意勾選或條款連結不對');
+            const callsBefore = JSON.parse(await mockGet('/__mock/calls')).length;
+            await page.fill('#kuroshio-desec-email', 'user+dns@example.com');
+            await page.fill('#kuroshio-desec-name', 'Example');
+            await page.fill('#kuroshio-desec-solution', 'wrong');
+            await page.check('#kuroshio-desec-agree');
+            await page.click('#kuroshio-desec-submit');
+            await page.waitForFunction(() => /送出失敗/.test((document.getElementById('kuroshio-desec-msg') || {}).innerText || ''), null, { timeout: 10000 });
+            const fm = await page.locator('#kuroshio-desec-msg').innerText();
+            const sent = JSON.parse(await mockGet('/__mock/calls')).slice(callsBefore).filter(c => c.path === '/api/ddns/desec/signup').pop() || {};
+            fm.includes('驗證碼不對或過期，請換一張 ' + XSS_TEXT) ? ok('deSEC 註冊：送出失敗顯示原因（純文字）') : bad(`deSEC 註冊：送出失敗的原因不對\n     ${fm}`);
+            /email=user%2Bdns%40example\.com/.test(sent.query || '') && /name=example/.test(sent.query) && /agree=1/.test(sent.query) && /rpcd=1/.test(sent.query) && /captchaId=cap-/.test(sent.query)
+                ? ok(`deSEC 註冊：經 rpcd 送出的參數（${sent.query}）`) : bad(`deSEC 註冊：送出的參數不對：${JSON.stringify(sent)}`);
+            await page.waitForFunction(() => !document.getElementById('kuroshio-desec-solution').value, null, { timeout: 5000 }).catch(() => {});
+            (await mock()).captchas === cap0 + 2 ? ok('deSEC 註冊：送出失敗後換一張新的驗證碼') : bad('deSEC 註冊：送出失敗後沒有換驗證碼');
+            await noScript('deSEC 註冊的錯誤訊息');
+            await page.fill('#kuroshio-desec-solution', 'right');
+            await page.click('#kuroshio-desec-submit');
+            await page.waitForSelector('#kuroshio-desec[data-state=pending]', { timeout: 10000 });
+            /已經寄驗證信到 user\+dns@example\.com，請在 12 小時內點信裡的連結/.test(await page.locator('#kuroshio-desec-pending').innerText())
+                && /下次自動檢查：/.test(await page.locator('#kuroshio-desec').innerText()) && !(await page.isDisabled('#kuroshio-desec-check'))
+                ? ok('deSEC 註冊：等待中（寄到哪裡、下次自動檢查、我已經點了驗證連結）') : bad('deSEC 註冊：等待中的畫面不對');
+            await page.click('#kuroshio-desec-check');
+            await page.waitForFunction(() => /秒後可以再按/.test(document.getElementById('kuroshio-desec-check').innerText), null, { timeout: 10000 }).catch(() => {});
+            (await page.isDisabled('#kuroshio-desec-check')) && (await page.locator('#kuroshio-desec').innerText()).includes('上一次檢查：還沒完成信箱驗證 ' + XSS_TEXT)
+                ? ok('deSEC 註冊：檢查後照 checkAfterMs 停用並倒數，上一次檢查的狀況當純文字') : bad('deSEC 註冊：檢查後沒有倒數或狀況不對');
+            await noScript('deSEC 註冊的上一次檢查');
+            await page.screenshot({ path: `${SHOTS}/settings-desec-pending.png`, fullPage: true });
+            // 放棄：原因逐條列
+            await mock('failed');
+            await open();
+            await page.waitForSelector('#kuroshio-desec[data-state=failed]', { timeout: 10000 });
+            const ft = await page.locator('#kuroshio-desec-failed').innerText();
+            ft.includes('13 小時內沒有完成信箱驗證 ' + XSS_TEXT) && await page.locator('#kuroshio-desec-failed li').count() === 3 && ft.includes(XSS_TEXT)
+                && await page.evaluate(() => document.getElementById('kuroshio-desec-register').open)
+                ? ok('deSEC 註冊：放棄時原因逐條列（純文字），表單打開可以重新註冊') : bad(`deSEC 註冊：放棄的畫面不對\n     ${ft}`);
+            await noScript('deSEC 註冊放棄的原因');
+            // 完成：開頁就醒目提示「套用」；套用 = 業者 deSEC、打開 DDNS、記錄名稱與綁定網域、dns_account.desec_token，儲存並套用
+            await mock('done');
+            await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+            await page.waitForLoadState('networkidle');
+            /註冊完成：example\.dedyn\.io，還沒有套用/.test(await page.locator('#kuroshio-desec-banner').innerText().catch(() => ''))
+                ? ok('deSEC 註冊：完成但還沒套用時開頁就醒目提示') : bad('deSEC 註冊：完成時頁面上方沒有提示');
+            await page.screenshot({ path: `${SHOTS}/settings-desec-done.png`, fullPage: true });
+            await page.click('#kuroshio-desec-banner-apply');
+            await page.waitForTimeout(6000);
+            await want('ddns.provider', 'desec');
+            await want('ddns.enabled', '1');
+            await want('ddns.record', 'example.dedyn.io');
+            await want('tls.domain', 'example.dedyn.io');
+            await want('dns_account.desec_token', 'example-signup-token');
+            await want('cf_account.api_token', 'example-cf-token');
+            // 後面的測試：換回 Cloudflare、固定網域
+            await mock('none');
+            await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+            await page.waitForLoadState('networkidle');
+            await w('ddns', 'provider').selectOption('cloudflare');
+            await w('ddns', 'enabled').selectOption('0');
+            await page.locator('.cbi-page-actions .cbi-button-apply, .cbi-page-actions button:has-text("Save & Apply")').first().click();
+            await page.waitForTimeout(6000);
+        } catch (e) { bad(`deSEC 註冊操作中斷：${e.message.split('\n')[0]}`); }
+        if (errors.length) bad(`設定頁（deSEC 註冊）：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
+    }
+
     // 黑潮：連線來源（自訂 ISP、取消一組、允許 / 封鎖名單、測試 IP），儲存後寫進 UCI
     if (NAME === 'kuroshio') {
         errors = [];

@@ -426,3 +426,16 @@ pre.log { max-height: 70vh; min-height: 200px; font-size: 12px; }
 .field.disabled .chk { opacity: .55; }
 .field .cap-note .msg, .field .name-hint .msg, .field .prov-now .msg { margin: 6px 0 0; font-size: 13px; }
 #ddns-skipped { margin: 0 0 8px; padding-left: 1.4em; font-size: 14px; }
+/* 在設定頁註冊 deSEC（3.6.0） */
+.desec-signup { margin-top: 10px; }
+.desec-signup details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.desec-signup summary { cursor: pointer; font-weight: 600; }
+.desec-row { display: grid; grid-template-columns: minmax(90px, 9em) minmax(0, 1fr); gap: 4px 12px; align-items: center; margin: 8px 0; }
+.desec-row input[type=email], .desec-row input[type=text] { width: 100%; max-width: 22em; }
+.desec-name { display: flex; align-items: center; gap: 4px; }
+.desec-captcha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.desec-captcha img { max-width: 100%; height: auto; background: #fff; border-radius: 4px; }
+.desec-lines { margin: 4px 0 8px; padding-left: 1.4em; font-size: 14px; }
+.desec-banner { margin: 0 0 12px; }
+.desec-banner p { margin: 4px 0 8px; }
+@media (max-width: 600px) { .desec-row { grid-template-columns: minmax(0, 1fr); } }

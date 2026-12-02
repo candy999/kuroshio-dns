@@ -70,6 +70,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         upstream: { pinned: ['udp://127.0.0.1:9'] },
         // 台灣 IP 資料用版控裡的那一份（測試的執行檔旁邊沒有 data 目錄）
         access: { dataFile: path.join(ROOT, 'data', 'geo', 'tw-ip.json') },
+        // DDNS 打開時（deSEC 註冊的「套用」）不對真的業者與查 IP 的網站送請求
+        ddns: { api: 'http://127.0.0.1:9/api/v1', url4: 'http://127.0.0.1:9/', url6: 'http://127.0.0.1:9/' },
         // 設定頁不認識的欄位，存檔後要保留
         xTest: { keep: true }
     };
@@ -695,6 +697,98 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             'DDNS 結果：略過的功能（核心給的文字當純文字，3.5.3）', sk);
         await shot('06g-ddns-skipped');
         await page.unroute('**/api/ddns');
+
+        // ---------------- 在設定頁註冊 deSEC（3.6.0 P7，規格 12 第 7A.4、7A.6 節）：/api/ddns/desec/* 用模擬的（不對真的 deSEC 送請求）
+        console.log('在設定頁註冊 deSEC（3.6.0）');
+        const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+        let sst = { state: 'none', domain: null, email: null, startedAt: null, nextCheckAt: null, tries: 0, error: null }, capN = 0;
+        const sPosts = [];
+        await page.route('**/api/ddns/desec/**', async r => {
+            const u = new URL(r.request().url()), m = r.request().method(), p = u.pathname.replace('/api/ddns/desec/', '');
+            const json = (o, status) => r.fulfill({ status: status || 200, contentType: 'application/json', body: JSON.stringify(o) });
+            if (p === 'captcha') { capN++; return json({ id: 'cap-' + capN, image: PNG }); }
+            if (p === 'signup' && m === 'GET') return json(sst);
+            let body = {};
+            try { body = JSON.parse(r.request().postData() || '{}'); } catch (e) { /* 沒有內容 */ }
+            sPosts.push({ p, body });
+            if (p === 'signup') {
+                if (body.solution === 'wrong') return json({ error: '驗證碼不對或過期，請換一張 ' + XSS, newCaptcha: true }, 400);
+                const now = Date.now();
+                sst = { state: 'pending', domain: body.name + '.dedyn.io', email: body.email, startedAt: now, nextCheckAt: now + 60000, tries: 0, error: null, deadlineAt: now + 46800000, checkAfterMs: 0 };
+                return json(sst);
+            }
+            if (p === 'signup/check') { sst = Object.assign({}, sst, { tries: sst.tries + 1, error: '還沒完成信箱驗證 ' + XSS, checkAfterMs: 30000 }); return json(sst); }
+            if (p === 'signup/apply') { const d = sst.domain; sst = { state: 'none', domain: null, email: null, tries: 0, error: null }; return json({ domain: d, token: 'example-signup-token' }); }
+            return json({ error: '測試沒有模擬 ' + p }, 404);
+        });
+        await page.reload();
+        await page.waitForSelector('#cfg-groups button');
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.waitForSelector('#desec-signup[data-state=none]');
+        check(/還沒有帳號？在這裡註冊/.test(await page.textContent('#desec-register summary')) && capN === 0, 'deSEC 註冊：「還沒有帳號？」收起來，還沒打開不跟 deSEC 拿驗證碼');
+        await page.click('#desec-register summary');
+        await page.waitForSelector('#desec-captcha:not([hidden])');
+        check(capN === 1 && (await page.getAttribute('#desec-captcha', 'src')) === 'data:image/png;base64,' + PNG, 'deSEC 註冊：打開後顯示驗證碼圖片（data:image/png;base64）');
+        check(await page.isDisabled('#desec-submit') && await page.getAttribute('#desec-register .chk a', 'href') === 'https://desec.io/terms'
+            && /\.dedyn\.io/.test(await page.textContent('#desec-register .desec-name')), 'deSEC 註冊：沒勾同意使用條款不能送出（條款連到 desec.io/terms），名稱後面固定 .dedyn.io');
+        await page.fill('#desec-email', 'user@example.com');
+        await page.fill('#desec-name', 'Bad_Name');
+        await page.fill('#desec-solution', 'x');
+        await page.check('#desec-agree');
+        await page.click('#desec-submit');
+        check(/名稱只能用小寫英文、數字與 -/.test(await page.textContent('#desec-msg')) && !sPosts.length, 'deSEC 註冊：名稱格式不對時不送出', await page.textContent('#desec-msg'));
+        await page.fill('#desec-name', 'Example');
+        await page.fill('#desec-solution', 'wrong');
+        await page.click('#desec-submit');
+        await page.waitForFunction(() => /送出失敗/.test(document.getElementById('desec-msg').textContent));
+        for (let i = 0; i < 50 && capN < 2; i++) await sleep(100);
+        await page.waitForFunction(() => !document.getElementById('desec-solution').value && /^data:image\/png;base64,/.test(document.getElementById('desec-captcha').getAttribute('src') || ''), null);
+        check((await page.textContent('#desec-msg')).includes('驗證碼不對或過期，請換一張 ' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)) && capN === 2,
+            'deSEC 註冊：送出失敗顯示原因（純文字）、自動換一張驗證碼', await page.textContent('#desec-msg'));
+        await page.fill('#desec-solution', 'right');
+        await page.click('#desec-submit');
+        await page.waitForSelector('#desec-signup[data-state=pending]');
+        const sp = sPosts.filter(x => x.p === 'signup').pop();
+        check(JSON.stringify(sp.body) === JSON.stringify({ email: 'user@example.com', name: 'example', captchaId: 'cap-2', solution: 'right', agree: true }), 'deSEC 註冊：送出的內容（名稱轉小寫、新的驗證碼、agree: true）', JSON.stringify(sp.body));
+        check(/已經寄驗證信到 user@example\.com，請在 12 小時內點信裡的連結/.test(await page.textContent('#desec-pending-title')) && /下次自動檢查：/.test(await page.textContent('#desec-signup'))
+            && !(await page.isDisabled('#desec-check')), 'deSEC 註冊：等待中顯示寄到哪裡、下次自動檢查、可以按「我已經點了驗證連結」');
+        await page.click('#desec-check');
+        await page.waitForFunction(() => /秒後可以再按/.test(document.getElementById('desec-check').textContent));
+        check(await page.isDisabled('#desec-check') && (await page.textContent('#desec-signup')).includes('上一次檢查：還沒完成信箱驗證 ' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
+            'deSEC 註冊：檢查後照 checkAfterMs 停用並倒數，上一次檢查的狀況當純文字', await page.textContent('#desec-check'));
+        await shot('06h-desec-pending');
+        // 放棄：原因逐條列（純文字），表單打開可以重新註冊
+        sst = { state: 'failed', domain: 'example.dedyn.io', email: 'user@example.com', tries: 90, error: '13 小時內沒有完成信箱驗證 ' + XSS, reasons: ['沒有點驗證信裡的連結', '這個 email 已經註冊過 deSEC', XSS] };
+        await page.reload();
+        await page.waitForSelector('#cfg-groups button');
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.waitForSelector('#desec-signup[data-state=failed]');
+        const ft = await page.textContent('#desec-failed');
+        check(ft.includes('13 小時內沒有完成信箱驗證 ' + XSS_TEXT) && /這個 email 已經註冊過 deSEC/.test(ft) && await page.locator('#desec-failed li').count() === 3
+            && await page.evaluate(() => document.getElementById('desec-register').open) && !(await page.evaluate(() => window.__xss)), 'deSEC 註冊：放棄時原因逐條列（純文字），可以重新註冊', ft);
+        // 完成：設定頁上方醒目提示「套用」；套用 = 業者 deSEC、記錄名稱與綁定網域、token、打開 DDNS，存檔
+        sst = { state: 'done', domain: 'example.dedyn.io', email: 'user@example.com', tries: 3, error: null, doneAt: Date.now() };
+        await page.reload();
+        await page.waitForSelector('#desec-done-banner');
+        check(/註冊完成：example\.dedyn\.io，還沒有套用/.test(await page.textContent('#desec-done-banner')), 'deSEC 註冊：完成但還沒套用時設定頁上方醒目提示');
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.waitForSelector('#desec-signup[data-state=done]');
+        check(/註冊完成：example\.dedyn\.io/.test(await page.textContent('#desec-done-title')), 'deSEC 註冊：完成畫面');
+        await shot('06i-desec-done');
+        await page.click('#desec-signup button.primary');
+        await page.waitForFunction(() => /已儲存並套用|失敗|沒有在 30 秒|請先修正/.test(document.getElementById('save-msg').textContent), null, { timeout: 40000 });
+        check(/已儲存並套用/.test(await page.textContent('#save-msg')), 'deSEC 註冊：「套用」後照平常的方式存檔', await page.textContent('#save-msg'));
+        const f4 = JSON.parse(fs.readFileSync(cfgFile, 'utf-8'));
+        check(f4.ddns.provider === 'desec' && JSON.stringify(f4.ddns.records) === '["example.dedyn.io"]' && f4.domain === 'example.dedyn.io' && f4.ddns.apiToken === 'example-signup-token' && f4.ddns.enabled === true,
+            '套用後設定：業者 deSEC、記錄名稱與綁定網域、token、DDNS 打開', JSON.stringify({ domain: f4.domain, ddns: f4.ddns }));
+        await page.waitForFunction(() => !document.getElementById('desec-done-banner'), null, { timeout: 5000 }).catch(() => {});
+        check(!(await page.locator('#desec-done-banner').count()), '套用之後不再提示');
+        await page.unroute('**/api/ddns/desec/**');
+        // 後面的測試要 DDNS 關著
+        await page.click('#cfg-groups button[data-group=ddns]');
+        await page.uncheck(`${field('ddns.enabled')} input[type=checkbox]`);
+        await page.click('#btn-save');
+        await page.waitForFunction(() => /已儲存並套用|失敗|沒有在 30 秒/.test(document.getElementById('save-msg').textContent), null, { timeout: 40000 });
         console.log('連線來源');
         await page.click('#cfg-groups button[data-group=access]');
         await page.waitForSelector('#panel-access[data-ready]');

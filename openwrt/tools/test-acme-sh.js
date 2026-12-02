@@ -43,6 +43,7 @@ console.log(typeof v === 'object' ? JSON.stringify(v) : String(v));
     // 假的 acme.sh：記下參數與三家 token 的環境變數；結束碼放在 acme-rc
     write(path.join(r, 'usr/lib/acme/client/acme.sh'), `#!/bin/sh
 echo "CF_Token=\${CF_Token-unset} DEDYN_TOKEN=\${DEDYN_TOKEN-unset} DuckDNS_Token=\${DuckDNS_Token-unset} ARGS=$*" >> "${r}/acme-calls.log"
+echo "DEDYN_NAME=\${DEDYN_NAME-unset}" >> "${r}/acme-env.log"
 exit "$(cat "${r}/acme-rc" 2>/dev/null || echo 0)"
 `, 0o755);
     // 假的 kuroshio：cert-info 印 certinfo.json（沒有 = 還沒有憑證）
@@ -71,7 +72,7 @@ function run(o, cmd) {
     const { r, bin } = setup(o);
     const p = spawnSync('sh', [SCRIPT, cmd], { encoding: 'utf-8', env: { ...process.env, KUROSHIO_TEST_ROOT: r, PATH: `${bin}:${process.env.PATH}` } });
     const read = f => { try { return fs.readFileSync(path.join(r, f), 'utf-8'); } catch (e) { return ''; } };
-    const out = { status: p.status, stdout: p.stdout + p.stderr, calls: read('acme-calls.log').split('\n').filter(Boolean), log: read('tmp/kuroshio-acme.log') };
+    const out = { status: p.status, stdout: p.stdout + p.stderr, calls: read('acme-calls.log').split('\n').filter(Boolean), env: read('acme-env.log').split('\n').filter(Boolean), log: read('tmp/kuroshio-acme.log') };
     fs.rmSync(r, { recursive: true, force: true });
     return out;
 }
@@ -113,9 +114,15 @@ check(/^CF_Token=cf-secret DEDYN_TOKEN=unset DuckDNS_Token=unset ARGS=--home .* 
 x = run({ uci: { 'tls.domain': 'example.dedyn.io', 'ddns.provider': 'desec', 'dns_account.desec_token': 'desec-secret' } }, 'issue');
 check(/^CF_Token=unset DEDYN_TOKEN=desec-secret DuckDNS_Token=unset ARGS=.* --issue --dns dns_desec --dnssleep 60 -d example\.dedyn\.io /.test(issueCall(x.calls)) && /deSEC DNS 驗證，驗證記錄等 60 秒/.test(x.stdout),
     'deSEC（跟 DDNS 同一家）：--dns dns_desec --dnssleep 60、DEDYN_TOKEN', x.stdout + issueCall(x.calls));
+check(x.env[0] === 'DEDYN_NAME=example.dedyn.io', 'deSEC：<名稱>.dedyn.io 另外帶 DEDYN_NAME（較舊版的 dns_desec.sh 需要）', x.env.join('\n'));
+x = run({ uci: { 'tls.domain': 'home.example.dedyn.io', 'ddns.provider': 'desec', 'dns_account.desec_token': 'desec-secret' } }, 'issue');
+check(x.env[0] === 'DEDYN_NAME=example.dedyn.io', 'deSEC：更深一層的名稱，DEDYN_NAME 是 dedyn.io 底下的那一個', x.env.join('\n'));
+x = run({ uci: { 'tls.domain': 'dns.example.com', 'ddns.provider': 'desec', 'dns_account.desec_token': 'desec-secret' } }, 'issue');
+check(x.env[0] === 'DEDYN_NAME=unset' && /--dns dns_desec/.test(issueCall(x.calls)), 'deSEC 管自己的網域：不帶 DEDYN_NAME（dns_desec.sh 自己找）', x.env.join('\n'));
 x = run({ uci: { 'tls.domain': 'example.duckdns.org', 'ddns.provider': 'cloudflare', 'tls.acme_provider': 'duckdns', 'dns_account.duckdns_token': 'duck-secret' } }, 'issue');
 check(/^CF_Token=unset DEDYN_TOKEN=unset DuckDNS_Token=duck-secret ARGS=.* --issue --dns dns_duckdns --dnssleep 60 -d example\.duckdns\.org /.test(issueCall(x.calls)),
     'DuckDNS（tls.acme_provider 另外選）：--dns dns_duckdns --dnssleep 60、DuckDNS_Token', issueCall(x.calls));
+check(x.env.every(e => e === 'DEDYN_NAME=unset'), '其他業者不帶 DEDYN_NAME', x.env.join('\n'));
 check(x.calls.every(c => !/(cf|desec|duck)-secret/.test(c.replace(/^.*? ARGS=/, ''))), 'token 不出現在 acme.sh 的指令列', x.calls.join('\n'));
 x = run({ uci: { 'ddns.provider': 'desec' } }, 'issue');
 check(x.calls.length === 0 && /沒有設定 deSEC Token/.test(x.stdout) && x.status !== 0, '沒有 token：「沒有設定 deSEC Token」，不呼叫 acme.sh', x.stdout);
