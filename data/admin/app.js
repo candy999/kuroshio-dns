@@ -900,6 +900,8 @@
 	}
 	function allErrors() {
 		var out = pairErrors();
+		var pe = providerErrors();
+		Object.keys(pe).forEach(function (k) { out[k] = pe[k]; });
 		Object.keys(S.errors).forEach(function (k) { out[k] = S.errors[k]; });
 		return out;
 	}
@@ -989,8 +991,12 @@
 			var card = el('div', { class: 'card section' }, [el('h3', { text: sec.title })]);
 			if (sec.widget) card.setAttribute('data-widget', sec.widget);
 			if (sec.desc) card.appendChild(el('p', { class: 'desc', text: sec.desc }));
-			fs.forEach(function (f) { card.appendChild(renderField(f)); });
-			if (sec.widget && WIDGETS[sec.widget]) card.appendChild(WIDGETS[sec.widget]());
+			var w = sec.widget && WIDGETS[sec.widget], placed = false;
+			fs.forEach(function (f) {
+				card.appendChild(renderField(f));
+				if (w && sec.widgetAfter === f.key) { card.appendChild(w()); placed = true; }
+			});
+			if (w && !placed) card.appendChild(w());
 			box.appendChild(card);
 		});
 		if (!pro && (g.sections || []).some(function (s) { return s.pro || (s.fields || []).some(function (f) { return f.pro; }); })) {
@@ -1004,6 +1010,98 @@
 			var dep = JSON.parse(row.getAttribute('data-dep'));
 			var v = effOf({ key: dep.key, fallbackDefault: undefined });
 			row.hidden = (dep.values || []).indexOf(v) < 0;
+		});
+		applyProvider();
+	}
+
+	// ---------------------------------------------------------------- DNS 業者（3.6.0 P4，規格 12 第 5.2 節）
+	// 業者的名稱、註冊步驟、token 欄位標題、能力不足的說明都在 ui-core.js 的 dnsProvider（三個介面同一份）；
+	// 這裡只把它們套到欄位上。業者專屬的區塊（例如 P7 在設定頁直接註冊 deSEC）加在 PROVIDER_EXTRA[業者]。
+	/** 能力不足時停用的欄位（DuckDNS 的多出口不停用：還是要選用哪一個出口，只寫原因） */
+	var PROVIDER_CAPS = { 'ddns.httpsRecord': { what: 'httpsRecord', disable: true }, 'ddns.proxied': { what: 'proxied', disable: true },
+		'ddns.interfaces': { what: 'multiIp', disable: false } };
+	/** 業者專屬的區塊：PROVIDER_EXTRA[id] = function (info) → 節點（P7 的 deSEC 註冊放這裡） */
+	var PROVIDER_EXTRA = {};
+	function provInfo(id) {
+		return typeof core.dnsProvider === 'function' ? core.dnsProvider(id) : null;
+	}
+	/** DDNS 用的業者（編輯中的設定；沒填 = 預設 cloudflare） */
+	function ddnsProviderId() { return effOf({ key: 'ddns.provider' }) || 'cloudflare'; }
+	/** 憑證驗證用的業者：acme.provider 空白 = 跟 DDNS 同一家 */
+	function acmeProviderId() { return effOf({ key: 'acme.provider' }) || ddnsProviderId(); }
+	/** 憑證另外選了跟 DDNS 不同的業者 */
+	function acmeOwnProvider() { var a = effOf({ key: 'acme.provider' }); return !!a && a !== ddnsProviderId(); }
+	/** 記錄名稱的檢查：DuckDNS 一定做不到的擋下來（提示的在 applyProvider 顯示） */
+	function nameHints(key) {
+		if (typeof core.dnsNameHints !== 'function') return [];
+		if (key === 'ddns.records') return effOf({ key: 'ddns.enabled' }) === true ? core.dnsNameHints(ddnsProviderId(), userOf('ddns.records') || [], 'ddns') : [];
+		return effOf({ key: 'acme.enabled' }) === true ? core.dnsNameHints(acmeProviderId(), userOf('acme.domains') || [], 'acme') : [];
+	}
+	function providerErrors() {
+		var out = {};
+		if (!S.cfg) return out;
+		['ddns.records', 'acme.domains'].forEach(function (k) {
+			var b = nameHints(k).filter(function (h) { return h.block; })[0];
+			if (b) out[k] = b.text;
+		});
+		var tok = userOf('acme.apiToken');
+		if (effOf({ key: 'acme.enabled' }) === true && acmeOwnProvider() && (tok === undefined || tok === '')) {
+			var ai = provInfo(acmeProviderId());
+			out['acme.apiToken'] = '驗證用的業者跟 DDNS 不同，要填 ' + (ai ? ai.tokenLabel : 'token');
+		}
+		// 換了業者、token 還是原本那一家的：不能存（不然會把原本那一家的 token 送給別家）。UCI 每家分開存，設定檔只有一個欄位
+		var saved = getPath(S.orig, 'ddns.provider') || getPath(S.cfg.defaults, 'ddns.provider') || 'cloudflare';
+		var savedAcme = getPath(S.orig, 'acme.provider') || saved;
+		[['ddns.apiToken', saved, ddnsProviderId()], ['acme.apiToken', savedAcme, acmeProviderId()]].forEach(function (x) {
+			var cur = userOf(x[0]);
+			if (out[x[0]] || x[1] === x[2] || cur === undefined || cur === '' || !deepEqual(cur, getPath(S.orig, x[0]))) return;
+			var was = provInfo(x[1]), now = provInfo(x[2]);
+			out[x[0]] = '換了業者：這一欄還是 ' + (was ? was.label : x[1]) + ' 的 token，請改填 ' + (now ? now.tokenLabel : 'token') + '（或清空）。原本那一家的 token 不會送給別家';
+		});
+		return out;
+	}
+	function fieldRow(key) { return document.querySelector('#cfg-group .field[data-key="' + key + '"]'); }
+	/** 欄位標題（label 的第一個文字節點） */
+	function setLabel(key, text) {
+		var row = fieldRow(key), lab = row && row.querySelector('.lab');
+		if (lab && lab.firstChild && lab.firstChild.nodeType === 3 && lab.firstChild.nodeValue !== text) lab.firstChild.nodeValue = text;
+	}
+	/** 欄位下方的一段說明（cls 區分不同用途；texts 空的就拿掉） */
+	function setNote(key, cls, texts, kind) {
+		var row = fieldRow(key);
+		if (!row) return;
+		var ctl = row.querySelector('.ctl'), box = ctl.querySelector('.' + cls);
+		texts = [].concat(texts || []).filter(Boolean);
+		if (!texts.length) { if (box) ctl.removeChild(box); return; }
+		if (!box) {
+			box = el('div', { class: cls });
+			ctl.insertBefore(box, ctl.querySelector('.err-text'));
+		}
+		clear(box);
+		texts.forEach(function (t) { box.appendChild(el('p', { class: 'msg ' + (kind || 'info'), text: t })); });
+	}
+	/** 業者換了、記錄改了：欄位標題、停用的選項與原因、名稱提示 */
+	function applyProvider() {
+		if (!S.cfg || !fieldRow('ddns.provider') && !fieldRow('acme.provider') && !fieldRow('ddns.records')) return;
+		var di = provInfo(ddnsProviderId()), ai = provInfo(acmeProviderId());
+		if (!di || !ai) return;
+		setLabel('ddns.apiToken', di.tokenLabel);
+		setLabel('acme.apiToken', acmeOwnProvider() ? ai.tokenLabel : ai.tokenLabel + '（空白 = 用 DDNS 的）');
+		setNote('acme.provider', 'prov-now', effOf({ key: 'acme.provider' }) ? null : '目前用：' + ai.label + '（跟 DDNS 同一家）', 'info');
+		var acmeZone = fieldRow('acme.zone');
+		if (acmeZone) acmeZone.hidden = ai.id !== 'cloudflare';
+		Object.keys(PROVIDER_CAPS).forEach(function (k) {
+			var row = fieldRow(k);
+			if (!row) return;
+			var c = PROVIDER_CAPS[k], lim = di.limits.filter(function (l) { return l.what === c.what; })[0];
+			if (c.disable) {
+				row.querySelectorAll('.ctl input').forEach(function (i) { i.disabled = !!lim; });
+				row.classList.toggle('disabled', !!lim);
+			}
+			setNote(k, 'cap-note', lim ? lim.text + (c.disable ? '（這個選項停用）' : '') : null, 'warn');
+		});
+		['ddns.records', 'acme.domains'].forEach(function (k) {
+			setNote(k, 'name-hint', nameHints(k).filter(function (h) { return !h.block; }).map(function (h) { return h.text; }), 'warn');
 		});
 	}
 
@@ -1026,6 +1124,8 @@
 
 	function defText(f, d) {
 		if (d === undefined) return null;
+		if (f.emptyLabel && (d === '' || d === null)) return f.emptyLabel;
+		if (f.zeroLabel && d === 0) return f.zeroLabel;
 		if (f.type === 'bool') return d ? '開啟' : '關閉';
 		if (f.type === 'select' || f.type === 'choice') {
 			var o = (f.options || []).filter(function (x) { return x.value === d; })[0];
@@ -1577,6 +1677,36 @@
 			return el('div', {}, [hint, st]);
 		},
 
+		// DNS 業者（3.6.0）：註冊步驟與官網、要特別說明的（deSEC 整組由黑潮管理）、這家沒有的功能；業者換了就重畫
+		dnsProvider: function () {
+			var box = el('div', { class: 'prov-info', id: 'dns-provider-info' }), last = null;
+			var draw = function () {
+				var id = ddnsProviderId();
+				if (id === last) return;
+				last = id;
+				clear(box);
+				var info = provInfo(id);
+				if (!info) { box.appendChild(el('p', { class: 'msg warn', text: '讀不到 shared/ui-core.js（設定頁安裝不完整？）：無法顯示業者的說明。' })); return; }
+				box.setAttribute('data-provider', info.id);
+				if (!info.known) { info.notes.forEach(function (n) { box.appendChild(el('p', { class: 'msg err', text: n })); }); return; }
+				box.appendChild(el('h4', { text: '註冊步驟（' + info.label + '）' }));
+				box.appendChild(el('ol', { class: 'prov-steps' }, info.steps.map(function (x) { return el('li', { text: x }); })));
+				if (info.site) {
+					box.appendChild(el('p', { class: 'muted prov-site' }, ['官網：',
+						el('a', { href: info.site, target: '_blank', rel: 'noopener noreferrer', text: info.siteText || info.site })]));
+				}
+				info.notes.forEach(function (n) { box.appendChild(el('p', { class: 'msg info prov-note', text: n })); });
+				if (info.limits.length) {
+					box.appendChild(el('div', { class: 'prov-limits' }, [el('p', { text: '這家沒有的功能：' }),
+						el('ul', {}, info.limits.map(function (l) { return el('li', { 'data-what': l.what, text: l.text }); }))]));
+				}
+				if (PROVIDER_EXTRA[info.id]) box.appendChild(PROVIDER_EXTRA[info.id](info));
+			};
+			S.live.push(draw);
+			draw();
+			return box;
+		},
+
 		// DDNS：每個出口偵測到的 IP、每筆記錄的結果
 		ddns: function () {
 			return panel('ddns', function () { return api('/api/ddns'); }, function (box, st, reload) {
@@ -1587,6 +1717,16 @@
 				var fam = function (x) { return 'IPv' + x.family; };
 				if (st.error) box.appendChild(el('p', { class: 'msg warn', text: '上次更新有錯誤：' + st.error }));
 				box.appendChild(el('p', { class: 'muted', text: '上次檢查：' + fmtTime(st.lastRun) }));
+				// 3.6.0：業者、因為業者能力不足而略過的功能、業者限制請求頻率（核心給的文字一律當純文字）
+				var v = typeof core.ddnsView === 'function' ? core.ddnsView(st) : null;
+				if (v && v.provider) box.appendChild(el('p', { id: 'ddns-provider' }, ['DNS 業者：', el('strong', { text: v.provider })]));
+				if (v && v.throttled) box.appendChild(el('p', { class: 'msg warn', id: 'ddns-throttled', text: v.throttled }));
+				if (v && v.skipped.length) {
+					box.appendChild(el('h4', { text: '略過的功能（業者不支援）' }));
+					box.appendChild(el('ul', { id: 'ddns-skipped' }, v.skipped.map(function (x) {
+						return el('li', {}, [el('strong', { text: x.label + '：' }), x.note]);
+					})));
+				}
 				box.appendChild(el('h4', { text: '出口' }));
 				box.appendChild(simpleTable(['出口（網卡）', '類型', '偵測到的 IP', '狀態'], [].concat(st.sources || []).map(function (x) {
 					return [x.interface || '自動（預設路由）', fam(x), { text: x.ip || '-', cls: 'mono' },
@@ -2199,7 +2339,7 @@
 		box.appendChild(jc);
 
 		// 憑證
-		var ac = toolCard('acme', '憑證（ACME）', '用 Cloudflare DNS 驗證向 Let’s Encrypt 申請或續期。申請約需 1～3 分鐘。');
+		var ac = toolCard('acme', '憑證（ACME）', '用 DNS 驗證（DDNS 的業者，或「設定 → 憑證」另外選的）向 Let’s Encrypt 申請或續期。申請約需 1～3 分鐘。');
 		var force = el('input', { type: 'checkbox' });
 		append(ac.body, [actBtn('立即申請', 'primary', function () {
 			ac.show('啟動中…', '');
@@ -2211,7 +2351,7 @@
 		box.appendChild(ac);
 
 		// DDNS
-		var dc = toolCard('ddns', 'DDNS', '公網 IP 變了就更新 Cloudflare 的 DNS 記錄。');
+		var dc = toolCard('ddns', 'DDNS', '公網 IP 變了就更新 DNS 業者（Cloudflare、deSEC、DuckDNS）的記錄。');
 		dc.body.appendChild(actBtn('立即更新', 'primary', function () {
 			dc.show('更新中…', '');
 			return api('/api/ddns/update', { method: 'POST' }).then(function (r) {
@@ -2379,7 +2519,10 @@
 			if (!r.ok) return dc.show('讀取失敗：' + errText(r), 'err');
 			var st = r.data || {};
 			if (st.enabled === false) dc.show('DDNS 沒有啟用：到「設定 → DDNS」打開並儲存。', 'warn');
-			else dc.show(st.error ? '上次更新有錯誤：' + st.error : '上次更新：' + fmtTime(st.lastRun), st.error ? 'warn' : 'ok', st);
+			else {
+				var v = typeof core.ddnsView === 'function' ? core.ddnsView(st) : null, who = v && v.provider ? '（' + v.provider + '）' : '';
+				dc.show(st.error ? '上次更新有錯誤' + who + '：' + st.error : '上次更新' + who + '：' + fmtTime(st.lastRun), st.error ? 'warn' : 'ok', st);
+			}
 		});
 	}
 

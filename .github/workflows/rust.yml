@@ -56,6 +56,9 @@ jobs:
           node-version: 22
       - name: LuCI 語法
         run: node openwrt/tools/check-luci.js luci-app-kuroshio
+      # OpenWrt 的憑證腳本（acme.sh）：用假的 acme.sh、kuroshio cert-info、uci、jsonfilter 跑續期判斷與三家業者（3.6.0）
+      - name: OpenWrt 憑證腳本
+        run: node openwrt/tools/test-acme-sh.js
       # data/ 的 .js / .css 不能有 Padavan httpd 會解析的模板標記；介面共用邏輯（data/shared/ui-core.js）的測試向量
       - name: 共用網頁檔（Padavan 相容、ui-core 測試向量）
         run: |

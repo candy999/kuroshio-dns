@@ -23,6 +23,10 @@
  *   pathsView(paths, stale, tr)     /api/dashboard 的 paths、stale（3.5.0 E8）→ 兩條路對照
  *   historySeries(h)                /api/dashboard 的 history（3.5.0 E9）→ 畫圖用的點
  *   ispGroupText(ig, tr)            /api/community/status 的 ispGroup（3.5.0 E10）→「你的群組：cht」
+ *   dnsProvider(id, tr)             DNS 業者（3.6.0）的名稱、註冊步驟、token 欄位標題、能力不足的說明
+ *   dnsProviders(tr)                三家業者（下拉選單用）
+ *   dnsNameHints(p, names, kind, tr)  記錄名稱 / 憑證網域跟業者對不上時的提示（DuckDNS 要擋下來的標 block）
+ *   ddnsView(st, tr, now)           /api/ddns 的 provider、skipped、throttledUntil（3.6.0）→ 狀態區塊顯示用
  *   format(template, args)          %s / %d 代換
  * 每個函式的輸入與預期輸出在 data/shared/ui-core.tests.json（CI 用 tools/ui-core-test.js 檢查）。
  *
@@ -639,6 +643,126 @@
 		return format(t('你的群組：%s'), [ig.mine]) + (ig.sameGroupFriends ? format(t('（同群組的好友 %d 位）'), [ig.sameGroupFriends]) : '');
 	}
 
+	/*
+	 * DNS 業者（3.6.0 P4，規格 12 第 2.2、5.2 節）：DDNS 與憑證 DNS 驗證用的業者。三個介面（Windows 設定頁、LuCI、
+	 * 第三方韌體）的業者名稱、註冊步驟、token 欄位標題、能力不足的說明都從這裡拿，業者相關的文字只放這一個地方。
+	 * caps 跟核心 dnsprov::Caps 一樣（/api/ddns 的 caps）；文字要跟核心 ddns.rs 的 skipped 說明意思一致。
+	 */
+	var DNS_IDS = ['cloudflare', 'desec', 'duckdns'];
+	var DNS_INFO = {
+		cloudflare: {
+			label: 'Cloudflare', option: 'Cloudflare（自己的網域）', tokenLabel: 'Cloudflare API Token', zone: null,
+			site: 'https://dash.cloudflare.com/profile/api-tokens', siteText: 'Cloudflare 後台的 API 權杖',
+			caps: { multiIp: true, httpsRecord: true, txt: true, ownerMark: true, proxied: true, readBack: true },
+			steps: ['網域交給 Cloudflare 代管（NS 指到 Cloudflare）', '到 Cloudflare 後台「我的設定檔 → API 權杖」建立權杖，權限：區域 → DNS → 編輯、區域 → 區域 → 讀取', '複製權杖貼到這裡'],
+			notes: ['只更新、刪除黑潮建立的記錄（記錄的註解是 kuroshio-ddns），別人手動加的不動。']
+		},
+		desec: {
+			label: 'deSEC', option: 'deSEC（免費 <名稱>.dedyn.io）', tokenLabel: 'deSEC Token', zone: 'dedyn.io',
+			site: 'https://desec.io/', siteText: 'desec.io',
+			caps: { multiIp: true, httpsRecord: true, txt: true, ownerMark: false, proxied: false, readBack: true },
+			steps: ['到 desec.io 選 dynDNS 註冊，填 email 與想要的名稱，輸入驗證碼', '到信箱點驗證連結', '複製 token 貼到這裡'],
+			notes: ['這個名稱的 A／AAAA 整組由黑潮管理：別人手動加在同一組的 IP 會被換掉。其他名稱、其他類型（例如 TXT、MX）不會碰。']
+		},
+		duckdns: {
+			label: 'DuckDNS', option: 'DuckDNS（免費 <名稱>.duckdns.org）', tokenLabel: 'DuckDNS Token', zone: 'duckdns.org',
+			site: 'https://www.duckdns.org/', siteText: 'duckdns.org',
+			caps: { multiIp: false, httpsRecord: false, txt: true, ownerMark: false, proxied: false, readBack: false },
+			steps: ['到 duckdns.org 用 GitHub 或 Google 帳號登入', '輸入想要的名稱，按 add domain', '複製頁面上方的 token 貼到這裡'],
+			notes: ['同一張憑證不能同時申請 <名稱>.duckdns.org 與 *.<名稱>.duckdns.org（DuckDNS 一個名稱一次只能放一筆驗證記錄）。']
+		}
+	};
+	/** 能力不足的功能（順序固定）與原因；%s = 業者名稱 */
+	var DNS_LIMITS = [
+		['multiIp', '%s 只能放一個 IP，多出口時只發布預設路由的（有勾選出口時用第一個偵測成功的）'],
+		['httpsRecord', '%s 不支援 HTTPS 記錄：瀏覽器第一次連線先走 HTTP/2，之後照常換成 HTTP/3'],
+		['proxied', '%s 沒有代理功能（只有 Cloudflare 有）']
+	];
+	var DNS_WHAT = { multiIp: '多出口', httpsRecord: 'HTTPS 記錄', proxied: '代理' };
+
+	/**
+	 * 一家 DNS 業者的說明：{ id, known, label, option（下拉選單的文字）, tokenLabel, zone（免費子網域的網域，Cloudflare 是 null）,
+	 *   site, siteText, steps[]（註冊步驟）, notes[]（要特別說明的，例如 deSEC 整組由黑潮管理）, caps, limits: [{ what, text }] }。
+	 * 不認識的業者（核心會記錯誤並停用 DDNS）：known = false、label = 原值、沒有步驟
+	 */
+	function dnsProvider(id, tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		var key = String(id == null || id === '' ? 'cloudflare' : id);
+		var d = Object.prototype.hasOwnProperty.call(DNS_INFO, key) ? DNS_INFO[key] : null;
+		if (!d) {
+			return { id: key, known: false, label: key, option: key, tokenLabel: t('API Token'), zone: null, site: null, siteText: null,
+				steps: [], notes: [format(t('不認識的 DNS 業者「%s」：DDNS 會停用。請改選 Cloudflare、deSEC 或 DuckDNS'), [key])],
+				caps: { multiIp: false, httpsRecord: false, txt: false, ownerMark: false, proxied: false, readBack: false }, limits: [] };
+		}
+		var caps = {};
+		Object.keys(d.caps).forEach(function (k) { caps[k] = d.caps[k]; });
+		return {
+			id: key, known: true, label: d.label, option: t(d.option), tokenLabel: d.tokenLabel, zone: d.zone, site: d.site, siteText: d.siteText,
+			steps: d.steps.map(function (s) { return t(s); }), notes: d.notes.map(function (s) { return t(s); }), caps: caps,
+			limits: DNS_LIMITS.filter(function (l) { return !caps[l[0]]; }).map(function (l) { return { what: l[0], text: format(t(l[1]), [d.label]) }; })
+		};
+	}
+
+	/** 下拉選單用：三家業者（順序固定）的 dnsProvider() */
+	function dnsProviders(tr) {
+		return DNS_IDS.map(function (id) { return dnsProvider(id, tr); });
+	}
+
+	/**
+	 * 名稱檢查（規格 12 第 5.2 節）：names = DDNS 的記錄或憑證的網域；kind = 'ddns' | 'acme'。
+	 * 回 [{ name, block, text }]：block = true 是這家業者一定做不到（DuckDNS 只能更新 duckdns.org 底下的名稱；
+	 * 憑證同一個 DuckDNS 名稱只能放一筆驗證記錄），介面要擋下來；false 只是提示（deSEC 也能管自己的網域）。
+	 * 跟核心 dnsprov::duckdns::check_acme 同一套規則（更深一層的名稱在 DuckDNS 上是同一個名稱）
+	 */
+	function dnsNameHints(provider, names, kind, tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		var p = provider == null || provider === '' ? 'cloudflare' : String(provider), out = [], seen = {};
+		var under = function (n, z) { return n.length > z.length + 1 && n.slice(-(z.length + 1)) === '.' + z; };
+		[].concat(names || []).forEach(function (raw) {
+			var n = String(raw == null ? '' : raw).trim().toLowerCase().replace(/\.$/, '');
+			if (!n) return;
+			var bare = n.replace(/^\*\./, '');
+			if (p === 'duckdns') {
+				if (!under(bare, 'duckdns.org')) {
+					out.push({ name: n, block: true, text: format(t('%s 不在 duckdns.org 底下：DuckDNS 只能更新 duckdns.org 底下的名稱'), [n]) });
+					return;
+				}
+				if (kind !== 'acme') return;
+				var labels = bare.split('.'), sub = labels[labels.length - 3];
+				if (seen[sub]) out.push({ name: n, block: true, text: format(t('DuckDNS 一次只能放一筆驗證記錄，不能同時申請 %s 與 %s'), [seen[sub], n]) });
+				else seen[sub] = n;
+			} else if (p === 'desec') {
+				if (!under(bare, 'dedyn.io')) {
+					out.push({ name: n, block: false, text: format(t('%s 不在 dedyn.io 底下：deSEC 也能管自己的網域（網域要先加進這個 deSEC 帳號），確定是自己的網域就不用改'), [n]) });
+				}
+			} else if (p === 'cloudflare') {
+				if (under(bare, 'dedyn.io')) out.push({ name: n, block: false, text: format(t('%s 是 deSEC 的名稱：DNS 業者要選 deSEC'), [n]) });
+				else if (under(bare, 'duckdns.org')) out.push({ name: n, block: false, text: format(t('%s 是 DuckDNS 的名稱：DNS 業者要選 DuckDNS'), [n]) });
+			}
+		});
+		return out;
+	}
+
+	/**
+	 * /api/ddns（3.6.0）→ 狀態區塊多顯示的：{ provider（業者名稱，舊版核心沒有時是 null）, skipped: [{ what, label, note }]
+	 * （因為業者能力不足而略過的功能；note 是核心給的文字，介面要當純文字）, throttled（業者限制請求頻率時的一句話，沒有是 null） }
+	 */
+	function ddnsView(st, tr, now) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		if (!st || st.enabled === false) return { provider: null, skipped: [], throttled: null };
+		if (typeof now !== 'number') now = Date.now();
+		var prov = st.provider ? dnsProvider(st.provider, t).label : null;
+		var skipped = [].concat(st.skipped || []).map(function (x) {
+			var w = x && x.what != null ? String(x.what) : '';
+			return { what: w, label: DNS_WHAT[w] ? t(DNS_WHAT[w]) : w, note: x && x.note != null ? String(x.note) : '' };
+		});
+		var until = typeof st.throttledUntil === 'number' ? st.throttledUntil : null;
+		var throttled = until && until > now
+			? format(t('業者限制請求頻率：%s 前不呼叫它的 API（%s），這段期間保留上次的結果'), [fmtTime(until), agoText(until, now, t)])
+			: null;
+		return { provider: prov, skipped: skipped, throttled: throttled };
+	}
+
 	var core = {
 		fmtTime: fmtTime,
 		fmtBytes: fmtBytes,
@@ -660,7 +784,11 @@
 		reachView: reachView,
 		pathsView: pathsView,
 		historySeries: historySeries,
-		ispGroupText: ispGroupText
+		ispGroupText: ispGroupText,
+		dnsProvider: dnsProvider,
+		dnsProviders: dnsProviders,
+		dnsNameHints: dnsNameHints,
+		ddnsView: ddnsView
 	};
 
 	if (root) root.KuroshioUiCore = core;

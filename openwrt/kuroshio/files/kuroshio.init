@@ -33,7 +33,7 @@ start_service() {
 	fi
 
 	mkdir -p "$RUN"
-	umask 077   # uci.json 含 Cloudflare API Token
+	umask 077   # uci.json 含 DNS 業者的 token
 	ubus call uci get '{"config":"kuroshio"}' > "$RUN/uci.json" || return 1
 	umask 022
 	seed_files

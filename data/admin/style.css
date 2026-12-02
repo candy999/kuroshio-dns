@@ -416,3 +416,13 @@ pre.log { max-height: 70vh; min-height: 200px; font-size: 12px; }
   #tool-backup .ctl-row .btn { flex: 1 1 auto; }
 }
 .msg.dim { opacity: .6; }
+/* DNS 業者（3.6.0）：註冊步驟、這家沒有的功能、停用的選項 */
+.prov-info { border-top: 1px solid var(--border); padding: 10px 0; }
+.prov-info h4 { margin: 0 0 6px; }
+.prov-steps { margin: 0 0 6px; padding-left: 1.4em; font-size: 14px; }
+.prov-steps li { margin: 2px 0; }
+.prov-limits p { margin: 8px 0 2px; font-size: 14px; }
+.prov-limits ul { margin: 0; padding-left: 1.4em; font-size: 13px; color: var(--warn); }
+.field.disabled .chk { opacity: .55; }
+.field .cap-note .msg, .field .name-hint .msg, .field .prov-now .msg { margin: 6px 0 0; font-size: 13px; }
+#ddns-skipped { margin: 0 0 8px; padding-left: 1.4em; font-size: 14px; }

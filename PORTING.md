@@ -196,6 +196,40 @@ WantedBy=multi-user.target
 
 歡迎其他平台的維護者把做法補進這張表。
 
+### Padavan（padavan-tw）：DNS 業者與憑證（3.6.0 起）
+
+3.6.0 起 DDNS 與憑證的 DNS 驗證除了 Cloudflare（自己的網域），還能用 deSEC（免費 `<名稱>.dedyn.io`）與 DuckDNS（免費 `<名稱>.duckdns.org`）。規格見 [12-v3.6.0.md](docs/spec/12-v3.6.0.md) 第 5、6 節，使用說明見[網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md)。
+
+- **韌體要多打包** acme.sh 的 `dnsapi/dns_desec.sh`、`dnsapi/dns_duckdns.sh`（各幾 KB；`dns_cf.sh` 照舊）。
+- **DDNS**：UCI 文字檔照 OpenWrt 的鍵寫，黑潮就會自己做 DDNS（多出口的多個 IP、HTTPS 記錄；DuckDNS 只能放一個 IP、沒有 HTTPS 記錄）。每家的 token 分開存，換業者時不會蓋掉另一家的：
+
+  ```
+  config ddns 'ddns'
+  	option enabled '1'
+  	option provider 'desec'          # cloudflare / desec / duckdns；不寫 = cloudflare
+  	list record '<名稱>.dedyn.io'
+  config cf_account 'cf_account'
+  	option api_token ''              # Cloudflare
+  config dns_account 'dns_account'
+  	option desec_token '…'
+  	option duckdns_token ''
+  config tls 'tls'
+  	option domain '<名稱>.dedyn.io'
+  	option acme_provider ''          # 憑證驗證用的業者；空白 = 跟 DDNS 同一家
+  ```
+
+  韌體自己的 DDNS 頁面（inadyn 等）跟黑潮的 DDNS **不要同時更新同一個名稱**：兩邊會互相蓋掉，對業者也是重複寫入。網頁介面讓使用者二選一，或選了黑潮就把韌體的 DDNS 關掉。
+- **憑證**：照下表呼叫 acme.sh（業者 = `tls.acme_provider`，空白就照 `ddns.provider`）。token 放在 acme.sh 這個程序的環境變數，不要寫進指令列（`ps` 看得到）：
+
+  | 業者 | acme.sh 參數 | 環境變數 | token 的 UCI 鍵 |
+  |---|---|---|---|
+  | Cloudflare | `--dns dns_cf` | `CF_Token` | `cf_account.api_token` |
+  | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN` | `dns_account.desec_token` |
+  | DuckDNS | `--dns dns_duckdns --dnssleep 60` | `DuckDNS_Token` | `dns_account.duckdns_token` |
+
+  沒有 token 時的錯誤訊息照業者寫（「沒有設定 deSEC Token」）。DuckDNS 只能申請 `duckdns.org` 底下的名稱，而且同一張憑證不能同時申請 `<名稱>.duckdns.org` 與 `*.<名稱>.duckdns.org`（一個名稱一次只能放一筆驗證記錄）。
+- **續期**：不要用 acme.sh 自己的續期判斷（`--cron` 預設是發出後 60 天，碰到 2027 年起 64 天的憑證只剩 4 天）。每天跑一次 `kuroshio cert-info <憑證檔>`（輸出 JSON），`cert.daysLeft` 少於 `cert.lifetimeDays` 的 1/3（無條件捨去，至少 1 天；讀不到效期用 30 天）才 `--renew --force`，沒到就不呼叫 acme.sh；讀不到憑證（`cert` 是 `null`）時照第一次申請。寫法可以直接參考 OpenWrt 的 [`openwrt/kuroshio/files/acme.sh`](openwrt/kuroshio/files/acme.sh)（`renew_threshold`、`renew_reason`、`cron_renew`；測試在 `openwrt/tools/test-acme-sh.js`）。
+
 ## 10. 建置
 
 工具鏈、各 CPU 的編譯方式（MIPS 需要 nightly 與 `-Zbuild-std`）、用 QEMU 測試：見 [建置說明](docs/building.md)。
