@@ -543,13 +543,16 @@ return baseclass.extend({
 	filterUpdate: function() {
 		var self = this;
 		return this.action('/api/filter/update').then(function(r) {
-			if (!r || r.ok === false || r.runId == null) return r;
-			var id = r.runId, deadline = Date.now() + 300000;
+			// rpcd 回 { ok, result: <核心的回應> }（3.6.1 以前這裡讀 r.runId，永遠讀不到，按下去就直接顯示完成）
+			var x = r && r.result && typeof r.result === 'object' ? r.result : r;
+			if (!r || r.ok === false || !x || x.runId == null) return r;
+			var id = x.runId, deadline = Date.now() + 300000;
 			var poll = function() {
 				return new Promise(function(done) { window.setTimeout(done, 2000); }).then(function() {
 					return self.api('/api/status');
 				}).then(function(st) {
-					var u = st && st.filter && st.filter.update;
+					var s = st && st.result && typeof st.result === 'object' ? st.result : st;
+					var u = s && s.filter && s.filter.update;
 					if (u && u.runId >= id && u.state === 'idle')
 						return u.error ? { ok: false, error: u.error } : { ok: true, changed: u.changed };
 					if (Date.now() > deadline)

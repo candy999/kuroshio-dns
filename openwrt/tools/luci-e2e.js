@@ -212,6 +212,12 @@ const XSS_TEXT = '<img src=x onerror=';
                 src: [].map.call(document.querySelectorAll('script[src*="ui-core.js"]'), s => s.getAttribute('src')) }));
             core.ok && core.src.length === 1 && /\?v=\d/.test(core.src[0]) ? ok(`共用邏輯 ui-core.js 已載入（${core.src[0]}）`) : bad(`共用邏輯 ui-core.js 沒有載入：${JSON.stringify(core)}`);
         }
+        // 3.6.1：「更新過濾清單」要等背景的這一次（runId）結束才顯示結果（以前讀不到 rpcd 包著的 runId，按下去就直接寫「已重新下載」）
+        if (NAME === 'kuroshio' && p === 'status') {
+            await page.click('button:has-text("更新過濾清單")');
+            await page.waitForFunction(() => [].some.call(document.querySelectorAll('.alert-message'), x => x.innerText.includes('過濾清單沒有變化')), null, { timeout: 8000 })
+                .then(() => ok('狀態頁：更新過濾清單等背景結束、照結果顯示（沒有變化）'), () => bad('狀態頁：更新過濾清單沒有等背景結果'));
+        }
         // 黑潮：基本設定頁要有網域與憑證、固定網域 / DDNS、DNR、存放位置
         if (NAME === 'kuroshio' && p === 'settings') {
             /網域與憑證/.test(text) && /綁定網域/.test(text) && /目前憑證/.test(text) ? ok('設定頁：網域與憑證') : bad('設定頁沒有「網域與憑證」');

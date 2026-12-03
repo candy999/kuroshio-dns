@@ -461,6 +461,8 @@ function kuroshio(method, args) {
         if (/^\/api\/ddns\/desec\//.test(args.path)) return DOWN ? wrap(args.path) : { ok: true, result: DESEC_ACTION(args.path, args.query) };
         if (args.path === '/api/community/invite/refresh') { inviteN++; return wrap('/api/community/invite'); }
         if (args.path === '/api/community/invite/use') return { ok: true, result: INVITE_USE(args.query) };
+        // 3.6.1：背景更新過濾清單回 runId，結果在 /api/status 的 filter.update（LuCI 要等到這一次結束）
+        if (args.path === '/api/filter/update') { const id = (STATUS.filter.update && STATUS.filter.update.runId || 0) + 1; STATUS.filter.update = { runId: id, state: 'idle', changed: false, error: null }; return { ok: true, result: { runId: id } }; }
         if (args.path === '/api/persist/flush') return DOWN ? wrap(args.path) : { ok: true, result: { ok: true, files: 7, bytes: 345678, at: Date.now(), dir: '/etc/kuroshio/state' } };
         // 3.6.1：核心的錯誤（4xx／5xx）在 rpcd=1 時用 200 回、狀態碼放 status（不帶 rpcd=1 時 uclient-fetch 什麼都不輸出）
         if (args.path === '/api/cdn/verify' && /(^|&)name=missing\.example\.com(&|$)/.test(args.query || ''))
