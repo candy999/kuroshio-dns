@@ -45,11 +45,21 @@ pub(crate) fn parse_url(u: &str) -> Result<Url> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match auth.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') || h.ends_with(']') => {
-            (h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse().context("埠號錯誤")?)
+    let default = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(r) = auth.strip_prefix('[') {
+        // IPv6：`[位址]` 或 `[位址]:埠`（位址裡的冒號不是埠號）
+        let (h, after) = r.split_once(']').ok_or_else(|| anyhow!("網址的 IPv6 位址少了「]」：{u}"))?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().context("埠號錯誤")?,
+            None if after.is_empty() => default,
+            None => bail!("網址格式錯誤：{u}"),
+        };
+        (h.to_string(), port)
+    } else {
+        match auth.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().context("埠號錯誤")?),
+            None => (auth.to_string(), default),
         }
-        _ => (auth.trim_matches(|c| c == '[' || c == ']').to_string(), if tls { 443 } else { 80 }),
     };
     if host.is_empty() {
         bail!("網址缺少主機：{u}");
@@ -60,6 +70,15 @@ pub(crate) fn parse_url(u: &str) -> Result<Url> {
         port,
         path: path.to_string(),
     })
+}
+
+/// 放進 Host 標頭與網址的主機：IPv6 位址要加中括號（不加的話伺服器看不懂，例如回 403）
+fn bracket(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -255,7 +274,7 @@ async fn stream(
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: kuroshio/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
             r.method,
             u.path,
-            u.host,
+            bracket(&u.host),
             env!("CARGO_PKG_VERSION")
         );
         for (k, v) in &r.headers {
@@ -311,7 +330,7 @@ async fn stream(
                 url = if loc.starts_with("http://") || loc.starts_with("https://") {
                     loc
                 } else if loc.starts_with('/') {
-                    format!("{}://{}:{}{loc}", if u.tls { "https" } else { "http" }, u.host, u.port)
+                    format!("{}://{}:{}{loc}", if u.tls { "https" } else { "http" }, bracket(&u.host), u.port)
                 } else {
                     bail!("不支援的轉址：{loc}");
                 };
@@ -447,5 +466,17 @@ mod tests {
         let u = parse_url("http://[::1]:81/x").unwrap();
         assert_eq!((u.host.as_str(), u.port), ("::1", 81));
         assert!(parse_url("ftp://x").is_err());
+        // IPv6 沒寫埠號：位址最後一段不能當成埠號（DDNS 用 https://[位址]/ 查公網 IPv6）
+        let u = parse_url("https://[2001:db8::1111]/cdn-cgi/trace").unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("2001:db8::1111", 443, "/cdn-cgi/trace"));
+        let u = parse_url("http://[2001:db8::1]").unwrap();
+        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("2001:db8::1", 80, "/"));
+        assert!(parse_url("http://[2001:db8::1/x").is_err(), "少了 ]");
+        assert!(parse_url("http://[2001:db8::1]x/").is_err());
+        assert!(parse_url("http://[2001:db8::1]:x/").is_err());
+        // Host 標頭：IPv6 加中括號
+        assert_eq!(bracket("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(bracket("example.com"), "example.com");
+        assert_eq!(bracket("192.0.2.1"), "192.0.2.1");
     }
 }
