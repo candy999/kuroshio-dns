@@ -659,7 +659,7 @@ const NAME_POLICY: &str = "conflicts with an existing domain, or is disallowed b
 
 /// 名稱格式正確、自己的解析也查不到 NS（`taken == Some(false)`）卻被 deSEC 用 [`NAME_POLICY`] 拒絕時給的白話說明。
 /// 只在真的收到這個錯誤時才這樣寫：deSEC 恢復註冊之後自然不會出現
-pub const PAUSED_HINT: &str = "deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS（免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。";
+pub const PAUSED_HINT: &str = "deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS 或 Dynu（都免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。";
 
 /// 註冊被拒（400）時給使用者的訊息。`taken`：送出前用自己的解析查 `<名稱>.dedyn.io` 的 NS 的結果
 fn signup_error(j: &Value, taken: Option<bool>, secrets: &[&str]) -> String {
@@ -858,6 +858,7 @@ mod tests {
         let why = "This domain name conflicts with an existing domain, or is disallowed by policy.";
         let e = signup_error(&json!({ "domain": [why] }), Some(false), &[]);
         assert!(e.starts_with(PAUSED_HINT), "{e}");
+        assert!(e.contains("請改用 DuckDNS 或 Dynu"), "暫停時建議改用的兩家免費業者：{e}");
         assert!(e.contains("DuckDNS"), "{e}");
         assert!(e.ends_with(&format!("（deSEC 原文：{why}）")), "{e}");
         assert_eq!(

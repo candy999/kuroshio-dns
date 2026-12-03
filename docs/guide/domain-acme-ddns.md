@@ -76,7 +76,7 @@
 
 3.6.0 起，選 deSEC 時設定頁（LuCI 也一樣）多一個「還沒有帳號？在這裡註冊」區塊，黑潮替你跟 deSEC 註冊、收到驗證之後自己拿 token。
 
-> **deSEC 從 2026 年 9 月 21 日起暫停新的 `dedyn.io` 註冊**（因為大量濫用註冊；什麼時候恢復 deSEC 還沒說）。註冊區塊上方有一行提醒「deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，送出可能被拒；已有帳號的照常貼 token」。暫停期間送出註冊會被拒絕，換什麼名稱都一樣。3.6.1 起，名稱格式正確、黑潮自己查 NS 也確定沒人用，deSEC 卻回「This domain name conflicts with an existing domain, or is disallowed by policy.」時，畫面直接寫白話：「deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS（免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。」後面附 deSEC 的原文（3.6.0 只寫「deSEC 不接受這個名稱：」加原文）。只有真的收到這個錯誤時才這樣寫，deSEC 恢復註冊之後就不會出現。恢復之前請用 DuckDNS 或自己的網域；已經有 deSEC 帳號的不受影響，照上面的步驟手動貼 token。
+> **deSEC 從 2026 年 9 月 21 日起暫停新的 `dedyn.io` 註冊**（因為大量濫用註冊；什麼時候恢復 deSEC 還沒說）。註冊區塊上方有一行提醒「deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，送出可能被拒；已有帳號的照常貼 token」。暫停期間送出註冊會被拒絕，換什麼名稱都一樣。3.6.1 起，名稱格式正確、黑潮自己查 NS 也確定沒人用，deSEC 卻回「This domain name conflicts with an existing domain, or is disallowed by policy.」時，畫面直接寫白話：「deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS 或 Dynu（都免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。」後面附 deSEC 的原文（3.6.0 只寫「deSEC 不接受這個名稱：」加原文）。只有真的收到這個錯誤時才這樣寫，deSEC 恢復註冊之後就不會出現。恢復之前請用 DuckDNS 或自己的網域；已經有 deSEC 帳號的不受影響，照上面的步驟手動貼 token。
 
 1. 填 email、想要的名稱（後面固定是 `.dedyn.io`），輸入驗證碼圖片裡的字（看不清楚可以換一張，10 秒內最多換一張），勾選同意 deSEC 的使用條款，送出。
    - 名稱只能用小寫英文、數字與 `-`，1～63 字元，不能以 `-` 開頭或結尾。

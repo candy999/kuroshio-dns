@@ -1002,7 +1002,7 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 - 還沒套用時，`ddns.provider`（或 `acme.provider`）是 `desec`、token 是空的、而且 `ddns.records`、`acme.domains` 或綁定網域裡有這個名稱（或底下的名稱）時，DDNS 與內建 ACME 先用註冊拿到的 token；背景拿到 token 時如果目前的設定正等著它，核心自己重新載入一次。設定裡的 token 跟它一樣之後，核心刪掉這個檔。
 - OpenWrt 的 `rpcd.sh`：`api` 開放 `/api/ddns/desec/signup`（看狀態），`action` 開放 `/api/ddns/desec/captcha`、`/api/ddns/desec/signup`、`/api/ddns/desec/signup/check`、`/api/ddns/desec/signup/apply`、`/api/ddns/desec/signup/cancel`。參數照 `query` 傳（email 的 `@` 寫成 `%40`；`+` 寫成 `%2B`）。
 - **`rpcd=1`**：rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的內容，錯誤原因會不見。這幾個 API 的參數多帶 `rpcd=1` 時，錯誤一律回 `200`，內容是 `{ "error": "…", "status": 原本的狀態碼, "retryAfter"?, "newCaptcha"? }`（等待中的狀態本來就有 `error` 欄位，要用 `status` 分辨是不是錯誤）。LuCI 一律帶；直接呼叫 HTTP 的不用帶。3.6.1 起所有管理 API 都這樣（見下面「[`rpcd=1`：錯誤用 200 回](#rpcd1錯誤用-200-回361-起)」）。
-- 3.6.1 起，名稱格式正確、核心自己查 `<名稱>.dedyn.io` 的 NS 確定沒人用，`POST /api/ddns/desec/signup` 卻被 deSEC 用 `domain` 欄位的「This domain name conflicts with an existing domain, or is disallowed by policy.」拒絕時（deSEC 2026-09-21 起暫停新的 `dedyn.io` 註冊），`error` 改成白話：「deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS（免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。（deSEC 原文：…）」。狀態碼照舊是 400、`newCaptcha: true`。NS 查不到結果（逾時）、或是其他名稱錯誤時照舊寫「deSEC 不接受這個名稱：<原文>」。
+- 3.6.1 起，名稱格式正確、核心自己查 `<名稱>.dedyn.io` 的 NS 確定沒人用，`POST /api/ddns/desec/signup` 卻被 deSEC 用 `domain` 欄位的「This domain name conflicts with an existing domain, or is disallowed by policy.」拒絕時（deSEC 2026-09-21 起暫停新的 `dedyn.io` 註冊），`error` 改成白話：「deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS 或 Dynu（都免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。（deSEC 原文：…）」。狀態碼照舊是 400、`newCaptcha: true`。NS 查不到結果（逾時）、或是其他名稱錯誤時照舊寫「deSEC 不接受這個名稱：<原文>」。
 
 ### Dynu（3.6.1 起）
 
