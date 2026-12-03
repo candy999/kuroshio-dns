@@ -340,6 +340,8 @@ pub struct Cdn {
     budget_rounds: AtomicU32,
     /// 定期忘掉的一次性網域累計筆數（3.5.1 H2）
     forgot_one_shot: AtomicU32,
+    /// 儲存空間不夠時讓位忘掉的累計筆數（3.6.1，[`Cdn::yield_space`]）
+    yielded_for_space: AtomicU32,
     /// 筆數上限（`cdn.maxEntries`）淘汰的累計筆數，依組（[`db::prune_group`]）分（3.5.1 H1；啟動以來，含載入時）
     cap_pruned: [AtomicU32; db::PRUNE_GROUPS],
     disk_kb: AtomicU32,
@@ -612,6 +614,7 @@ impl Cdn {
             budget_pruned: AtomicU32::new(0),
             budget_rounds: AtomicU32::new(0),
             forgot_one_shot: AtomicU32::new(0),
+            yielded_for_space: AtomicU32::new(0),
             cap_pruned: Default::default(),
             disk_kb: AtomicU32::new(u32::MAX),
             file_kb: AtomicU32::new(u32::MAX),
@@ -1573,6 +1576,72 @@ impl Cdn {
         out
     }
 
+    /// 儲存空間不夠時讓位（3.6.1，規格 05 第 5.6 節）：狀態目錄的可用空間掉到「保留量＋遲滯」以下、還差 `short` bytes 時，
+    /// 先忘掉「洪水垃圾」（[`db::space_junk`]：只問過 1 次、沒有任何成功結果的網域，不管多新），而不是讓空間管理刪掉
+    /// 過濾清單的本機副本。背景：每次定時登記快照之前、[`Cdn::budget_round`] 之後呼叫一次，不在查詢路徑上。
+    ///
+    /// 有上限：一輪最多看「分片數 ÷ 8」片本來就要寫的、加上「分片數 ÷ 16」片為了讓位重寫的，最多 [`db::FORGET_ONE_SHOT_MAX`] 筆；
+    /// 要忘幾筆照實際量到的每筆大小換算 `short`。分批拿鎖。驗證成功過的、問過 2 次以上的、手動策略的不動。
+    /// 回傳（忘掉幾筆，改了幾片）
+    pub fn yield_space(&self, short: u64) -> (usize, usize) {
+        if short == 0 {
+            return (0, 0);
+        }
+        let (n, total) = {
+            let st = self.state();
+            (st.db.shards, st.db.total_entries())
+        };
+        // 每筆實際佔多少：量到的分片用量扣掉每片固定的部分；還沒量過照模型
+        let disk_kb = self.disk_kb.load(Ordering::Relaxed);
+        let per = match (disk_kb, total) {
+            (u32::MAX, _) | (_, 0) => db::BUDGET_BYTES_PER_ENTRY,
+            (kb, t) => (u64::from(kb) * 1024)
+                .saturating_sub(n as u64 * db::BUDGET_SHARD_OVERHEAD)
+                .checked_div(t as u64)
+                .unwrap_or(0)
+                .clamp(64, 1024),
+        };
+        let mut left = short.div_ceil(per).clamp(1, db::FORGET_ONE_SHOT_MAX as u64) as usize;
+        let mut junk = vec![0usize; n];
+        self.in_batches(|st, r| {
+            for i in r {
+                if let Some(j) = junk.get_mut(i) {
+                    *j = st.db.space_junk_in(i);
+                }
+            }
+            true
+        });
+        let pick = self.state().db.space_yield_pick(&junk);
+        if pick.is_empty() {
+            return (0, 0);
+        }
+        let mut forgot = 0;
+        let mut touched = 0;
+        self.in_batches(|st, r| {
+            if !pick.iter().any(|i| r.contains(i)) {
+                return true;
+            }
+            let (f, k) = st.db.space_yield_in(&pick, r, &mut left);
+            forgot += f;
+            touched += k;
+            left > 0
+        });
+        if forgot > 0 {
+            let total = self
+                .yielded_for_space
+                .load(Ordering::Relaxed)
+                .saturating_add(forgot.min(u32::MAX as usize) as u32);
+            self.yielded_for_space.store(total, Ordering::Relaxed);
+            info!(
+                "儲存空間不夠（還差 {} KB）：CDN 網域資料先忘掉 {forgot} 筆只問過一次、沒有驗證成功的網域（改寫 {touched} 個分片，約 {} KB），\
+                 過濾清單的本機副本排在後面",
+                short.div_ceil(1024),
+                (forgot as u64 * per).div_ceil(1024)
+            );
+        }
+        (forgot, touched)
+    }
+
     /// `/api/status` 的 `cdn` 裡跟磁碟預算有關的欄位
     fn budget_json(&self, v: &mut Value) {
         let (total, shards) = {
@@ -1593,6 +1662,7 @@ impl Cdn {
         v["prunedForBudget"] = json!(self.budget_pruned.load(Ordering::Relaxed));
         v["prunedRounds"] = json!(self.budget_rounds.load(Ordering::Relaxed));
         v["forgotOneShot"] = json!(self.forgot_one_shot.load(Ordering::Relaxed));
+        v["yieldedForSpace"] = json!(self.yielded_for_space.load(Ordering::Relaxed));
         self.cap_pruned_json(v);
     }
 

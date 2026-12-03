@@ -332,6 +332,9 @@ pub struct Persister {
     /// 寫的時候空間不夠、沒寫的可省略檔（名稱，內容；合計最多 [`DROPPED_OPTIONAL_MAX`]）：
     /// 過濾清單收回記憶體（[`Persister::take_dropped_optional`]），不必再下載一次
     dropped_optional: Vec<(String, Vec<u8>)>,
+    /// 這一輪 CDN 網域資料已經為了空間讓位（3.6.1，[`Persister::set_cdn_yielding`]）：可用空間還在保留量以上時，
+    /// 先等 CDN 變小的分片寫出，不刪過濾清單的本機副本與可重建的檔（日誌照刪）
+    cdn_yielding: bool,
 }
 
 /// 沒寫的可省略檔最多留多少給擁有者收回（合計；超過就丟最舊的）
@@ -437,6 +440,7 @@ impl Persister {
             deleted: Vec::new(),
             staged_tmp: Vec::new(),
             dropped_optional: Vec::new(),
+            cdn_yielding: false,
         }
         .with_fs_total()
     }
@@ -749,8 +753,35 @@ impl Persister {
         }
     }
 
+    /// 可用空間比「保留 + 遲滯」少多少（bytes；在線以上、量不到是 0）。定時登記快照之前問一次，
+    /// 不夠時先請 CDN 網域資料讓位（`Cdn::yield_space`，3.6.1），過濾清單的本機副本排在後面
+    pub fn space_shortfall(&mut self) -> u64 {
+        if let Some(t) = space::total_bytes(&self.dir) {
+            self.fs_total = Some(t);
+        }
+        let line = self.reserve().keep_line();
+        (self.free_probe)(&self.dir).map_or(0, |free| line.saturating_sub(free))
+    }
+
+    /// 這一輪 CDN 網域資料有沒有為了空間讓位（忘掉了一些網域，變小的分片跟著這一輪寫出）。
+    /// 有的時候、可用空間還在保留量以上：這一輪不刪過濾清單的本機副本與可重建的檔，只刪日誌（[`Persister::check_space`]）。
+    /// 每一輪重新設定；CDN 沒東西可以讓的那一輪就照原本的順序刪
+    pub fn set_cdn_yielding(&mut self, on: bool) {
+        self.cdn_yielding = on;
+    }
+
+    /// 現在要讓位的話最多刪到哪一級（不含）：CDN 正在讓位、可用空間還在保留量以上時只刪日誌（3.6.1）；
+    /// 其他時候照原本的順序（日誌、可省略、可重建）
+    fn yield_limit(&self, free: u64) -> Tier {
+        if self.cdn_yielding && free >= self.reserve().bytes {
+            Tier::Optional
+        } else {
+            Tier::Core
+        }
+    }
+
     /// 定時檢查可用空間（不寫檔也會檢查）：掉到「保留 + 遲滯」以下就依序刪日誌、可省略、可重建的檔，
-    /// 直到回到線上（核心資料不刪）
+    /// 直到回到線上（核心資料不刪）。這一輪 CDN 網域資料已經在讓位、可用空間還在保留量以上時只刪日誌（3.6.1）
     pub fn check_space(&mut self) {
         if let Some(t) = space::total_bytes(&self.dir) {
             self.fs_total = Some(t);
@@ -763,7 +794,8 @@ impl Persister {
             return;
         };
         if free < line {
-            let freed = self.make_room(line - free, None);
+            let below = self.yield_limit(free);
+            let freed = self.make_room_below(line - free, None, below);
             self.stats.free_bytes = (self.free_probe)(&self.dir);
             self.stats.low_space = free + freed < line;
         } else {
@@ -771,12 +803,8 @@ impl Persister {
         }
     }
 
-    /// 刪日誌、可重建的檔，直到多出 `need` bytes（`keep` = 正要寫的那一份，不刪）；回傳釋出多少
-    fn make_room(&mut self, need: u64, keep: Option<&Path>) -> u64 {
-        self.make_room_below(need, keep, Tier::Core)
-    }
-
-    /// 同 [`Persister::make_room`]，只刪比 `below` 低一級以下的檔
+    /// 依序刪日誌、可省略、可重建的檔（只刪比 `below` 低的級），直到多出 `need` bytes（`keep` = 正要寫的那一份，不刪）；
+    /// 回傳釋出多少。`below` = [`Tier::Core`] 是全部可刪的都可以刪
     fn make_room_below(&mut self, need: u64, keep: Option<&Path>, below: Tier) -> u64 {
         let staged = std::mem::take(&mut self.staged_tmp);
         let list: Vec<_> = space::candidates(&self.dir, &self.extra_files)
@@ -860,8 +888,10 @@ impl Persister {
             );
             return false;
         }
-        // 只刪到夠用為止（核心資料只要放得下）
-        let freed = self.make_room(required - free, Some(&stored));
+        // 只刪到夠用為止（核心資料只要放得下）。可重建的檔：這一輪 CDN 網域資料正在讓位、可用空間還在保留量以上時
+        // 只刪日誌（3.6.1：不為了寫統計、常用網域刪掉過濾清單的本機副本；放不下就這次先不寫）
+        let below = if tier == Tier::Core { Tier::Core } else { self.yield_limit(free) };
+        let freed = self.make_room_below(required - free, Some(&stored), below);
         let free = (self.free_probe)(&self.dir).unwrap_or(free + freed);
         self.stats.free_bytes = Some(free);
         if free >= required {
@@ -1858,6 +1888,83 @@ mod tests {
         p.check_space();
         assert!(!p.stats().low_space);
         assert_eq!(p.flush(t + 2).unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 3.6.1 D3：洪水期間空間不夠時，CDN 網域資料先讓位（`set_cdn_yielding`），可用空間還在保留量以上就只刪日誌，
+    /// 過濾清單的本機副本、可重建的檔留著；CDN 沒東西可以讓、或掉到保留量以下時照原本的順序（日誌 → 清單副本 → 可重建）
+    #[test]
+    #[allow(clippy::disallowed_types)] // 測試只在 64 位元的 CI 上跑；正式程式碼不能用（32 位元 MIPS 沒有 64 位元原子操作）
+    fn cdn_yield_keeps_list_copies_above_reserve() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // 回傳（狀態目錄、日誌、persister、可用空間的底數）：檔案系統假裝只剩「底數 + 被刪掉的檔案大小」
+        let setup = |tag: &str| {
+            let dir = tmpdir(tag);
+            std::fs::create_dir_all(dir.join("filter-lists")).unwrap();
+            std::fs::create_dir_all(dir.join("cdn/domains")).unwrap();
+            let copy = dir.join("filter-lists/0a1b2c3d.txt.zst");
+            std::fs::write(&copy, vec![0; 600_000]).unwrap();
+            std::fs::write(dir.join("stats.json"), vec![0; 100_000]).unwrap();
+            std::fs::write(dir.join("cdn/domains/256-000.json.zst"), vec![0; 50_000]).unwrap();
+            let log = std::env::temp_dir().join(format!("kuroshio-yield-{tag}-{}.log", std::process::id()));
+            std::fs::write(&log, vec![0; 50_000]).unwrap();
+            let base = Arc::new(AtomicU64::new(0));
+            let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096).with_storage_reserve(0, 0, 1024));
+            let (d2, l2, b2) = (dir.clone(), log.clone(), base.clone());
+            p.set_free_probe(move |_| {
+                let gone = |p: &Path, n: u64| if p.exists() { 0 } else { n };
+                Some(
+                    b2.load(Ordering::SeqCst)
+                        + gone(&d2.join("filter-lists/0a1b2c3d.txt.zst"), 600_000)
+                        + gone(&d2.join("stats.json"), 100_000)
+                        + gone(&l2, 50_000),
+                )
+            });
+            p.register_file(log.clone(), Tier::Log);
+            (dir, log, p, base)
+        };
+        let copy = |d: &Path| d.join("filter-lists/0a1b2c3d.txt.zst").exists();
+        let stats = |d: &Path| d.join("stats.json").exists();
+
+        // 保留量與線之間（只吃掉遲滯）、CDN 這一輪讓位了：只刪日誌，清單副本與可重建的都留著
+        let (dir, log, mut p, base) = setup("yield");
+        let r = p.reserve();
+        let (reserve, line) = (r.bytes, r.keep_line());
+        let mid = reserve + (line - reserve) / 2;
+        base.store(mid, Ordering::SeqCst);
+        assert_eq!(p.space_shortfall(), line - mid, "還差多少給 CDN 讓位");
+        p.set_cdn_yielding(true);
+        p.check_space();
+        assert!(!log.exists(), "日誌照刪");
+        assert!(copy(&dir) && stats(&dir), "CDN 正在讓位：清單副本、可重建的都不刪");
+        assert!(dir.join("cdn/domains/256-000.json.zst").exists(), "核心資料不刪");
+        assert!(p.stats().low_space, "還在線以下");
+        // 寫可重建的檔（統計）也不為了它刪清單副本：這次先不寫、留在記憶體
+        let t = 7_000 * 86400;
+        p.stage_with("hot-names.json", Snapshot::Bytes(vec![1; 20_000]), Opts::default(), t);
+        assert_eq!(p.flush(t).unwrap(), 0);
+        assert!(copy(&dir) && stats(&dir));
+        // 下一輪 CDN 沒東西可以讓了：照原本的順序，先刪清單副本（夠了就停，可重建的留著）
+        p.set_cdn_yielding(false);
+        p.check_space();
+        assert!(!copy(&dir), "CDN 讓不出來：刪清單副本");
+        assert!(stats(&dir), "清單副本刪掉就夠了，可重建的留著");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // 沒有讓位：照原本的順序（日誌 → 清單副本），同 3.6.0
+        let (dir, _log, mut p, base) = setup("noyield");
+        base.store(mid, Ordering::SeqCst);
+        p.check_space();
+        assert!(!copy(&dir) && stats(&dir), "日誌、清單副本先刪");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // CDN 讓位中但已經掉到保留量以下：不等，照原本的順序刪（保留量是給 Flash 的垃圾回收與核心資料的）
+        let (dir, _log, mut p, base) = setup("below");
+        base.store(reserve - 10_000, Ordering::SeqCst);
+        p.set_cdn_yielding(true);
+        p.check_space();
+        assert!(!copy(&dir), "保留量以下：清單副本照刪");
+        assert!(dir.join("cdn/domains/256-000.json.zst").exists(), "核心資料不刪");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

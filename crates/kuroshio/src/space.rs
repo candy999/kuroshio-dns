@@ -7,6 +7,9 @@
 //! | 可省略（`Optional`） | 過濾清單的本機副本（`filter-lists/`） | 其次：只是少了「不用重新下載」 |
 //! | 可重建（`Rebuildable`） | 候選 IP、IP 網段分類、統計、常用網域、評測報表、下載的 CDN 範圍 | 其次（舊的、大的先刪），之後會重新學習 / 下載 |
 //! | 核心（`Core`） | CDN 網域驗證紀錄、節點池、永久 IPv6 節點、社群身分 / 金鑰 / 好友、設定、自訂規則、黑名單、憑證、deSEC 註冊的狀態（`desec-signup.json`，不能重建的小檔）、其他不認識的檔案 | 絕不自動刪除 |
+//!
+//! 3.6.1：刪可省略、可重建的檔之前，先請 CDN 網域資料讓位（忘掉只問過一次、沒有驗證成功的網域，`Cdn::yield_space`）；
+//! 這一輪有讓位、可用空間還在保留量以上時只刪日誌（`Persister::set_cdn_yielding`，規格 05 第 5.6 節）。
 
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};

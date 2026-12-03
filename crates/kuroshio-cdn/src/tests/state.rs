@@ -910,6 +910,49 @@ fn prune_counts_evicted_cold_entries() {
     assert_eq!(c2.state().db.domains.len(), total);
 }
 
+/// 3.6.1 D3：儲存空間不夠時（`yield_space`）先忘掉剛灌進來的一次性網域，讓出差不多需要的空間；
+/// 驗證成功的、問過兩次的不動；一輪有上限；沒有不夠就什麼都不做
+#[test]
+fn yield_space_forgets_flood_first() {
+    let c = Cdn::load(&budget_cfg(0), paths_no_seed("yield-space"), MockNet::new());
+    let now = now_ms();
+    c.with_state(|st| {
+        for i in 0..3000 {
+            st.db.touch(&format!("flood{i}.example.net"), "cloudflare", "ip", &[], &[], None);
+        }
+        for i in 0..50 {
+            let n = format!("kept{i}.example.com");
+            st.db.touch(&n, "cloudflare", "ip", &[], &[], None);
+            st.db.set_verdict(&n, 4, |v| {
+                v.verdict = Some("ok".into());
+                v.until = Some(now + 86_400_000);
+            });
+        }
+        st.db.touch("twice.example.com", "cloudflare", "ip", &[], &[], None);
+        st.db.get_mut("twice.example.com").unwrap().hits = 2;
+        st.db.take_marks(false);
+    });
+    assert_eq!(c.yield_space(0), (0, 0), "空間夠：不動");
+    let shards = c.state().db.shards;
+    // 還差 100 KB：照模型每筆 125 bytes 約 820 筆。沒有本來就要寫的分片：一輪最多為了讓位重寫「分片數 ÷ 16」片
+    let (forgot, touched) = c.yield_space(100 * 1024);
+    assert!(forgot > 0 && forgot <= 830, "最多讓出需要的：{forgot}");
+    assert!(touched >= 1 && touched <= shards / 16, "{touched}");
+    assert_eq!(c.status_lite()["yieldedForSpace"], json!(forgot));
+    // 只差一點：只忘幾筆
+    let (few, _) = c.yield_space(1024);
+    assert!((1..=9).contains(&few), "{few}");
+    // 一直不夠：一輪一輪讓，直到只剩要留的
+    for _ in 0..200 {
+        if c.yield_space(10 << 20).0 == 0 {
+            break;
+        }
+    }
+    let st = c.state();
+    assert_eq!(st.db.domains.len(), 51, "只剩驗證成功的與問過兩次的");
+    assert!(st.db.get("twice.example.com").is_some());
+}
+
 #[test]
 fn budget_keeps_what_is_in_use() {
     // 淘汰的是最久沒人查的：今天查過的網域、手動設定策略的網域一筆都不會少

@@ -40,30 +40,64 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-/// `/api/status.warnings`：需要使用者注意的事
-/// 上一次重新載入設定失敗的原因（時間 Unix 毫秒）：失敗時服務繼續用上一份可以用的設定跑，
-/// 下一次重新載入成功就清掉。`/api/status` 的 `reload` 與 `warnings` 看得到
-static RELOAD_ERROR: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
-
-pub fn set_reload_error(e: Option<String>) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    *RELOAD_ERROR.lock().unwrap() = e.map(|e| (e, now));
+/// 重新載入設定的紀錄（行程層級：每一輪都是新的結構，記在這裡新的一輪才看得到）。
+/// 3.6.1 以前只記失敗：重新載入成功時 `at` 一直是 `null`（D3 重新載入 20 次之後還是 `{"at": null}`）
+struct ReloadRecord {
+    /// 上一次重新載入（成功或失敗）的時間，Unix 毫秒
+    at: Option<u64>,
+    /// 啟動以來重新載入幾次（原地重新啟動、重新開機歸零）
+    count: u32,
+    /// 上一次重新載入失敗的原因（時間是 `at`）：失敗時服務繼續用上一份可以用的設定跑，下一次重新載入成功就清掉。
+    /// `/api/status` 的 `reload` 與 `warnings` 看得到
+    error: Option<String>,
 }
 
-/// `/api/status` 的 `reload`：`{ "error": 原因 | null, "at": 時間 | null, "usingPrevious": bool }`
-pub fn reload_json() -> Value {
-    match &*RELOAD_ERROR.lock().unwrap() {
-        Some((e, at)) => json!({ "error": e, "at": at, "usingPrevious": true }),
-        None => json!({ "error": null, "at": null, "usingPrevious": false }),
+static RELOAD: std::sync::Mutex<ReloadRecord> = std::sync::Mutex::new(ReloadRecord {
+    at: None,
+    count: 0,
+    error: None,
+});
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 開始重新載入（舊的一輪交接、結束的那一刻；[`crate::app::Started::shutdown_reload`]）：記下時間、次數
+pub fn note_reload() {
+    let mut r = RELOAD.lock().unwrap_or_else(|e| e.into_inner());
+    r.at = Some(now_ms());
+    r.count = r.count.saturating_add(1);
+}
+
+/// 記下（`Some`）或清掉（`None`）重新載入失敗的原因。失敗也算一次重新載入的結果：`at` 跟著更新成失敗的時間
+pub fn set_reload_error(e: Option<String>) {
+    let mut r = RELOAD.lock().unwrap_or_else(|e| e.into_inner());
+    match e {
+        Some(e) => {
+            r.at = Some(now_ms());
+            r.error = Some(e);
+        }
+        None => r.error = None,
     }
 }
 
+/// `/api/status` 的 `reload`：`{ "at": 上一次重新載入的時間 | null, "count": 次數, "error": 原因 | null, "usingPrevious": bool }`。
+/// `at` 是重新載入成功或失敗的時間（3.6.1 起；以前只有失敗時才有值），還沒重新載入過是 `null`
+pub fn reload_json() -> Value {
+    let r = RELOAD.lock().unwrap_or_else(|e| e.into_inner());
+    match &r.error {
+        Some(e) => json!({ "at": r.at, "count": r.count, "error": e, "usingPrevious": true }),
+        None => json!({ "at": r.at, "count": r.count, "error": null, "usingPrevious": false }),
+    }
+}
+
+/// `/api/status.warnings`：需要使用者注意的事
 pub fn warnings(data: &crate::manifest::DataCheck, synced: bool, pressure: Pressure, filter: &Value, access: &Value) -> Vec<String> {
     let mut w = Vec::new();
-    if let Some((e, _)) = &*RELOAD_ERROR.lock().unwrap() {
+    if let Some(e) = &RELOAD.lock().unwrap_or_else(|e| e.into_inner()).error {
         w.push(format!("新設定無法套用，繼續用上一份設定：{e}"));
     }
     if let Some(d) = &data.warning {
