@@ -151,7 +151,7 @@ pub fn parse_proc_stat_cpu_ms(stat: &str, hz: u64) -> Option<u64> {
 }
 
 /// 把配置器手上空著的記憶體還給系統（記憶體控制釋出之後呼叫）。glibc：`malloc_trim`（musl 釋放大塊時會直接還）；
-/// mimalloc 版（3.6.0 F3）：`mi_collect(true)`（[`crate::allocator::collect`]，正式版不做事）
+/// 用 mimalloc 時（3.6.0 F3）：`mi_collect(true)`（[`crate::allocator::collect`]，系統的配置器不做事）
 pub fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim 只整理配置器自己的空閒區塊

@@ -2305,7 +2305,7 @@ fn start_governor(
     }
     let g = Arc::new(Governor::new(reserve.clone(), steps, crate::persist::now_secs()));
     g.restart.store(restart, std::sync::atomic::Ordering::Relaxed);
-    // mimalloc 版（3.6.0 F3）：讓出之前先整理配置器、定時重算配置器留著多少；正式版不設定
+    // 用 mimalloc 時（3.6.1 起 Windows 以外的預設，3.6.0 F3）：讓出之前先整理配置器、定時重算配置器留著多少；系統的配置器不設定
     if crate::allocator::ACTIVE {
         g.set_allocator(sysinfo::trim_heap);
     }

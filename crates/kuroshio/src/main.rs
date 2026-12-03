@@ -964,13 +964,14 @@ async fn generation(
     Ok(again)
 }
 
-/// 實驗（3.4.1，`--features mimalloc`）：改用 mimalloc。預設的建置不受影響
-#[cfg(feature = "mimalloc")]
+/// 3.6.1 起 Windows 以外預設用 mimalloc（3.4.1～3.6.0 是 `--features mimalloc` 的實驗版）；
+/// `--features sysalloc` 退回系統內建的配置器。條件由 build.rs 設定（規格 09 第 15 節）
+#[cfg(kuroshio_mimalloc)]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
-    // mimalloc 版（3.6.0 F3）：空頁較快還給系統。選項要在建立其他執行緒之前設定；正式版什麼都不做
+    // mimalloc（3.6.0 F3）：空頁較快還給系統、不用透明大頁。選項要在建立其他執行緒之前設定；系統的配置器什麼都不做
     kuroshio::allocator::configure();
     let cli = Cli::parse();
     // 容器：設定檔不存在時從 KUROSHIO_INIT_CONFIG 複製映像附的預設設定（之後使用者可以自己改）

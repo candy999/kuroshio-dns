@@ -39,6 +39,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy（內建 ACME，Windows 版用）
         run: cargo clippy -p kuroshio --all-targets --features acme -- -D warnings
+      # 3.6.1 起 Linux 預設用 mimalloc；系統配置器的對照版（--features sysalloc）也要編得過
+      - name: Clippy（系統配置器的對照版）
+        run: cargo clippy -p kuroshio --all-targets --features sysalloc -- -D warnings
       - name: 單元與整合測試
         run: cargo test
       - name: Shell 腳本
@@ -113,9 +116,10 @@ jobs:
           # MIPS 在 Rust 是 tier 3：用 nightly 自己編標準函式庫（OpenWrt 的 mips_24kc / mipsel_24kc 都是軟體浮點，跟這兩個 target 相同）
           - { target: mipsel-unknown-linux-musl,      qemu: qemu-mipsel, nightly: true }
           - { target: mips-unknown-linux-musl,        qemu: qemu-mips,   nightly: true }
-          # 實驗（3.4.1）：mimalloc 版的 mipsel 執行檔，給 MT7621 實機對照記憶體與 CPU（只出單獨執行檔
-          # kuroshio-mipsel-unknown-linux-musl-mimalloc，不打 Linux 通用包、不進 OpenWrt 套件）
-          - { target: mipsel-unknown-linux-musl,      qemu: qemu-mipsel, nightly: true, features: mimalloc, suffix: -mimalloc }
+          # 3.6.1 起 Linux 的執行檔預設用 mimalloc（上面幾列都是）。這一列是系統內建配置器（musl）的 mipsel 對照版，
+          # 給 MT7621 實機對照記憶體與 CPU、或緊急退回用：只出單獨執行檔（Actions 的 Artifacts：bin-mipsel-unknown-linux-musl-sysalloc），
+          # 不打 Linux 通用包、不進 OpenWrt 套件、不進 Release
+          - { target: mipsel-unknown-linux-musl,      qemu: qemu-mipsel, nightly: true, features: sysalloc, suffix: -sysalloc }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -632,9 +636,10 @@ jobs:
           cp art/kuroshio-windows-x86_64/*.zip dist/
           cp art/kuroshio-linux-*/*.tar.gz dist/
           # 單獨的執行檔 kuroshio-<target>：檔名不能改（下游韌體固定了檔名與雜湊）
-          # mimalloc 實驗版（3.4.1 附過）3.4.2 起不放進 Release：MT7621 實機對照兩輪，512 MB 看不出好處、一開始多用約 22 MB，
-          # 128 MB 模擬下反而變「吃緊」。CI 照樣編（Actions 的 Artifacts 拿得到），之後要再對照時用
-          for d in art/bin-*; do t=${d#art/bin-}; case "$t" in *-mimalloc) continue ;; esac; cp "$d/kuroshio" "dist/kuroshio-$t"; done
+          # 3.6.1 起正式的執行檔就是 mimalloc 版，檔名跟以前一樣（kuroshio-<target>）。系統配置器的對照版（-sysalloc）
+          # 不放進 Release：CI 照樣編（Actions 的 Artifacts 拿得到），實機對照或緊急退回時用。Release 裡不應該有 -sysalloc 的檔案
+          for d in art/bin-*; do t=${d#art/bin-}; case "$t" in *-sysalloc) continue ;; esac; cp "$d/kuroshio" "dist/kuroshio-$t"; done
+          if ls dist | grep -q -- '-sysalloc'; then echo "::error::Release 裡不應該有 -sysalloc 的檔案"; exit 1; fi
           # 原始碼包（GPL-3.0 的對應原始碼）：這個標籤的原始碼 + 全部依賴套件（cargo vendor），可以完全離線編譯。
           # 由這次的 CI 產生、列進 SHA256SUMS；上傳後雜湊值就固定（GitHub 自動產生的壓縮檔不保證每次一樣）
           sh tools/source-package.sh "${GITHUB_REF_NAME#v}" dist

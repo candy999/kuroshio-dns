@@ -16,13 +16,20 @@ path = "src/main.rs"
 
 [features]
 acme = ["dep:instant-acme"]
-# 實驗（3.4.1）：改用 mimalloc 配置記憶體（預設不開；musl 內建的配置器較慢、空出來的記憶體不太還給系統）
-# 3.6.0 F3：mimalloc 的選項與整理（mi_option_set、mi_collect）要 libmimalloc-sys 的 extended（跟 mimalloc 同一份 C 程式）
-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+# 3.6.1 起 Windows 以外（Linux、OpenWrt、Padavan、Docker）預設用 mimalloc（規格 09 第 15 節）。
+# sysalloc：退回系統內建的配置器（musl／glibc），給對照與緊急用：cargo build --release -p kuroshio --features sysalloc
+sysalloc = []
+# 相容（3.4.1～3.6.0 的實驗開關）：3.6.1 起 Windows 以外本來就用 mimalloc，這個開關不再改變什麼；
+# Windows 照舊用系統的配置器。留著讓舊的編譯指令照樣編得過
+mimalloc = []
+
+[target.'cfg(not(windows))'.dependencies]
+# Windows 以外預設的配置器（`--features sysalloc` 時不用，見 build.rs）。no_thp：不對 mimalloc 的記憶體要透明大頁
+# （x86_64 實測一開機就多 16 MB，見規格 09 第 15 節）。選項與整理（mi_option_set、mi_collect）要 libmimalloc-sys 的 extended
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended", "no_thp"] }
 
 [dependencies]
-mimalloc = { version = "0.1", optional = true, default-features = false }
-libmimalloc-sys = { version = "0.1.49", optional = true, default-features = false, features = ["extended"] }
 kuroshio-config = { path = "../kuroshio-config" }
 kuroshio-proto = { path = "../kuroshio-proto" }
 kuroshio-filter = { path = "../kuroshio-filter" }

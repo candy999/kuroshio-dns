@@ -920,11 +920,11 @@ struct Inner {
     restart_blocked_until: u64,
     /// 下一次可以寫「6 小時內做過」說明的時間（[`steady_secs`]）
     restart_note_at: u64,
-    /// 配置器的整理（mimalloc 版，3.6.0 F3）
+    /// 配置器的整理（用 mimalloc 時，3.6.0 F3）
     alloc: AllocStat,
 }
 
-/// 配置器的整理紀錄（mimalloc 版，3.6.0 F3；[`Governor::set_allocator`] 沒有設定時一直是空的）
+/// 配置器的整理紀錄（用 mimalloc 時，3.6.0 F3；[`Governor::set_allocator`] 沒有設定時一直是空的）
 #[derive(Debug, Clone, Copy, Default)]
 struct AllocStat {
     /// 上一次整理之後的「其他」（RSS − 分項加總）：估計配置器留著多少的基準（[`allocator_retained`]）
@@ -951,12 +951,12 @@ pub const RESTART_ENV: &str = "KUROSHIO_MEMORY_RESTART_AT";
 /// 「本來會原地重新啟動、但 6 小時內做過」的說明多久最多寫一次（秒）
 pub const RESTART_GAP_NOTE_SECS: u64 = 3600;
 
-// ------------------------------------------------------------ 配置器（mimalloc 版，3.6.0 F3，規格 09 第 15 節）
+// ------------------------------------------------------------ 配置器（用 mimalloc 時：3.6.1 起 Windows 以外的預設，3.6.0 F3，規格 09 第 15 節）
 //
 // mimalloc 把空出來的整頁先留著（延遲歸還、每個執行緒手上的空頁），閒置時一直不還給系統（3.5.1 壓測）。
 // 記憶體控制要讓出時先整理配置器（`mi_collect(true)`：不用丟掉任何資料），每讓出一步之後也整理一次
 // （`sysinfo::trim_heap`）；寬裕時每 10 分鐘整理一次，順便重算「配置器留著多少」的基準。
-// 正式版沒有設定配置器的整理（[`Governor::set_allocator`]），這些都不做，`memory.sizes` 也沒有這個欄位。
+// 系統的配置器（Windows、`--features sysalloc`）沒有設定配置器的整理（[`Governor::set_allocator`]），這些都不做，`memory.sizes` 也沒有這個欄位。
 
 /// 寬裕時多久整理一次配置器（秒）：重算 [`allocator_retained`] 的基準，順便把閒置留著的空頁還給系統
 pub const ALLOC_REFRESH_SECS: u64 = 600;
@@ -1075,7 +1075,7 @@ pub struct Governor {
     pub restart: AtomicBool,
     /// 最近 15 分鐘的查詢數（離峰判斷；沒有設定時不重新啟動）
     load_probe: Mutex<Option<Box<dyn Fn() -> u64 + Send + Sync>>>,
-    /// 整理配置器（mimalloc 版，3.6.0 F3；[`set_allocator`](Self::set_allocator)）。沒有設定時（正式版、測試）不整理、不估計
+    /// 整理配置器（用 mimalloc 時，3.6.0 F3；[`set_allocator`](Self::set_allocator)）。沒有設定時（系統的配置器、測試）不整理、不估計
     allocator: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -1120,7 +1120,7 @@ impl Governor {
         }
     }
 
-    /// 怎麼整理配置器（mimalloc 版，3.6.0 F3：`sysinfo::trim_heap`，裡面是 `mi_collect(true)`）。設定之後：
+    /// 怎麼整理配置器（用 mimalloc 時，3.6.0 F3：`sysinfo::trim_heap`，裡面是 `mi_collect(true)`）。設定之後：
     /// 讓出的那一輪先整理一次、量到的效果算進「讓得出多少」；寬裕時每 [`ALLOC_REFRESH_SECS`] 秒、
     /// 不寬裕而沒有讓出時每 [`ALLOC_PRESSED_SECS`] 秒整理一次；`/api/status.memory` 多配置器的欄位
     pub fn set_allocator(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -1518,7 +1518,7 @@ impl Governor {
             }
         }
         let Some(plan) = plan else {
-            // 這一輪沒有讓出、沒有恢復：配置器（mimalloc 版）到時間就整理一次（寬裕 10 分鐘、不寬裕 1 分鐘）
+            // 這一輪沒有讓出、沒有恢復：配置器（mimalloc）到時間就整理一次（寬裕 10 分鐘、不寬裕 1 分鐘）
             if self.allocator_due(now) {
                 if let Some(b) = self.collect_allocator(now) {
                     debug!("記憶體控制：整理配置器，還給系統約 {} KB", b / 1024);
@@ -1529,7 +1529,7 @@ impl Governor {
         match plan {
             Plan::Shed { far, deficit } => {
                 let mut done = Vec::new();
-                // 3.6.0 F3（mimalloc 版）：先整理配置器——不用丟掉任何資料。量到還給系統的量算進這一輪讓出的：
+                // 3.6.0 F3（用 mimalloc 時）：先整理配置器——不用丟掉任何資料。量到還給系統的量算進這一輪讓出的：
                 // 離保留量遠時少做幾步（第一步照做：下一輪量到的才準）
                 let mut freed = match self.collect_allocator(now) {
                     Some(b) => {
@@ -1696,7 +1696,7 @@ impl Governor {
         sysinfo::trim_heap();
         let after = self.read();
         if self.has_allocator() {
-            // 上面已經整理過配置器（mimalloc 版的 `trim_heap`）：重算配置器留著多少的基準
+            // 上面已經整理過配置器（mimalloc 的 `trim_heap`）：重算配置器留著多少的基準
             self.rebase_allocator(&after, now);
         }
         {
@@ -1730,8 +1730,8 @@ impl Governor {
         let i = self.inner.lock().unwrap();
         let r = i.last;
         sizes.insert("accountedBytes".into(), json!(accounted));
-        // 3.6.0 F3（mimalloc 版才有）：配置器留著、沒在用的估計（[`allocator_retained`]），從「其他」扣掉。
-        // 正式版沒有這個欄位，「其他」照舊
+        // 3.6.0 F3（用 mimalloc 時才有）：配置器留著、沒在用的估計（[`allocator_retained`]），從「其他」扣掉。
+        // 系統的配置器沒有這個欄位，「其他」照舊
         let retained = if has_alloc {
             let b = allocator_retained(r.rss, accounted, i.alloc.base);
             sizes.insert("allocatorRetainedBytes".into(), json!(b));
@@ -1785,7 +1785,7 @@ impl Governor {
             // 測試開關（3.5.0 C9）：模擬可用記憶體中（null = 沒開）
             "simulated": simulation_json(simulation(steady_secs()), steady_secs()),
         });
-        // 配置器（3.6.0 F3）：mimalloc 版才有這個欄位；正式版的輸出照舊
+        // 配置器（3.6.0 F3）：用 mimalloc 時才有這個欄位；系統的配置器（Windows、sysalloc）的輸出照舊
         if has_alloc {
             out["allocator"] = json!({
                 "name": crate::allocator::NAME,
@@ -3902,7 +3902,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ------------------------------------------------------------ 配置器（mimalloc 版，3.6.0 F3）
+    // ------------------------------------------------------------ 配置器（用 mimalloc 時，3.6.0 F3）
 
     /// 狀態頁用的步驟：只回報大小（`fooBytes`）
     struct Sized(Arc<Mutex<u64>>);
@@ -3988,7 +3988,7 @@ mod tests {
 
     #[test]
     fn plain_build_status_has_no_allocator_fields() {
-        // 正式版（沒有設定配置器的整理）：沒有 allocatorRetainedBytes，「其他」照 3.4.1 的算法
+        // 系統的配置器（沒有設定配置器的整理）：沒有 allocatorRetainedBytes，「其他」照 3.4.1 的算法
         let size = Arc::new(Mutex::new(30 * MB));
         let g = Governor::new(res100(), vec![Box::new(Sized(size)) as Box<dyn Step>], 0);
         g.inner.lock().unwrap().last = mem(80, 900);
@@ -3997,7 +3997,7 @@ mod tests {
         assert!(z.get("allocatorRetainedBytes").is_none(), "{z}");
         assert_eq!(z["accountedBytes"], 30 * MB);
         assert_eq!(z["otherBytes"], 50 * MB);
-        assert!(st.get("allocator").is_none(), "正式版沒有 memory.allocator");
+        assert!(st.get("allocator").is_none(), "系統的配置器沒有 memory.allocator");
     }
 
     #[tokio::test]

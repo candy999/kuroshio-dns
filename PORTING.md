@@ -234,6 +234,13 @@ WantedBy=multi-user.target
 
 工具鏈、各 CPU 的編譯方式（MIPS 需要 nightly 與 `-Zbuild-std`）、用 QEMU 測試：見 [建置說明](docs/building.md)。
 
+**配置器（3.6.1 起）**：Linux 的執行檔預設用 mimalloc（Release 上的 `kuroshio-<target>` 就是）。韌體自己編時照常 `cargo zigbuild --release -p kuroshio --target …` 就好：mimalloc 是 C 程式，由 `libmimalloc-sys` 跟著一起編，cargo-zigbuild 用 zig 當 C 編譯器，不必另外裝；改用 GCC 交叉編譯的話要有那顆 CPU 的 C 編譯器（`CC_<target>`）。
+
+- 要退回系統內建的配置器（musl）：加 `--features sysalloc`（只為了對照或緊急用；記憶體與 CPU 的實測見[規格 09 第 15 節](docs/spec/09-memory.md#15-配置器mimalloc360-f3361-起是-windows-以外的預設)）。CI 每次都編一份 mipsel 的 `sysalloc` 版放在 Actions 的 Artifacts，不進 Release。
+- 舊的 `--features mimalloc`（3.4.1～3.6.0 的實驗開關）還接受，但不再改變什麼。
+- 啟動日誌有一行「配置器：mimalloc，…」；`/api/status` 的 `memory.allocator` 與 `memory.sizes.allocatorRetainedBytes` 只在 mimalloc 時出現。
+- 韌體用 cgroup 限制黑潮的記憶體時，cgroup 的上限當成實體記憶體（規格 09 第 13 節）：≤ 256 MB 時空頁 10 ms 就還給系統。
+
 ## 授權
 
 GPL-3.0-or-later。把黑潮放進韌體或映像散布時，請附上授權全文，並提供對應版本的完整原始碼。3.3.0 起每個 Release 附 `kuroshio-dns-<版本>-source.tar.xz`：這個版本的原始碼加上全部依賴套件（`cargo vendor`），可以完全離線編譯，雜湊值列在 `SHA256SUMS`（GitHub 自動產生的原始碼壓縮檔不保證每次的位元組相同，不適合核對雜湊）。修改過的話要公開修改後的原始碼。

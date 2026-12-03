@@ -196,7 +196,7 @@ Windows 3.5.0 前後對照（以前是 max(512 MB, min(10%, 4 GB))）：
 - **比量測更快的突增**：別的程式在 2 秒內一口氣吃掉超過保留量的記憶體時，本程式來不及讓；
   這時靠核心的回收（kswapd、直接回收），真的用光時 OOM killer 會先挑別的程式（本程式是 -500），
   被挑中的程式由它自己的 procd / 服務設定重啟。保留量越大，緩衝越多。
-- **配置器不一定把記憶體還給系統**：glibc 釋出後呼叫 `malloc_trim`；musl 釋放大塊時直接還，小塊可能留在行程裡。
+- **配置器不一定把記憶體還給系統**：glibc 釋出後呼叫 `malloc_trim`；musl 釋放大塊時直接還，小塊可能留在行程裡；mimalloc（3.6.1 起 Linux 的預設）由記憶體控制整理（第 15 節）。
   RSS 沒降下來時系統可用記憶體也不會回升，狀態會停在吃緊或不足——已釋出的項目維持釋出，不會更糟，也不會自己長回來。
 - **停用清單期間保護變少**：第 4 步從廣告類開始、取到還缺的 × 1.3 為止（不多停）；第 6 步只在連轉送都快保不住時。狀態頁都有明顯提示。
 - **CDN 冷資料第一次被查到要讀一次磁碟**（一個分片解壓、逐筆解析）。32 位元雜湊碰撞時最多多讀一次磁碟，不會讓判定出錯。
@@ -274,14 +274,14 @@ Windows 3.5.0 前後對照（以前是 max(512 MB, min(10%, 4 GB))）：
 | `growth` | 記憶體結構現在可不可以長大 |
 | `floor`、`protectedSuspended` | 到了只轉送、保護清單也暫停了（狀態頁紅色提示） |
 | `futile`、`deficitBytes`、`ownBytes` | 退讓於事無補（3.5.0，第 12 節）中；缺口（保留量 − 可用，沒有缺是 0）、本程式的用量（RSS／工作集）；量不到是 null |
-| `sizes` | 動態大小：`cacheEntries`、`cacheMax`、`cacheConfiguredMax`、`cdnInRam`、`cdnOnDiskOnly`、`filterListsBytes`、`filterListRules`、`filterListsUnloaded`；分項加總 `accountedBytes`、其他 `otherBytes`（3.4.1）；mimalloc 版多 `allocatorRetainedBytes`（3.6.0，第 15 節，正式版沒有這個欄位） |
+| `sizes` | 動態大小：`cacheEntries`、`cacheMax`、`cacheConfiguredMax`、`cdnInRam`、`cdnOnDiskOnly`、`filterListsBytes`、`filterListRules`、`filterListsUnloaded`；分項加總 `accountedBytes`、其他 `otherBytes`（3.4.1）；用 mimalloc 時多 `allocatorRetainedBytes`（3.6.0，第 15 節；系統的配置器沒有這個欄位） |
 | `shed[]` | 釋出中的項目：`step`（`diagnostics` / `cache` / `cdn` / `filter` / `floor` / `protected`）、`label`、`detail`、`freedBytes`（估計）、`availDeltaKB`（下一輪量到的可用記憶體差）、`at` |
 | `freedBytes` / `freedTotalBytes` | 目前釋出中合計 / 啟動以來合計 |
 | `lastChange`、`waiting`、`nextRestoreAt`、`events[]` | 最近一次狀態變化、在等什麼、下次可以恢復的時間、最近 20 筆事件 |
 | `restartBlockedUntil` | 3.5.1：原地重新啟動的其他條件都成立、只差「6 小時最多一次」時，最快會再做的時間（Unix 毫秒）；沒有在等是 null。這段期間每小時最多寫一行 info |
 
 | `simulated` | 測試開關（3.5.0，第 11 節）：`{ availMB, until, remainingSec }`，沒開是 null |
-| `allocator` | mimalloc 版（3.6.0，第 15 節）：`{ name, purgeDelayMs, lastCollectAt, lastReleasedBytes, releasedTotalBytes }`；正式版沒有這個欄位 |
+| `allocator` | 用 mimalloc 時（3.6.0，第 15 節；3.6.1 起 Linux 的預設）：`{ name, purgeDelayMs, lastCollectAt, lastReleasedBytes, releasedTotalBytes }`；系統的配置器（Windows、`sysalloc`）沒有這個欄位 |
 
 `/api/status.filter`：`unloaded[]`（`name`、`rules`、`bytes`、`reason`：`memory` / `budget`、`at`）、`notice`、`suspended`（全部暫停中）、
 `sources[].protect`、`sources[].hits`。
@@ -377,7 +377,7 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
 但 musl 內建的配置器放掉的小塊記憶體不還給系統：讓出合計約 37 MB，系統可用記憶體只回升 0～7 MB；RSS 長到 315 MB。
 壓測停了 15 分鐘，RSS 還停在 309 MB、可用 28 MB（保留量 36 MB），狀態一直是「不足」：過濾清單 7 份（26 萬條規則，只佔約 1.9 MB）
 一直停用、快取只剩 64 筆、CDN 調整暫停，直到重新啟動。同一份負載用 mimalloc 版只長到 120～133 MB（碎片少很多），
-但閒置時一樣不還給系統。配置器要不要換等 128 MB 的機器重測後再決定（3.5.2）；3.5.1 先給這個情況出口。
+但閒置時一樣不還給系統。配置器要不要換等 128 MB 的機器重測後再決定（3.5.2）；3.5.1 先給這個情況出口。3.6.1 起 Linux 預設用 mimalloc（第 15 節）。
 
 **1. 只在「真的不足」時才做的步驟，觸發的條件不在了就先恢復**（`Governor::partial_restore`）：
 
@@ -501,38 +501,110 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
 **還沒做**：上游管理、統計每一輪照舊重新讀（小）。「重新載入之後 RSS 回不來」也沒有算進離峰原地重新啟動的條件（第 13 節）：
 寬裕的時候不讓出任何東西，RSS 大但可用記憶體夠就沒有功能受影響；真的變成不寬裕時照第 13 節的條件處理。
 
-## 15. mimalloc 版的調整（3.6.0 F3）
+## 15. 配置器：mimalloc（3.6.0 F3；3.6.1 起是 Windows 以外的預設）
 
-**只在 `--features mimalloc` 的實驗執行檔**（`kuroshio-mipsel-unknown-linux-musl-mimalloc`，自己編：`cargo build --release -p kuroshio --features mimalloc`）。
-正式版（musl／glibc／Windows 內建的配置器）的行為、效能、`/api/status` 都不變。這一版**不**把 mimalloc 改成預設：等 D3 用同一套方法跑完 128 MB 對照再決定（規格 12 第 9 節 T2）。
-實作：`allocator.rs`（選項與整理）、`memgov.rs`（`Governor::set_allocator`、`allocator_retained`、`allocator_released`）、`sysinfo::trim_heap`。
+**3.6.1 起 Windows 以外的執行檔預設用 mimalloc**（`libmimalloc-sys` 0.1.49，也就是 mimalloc 3.3.2）。3.4.1～3.6.0 只有自己用 `--features mimalloc`
+編的實驗版（CI 的 `kuroshio-mipsel-unknown-linux-musl-mimalloc`，不進 Release）。
 
-**情境**：3.5.1 的壓測，mimalloc 版碎片少很多，但閒置時一樣不把空出來的記憶體還給系統。原因在 mimalloc 3.x 的設計：整頁空出來時不馬上還，
-而是排進「延遲歸還」（`purge_delay`，預設 1 秒），**而且要等之後某個執行緒再配置或釋放整頁時才真的去還**。閒置、或只有零星的小配置時
-（用得到的頁都還在手上），排隊中的歸還就一直不做。x86_64 上重現（4 條執行緒配置 320 萬個字串、約 440 MB，放掉之後只留 1/50 分散的小塊）：
+| 執行檔 | 配置器 |
+|---|---|
+| Linux 各 CPU 的 `kuroshio-<target>`（OpenWrt 套件、Padavan 等韌體、Linux 通用包、容器映像檔都是這一個） | mimalloc |
+| Windows（`kuroshio.exe`） | 系統內建（照舊；3.6.0 沒有 Windows 的記憶體問題，不擴大範圍） |
+| `--features sysalloc` 自己編的對照版（CI 每次編一份 mipsel 的放在 Actions 的 Artifacts：`bin-mipsel-unknown-linux-musl-sysalloc`，不進 Release） | 系統內建（musl／glibc） |
 
-| 設定 | 放掉之後 | 閒置 7 秒（每 50 ms 還有一點小配置） | `mi_collect(true)` 之後 |
+- 實作：`build.rs` 在「不是 Windows、沒開 `sysalloc`」時設 `cfg(kuroshio_mimalloc)`（feature 不能依目標平台決定預設值）；`main.rs` 的
+  `#[global_allocator]`、`allocator.rs` 的選項與整理、`app.rs` 交給記憶體控制的整理（`Governor::set_allocator`）都看這一個條件。
+  `allocator::ACTIVE`／`NAME` 跟著變，`memory.allocator` 與 `memory.sizes.allocatorRetainedBytes` 在 mimalloc 時出現（第 15.5 節）。
+- 舊的 `--features mimalloc` 還接受（相容），不再改變什麼；Windows 加了也一樣是系統的配置器。
+- 執行檔多約 150 KB（mipsel 12.34 → 12.48 MB、x86_64 11.06 → 11.19 MB，都是 strip 過、還沒壓縮的大小）。`sysalloc` 版完全不含 mimalloc 的程式碼。
+- **退回系統的配置器**：`cargo build --release -p kuroshio --features sysalloc`（交叉編譯照[建置說明](../building.md)，加同一個 `--features sysalloc`），
+  或拿 CI 的 `bin-mipsel-unknown-linux-musl-sysalloc`。啟動日誌那一行變成「配置器：系統內建（--features sysalloc 編的對照版）」，
+  `/api/status` 沒有 `memory.allocator`。只為了對照或緊急用；不改設定檔、不需要重新設定。
+- 不用重新編也能調 mimalloc：環境變數 `MIMALLOC_PURGE_DELAY`、`MIMALLOC_ALLOW_THP` 等（mimalloc 自己讀，見下面）。
+
+### 15.1 為什麼換：3.6.1 的量測
+
+**方法**：3.6.1 的原始碼編兩份 release 執行檔（`cargo zigbuild`，跟 CI 一樣），一份系統配置器、一份 mimalloc。
+放進 cgroup v1（x86_64 上限 128 MB；mipsel 用 QEMU user-mode，上限 256 MB，兩者都 ≤ 256 MB，黑潮照小機器設定：空頁 10 ms 歸還、保留量 16 MB），
+本機假的上游 DNS（只回 `192.0.2.x`／`198.51.100.x`，3 成名稱回 CDN 業者的 CNAME）、預設啟用的 10 份過濾清單（從本機 HTTP 提供，35 萬條）、
+每日評測等背景工作關掉。步驟：清單載入後閒置 90 秒 → 灌一批新網域（N 個名稱：7 成 `*.example.com` 問 A 與 AAAA、3 成 `*.cdnz.example.net` 問兩次 A）
+→ 再灌一批（另外 N 個）→ 等 30 秒 → `POST /api/memory/trim`（記憶體控制「先讓出」：縮診斷緩衝、DNS 快取剩 1/4、CDN 冷資料、整理配置器）→ 70 秒後。
+N = 20,000（每批 4 萬筆查詢）。
+RSS 是 `/proc/<pid>/status` 的 VmRSS；QEMU 的行程裡有 QEMU 自己的記憶體，所以 mipsel 只算 4 GiB 以下（客體的位址）的 Rss（`smaps`），
+QEMU 的行程用 `prctl(PR_SET_THP_DISABLE)` 包起來，避免主機的透明大頁混進來。CPU 是 `/proc/<pid>/stat` 的 utime + stime（1/100 秒）。
+量測腳本不在 repo 裡。
+
+**x86_64**（4 核，cgroup 128 MB；3.6.1 的執行檔）：
+
+| | 系統配置器（musl） | mimalloc | 差 |
 |---|---|---|---|
-| mimalloc 預設（`purge_delay` 1000 ms） | 446.6 MB | 446.6 MB | 18.3 MB |
-| `purge_delay` 100 ms | 446.6 MB | 446.6 MB | 18.3 MB |
-| `purge_delay` 0（立刻歸還） | 17.9 MB | 17.9～25.0 MB | 17.9～24.9 MB |
+| 清單載入後閒置 90 秒 | 19.4 MB | 24.6 MB | +5.2 MB |
+| 灌第一批之後 | 53.3 MB | 44.5 MB | −8.8 MB |
+| 灌第二批之後 | 73.5 MB | 47.4 MB | −26.1 MB |
+| 讓出、整理之後（70 秒後） | 68.8 MB | 41.5 MB | −27.3 MB |
+| 兩批查詢的 CPU 時間 | 6.8 秒 | 3.9 秒 | −42% |
+| 每秒回答（產生器每次最多 64 筆在途） | 13,229 | 26,262 | |
 
-（RSS；起始 6.3 MB，最高約 446 MB；留下的 1/50 約 4 MB，散在各頁裡的碎片整理也還不回去。延遲 100 ms 跟 1000 ms 一樣閒置時不還：
-排隊中的歸還沒有人去做；整理一次就回來。重現程式不在 repo 裡，只用 `libmimalloc-sys` 0.1.49（mimalloc 3.3.2）、`/proc/self/statm`。）
+**mipsel**（QEMU user-mode，cgroup 256 MB，客體 RSS；3.6.1 的執行檔）：
 
-**1. 啟動時設定選項**（`allocator::configure`，`main` 的第一行、還沒建立其他執行緒之前；`mi_option_set` 不是執行緒安全的）：
+| | 系統配置器（musl） | mimalloc | 差 |
+|---|---|---|---|
+| 清單載入後閒置 90 秒 | 18.5 MB | 21.3 MB | +2.8 MB |
+| 灌第一批之後 | 49.2 MB | 42.8 MB | −6.5 MB |
+| 灌第二批之後 | 81.3 MB | 47.0 MB | −34.2 MB |
+| 讓出、整理之後（70 秒後） | 79.8 MB | 38.0 MB | −41.8 MB |
+| 兩批查詢的 CPU 時間（QEMU 模擬，只能比相對值） | 57.1 秒 | 46.8 秒 | −18% |
+| 每秒回答 | 2,430 | 6,083 | |
 
-| 實體記憶體（cgroup 有上限時看上限） | `purge_delay` | 理由 |
+- 兩個平台、兩種配置器的記憶體控制都一直是「寬裕」，沒有自己讓出；「讓出、整理之後」是 `POST /api/memory/trim` 的結果（DNS 快取縮到 1/4）。
+- 閒置時 mimalloc 多 3～5 MB（第 15.2 節）：x86_64 另外重複量 3 次（清單載入後 60 秒）系統配置器 18.8～19.0 MB、mimalloc 22.1～23.4 MB，
+  多 3.2～4.4 MB（平均 3.7 MB）；上表那一次多 5.2 MB。mipsel 這一輪多 2.8 MB，前一輪（N = 6,000）多 3.4 MB。
+- 灌過大量新網域、讓出之後反而少 27～42 MB：
+  musl 放掉的小塊散在各處還不回去（第 13 節），mimalloc 整頁空出來就還。查詢的 CPU 時間少 18～42%，每秒回答的量也比較多（原則 6：不能變差）。
+
+### 15.2 一開機多用的來源
+
+3.4.2 時 padavan-tw 在 D3 上量到 mimalloc 版（當時 mimalloc 2.x）一開機多用約 22 MB，3.5.1 量到約 15 MB。3.6.1 用 mimalloc 3.3.2 找來源：
+
+- **透明大頁（主要來源，x86_64、aarch64 等 64 位元的機器）**：mimalloc 一次向系統保留一大塊連續位址（64 位元 1 GiB、32 位元 128 MiB；只是位址，
+  Linux 允許超額承諾時不佔實體記憶體），預設（`allow_thp` = 1）對它呼叫 `madvise(MADV_HUGEPAGE)`。核心的透明大頁是 `madvise`（Ubuntu／Debian 的預設）
+  或 `always` 時，碰到一點就給一整頁 2 MB。x86_64 上 3.6.0 的實驗版設定（同一套量測，清單載入後閒置 90 秒）RSS 50.4 MB，系統配置器 19.1 MB；`smaps` 看得到 mimalloc 保留的那一塊裡有 16 MB 是 `AnonHugePages`（2 MB 的大頁）。
+  關掉大頁（第 15.3 節）之後只多 3～5 MB（第 15.1 節）。MIPS（MT7621）是 32 位元，核心沒有透明大頁，這一點不影響路由器。
+- **剩下的 3～5 MB：每條執行緒各自的頁**。mimalloc 每條執行緒每種大小各拿一頁（32 位元 32 KiB、64 位元 64 KiB），頁裡用不滿的部分就是多出來的；
+  這是 mimalloc 快的原因（每條執行緒自己配置，不用鎖）。不是排隊中的歸還：閒置時整理一次（`POST /api/memory/trim`）也幾乎不變。
+  mipsel（QEMU，閒置 60 秒，客體 RSS）試過的選項都在誤差內，沒有採用：
+
+  | 設定 | 客體 RSS | 整理後 |
+  |---|---|---|
+  | 系統配置器 | 17.5 MB | 17.7 MB |
+  | mimalloc（10 ms 歸還，其他預設） | 21.3 MB | 21.5 MB |
+  | `MIMALLOC_PAGE_FULL_RETAIN=0`（空頁一個都不留） | 21.7 MB | 21.2 MB |
+  | `MIMALLOC_PURGE_DELAY=0`（立刻歸還） | 20.9 MB | 20.4 MB |
+  | `MIMALLOC_ARENA_EAGER_COMMIT=0`、`MIMALLOC_PAGE_COMMIT_ON_DEMAND=1`（用到才承諾） | 21.8 MB | 21.2 MB |
+
+- 22 MB／15 MB 在 QEMU 上重現不出來（當時是 mimalloc 2.x，配置方式跟 3.x 不同；QEMU 量的是客體的頁，不含核心那邊的差異）。
+  **D3 實機要再對照一次**（下面「還沒驗證」）。
+
+### 15.3 啟動時設定選項
+
+`allocator::configure`：`main` 的第一行、還沒建立其他執行緒之前（`mi_option_set` 不是執行緒安全的）。
+
+| 項目 | 設定 | 理由 |
 |---|---|---|
-| ≤ 256 MB | 10 ms：幾乎立刻還給系統 | 小機器上留著幾 MB 就會讓記憶體控制讓出別的東西；不用 0：每次整頁空出來都呼叫一次系統，MT7621 上大量進出時可能拖慢查詢（T2 用 `MIMALLOC_PURGE_DELAY=0` 對照） |
-| > 256 MB、量不到 | 100 ms（mimalloc 預設 1000） | 立刻歸還在大量進出時會多很多 `madvise`／缺頁；閒置時留著的由記憶體控制定時整理（下面第 2 點） |
+| 透明大頁 | 編譯時 libmimalloc-sys 的 `no_thp`（不對保留的位址呼叫 `madvise(MADV_HUGEPAGE)`）；啟動時 `prctl(PR_SET_THP_DISABLE)` | 第 15.2 節：x86_64 一開機多 16 MB 以上。核心設成 `always` 時不 `madvise` 也會給大頁，所以兩個都做。`prctl` 會繼承給子程序（每日評測的子程序也是黑潮自己）、原地重新啟動（`execve`）之後照樣有效。環境變數 `MIMALLOC_ALLOW_THP` 有設時不呼叫 `prctl`（照使用者的；`no_thp` 編譯之後只有核心設成 `always` 時才有差）。MIPS 沒有透明大頁，不受影響 |
+| `purge_delay`：實體記憶體（cgroup 有上限時看上限）≤ 256 MB | 10 ms：幾乎立刻還給系統 | 小機器上留著幾 MB 就會讓記憶體控制讓出別的東西；不用 0：每次整頁空出來都呼叫一次系統，MT7621 上大量進出時可能拖慢查詢 |
+| `purge_delay`：> 256 MB、量不到 | 100 ms（mimalloc 預設 1000） | 立刻歸還在大量進出時會多很多 `madvise`／缺頁；閒置時留著的由記憶體控制定時整理（第 15.4 節） |
+| 其他選項 | 不動 | 第 15.2 節試過的選項在小機器上都沒有可量到的差別；每個執行緒每種大小留 2 個空頁（`page_full_retain`）讓查詢進出時不必每次向系統要 |
 
-- 使用者自己設了環境變數 `MIMALLOC_PURGE_DELAY` 時照他的（對照實驗用）。
-- 其他選項不動：每個執行緒每種大小留 2 個空頁（`page_full_retain`）讓查詢進出時不必每次向系統要；歸還只發生在整頁空出來、
-  而且那種大小已經留滿的時候，不是每一筆查詢。
-- 啟動日誌一行，例如「配置器：mimalloc（實驗版），實體記憶體 128 MB ≤ 256 MB，空頁 10 ms 後就還給系統」。
+- 使用者自己設了環境變數 `MIMALLOC_PURGE_DELAY` 時照他的（對照實驗用）。其他 `MIMALLOC_*` 環境變數 mimalloc 自己會讀。
+- 啟動日誌一行，例如「配置器：mimalloc，實體記憶體 128 MB ≤ 256 MB，空頁 10 ms 後就還給系統」（3.6.0 的實驗版寫「mimalloc（實驗版）」）。
+  核心有透明大頁、但 `prctl` 失敗時後面多一句「；關不掉透明大頁（prctl 失敗），可能多用幾 MB」。核心沒有透明大頁（`/sys/kernel/mm/transparent_hugepage/enabled`
+  不存在，例如 MIPS、Padavan 的 3.4 核心）或設成 `never` 時不呼叫 `prctl`，也不多寫。
 
-**2. 記憶體控制整理配置器**（`mi_collect(true)`：這個執行緒手上的空頁、所有排隊中的歸還一次做完；都在記憶體監看的背景工作裡，不在查詢路徑上）：
+### 15.4 記憶體控制整理配置器
+
+`mi_collect(true)`：呼叫的這個執行緒手上的空頁、所有排隊中的歸還一次做完（其他執行緒手上的空頁要等它們自己再配置時才整理，mimalloc 3.3 沒有一次整理全部執行緒的 API）。
+都在記憶體監看的背景工作裡，不在查詢路徑上：
 
 - **讓出的那一輪先整理一次**：不用丟掉任何資料。量到的效果（自己的 RSS 少的、系統可用多的，取小的；模擬記憶體不足時系統可用是假的，算 0）
   算進「這一輪讓出了多少」：離保留量遠、一輪連做好幾步時少做幾步；第一步照做（下一輪量到的才準）。還了 256 KB 以上時記一筆事件
@@ -543,7 +615,18 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
   所以「讓得出的都讓了」包括配置器。配置器整理不算進「10 分鐘內有沒有讓出 256 KB 以上」：一直有東西進出時每次整理都還得出一點，
   不能因此永遠不做原地重新啟動。
 
-**3. `memory.sizes.allocatorRetainedBytes`：配置器留著、沒在用的（估計）**
+3.6.0 的重現（x86_64，4 條執行緒配置 320 萬個字串、約 440 MB，放掉之後只留 1/50 分散的小塊）：整頁空出來時不馬上還，
+而是排進「延遲歸還」（`purge_delay`，預設 1 秒），**而且要等之後某個執行緒再配置或釋放整頁時才真的去還**，閒置時就一直不做：
+
+| 設定 | 放掉之後 | 閒置 7 秒（每 50 ms 還有一點小配置） | `mi_collect(true)` 之後 |
+|---|---|---|---|
+| mimalloc 預設（`purge_delay` 1000 ms） | 446.6 MB | 446.6 MB | 18.3 MB |
+| `purge_delay` 100 ms | 446.6 MB | 446.6 MB | 18.3 MB |
+| `purge_delay` 0（立刻歸還） | 17.9 MB | 17.9～25.0 MB | 17.9～24.9 MB |
+
+（RSS；起始 6.3 MB，最高約 446 MB；留下的 1/50 約 4 MB，散在各頁裡的碎片整理也還不回去。重現程式不在 repo 裡。）
+
+### 15.5 `memory.sizes.allocatorRetainedBytes`：配置器留著、沒在用的（估計）
 
 - mimalloc 拿不到便宜又準確的「正在用」的總量：正式建置不維護配置量的統計；走訪全部的頁（`mi_heap_visit_blocks`）要其他執行緒都停下來，
   黑潮做不到；mimalloc 自己的 `committed` 在歸還之後不會變小（實測放掉 440 MB 之後還是 442.8 MB），不能用。
@@ -551,11 +634,17 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
   `allocatorRetainedBytes = max(0, RSS − accountedBytes − 基準)`。剛整理完是 0；連線、背景工作多用的也會算進來，所以是**偏高的估計**
   （最多就是整個「其他」）。基準在每次整理時重算（讓出的每一輪、`notify trim`、每 1／10 分鐘），所以不會一直累積。還沒整理過是 0。
 - `otherBytes` 扣掉它：`otherBytes = RSS − accountedBytes − allocatorRetainedBytes`。`accountedBytes` 不含它。
-- 正式版**沒有這個欄位**（`otherBytes` 照 3.4.1 的算法）。設定頁與 LuCI 都沒有讀 `sizes` 裡的 `*Bytes` 欄位，不受影響。
-- `memory.allocator`（只有 mimalloc 版，正式版沒有這個欄位）：`name`（`mimalloc`）、`purgeDelayMs`、`lastCollectAt`（Unix 毫秒）、
-  `lastReleasedBytes`（上一次整理量到還給系統的）、`releasedTotalBytes`（啟動以來合計）。T2 對照時看「讓出後回不回得來」用。
+- 系統的配置器（Windows、`sysalloc`）**沒有這個欄位**（`otherBytes` 照 3.4.1 的算法）。設定頁與 LuCI 都沒有讀 `sizes` 裡的 `*Bytes` 欄位，不受影響。
+- `memory.allocator`（只有 mimalloc，系統的配置器沒有這個欄位）：`name`（`mimalloc`）、`purgeDelayMs`、`lastCollectAt`（Unix 毫秒）、
+  `lastReleasedBytes`（上一次整理量到還給系統的）、`releasedTotalBytes`（啟動以來合計）。實機對照時看「讓出後回不回得來」用。
 
 **上限與恢復**：整理一次只是把 mimalloc 手上的空頁還回去，不丟資料、不改任何結構的大小；讓出的那一輪（最快 5 秒一輪）先一次、
 每一步之後各一次，沒有讓出時 1 分鐘或 10 分鐘一次。整理後很快又要用的頁，mimalloc 照常再向系統要（多幾次缺頁），不會形成迴圈。
+透明大頁關掉只影響這個行程拿到的頁大小，不影響功能。
 
-**還沒驗證**：MT7621 實機上 `purge_delay` 0 的 CPU 代價（每筆查詢的延遲、`madvise` 次數）、128 MB 機器上讓出後可用記憶體回不回得來——由 T2 對照。
+**還沒驗證**：
+
+- D3（MT7621，128 MB 與 512 MB）實機上，3.6.1 的 mimalloc 版與 `sysalloc` 對照版：開機後閒置的實體記憶體、3.5.1 的壓測（大量新網域）跑完、
+  讓出後可用記憶體回不回得來、每筆查詢的延遲與 CPU。QEMU 模擬的 CPU 時間只能比相對值，記憶體也不含核心那邊的差異（頁表等）。
+  3.4.2／3.5.1 在 D3 量到的「一開機多 15～22 MB」在 QEMU 上重現不出來，要用實機確認。
+- `purge_delay` 0 在 MT7621 上的 CPU 代價（`madvise` 次數）：3.6.1 沒有用 0，只在環境變數 `MIMALLOC_PURGE_DELAY=0` 對照時才需要。

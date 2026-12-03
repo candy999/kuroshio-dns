@@ -10,7 +10,7 @@ cargo run -- run -c config.json
 cargo run -- query example.com -s 8.8.8.8
 ```
 
-推之前要過：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo clippy -p kuroshio --all-targets --features acme -- -D warnings`、`cargo test --workspace`。改了設定頁、公開頁或儀表板的，另外跑 `node tools/check-data-assets.js`、`node tools/site-e2e.js`、`node tools/admin-e2e.js`；改了文件的，跑 `node tools/check-doc-links.js` 檢查連結與錨點。
+推之前要過：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo clippy -p kuroshio --all-targets --features acme -- -D warnings`、`cargo test --workspace`。改了配置器（`allocator.rs`、`memgov.rs` 的配置器整理）的，另外跑 `cargo clippy -p kuroshio --all-targets --features sysalloc -- -D warnings`、`cargo test --workspace --features kuroshio/sysalloc`（見下面的[配置器](#配置器361-起)）。改了設定頁、公開頁或儀表板的，另外跑 `node tools/check-data-assets.js`、`node tools/site-e2e.js`、`node tools/admin-e2e.js`；改了文件的，跑 `node tools/check-doc-links.js` 檢查連結與錨點。
 
 | 資料夾 | 內容 |
 |---|---|
@@ -53,6 +53,7 @@ cargo run -- query example.com -s 8.8.8.8
 | 執行檔 | `x86_64-unknown-linux-musl` | `cargo zigbuild --release -p kuroshio --target …`，直接執行測試 |
 | 執行檔 | `aarch64-unknown-linux-musl`、`armv7-unknown-linux-musleabihf` | 同上，用 QEMU user-mode 實際執行 |
 | 執行檔 | `mipsel-unknown-linux-musl`、`mips-unknown-linux-musl` | 最新的 nightly（編不過時用 `MIPS_NIGHTLY_FALLBACK`），`RUSTFLAGS="-C relocation-model=static"`（MIPS 的 static-pie 一啟動就 segfault），`-Zbuild-std=std,panic_abort`，用 QEMU 實際執行 |
+| 對照用執行檔 | `mipsel-unknown-linux-musl`（`--features sysalloc`） | 跟上一列一樣編、一樣用 QEMU 執行，但用系統內建的配置器；只放在 Actions 的 Artifacts（`bin-mipsel-unknown-linux-musl-sysalloc`），**不進 Release**，給 MT7621 實機對照記憶體與 CPU（見[配置器](#配置器361-起)） |
 | Windows | `x86_64-pc-windows-msvc` | windows-latest 上 `cargo build --release -p kuroshio --features acme`（C 執行階段靜態連結，見 `.cargo/config.toml`），測服務、防火牆、IIS / HTTP.sys |
 | OpenWrt | 各套件架構 × 24.10 / 25.12 | 把上面的靜態執行檔交給 OpenWrt SDK 打包（不在 SDK 裡編 Rust），再在 OpenWrt 容器裡安裝測試、跑 LuCI |
 | 容器映像檔 | amd64（每次推送）；amd64 / arm64 / armv7（標籤） | 用上面的靜態執行檔 `docker build`，[`docker/test.sh`](../docker/test.sh) 測試；見 [Docker 使用說明](docker.md) |
@@ -87,6 +88,22 @@ RUSTFLAGS="-C relocation-model=static" \
 ```
 
 成品在 `target/<target>/release/kuroshio`，是靜態連結的單一執行檔；把它跟 `data/` 放在同一個資料夾就能用。
+
+## 配置器（3.6.1 起）
+
+| 執行檔 | 配置器 |
+|---|---|
+| Linux 各 CPU（Release 的 `kuroshio-<target>`、Linux 通用包、OpenWrt 套件、容器映像檔） | mimalloc（`libmimalloc-sys` 0.1.49 = mimalloc 3.3.2） |
+| Windows | 系統內建（照舊） |
+| `--features sysalloc` | 系統內建（musl／glibc），給對照與緊急用 |
+
+- mimalloc 是 C 程式，`libmimalloc-sys` 跟著一起編。cargo-zigbuild 用 zig 編它，各 CPU（含 MIPS 的 `-Zbuild-std`）都不必另外裝 C 編譯器；
+  直接 `cargo build`（不經 zig）在 Linux 上要有系統的 `cc`，交叉編譯要有那顆 CPU 的 C 編譯器（`CC_<target>`）。
+- 退回系統的配置器：任何一行編譯指令加 `--features sysalloc`，例如
+  `cargo zigbuild --release -p kuroshio --features sysalloc --target aarch64-unknown-linux-musl`。CI 每次都編一份 mipsel 的對照版
+  （Actions 的 Artifacts：`bin-mipsel-unknown-linux-musl-sysalloc`），**不進 Release**；Release 的附件檔名跟 3.6.0 一樣。
+- 舊的 `--features mimalloc`（3.4.1～3.6.0 的實驗開關）還接受，不再改變什麼。
+- 為什麼換、量到的記憶體與 CPU、啟動時設定的選項：[規格 09 第 15 節](spec/09-memory.md#15-配置器mimalloc360-f3361-起是-windows-以外的預設)。
 
 ## 用 QEMU 在電腦上執行其他 CPU 的執行檔
 
