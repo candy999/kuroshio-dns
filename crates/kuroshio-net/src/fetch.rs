@@ -468,7 +468,10 @@ mod tests {
         assert!(parse_url("ftp://x").is_err());
         // IPv6 沒寫埠號：位址最後一段不能當成埠號（DDNS 用 https://[位址]/ 查公網 IPv6）
         let u = parse_url("https://[2001:db8::1111]/cdn-cgi/trace").unwrap();
-        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("2001:db8::1111", 443, "/cdn-cgi/trace"));
+        assert_eq!(
+            (u.host.as_str(), u.port, u.path.as_str()),
+            ("2001:db8::1111", 443, "/cdn-cgi/trace")
+        );
         let u = parse_url("http://[2001:db8::1]").unwrap();
         assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("2001:db8::1", 80, "/"));
         assert!(parse_url("http://[2001:db8::1/x").is_err(), "少了 ]");
