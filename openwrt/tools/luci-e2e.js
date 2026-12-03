@@ -213,7 +213,8 @@ const XSS_TEXT = '<img src=x onerror=';
             core.ok && core.src.length === 1 && /\?v=\d/.test(core.src[0]) ? ok(`共用邏輯 ui-core.js 已載入（${core.src[0]}）`) : bad(`共用邏輯 ui-core.js 沒有載入：${JSON.stringify(core)}`);
         }
         // 3.6.1：「更新過濾清單」要等背景的這一次（runId）結束才顯示結果（以前讀不到 rpcd 包著的 runId，按下去就直接寫「已重新下載」）
-        if (NAME === 'kuroshio' && p === 'status') {
+        // 只在 MOCK 跑：真正的容器按下去會真的下載清單，而且簡易模式的狀態頁沒有這個按鈕
+        if (MOCK && NAME === 'kuroshio' && p === 'status') {
             await page.click('button:has-text("更新過濾清單")');
             await page.waitForFunction(() => [].some.call(document.querySelectorAll('.alert-message'), x => x.innerText.includes('過濾清單沒有變化')), null, { timeout: 8000 })
                 .then(() => ok('狀態頁：更新過濾清單等背景結束、照結果顯示（沒有變化）'), () => bad('狀態頁：更新過濾清單沒有等背景結果'));
