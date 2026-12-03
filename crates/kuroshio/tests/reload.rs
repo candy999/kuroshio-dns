@@ -790,6 +790,63 @@ fn ended_generation_is_dropped_after_traffic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------- `/api/status.reload`（3.6.1 D3：重新載入 20 次後還是 `{"at": null}`）----------------
+
+/// 管理 API 的 GET（不用登入），回傳 JSON
+fn admin_json(addr: std::net::SocketAddr, path: &str) -> Value {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out).to_string();
+    let body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("{path} 不是 JSON：{e}：{body:.200}"))
+}
+
+/// 3.6.1：`reload` 記在行程層級，重新載入之後新的一輪的 `/api/status.reload.at` 有值、次數加一。
+/// 以前只有重新載入失敗才記，成功時 `at` 一直是 `null`
+#[test]
+fn status_reload_at_after_reload() {
+    let _g = serial();
+    let dir = tmp("status-reload");
+    let cfg = cdn_config(&dir, json!({ "cdn": { "enabled": false } }));
+    let status = |cfg: &Value, reload: bool| {
+        let rt = runtime();
+        let v = rt.block_on(async {
+            let s = kuroshio::app::start(cfg).await.unwrap();
+            let admin = s.admin.expect("管理 API 有啟動");
+            let v = tokio::task::spawn_blocking(move || admin_json(admin, "/api/status")).await.unwrap();
+            if reload {
+                s.shutdown_reload().await;
+            } else {
+                s.shutdown_for(kuroshio::app::StopReason::Quit);
+            }
+            v
+        });
+        rt.shutdown_timeout(Duration::from_secs(3));
+        v["reload"].clone()
+    };
+    let before = status(&cfg, true);
+    let n0 = before["count"].as_u64().expect("有次數");
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // 上一輪用重新載入結束：新的一輪看得到時間與次數
+    let after = status(&cfg, true);
+    assert_eq!(after["count"].as_u64(), Some(n0 + 1), "{after}");
+    let at = after["at"].as_u64().unwrap_or_else(|| panic!("重新載入之後 at 有值：{after}"));
+    assert!(at + 5_000 >= t0, "at 是剛剛那一次：{at} < {t0}");
+    assert_eq!(after["usingPrevious"], false);
+    assert!(after["error"].is_null());
+    // 再一次：次數一直加、時間不往回
+    let again = status(&cfg, false);
+    assert_eq!(again["count"].as_u64(), Some(n0 + 2), "{again}");
+    assert!(again["at"].as_u64().unwrap() >= at);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------- CDN 網域資料庫的交接（3.6.0 F2）----------------
 
 /// 一輪啟動之後的 CDN 網域資料庫

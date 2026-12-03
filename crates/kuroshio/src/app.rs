@@ -1812,6 +1812,7 @@ impl Started {
     /// 這個同步版本照舊在寫完快照時直接交出快取（測試、沒有執行環境可以等的地方用）；正式的重新載入走
     /// [`Started::shutdown_reload`]，交出快取之前先停止監聽、等處理中的查詢做完
     pub fn shutdown(&self) {
+        crate::integration::note_reload();
         self.hand_over_state();
         self.shutdown_within(crate::persist::SHUTDOWN_BUDGET);
         self.hand_over_lists();
@@ -1824,6 +1825,8 @@ impl Started {
     ///    [`crate::server::QUIESCE_MAX`] 做完——它們的答案照常送出，問上游拿到的新答案也會跟著快取交出去；
     /// 3. 交出快取。之後這一輪不再收一般 DNS 的查詢，快取交出去的那一刻起每一筆都由下一輪回答
     pub async fn shutdown_reload(&self) {
+        // `/api/status.reload.at`：記在行程層級，下一輪看得到（3.6.1；以前只有失敗才記）
+        crate::integration::note_reload();
         self.hand_over_state();
         self.flush_within(crate::persist::SHUTDOWN_BUDGET);
         self.hand_over_lists();
@@ -2364,14 +2367,20 @@ fn spawn_persist_loop(
                 let _low = LowPriority::enter();
                 // CDN 網域資料的磁碟預算（3.5.0 C5）：登記之前先淘汰，這一輪要重寫的分片跟著這次登記。
                 // 只在這裡做（關機、手動儲存都不淘汰）；跟記憶體控制移出冷資料用同一把鎖，不會交錯
+                // 3.6.1：狀態目錄的空間掉到「保留 + 遲滯」以下時，CDN 網域資料先讓位（忘掉只問過一次、沒有驗證成功的網域，
+                // 變小的分片跟著這一輪寫出），過濾清單的本機副本排在後面（規格 05 第 5.6 節）
+                let short = p.lock().unwrap().space_shortfall();
+                let mut yielding = false;
                 if let Some(c) = &cdn {
                     let _g = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     c.budget_round();
+                    yielding = c.yield_space(short).0 > 0;
                 }
                 stage_sources(&p, &sources);
                 let mut p = p.lock().unwrap();
                 // 記憶體越多、留在記憶體越久；記憶體吃緊時提早寫出、放掉待寫內容
                 p.set_mem(mem_now(&reserve));
+                p.set_cdn_yielding(yielding);
                 p.check_space();
                 if let Err(e) = p.flush(crate::persist::now_secs()) {
                     warn!("寫入快照失敗：{e}");

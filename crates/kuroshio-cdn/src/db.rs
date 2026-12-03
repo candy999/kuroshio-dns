@@ -1208,6 +1208,22 @@ pub fn forgettable_stale(d: &Domain, now: u64) -> bool {
     d.hits <= 1 && d.policy() == Policy::Auto && !has_live_learning(d, now)
 }
 
+/// 有成功的結果：v4／v6 驗證通過、ECS、跨 CDN 找到台灣節點（不管到期了沒）
+pub fn has_ok(d: &Domain) -> bool {
+    d.v4.as_ref().is_some_and(|v| v.is("ok"))
+        || d.v6.as_ref().is_some_and(|v| v.is("ok"))
+        || d.ecs.as_ref().is_some_and(|e| e.is("ok"))
+        || d.cross4.as_ref().is_some_and(|c| c.is("ok"))
+}
+
+/// 儲存空間不夠時先讓位的「洪水垃圾」（3.6.1）：只問過 1 次、自動策略、沒有任何成功的結果（沒驗證過或驗證失敗）。
+/// 不看最後出現的時間：壓測、大量一次性網域湧入時它們全都是「剛出現」，磁碟預算的順位把它們排在最後（順位 4），
+/// 但它們留著的價值比過濾清單的本機副本低（副本被刪掉，下次開機要重新下載整份清單）。
+/// 驗證成功過的（每筆省下一次重新驗證）、問過 2 次以上的、手動設定策略的都不算
+pub fn space_junk(d: &Domain) -> bool {
+    d.hits <= 1 && d.policy() == Policy::Auto && !has_ok(d)
+}
+
 /// 筆數上限淘汰的組數（[`prune_group`]）
 pub const PRUNE_GROUPS: usize = 4;
 
@@ -2250,11 +2266,7 @@ impl Db {
         if age < BUDGET_RECENT_MS {
             return 4;
         }
-        let ok = d.v4.as_ref().is_some_and(|v| v.is("ok"))
-            || d.v6.as_ref().is_some_and(|v| v.is("ok"))
-            || d.ecs.as_ref().is_some_and(|e| e.is("ok"))
-            || d.cross4.as_ref().is_some_and(|c| c.is("ok"));
-        if ok {
+        if has_ok(d) {
             return if age < BUDGET_VERIFIED_FRESH_MS { 3 } else { 2 };
         }
         if d.hits <= 1 {
@@ -2375,6 +2387,72 @@ impl Db {
         let Some(pick) = self.forget_pick(rotate) else { return 0 };
         let mut left = FORGET_ONE_SHOT_MAX;
         self.forget_in(&pick, 0..self.shards, now, &mut left)
+    }
+
+    /// 第 `i` 片裡有幾筆「洪水垃圾」（[`space_junk`]）；有移出記憶體的冷資料時算 0（不知道磁碟上的那些是什麼）
+    pub fn space_junk_in(&self, i: usize) -> usize {
+        if i >= self.shards || self.has_evicted(i) {
+            return 0;
+        }
+        self.domains.shard(i).values().filter(|d| space_junk(d)).count()
+    }
+
+    /// 儲存空間不夠時讓位（3.6.1，規格 05 第 5.6 節）：這一輪要看哪些分片（`junk[i]` = [`Db::space_junk_in`]）。
+    /// 先看本來就有重要變動、反正要寫的（最多「分片數 ÷ 8」片，不多寫任何檔），再加上一次性網域最多的其他分片
+    /// （最多「分片數 ÷ 16」片，為了讓位重寫）。一片都沒有是空的
+    pub fn space_yield_pick(&self, junk: &[usize]) -> Vec<usize> {
+        let n = self.shards.min(junk.len());
+        let (cap, extra_cap) = ((self.shards / 8).max(1), (self.shards / 16).max(1));
+        let mut out: Vec<usize> = Vec::new();
+        let mut rest: Vec<(usize, usize)> = Vec::new();
+        for (i, &j) in junk.iter().enumerate().take(n) {
+            if j == 0 {
+                continue;
+            }
+            if (self.dirty || self.marks[i] == Mark::Important) && out.len() < cap {
+                out.push(i);
+            } else {
+                rest.push((j, i));
+            }
+        }
+        // 一次性網域最多的先
+        rest.sort_unstable_by(|a, b| b.cmp(a));
+        out.extend(rest.into_iter().take(extra_cap).map(|x| x.1));
+        out
+    }
+
+    /// 忘掉 `pick` 裡、`range` 這幾片的「洪水垃圾」（[`space_junk`]），最多 `left` 筆（扣掉忘掉的）；同一片裡最久沒出現的先。
+    /// 有忘掉的分片標成重要變動（這一輪寫出變小的分片）。回傳（忘掉幾筆，改了幾片）
+    pub fn space_yield_in(&mut self, pick: &[usize], range: std::ops::Range<usize>, left: &mut usize) -> (usize, usize) {
+        let (mut forgot, mut shards) = (0, 0);
+        for &i in pick {
+            if *left == 0 {
+                break;
+            }
+            if !range.contains(&i) || i >= self.shards || self.has_evicted(i) {
+                continue;
+            }
+            let mut names: Vec<(u64, Arc<str>)> = self
+                .domains
+                .shard(i)
+                .values()
+                .filter(|d| space_junk(d))
+                .map(|d| (d.last_seen, d.name.clone()))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            names.sort_unstable();
+            names.truncate(*left);
+            for (_, name) in &names {
+                self.domains.remove(name);
+            }
+            self.marks[i] = Mark::Important;
+            *left -= names.len();
+            forgot += names.len();
+            shards += 1;
+        }
+        (forgot, shards)
     }
 
     /// 這一輪要看哪些分片（`rotate` 時輪流的那幾片往後移）；一片都沒有是 None
@@ -3352,6 +3430,63 @@ mod tests {
         // 有預算時順便整理本來就要寫的分片
         put(&mut db, "o-again.example.net", 9, 1, None);
         assert_eq!(db.forget_one_shot(NOW, false), 1);
+    }
+
+    /// 3.6.1 D3：儲存空間不夠時讓位，先忘掉「洪水垃圾」（只問過 1 次、沒有成功的結果，不管多新）。
+    /// 驗證成功的、問過 2 次以上的、手動策略的不動；先看本來就要寫的分片，再加上垃圾最多的幾片（有上限）
+    #[test]
+    fn space_yield_forgets_flood_junk_first() {
+        let mut db = Db::new(100_000);
+        db.set_shards(32);
+        // 剛出現的一次性網域（壓測）：磁碟預算的順位是 4（一天內出現過），但讓位時最先忘掉
+        for i in 0..640 {
+            put(&mut db, &format!("flood{i}.example.net"), 0, 1, None);
+        }
+        put(&mut db, "failed.example.com", 0, 1, Some("fail"));
+        put(&mut db, "verified.example.com", 0, 1, Some("ok"));
+        put(&mut db, "twice.example.com", 0, 2, None);
+        put(&mut db, "manual.example.com", 0, 1, None);
+        db.set_policy("manual.example.com", Policy::Always);
+        assert!(space_junk(db.get("flood1.example.net").unwrap()));
+        assert!(space_junk(db.get("failed.example.com").unwrap()), "驗證失敗、只問過一次也算");
+        for keep in ["verified.example.com", "twice.example.com", "manual.example.com"] {
+            assert!(!space_junk(db.get(keep).unwrap()), "{keep}");
+        }
+        assert_eq!(
+            Db::budget_rank(db.get("flood1.example.net").unwrap(), NOW),
+            4,
+            "磁碟預算把它們排在最後"
+        );
+        db.take_marks(false);
+        // 只有 3 片本來就要寫：先看這 3 片，再加上垃圾最多的 32 / 16 = 2 片（為了讓位重寫）
+        for name in ["flood1.example.net", "flood2.example.net", "flood3.example.net"] {
+            db.marks[shard_of(name, 32)] = Mark::Important;
+        }
+        let important: Vec<usize> = (0..32).filter(|i| db.marks[*i] == Mark::Important).collect();
+        let junk: Vec<usize> = (0..32).map(|i| db.space_junk_in(i)).collect();
+        assert_eq!(junk.iter().sum::<usize>(), 641);
+        let pick = db.space_yield_pick(&junk);
+        assert_eq!(pick.len(), important.len() + 2, "本來就要寫的＋最多 2 片：{pick:?}");
+        assert!(important.iter().all(|i| pick.contains(i)), "本來就要寫的先看");
+        // 最多忘掉 `left` 筆
+        let mut left = 10;
+        assert_eq!(db.space_yield_in(&pick, 0..32, &mut left).0, 10);
+        assert_eq!(left, 0);
+        // 一直讓：只忘掉垃圾，要留的都在
+        for _ in 0..40 {
+            let junk: Vec<usize> = (0..32).map(|i| db.space_junk_in(i)).collect();
+            let pick = db.space_yield_pick(&junk);
+            let mut left = FORGET_ONE_SHOT_MAX;
+            db.space_yield_in(&pick, 0..32, &mut left);
+        }
+        let mut left: Vec<&str> = db.domains.keys().map(|k| &**k).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["manual.example.com", "twice.example.com", "verified.example.com"]);
+        let junk: Vec<usize> = (0..32).map(|i| db.space_junk_in(i)).collect();
+        assert!(
+            db.space_yield_pick(&junk).is_empty(),
+            "沒有垃圾了：不再挑任何分片（空間管理照原本的順序）"
+        );
     }
 
     #[test]
