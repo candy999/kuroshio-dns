@@ -28,6 +28,7 @@
 | [好友互助](community.md) | 邀請碼、好友給的資料怎麼用、資料品質 |
 | [備份、換機與分享](backup.md) | 完整備份、分享檔、匯入怎麼合併 |
 | [網域、憑證與 DDNS](domain-acme-ddns.md) | 固定網域、Let's Encrypt、自備憑證、DDNS（Cloudflare、deSEC、DuckDNS） |
+| [沒有網域怎麼辦](free-domain.md) | 免費子網域、免費網域＋Cloudflare、便宜網域＋Cloudflare 的比較與步驟 |
 | [公開頁與儀表板](dashboard.md) | 共用儀表板、CDN 連線去向、給親友的公開頁 |
 | [記憶體、Flash 與可靠性](memory-and-reliability.md) | 保留量與依序讓出、用量估算、Flash 保護、重新載入不斷線、排程與補跑 |
 | [隱私與安全](privacy.md) | 黑潮連到哪裡、管理介面的保護 |
