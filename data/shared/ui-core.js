@@ -683,7 +683,8 @@
 			caps: { multiIp: true, httpsRecord: true, txt: true, ownerMark: false, proxied: false, readBack: true },
 			steps: ['到 dynu.com 註冊（email），收信啟用帳號', '控制台「DDNS Services」新增，選一個免費的網域（例如 <名稱>.freeddns.org）', '控制台「API Credentials」複製 OAuth2 的 Client ID 與 Secret，貼到這裡'],
 			notes: ['這個名稱的 A／AAAA 整組由黑潮管理：別人手動加在同一組的 IP 會被換掉。其他名稱、其他類型（例如 TXT、MX）不會碰。',
-				'網域本身只有一個 IP 時寫在 Dynu 的主要 IP，多出口時每個 IP 一筆同名記錄（Dynu 有同名記錄時只發布記錄）；Dynu 不接受同一個名稱多筆時，自動改成只發布一個 IP。Dynu 自己的更新程式（或路由器內建的 Dynu DDNS）不要同時更新同一個名稱。']
+				'網域本身只有一個 IP 時寫在 Dynu 的主要 IP，多出口時每個 IP 一筆同名記錄（Dynu 有同名記錄時只發布記錄）；Dynu 不接受同一個名稱多筆時，自動改成只發布一個 IP。Dynu 自己的更新程式（或路由器內建的 Dynu DDNS）不要同時更新同一個名稱。',
+				'免費帳號不能加 HTTPS 記錄（Dynu 回額度不足）：黑潮自動略過、24 小時後再試，其他照常；瀏覽器第一次連線先走 HTTP/2，之後照常換成 HTTP/3。']
 		}
 	};
 	/** Dynu 常見的免費網域（名稱提示用；Dynu 也能管自己的網域，不在這裡面只提示、不擋） */

@@ -15,17 +15,22 @@
 
 ## 免費網域＋Cloudflare
 
-[DigitalPlat FreeDomain](https://github.com/DigitalPlatDev/FreeDomain) 提供免費網域：`<名稱>.dpdns.org`、`<名稱>.qzz.io`、`<名稱>.us.kg` 等。它不幫你管 DNS，只把網域交給你指定的 DNS 業者；交給 Cloudflare 之後，就跟自己買的網域一樣用。
+[DigitalPlat FreeDomain](https://github.com/DigitalPlatDev/FreeDomain) 提供免費網域：`<名稱>.dpdns.org`、`<名稱>.qzz.io`、`<名稱>.us.kg`、`<名稱>.xx.kg`、`<名稱>.qd.je`。它不幫你管 DNS，只把網域交給你指定的 DNS 業者；交給 Cloudflare 之後，就跟自己買的網域一樣用。
 
-**選哪一個**：建議 `dpdns.org` 或 `qzz.io`。`.kg` 結尾的要看 `.kg` 上層管理單位的政策，比較不穩。這幾個都在公共後綴清單（Public Suffix List）上，Cloudflare 的免費方案會把它當成一般網域收，Let's Encrypt 的發證額度也不跟別人共用。
+**選哪一個**：建議 `dpdns.org` 或 `qzz.io`。`.kg` 結尾的要看 `.kg` 上層管理單位的政策，比較不穩。`dpdns.org`、`qzz.io`、`us.kg`、`xx.kg` 都在公共後綴清單（Public Suffix List）上，Cloudflare 的免費方案會把它當成一般網域收，Let's Encrypt 的發證額度也不跟別人共用。
 
 ### 步驟
 
-1. **申請免費網域**：到 DigitalPlat 的面板（`dash.domain.digitalplat.org`）註冊帳號，申請一個名稱，例如 `<名稱>.dpdns.org`。一個帳號一個網域。
-2. **加到 Cloudflare**：到 Cloudflare 註冊帳號，「新增網域」輸入 `<名稱>.dpdns.org`，選免費（Free）方案。Cloudflare 會給兩個名稱伺服器，例如 `xxx.ns.cloudflare.com`。
-3. **把網域交給 Cloudflare**：回 DigitalPlat 的面板，名稱伺服器填 Cloudflare 給的那兩個。幾分鐘到幾小時後，Cloudflare 會顯示網域「有效（Active）」。
+DigitalPlat 申請網域時就要填名稱伺服器，所以先到 Cloudflare 拿名稱伺服器，再去申請：
+
+1. **先在 Cloudflare 加網域**：到 Cloudflare 註冊帳號，「Onboard a domain」（加入網域）輸入你想要的名稱，例如 `<名稱>.dpdns.org`，選免費（Free）方案。Cloudflare 會給兩個名稱伺服器，例如 `xxx.ns.cloudflare.com`。這時網域還不是你的，Cloudflare 會顯示「等待名稱伺服器」，沒關係。
+2. **到 DigitalPlat 申請網域**：
+   - 到 DigitalPlat 的面板（`dash.domain.digitalplat.org`）註冊帳號。註冊要填真實姓名、電話、地址（WHOIS 與帳單資料）。
+   - 申請同一個名稱，名稱伺服器填 Cloudflare 給的那兩個。
+   - 能申請幾個、要不要付費照面板上的說明（目前是用額度「slot」計算）。
+3. **等 Cloudflare 生效**：幾分鐘到幾小時後，Cloudflare 會顯示網域「有效（Active）」。
    - 可以這樣確認：`nslookup -type=NS <名稱>.dpdns.org 1.1.1.1`，回的是 Cloudflare 的名稱伺服器就好了。
-4. **建立 API Token**：Cloudflare「我的設定檔 → API Token → 建立 Token」，用「編輯區域 DNS」範本：
+4. **建立 API Token**：Cloudflare「我的設定檔 → API Token → 建立 Token」，用「編輯區域 DNS」（Edit zone DNS）範本：
    - 權限：區域 → DNS → 編輯；區域 → 區域 → 讀取；
    - 區域資源：只選這個網域。
 5. **設定黑潮**：
@@ -40,7 +45,7 @@
   - DigitalPlat 由個人經營，能維持多久不確定；
   - 免費網域常被濫用，整個結尾可能被防毒軟體、過濾清單列進去，或被上層收回；
   - 續約的規定照 DigitalPlat 的公告。
-- **想長期穩定**：買一個便宜的網域，照第 2～5 步交給 Cloudflare。網域是你自己的，不受免費服務停擺影響。很多網域第一年只要幾十元台幣，續約價格不一樣，買之前看清楚。
+- **想長期穩定**：買一個便宜的網域，在 Cloudflare 加網域、到買網域的地方把名稱伺服器改成 Cloudflare 的，再照第 3～5 步。網域是你自己的，不受免費服務停擺影響。很多網域第一年只要幾十元台幣，續約價格不一樣，買之前看清楚。
 
 ## 延伸閱讀
 
