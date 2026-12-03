@@ -86,6 +86,8 @@ pub(crate) fn detail(status: u16, j: &Value) -> String {
                 .join("; "),
         },
         Value::Array(a) => a.iter().map(|x| detail(status, x)).collect::<Vec<_>>().join("; "),
+        // 欄位錯誤常是字串陣列（`{"domain": ["…"]}`）：陣列裡的字串本身就是原因
+        Value::String(s) => s.clone(),
         _ => String::new(),
     };
     let msg = kuroshio_net::text::clean_text(&msg, 300);

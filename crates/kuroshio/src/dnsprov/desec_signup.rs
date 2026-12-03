@@ -820,6 +820,25 @@ mod tests {
     }
 
     #[test]
+    fn rejected_reason_shown() {
+        // deSEC 的欄位錯誤是字串陣列：原因要顯示出來，不能只剩「HTTP 400」
+        let why = "This domain name is unavailable.";
+        assert_eq!(
+            signup_error(&json!({ "domain": [why] }), &[]),
+            format!("deSEC 不接受這個名稱：{why}")
+        );
+        assert_eq!(
+            signup_error(&json!({ "email": ["Enter a valid email address."] }), &[]),
+            "deSEC 不接受這個 email：Enter a valid email address."
+        );
+        assert_eq!(desec::detail(400, &json!(["a", "b"])), "a; b");
+        assert_eq!(desec::detail(400, &json!([])), "HTTP 400");
+        // 原因裡出現密碼要遮掉
+        let e = signup_error(&json!({ "domain": ["bad pw-123456"] }), &["pw-123456"]);
+        assert!(!e.contains("pw-123456"), "{e}");
+    }
+
+    #[test]
     fn images() {
         assert!(valid_image("iVBORw0KGgo+/="));
         assert!(!valid_image(""));
