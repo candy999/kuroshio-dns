@@ -903,7 +903,8 @@ pub struct FilterService {
     /// 記憶體控制到了最低限度、連保護清單都暫停了（只剩自訂規則）
     suspended: AtomicBool,
     /// 暫停前清單層佔的記憶體（恢復時要有這麼多空間的 1.3 倍）
-    suspended_bytes: Mutex<u64>,
+    /// 暫停前清單層的（大小，規則數）
+    suspended_bytes: Mutex<(u64, u64)>,
     /// 本機副本（快照寫入器設定好才有）
     copies: OnceLock<ListCopies>,
     /// 只用副本建的時候，因為沒有副本而這次沒載入的清單（下一次更新一定下載）
@@ -1016,17 +1017,28 @@ pub fn pick_shed(order: &[usize], sizes: &[u64], target: u64) -> Vec<usize> {
     out
 }
 
-/// 一次要恢復幾份（3.5.0 C3）：從最後停用的開始（`bytes` 是停用順序），取到合計 × 1.3 ≤ `room` 為止；
-/// 至少 1 份（記憶體控制已經確認最後一份放得下；同以前一次一份的條件）。回傳份數（從尾端算）
-pub fn pick_restore(bytes: &[u64], room: u64) -> usize {
-    let mut acc: u128 = 0;
+/// 重建清單層時比現在多用的尖峰（bytes）：建置中的新清單層（建好的大小 `new_bytes`）＋建置暫存
+/// （每條規則 [`BUILD_BYTES_PER_RULE`]，`new_rules` 是新清單層的規則數）；舊的一份在換上之前一直在，所以不扣。
+///
+/// 恢復停用的清單（3.6.1）：以前只估「恢復的那幾份建好的大小」，沒算重建當下新舊兩份並存與解析的暫存，
+/// 小機器上可用記憶體停在保留量附近時，恢復一次就掉回「真的不足」、幾秒後又停用（D3 128 MB 壓測：每 3.5 分鐘來回一次）。
+/// 這個估計是保守的：HaGeZi TIF 完整版 105 萬條實測常駐 9 MB、建置尖峰約 19 MB，這裡估 9 + 105 萬 × 16 B ≈ 25 MB
+pub fn rebuild_peak(new_bytes: u64, new_rules: u64) -> u64 {
+    new_bytes.saturating_add(new_rules.saturating_mul(BUILD_BYTES_PER_RULE))
+}
+
+/// 一次要恢復幾份（3.5.0 C3；3.6.1 起算重建的尖峰）：從最後停用的開始（`lists` 是停用順序的（估計大小，規則數）），
+/// 取到「重建尖峰 × 1.3 ≤ `room`」為止。尖峰 = [`rebuild_peak`]（目前清單層 `base` 加上恢復的這幾份）。
+/// 至少 1 份（記憶體控制已經用同一套估計確認最後一份放得下）。回傳份數（從尾端算）
+pub fn pick_restore(lists: &[(u64, u64)], base: (u64, u64), room: u64) -> usize {
+    let (mut bytes, mut rules) = base;
     let mut n = 0;
-    for &b in bytes.iter().rev() {
-        let next = acc + b as u128;
-        if n > 0 && next * 13 / 10 > room as u128 {
+    for &(b, r) in lists.iter().rev() {
+        let (nb, nr) = (bytes.saturating_add(b), rules.saturating_add(r));
+        if n > 0 && rebuild_peak(nb, nr) as u128 * 13 / 10 > room as u128 {
             break;
         }
-        acc = next;
+        (bytes, rules) = (nb, nr);
         n += 1;
     }
     n
@@ -1099,7 +1111,7 @@ impl FilterService {
             allowance: OnceLock::new(),
             build_room: OnceLock::new(),
             suspended: AtomicBool::new(false),
-            suspended_bytes: Mutex::new(0),
+            suspended_bytes: Mutex::new((0, 0)),
             copies: OnceLock::new(),
             missing: Mutex::new(Vec::new()),
             update_run: Mutex::new(UpdateRun::default()),
@@ -2296,7 +2308,13 @@ impl FilterService {
 
     /// 暫停前清單層的大小
     pub fn suspended_bytes(&self) -> u64 {
-        *self.suspended_bytes.lock().unwrap()
+        self.suspended_bytes.lock().unwrap().0
+    }
+
+    /// 恢復全部清單（重新建一份暫停前的清單層）要多少記憶體（3.6.1：重建的尖峰 [`rebuild_peak`]）
+    pub fn resume_peak(&self) -> u64 {
+        let (b, r) = *self.suspended_bytes.lock().unwrap();
+        rebuild_peak(b, r)
     }
 
     /// 記憶體控制的最後一步（規格 09）：暫停全部清單，包括保護清單——只在不讓出來連轉送都會失敗時。
@@ -2304,7 +2322,7 @@ impl FilterService {
     pub fn suspend_all(&self) -> u64 {
         self.suspended.store(true, Ordering::Relaxed);
         let bytes = self.lists_bytes();
-        *self.suspended_bytes.lock().unwrap() = bytes;
+        *self.suspended_bytes.lock().unwrap() = (bytes, self.list_rules());
         *self.lists.write().unwrap() = Arc::new(Filter::empty());
         warn!(
             "記憶體嚴重不足：暫停全部過濾清單（含保護清單，約 {} KB），只剩自訂規則；DNS 轉送照常",
@@ -2336,9 +2354,21 @@ impl FilterService {
         self.unloaded.lock().unwrap().clone()
     }
 
-    /// 下一份要恢復的清單需要多少記憶體（最後停用的先恢復——它的優先順序最高）
-    pub fn next_restore_bytes(&self) -> Option<u64> {
-        self.unloaded.lock().unwrap().last().map(|u| u.bytes)
+    /// 恢復最後停用的 `n` 份要多少記憶體（3.6.1：重建的尖峰 [`rebuild_peak`]，不只是建好的大小）；沒有停用的清單時 None
+    pub fn restore_peak(&self, n: usize) -> Option<u64> {
+        let list = self.unloaded.lock().unwrap();
+        if list.is_empty() {
+            return None;
+        }
+        let take = &list[list.len().saturating_sub(n.max(1))..];
+        let (b, r) = take
+            .iter()
+            .fold((0u64, 0u64), |(b, r), u| (b.saturating_add(u.bytes), r.saturating_add(u.rules)));
+        drop(list);
+        Some(rebuild_peak(
+            self.lists_bytes().saturating_add(b),
+            self.list_rules().saturating_add(r),
+        ))
     }
 
     /// 清單層重建了幾次（開機以來）
@@ -2442,8 +2472,8 @@ impl FilterService {
         }
         let batch: Vec<Unloaded> = {
             let mut list = self.unloaded.lock().unwrap();
-            let bytes: Vec<u64> = list.iter().map(|u| u.bytes).collect();
-            let n = pick_restore(&bytes, room);
+            let sizes: Vec<(u64, u64)> = list.iter().map(|u| (u.bytes, u.rules)).collect();
+            let n = pick_restore(&sizes, (self.lists_bytes(), self.list_rules()), room);
             let at = list.len() - n;
             list.split_off(at)
         };
@@ -3182,13 +3212,24 @@ mod tests {
         assert_eq!(pick_shed(&[2, 3], &sizes, 25), [2], "照給的順序");
         assert!(pick_shed(&[], &sizes, 10).is_empty());
         // 恢復：最後停用的先
-        let b = [100, 50, 30, 20];
-        assert_eq!(pick_restore(&b, 0), 1, "至少 1 份");
-        assert_eq!(pick_restore(&b, 65), 2, "(20 + 30) × 1.3 = 65");
-        assert_eq!(pick_restore(&b, 64), 1);
-        assert_eq!(pick_restore(&b, u64::MAX), 4);
-        assert_eq!(pick_restore(&[], 100), 0);
-        assert_eq!(pick_restore(&[u64::MAX, u64::MAX], u64::MAX), 1, "不溢位");
+        let b = [(100, 0), (50, 0), (30, 0), (20, 0)];
+        assert_eq!(pick_restore(&b, (0, 0), 0), 1, "至少 1 份");
+        assert_eq!(pick_restore(&b, (0, 0), 65), 2, "(20 + 30) × 1.3 = 65");
+        assert_eq!(pick_restore(&b, (0, 0), 64), 1);
+        assert_eq!(pick_restore(&b, (0, 0), u64::MAX), 4);
+        assert_eq!(pick_restore(&[], (0, 0), 100), 0);
+        assert_eq!(pick_restore(&[(u64::MAX, 0), (u64::MAX, 0)], (0, 0), u64::MAX), 1, "不溢位");
+        // 3.6.1：算重建的尖峰：留著的清單層（新的一份要整個重建）＋建置暫存（每條 16 bytes）
+        let b = [(1000, 100), (1000, 100)];
+        let one = rebuild_peak(3000 + 1000, 200 + 100);
+        assert_eq!(one, 4000 + 300 * BUILD_BYTES_PER_RULE);
+        let two = rebuild_peak(5000, 400);
+        assert_eq!(pick_restore(&b, (3000, 200), two * 13 / 10), 2);
+        assert_eq!(pick_restore(&b, (3000, 200), two * 13 / 10 - 1), 1);
+        assert!(
+            one * 13 / 10 > 1300,
+            "以前只估恢復的那一份 × 1.3（1,300 bytes），沒算新舊並存與暫存"
+        );
     }
 
     /// 數讀了多少位元組的來源

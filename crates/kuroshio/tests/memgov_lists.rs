@@ -203,7 +203,8 @@ async fn unload_many_rolls_back_on_failure() {
     assert_eq!(f.unload_many(u64::MAX, None).await.unwrap().len(), 5);
 }
 
-/// 恢復：從最後停用的開始，取到合計 × 1.3 ≤ 空間（至少 1 份），重建一次
+/// 恢復：從最後停用的開始，取到重建尖峰 × 1.3 ≤ 空間（至少 1 份），重建一次。
+/// 3.6.1：尖峰算整個新清單層（留著的 + 恢復的）與建置暫存（每條 16 bytes），不只是恢復的那幾份
 #[tokio::test]
 async fn restore_many_fits_room_and_rebuilds_once() {
     use std::sync::atomic::Ordering;
@@ -211,9 +212,15 @@ async fn restore_many_fits_room_and_rebuilds_once() {
     f.unload_many(u64::MAX, None).await.unwrap();
     let u = f.unloaded();
     let (tele, a4) = (u[4].bytes, u[3].bytes);
+    let two = f.restore_peak(2).unwrap();
+    assert_eq!(
+        f.restore_peak(1).unwrap(),
+        kuroshio::filtering::rebuild_peak(f.lists_bytes() + tele, f.list_rules() + u[4].rules)
+    );
+    assert!(two > (tele + a4) * 2, "尖峰比恢復的那兩份大得多：{two} vs {}", tele + a4);
     let r0 = f.rebuild_count();
     // 空間只夠遙測 + 廣告4
-    let v = f.restore_many((tele + a4) * 13 / 10 + 1).await.unwrap();
+    let v = f.restore_many(two * 13 / 10 + 1).await.unwrap();
     assert_eq!(names(&v), ["廣告4", "遙測"], "依停用順序列出");
     assert_eq!(f.rebuild_count(), r0 + 1, "兩份一起、重建一次");
     assert!(f.check("tele1.example", 1).unwrap().block && f.check("ad1.example", 1).unwrap().block);
@@ -244,13 +251,12 @@ async fn restore_then_pressure_again_backs_off() {
     let mut now = 1000;
     g.tick(reading(30 * MB), now).await.unwrap();
     assert_eq!(f.unloaded().len(), 5);
-    // 空間只夠一次恢復一份（每份大小差不多）
-    let one = f.unloaded().iter().map(|u| u.bytes).max().unwrap();
-    let ok = reading(150 * MB + one * 15 / 10);
+    // 空間只夠一次恢復一份（每份大小差不多；3.6.1 起看重建的尖峰，恢復一份之後下一份的尖峰也跟著變大）
+    let ok = |f: &kuroshio::filtering::FilterService| reading(150 * MB + f.restore_peak(1).unwrap_or(0) * 14 / 10);
     let mut times = Vec::new();
     while times.len() < 2 && now < 10_000 {
         now += 5;
-        if g.tick(ok, now).await.as_deref() == Some("restore:filter") {
+        if g.tick(ok(&f), now).await.as_deref() == Some("restore:filter") {
             times.push(now);
         }
     }
@@ -267,7 +273,7 @@ async fn restore_then_pressure_again_backs_off() {
     let mut times = Vec::new();
     while times.len() < 2 && now < 20_000 {
         now += 5;
-        if g.tick(ok, now).await.as_deref() == Some("restore:filter") {
+        if g.tick(ok(&f), now).await.as_deref() == Some("restore:filter") {
             times.push(now);
         }
     }
