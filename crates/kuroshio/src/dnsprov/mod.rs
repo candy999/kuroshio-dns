@@ -673,6 +673,24 @@ pub fn is_throttled(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Throttled>())
 }
 
+/// 這個帳號不能用這項功能（例如 Dynu 免費帳號不能新增 HTTPS 記錄）：不是暫時的錯誤，呼叫端改成「略過」、隔一天再試，
+/// 不算 DDNS 失敗（不拉長檢查間隔）。內容是給使用者看的說明
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// 錯誤是「這個帳號不能用這項功能」的話，回傳說明
+pub fn unavailable(e: &anyhow::Error) -> Option<String> {
+    e.chain().find_map(|c| c.downcast_ref::<Unavailable>()).map(|u| u.0.clone())
+}
+
 /// 錯誤訊息裡不能有 token：萬一出現就遮掉
 pub fn scrub(msg: String, token: &str) -> String {
     if token.len() >= 4 && msg.contains(token) {

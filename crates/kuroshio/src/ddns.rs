@@ -350,7 +350,12 @@ struct Memory {
     foreign_warned: HashSet<String>,
     /// 連續失敗的次數（業者 API 錯誤；被限制請求頻率不算）
     fails: u32,
+    /// 這個帳號不能新增 HTTPS 記錄（例如 Dynu 免費帳號）：（說明, 到什麼時候以前不再試）。重新載入後重試
+    https_off: Option<(String, Instant)>,
 }
+
+/// 帳號不能新增 HTTPS 記錄時，多久再試一次
+pub const HTTPS_OFF_RETRY: Duration = Duration::from_secs(86400);
 
 pub struct Ddns {
     pub cfg: Config,
@@ -909,11 +914,30 @@ impl Ddns {
                         .get(&key)
                         .map(|(_, at, _)| at.elapsed() < Duration::from_secs(86400))
                         .unwrap_or(false);
-                    if force || !fresh {
+                    // 帳號不能新增 HTTPS 記錄：24 小時內不再試（手動「立即更新」照樣試一次），一直寫在「略過」
+                    let off = {
+                        let mut m = self.mem.lock().unwrap();
+                        if m.https_off.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                            m.https_off = None;
+                        }
+                        m.https_off.as_ref().map(|(note, _)| note.clone())
+                    };
+                    if let Some(note) = off.filter(|_| !force) {
+                        skipped.push(json!({ "what": "httpsRecord", "note": note }));
+                    } else if force || !fresh {
                         match prov.https(&name, &target, &value).await {
                             Ok(action) => {
-                                self.mem.lock().unwrap().last.insert(key, (String::new(), Instant::now(), false));
+                                let mut m = self.mem.lock().unwrap();
+                                m.last.insert(key, (String::new(), Instant::now(), false));
+                                m.https_off = None;
+                                drop(m);
                                 results.push(json!({ "name": name, "type": "HTTPS", "ok": true, "action": action }));
+                            }
+                            Err(e) if dnsprov::unavailable(&e).is_some() => {
+                                let note = dnsprov::unavailable(&e).unwrap_or_default();
+                                warn!("DDNS {name} HTTPS 記錄：{note}");
+                                self.mem.lock().unwrap().https_off = Some((note.clone(), Instant::now() + HTTPS_OFF_RETRY));
+                                skipped.push(json!({ "what": "httpsRecord", "note": note }));
                             }
                             Err(e) => {
                                 if dnsprov::is_throttled(&e) {

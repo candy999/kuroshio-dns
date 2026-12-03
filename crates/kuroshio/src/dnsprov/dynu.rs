@@ -10,7 +10,8 @@
 //! - 記錄沒有註解：`ddns.records` 裡的名稱，它的 A / AAAA **整組由黑潮管理**；其他名稱、其他類型一律不碰
 //! - 同一個名稱多筆被 Dynu 拒絕時：那一族改成只放一個 IP（同 DuckDNS，寫進 `skipped`），24 小時後再試一次多筆
 //! - HTTPS 記錄：`recordType: "HTTPS"`、`svcPriority`、`targetName`、`svcParams`（`[{ "type": "ALPN", "alpnIds": [...] },
-//!   { "type": "Port", "port": N }, { "type": "NoDefaultALPN" }]`）
+//!   { "type": "Port", "port": N }, { "type": "NoDefaultALPN" }]`）。實測：免費帳號新增 HTTPS 記錄回 HTTP 503
+//!   `Quota Exception`：當成「這個帳號不能用」（[`super::Unavailable`]），DDNS 寫進「略過」、隔天再試
 //! - ACME：TXT 記錄（`textData`）逐筆新增、刪除，同一個名稱可以同時有兩筆（網域本身加萬用字元）
 //! - Dynu 的錯誤可能是 HTTP 狀態碼，也可能是 200 加上 `exception: { statusCode, type, message }`：兩種都當錯誤
 //! - 錯誤訊息只寫業者名稱、方法、路徑與 Dynu 回的訊息；Client ID、Secret、bearer 不進日誌、錯誤訊息與狀態
@@ -460,19 +461,29 @@ impl Dynu {
                 && svc_canon(&ps) == svc_canon(&params)
                 && r["state"].as_bool() != Some(false)
         };
-        match recs.first() {
-            None => {
-                self.call("POST", &format!("/dns/{}/record", root.id), Some(&body)).await?;
-                Ok("created")
-            }
-            Some(r) if same(r) => Ok("unchanged"),
+        let (path, action) = match recs.first() {
+            None => (format!("/dns/{}/record", root.id), "created"),
+            Some(r) if same(r) => return Ok("unchanged"),
             Some(r) => {
                 let rid = r["id"].as_u64().ok_or_else(|| anyhow!("記錄沒有 id"))?;
-                self.call("POST", &format!("/dns/{}/record/{rid}", root.id), Some(&body)).await?;
-                Ok("updated")
+                (format!("/dns/{}/record/{rid}", root.id), "updated")
             }
+        };
+        match self.call_raw("POST", &path, Some(&body)).await? {
+            Ok(_) => Ok(action),
+            // 免費帳號不能新增 HTTPS 記錄：不是暫時的錯誤，DDNS 改成「略過」、隔一天再試
+            Err(e) if e.quota() => Err(anyhow::Error::new(super::Unavailable(https_quota_note(&e)))),
+            Err(e) => bail!("Dynu API POST {}：{}", shown(&path), e.text()),
         }
     }
+}
+
+/// 帳號不能新增 HTTPS 記錄時給使用者看的說明（寫在 DDNS 狀態的「略過」）
+fn https_quota_note(e: &ApiErr) -> String {
+    format!(
+        "Dynu 不讓這個帳號新增 HTTPS 記錄（{}，免費帳號沒有這個額度）：瀏覽器第一次連線先走 HTTP/2，之後照常換成 HTTP/3；24 小時後再試",
+        e.text()
+    )
 }
 
 /// 錯誤訊息裡的路徑：不含查詢字串
@@ -502,7 +513,9 @@ fn api_err(status: u16, j: &Value) -> Option<ApiErr> {
     let clean = |s: &str| kuroshio_net::text::clean_text(s, 200);
     Some(ApiErr {
         code,
-        kind: clean(ex["type"].as_str().unwrap_or("")),
+        // 實際的 Dynu 把種類放在最外層（`{"statusCode":501,"type":"Argument Exception","message":"Invalid."}`）；
+        // OpenAPI 規格寫在 `exception` 裡：兩種都認
+        kind: clean(ex["type"].as_str().or(j["type"].as_str()).unwrap_or("")),
         msg: clean(ex["message"].as_str().or(j["message"].as_str()).unwrap_or("")),
     })
 }
@@ -519,6 +532,10 @@ impl ApiErr {
     /// 「參數不對」一類的錯誤（新增同名的第二筆被拒時，可能回這種）
     fn rejected(&self) -> bool {
         matches!(self.code, 400 | 409 | 422 | 501) || ["Argument", "Validation"].iter().any(|k| self.kind.starts_with(k))
+    }
+    /// 帳號的額度不夠（實測：免費帳號新增 HTTPS 記錄回 HTTP 503 `Quota Exception`，同一個帳號的 TXT 照常能加）
+    fn quota(&self) -> bool {
+        self.kind.to_ascii_lowercase().starts_with("quota")
     }
 }
 

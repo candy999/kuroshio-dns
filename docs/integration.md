@@ -1021,9 +1021,9 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 - **整組由黑潮管理**：Dynu 的記錄沒有註解，`ddns.records` 裡的名稱，它的 A／AAAA 全部當成黑潮的；其他名稱、其他類型不碰。`caps.ownerMark` 是 `false`。
 - **同名多筆被拒**：新增同一個名稱的第二筆被 Dynu 拒絕（參數錯誤一類的回應）時，那一族改成只發布一個 IP，`caps.multiIp` 變成 `false`，`skipped` 多 `{ "what": "multiIp", "note": "Dynu 不接受同一個名稱多筆 IPv4，其他出口沒有發布（只發布 …；24 小時後再試多筆）" }`；24 小時後再試一次（重新載入也會重試）。被拒的那一輪 `records[]` 有一筆 `action: "error"`。
 - **TTL**：`ddns.ttl = 1` 用網域物件上的 `ttl`（不改它）；其他值照填。`records[]` 多 `ttl`（實際用的）。
-- **HTTPS 記錄**：`recordType: "HTTPS"`、`svcPriority: 1`、`targetName`（DoH 在 443 是 `.`，其他埠是網域本身）、`svcParams`（`{ "type": "ALPN", "alpnIds": ["h3","h2"] }`、`{ "type": "Port", "port": 8443 }`、`{ "type": "NoDefaultALPN" }`），TTL 300，一天確認一次。
+- **HTTPS 記錄**：`recordType: "HTTPS"`、`svcPriority: 1`、`targetName`（DoH 在 443 是 `.`，其他埠是網域本身）、`svcParams`（`{ "type": "ALPN", "alpnIds": ["h3","h2"] }`、`{ "type": "Port", "port": 8443 }`、`{ "type": "NoDefaultALPN" }`），TTL 300，一天確認一次。免費帳號新增 HTTPS 記錄時 Dynu 回 HTTP 503 `Quota Exception`（實測；同一個帳號的 TXT 照常能加）：`skipped` 多 `{ "what": "httpsRecord", "note": "Dynu 不讓這個帳號新增 HTTPS 記錄（Quota Exception：Failed.（503），免費帳號沒有這個額度）：…；24 小時後再試" }`，不算 DDNS 失敗（不拉長檢查間隔），24 小時內不再試（手動「立即更新」、重新載入會再試一次）。
 - **ACME**：`POST /dns/<id>/record`（`recordType: "TXT"`、`nodeName: "_acme-challenge[.<子名稱>]"`、`textData`、TTL 90），回傳的 `id` 用來刪除（`DELETE /dns/<id>/record/<記錄 id>`）；同一個名稱可以同時兩筆（網域本身加萬用字元）。`acme.propagationSec = 0` 時等 60 秒。
-- **錯誤**：Dynu 有時回 HTTP 200 但內容是 `exception: { statusCode, type, message }`，一樣當錯誤；429 照共用的做法（`Retry-After`，沒給 60 秒，最多 1 小時）。錯誤訊息寫「Dynu API <方法> <路徑>：<type>：<message>（<代碼>）」。
+- **錯誤**：Dynu 有時回 HTTP 200 但內容是 `exception: { statusCode, type, message }`，一樣當錯誤；實際的錯誤是 HTTP 狀態碼加最外層的 `{ statusCode, type, message }`（例如 `501 Argument Exception`、`503 Quota Exception`），兩種寫法都認；429 照共用的做法（`Retry-After`，沒給 60 秒，最多 1 小時）。錯誤訊息寫「Dynu API <方法> <路徑>：<type>：<message>（<代碼>）」。
 
 ## 3.6.1 的修正
 

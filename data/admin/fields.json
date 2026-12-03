@@ -428,7 +428,7 @@
           "widget": "dnsProvider",
           "widgetAfter": "ddns.provider",
           "fields": [
-            { "key": "ddns.provider", "type": "select", "label": "DNS 業者", "help": "DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「憑證」另外選）。沒有自己的網域：用 DuckDNS（免費，用 GitHub 或 Google 帳號登入就能拿到名稱），要多出口或 HTTPS 記錄用 Dynu（免費，用 email 註冊）。deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有 deSEC 帳號的照常可以用。每家的能力不一樣，選了之後下面會列出註冊步驟與這家沒有的功能。", "options": [
+            { "key": "ddns.provider", "type": "select", "label": "DNS 業者", "help": "DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「憑證」另外選）。沒有自己的網域：用 DuckDNS（免費，用 GitHub 或 Google 帳號登入就能拿到名稱），要多出口用 Dynu（免費，用 email 註冊；免費帳號不能加 HTTPS 記錄）。deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有 deSEC 帳號的照常可以用。每家的能力不一樣，選了之後下面會列出註冊步驟與這家沒有的功能。", "options": [
               { "value": "cloudflare", "label": "Cloudflare（自己的網域）" },
               { "value": "duckdns", "label": "DuckDNS（免費 <名稱>.duckdns.org）" },
               { "value": "dynu", "label": "Dynu（免費 <名稱>.dynu.net 等）" },

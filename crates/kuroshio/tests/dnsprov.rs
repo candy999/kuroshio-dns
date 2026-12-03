@@ -604,6 +604,8 @@ struct DynuMock {
     throttle: Option<u32>,
     /// POST /dns/<id> 收到的內容
     domain_posts: Vec<Value>,
+    /// 免費帳號：新增 HTTPS 記錄回 HTTP 503 Quota Exception（實測的寫法：種類在最外層，不在 exception 裡）
+    quota_https: bool,
 }
 
 impl Default for DynuMock {
@@ -623,6 +625,7 @@ impl Default for DynuMock {
             reject_multi: false,
             throttle: None,
             domain_posts: Vec::new(),
+            quota_https: false,
         }
     }
 }
@@ -731,6 +734,13 @@ async fn dynu_mock(st: Arc<Mutex<DynuMock>>) -> SocketAddr {
             ("POST", "/record") => {
                 let t = v["recordType"].as_str().unwrap().to_string();
                 let node = v["nodeName"].as_str().unwrap().to_string();
+                if st.quota_https && t == "HTTPS" {
+                    return (
+                        503,
+                        String::new(),
+                        json!({ "statusCode": 503, "type": "Quota Exception", "message": "Failed." }).to_string(),
+                    );
+                }
                 if st.reject_multi && (t == "A" || t == "AAAA") {
                     let (flag, addr) = if t == "A" {
                         ("ipv4", "ipv4Address")
@@ -950,6 +960,55 @@ async fn dynu_https_records() {
         s.https("_8443._https").unwrap()["svcParams"],
         json!([{ "type": "ALPN", "alpnIds": ["h3"] }, { "type": "NoDefaultALPN" }, { "type": "Port", "port": 8444 }])
     );
+}
+
+/// 實測：Dynu 免費帳號新增 HTTPS 記錄回 HTTP 503 `Quota Exception`（TXT 照常能加）。寫進「略過」、不算 DDNS 失敗
+/// （檢查間隔不拉長），24 小時內不再試；手動「立即更新」照樣試一次；A 記錄照常
+#[tokio::test]
+async fn dynu_https_quota() {
+    let st = Arc::new(Mutex::new(DynuMock {
+        quota_https: true,
+        ..Default::default()
+    }));
+    let addr = dynu_mock(st.clone()).await;
+    let nics: Nics = Arc::new(Mutex::new(vec![iface("wan", &["203.0.113.5"])]));
+    let mut c = dynu_cfg(addr, &["wan"]);
+    c.https_record = Some(DYNU_DOMAIN.into());
+    let d = ddns_with(c, &nics);
+    let rec_path = format!("POST /dns/{DYNU_ID_NUM}/record");
+    let tries = |s: &DynuMock| s.calls.iter().filter(|c| **c == rec_path).count();
+    let note_of = |r: &Value| {
+        r["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["what"] == "httpsRecord")
+            .map(|s| s["note"].as_str().unwrap().to_string())
+    };
+    for i in 0..4 {
+        let r = d.update(false).await;
+        no_dynu_secret(&r.to_string());
+        assert!(r["error"].is_null(), "第 {i} 輪：{r}");
+        let recs = r["records"].as_array().unwrap();
+        assert!(recs.iter().all(|x| x["type"] != "HTTPS" && x["ok"] == true), "第 {i} 輪：{r}");
+        let note = note_of(&r).expect("寫在略過");
+        assert!(
+            note.starts_with("Dynu 不讓這個帳號新增 HTTPS 記錄（Quota Exception：Failed.（503），免費帳號沒有這個額度）"),
+            "{note}"
+        );
+        assert_eq!(tries(&st.lock().unwrap()), 1, "24 小時內只試一次（第 {i} 輪）");
+    }
+    assert_eq!(st.lock().unwrap().domain["ipv4Address"], "203.0.113.5", "A 照常寫在主要 IP");
+    assert_eq!(d.next_wait(), d.cfg.interval, "不算失敗：檢查間隔不拉長");
+    // 手動「立即更新」：照樣試一次
+    let r = d.update(true).await;
+    assert_eq!(tries(&st.lock().unwrap()), 2);
+    assert!(note_of(&r).is_some(), "{r}");
+    // 帳號升級之後（不再回 Quota Exception）：手動更新就寫得進去，「略過」消失
+    st.lock().unwrap().quota_https = false;
+    let r = d.update(true).await;
+    assert!(note_of(&r).is_none(), "{r}");
+    assert!(st.lock().unwrap().https("").is_some());
 }
 
 /// ACME 的 TXT：同一個名稱兩筆（網域本身與萬用字元）、回傳的 id 拿來刪；只刪自己的

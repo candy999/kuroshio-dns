@@ -6,7 +6,7 @@
 
 | 做法 | 花費 | 功能 | 穩定度 | 設定 |
 |---|---|---|---|---|
-| **免費子網域**（DuckDNS、Dynu） | 免費 | DuckDNS 只能放一個 IP、沒有 HTTPS 記錄；Dynu 全部支援 | 看業者 | 最簡單：註冊、複製 token，貼到黑潮 |
+| **免費子網域**（DuckDNS、Dynu） | 免費 | DuckDNS 只能放一個 IP、沒有 HTTPS 記錄；Dynu 能放多個 IP（免費帳號不能加 HTTPS 記錄） | 看業者 | 最簡單：註冊、複製 token，貼到黑潮 |
 | **免費網域＋Cloudflare** | 免費 | 全部支援（多 IP、IPv6、HTTPS 記錄、憑證） | 看免費網域的提供者 | 多幾步：網域交給 Cloudflare 管 |
 | **便宜網域＋Cloudflare** | 一年幾十到幾百元 | 全部支援 | 網域是你自己的 | 同上 |
 
