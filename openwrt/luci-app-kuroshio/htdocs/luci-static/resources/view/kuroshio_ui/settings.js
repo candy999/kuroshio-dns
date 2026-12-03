@@ -782,7 +782,7 @@ return view.extend({
 		o.rmempty = false;
 		// 改回固定網域時，底下的設定留著（之後再打開不用重填）
 		var dd = function(opt) { opt.depends('enabled', '1'); opt.retain = true; return opt; };
-		o = dd(s.option(form.DynamicList, 'record', _('要更新的記錄'), _('完整網域名稱，例如 home.example.com。空白 = 用綁定網域。記錄不存在會自動建立。DuckDNS 填 <名稱>.duckdns.org、Dynu 填 <名稱>.dynu.net（或 Dynu 帳號裡的其他網域）、deSEC 填 <名稱>.dedyn.io。')));
+		o = dd(s.option(form.DynamicList, 'record', _('要更新的記錄'), _('完整網域名稱，例如 home.example.com。空白 = 用綁定網域。記錄不存在會自動建立。DuckDNS 填 <名稱>.duckdns.org、Dynu 填 <名稱>.freeddns.org 等（或 Dynu 帳號裡的其他網域）、deSEC 填 <名稱>.dedyn.io。')));
 		o.datatype = 'hostname';
 		// DuckDNS 只能更新 duckdns.org 底下的名稱：擋下來；deSEC、Dynu 也能管自己的網域：只在上面的說明提示
 		o.validate = function(sid, v) {

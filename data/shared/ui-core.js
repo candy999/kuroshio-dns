@@ -678,17 +678,21 @@
 		},
 		// 3.6.1 P8：OAuth2 的 Client ID＋Secret（兩個欄位；OpenWrt 的 acme.sh dns_dynu 用同一組）
 		dynu: {
-			label: 'Dynu', option: 'Dynu（免費 <名稱>.dynu.net 等）', tokenLabel: 'Dynu Secret', idLabel: 'Dynu Client ID', zone: 'dynu.net',
+			label: 'Dynu', option: 'Dynu（免費 <名稱>.freeddns.org 等）', tokenLabel: 'Dynu Secret', idLabel: 'Dynu Client ID', zone: 'freeddns.org',
 			site: 'https://www.dynu.com/', siteText: 'dynu.com',
 			caps: { multiIp: true, httpsRecord: true, txt: true, ownerMark: false, proxied: false, readBack: true },
-			steps: ['到 dynu.com 註冊（email），收信啟用帳號', '控制台「DDNS Services」新增，選一個免費的網域（例如 <名稱>.dynu.net）', '控制台「API Credentials」複製 OAuth2 的 Client ID 與 Secret，貼到這裡'],
+			steps: ['到 dynu.com 註冊（email），收信啟用帳號', '控制台「DDNS Services」新增，選一個免費的網域（例如 <名稱>.freeddns.org）', '控制台「API Credentials」複製 OAuth2 的 Client ID 與 Secret，貼到這裡'],
 			notes: ['這個名稱的 A／AAAA 整組由黑潮管理：別人手動加在同一組的 IP 會被換掉。其他名稱、其他類型（例如 TXT、MX）不會碰。',
 				'網域本身只有一個 IP 時寫在 Dynu 的主要 IP，多出口時每個 IP 一筆同名記錄（Dynu 有同名記錄時只發布記錄）；Dynu 不接受同一個名稱多筆時，自動改成只發布一個 IP。Dynu 自己的更新程式（或路由器內建的 Dynu DDNS）不要同時更新同一個名稱。']
 		}
 	};
 	/** Dynu 常見的免費網域（名稱提示用；Dynu 也能管自己的網域，不在這裡面只提示、不擋） */
-	var DYNU_ZONES = ['dynu.net', 'dynuddns.net', 'freeddns.org', 'mywire.org', 'ddnsfree.com', 'ddnsgeek.com', 'giize.com', 'gleeze.com',
-		'kozow.com', 'loseyourip.com', 'ooguy.com', 'theworkpc.com', 'webredirect.org', 'accesscam.org', 'camdvr.org', 'casacam.net'];
+	// 2026-12 實測 Dynu 控制台「DDNS Services」的下拉選單：前 12 個免費帳號能選；接著是要付費（Members only）與只給企業帳號
+	// （dynu.net、dynu.org）的
+	var DYNU_ZONES = ['accesscam.org', 'camdvr.org', 'ddnsfree.com', 'ddnsgeek.com', 'ezgateway.net', 'freeddns.org', 'gleeze.com',
+		'loseyourip.com', 'mywire.org', 'theworkpc.com', 'webredirect.org', 'xubi.org',
+		'1cooldns.com', 'bumbleshrimp.com', 'ddnsguru.com', 'dynuddns.com', 'dynuddns.net', 'mysynology.net', 'roxa.org', 'xn--tt-8ja.net',
+		'yyuyy.com', 'dynu.net', 'dynu.org'];
 	/** 能力不足的功能（順序固定）與原因；%s = 業者名稱 */
 	var DNS_LIMITS = [
 		['multiIp', '%s 只能放一個 IP，多出口時只發布預設路由的（有勾選出口時用第一個偵測成功的）'],
@@ -756,7 +760,7 @@
 				}
 			} else if (p === 'dynu') {
 				if (!dynuName(bare)) {
-					out.push({ name: n, block: false, text: format(t('%s 不是常見的 Dynu 免費網域（例如 dynu.net）：Dynu 也能管自己的網域（網域要先加進這個 Dynu 帳號），確定這個名稱在你的 Dynu 帳號裡就不用改'), [n]) });
+					out.push({ name: n, block: false, text: format(t('%s 不是常見的 Dynu 免費網域（例如 freeddns.org）：Dynu 也能管自己的網域（網域要先加進這個 Dynu 帳號），確定這個名稱在你的 Dynu 帳號裡就不用改'), [n]) });
 				}
 			} else if (p === 'cloudflare') {
 				if (under(bare, 'dedyn.io')) out.push({ name: n, block: false, text: format(t('%s 是 deSEC 的名稱：DNS 業者要選 deSEC'), [n]) });

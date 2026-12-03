@@ -1006,7 +1006,7 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 
 ### Dynu（3.6.1 起）
 
-第四家 DNS 業者（規格 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 7B 節）：免費的 `<名稱>.dynu.net` 等子網域，也能管自己的網域。API 是 `https://api.dynu.com/v2`（`ddns.api` 可以覆寫，測試用）。
+第四家 DNS 業者（規格 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 7B 節）：免費的 `<名稱>.freeddns.org` 等子網域，也能管自己的網域。API 是 `https://api.dynu.com/v2`（`ddns.api` 可以覆寫，測試用）。
 
 | 設定鍵 | 預設 | 說明 |
 |---|---|---|

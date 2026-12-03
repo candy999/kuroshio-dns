@@ -1,7 +1,7 @@
 //! DNS 業者介面（3.6.0 P1，規格 12 第 2 節）：DDNS 與內建 ACME 共用
 //!
 //! - 業者：Cloudflare（自己的網域）、deSEC（`<名稱>.dedyn.io`）、DuckDNS（`<名稱>.duckdns.org`）、
-//!   Dynu（`<名稱>.dynu.net` 等，3.6.1）
+//!   Dynu（`<名稱>.freeddns.org` 等，3.6.1）
 //! - 以「一個名稱、一種類型的一整組記錄」為單位：先讀（[`DnsProvider::read`]），用純函式 [`plan`] 算出每筆要怎麼做，
 //!   再交給業者照計畫寫入（[`DnsProvider::apply`]：Cloudflare、Dynu 逐筆、deSEC 整組 `PUT`、DuckDNS 一次更新）
 //! - 共用的錯誤處理：HTTP 429 照 `Retry-After`（沒給就 60 秒，最多 1 小時），這段期間這個業者的請求全部延後；

@@ -77,7 +77,7 @@ kuroshio\
 ```
 
 - Cloudflare API Token 權限：Zone → DNS → Edit、Zone → Zone → Read。申請好的憑證放在設定資料夾的 `cert.pem`、`key.pem`，剩下的天數少於效期的 1/3（90 天的憑證是 30 天）自動續期，續期後不用重啟。
-- 沒有自己的網域：DNS 業者改用 DuckDNS（免費 `<名稱>.duckdns.org`）、Dynu（免費 `<名稱>.dynu.net` 等）或 deSEC（免費 `<名稱>.dedyn.io`），見[網域、憑證與 DDNS](guide/domain-acme-ddns.md#選哪一家)。
+- 沒有自己的網域：DNS 業者改用 DuckDNS（免費 `<名稱>.duckdns.org`）、Dynu（免費 `<名稱>.freeddns.org` 等）或 deSEC（免費 `<名稱>.dedyn.io`），見[網域、憑證與 DDNS](guide/domain-acme-ddns.md#選哪一家)。
 - 網域的 IP 會變（浮動 IP）：加上 `"ddns": { "enabled": true }`，用同一把 Token 自動更新 Cloudflare 的 A 記錄。
 - 已經有憑證（例如 win-acme 產生的 PEM）：不要開 `acme`，改寫 `"tls": { "cert": "...", "key": "..." }`，見範例 D。
 - `site.enabled` 是給親友看的設定說明頁（`https://dns.example.net/`），不需要可以拿掉。

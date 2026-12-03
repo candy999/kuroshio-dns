@@ -611,7 +611,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         const provOpts = await page.$$eval(`${provSel} option`, os => os.map(o => o.textContent));
         const provIds = await page.$$eval(`${provSel} option`, os => os.map(o => o.value).filter(Boolean));
         check(provOpts.some(o => /deSEC（免費 <名稱>\.dedyn\.io）/.test(o)) && provOpts.some(o => /DuckDNS（免費 <名稱>\.duckdns\.org）/.test(o))
-            && provOpts.some(o => /Dynu（免費 <名稱>\.dynu\.net 等）/.test(o)) && provIds.join(',') === 'cloudflare,duckdns,dynu,desec',
+            && provOpts.some(o => /Dynu（免費 <名稱>\.freeddns\.org 等）/.test(o)) && provIds.join(',') === 'cloudflare,duckdns,dynu,desec',
             '業者下拉選單：四家（Cloudflare、DuckDNS、Dynu、deSEC）', provOpts.join(' / '));
         check(await page.isHidden(field('ddns.apiId')), 'Client ID 欄位只有 Dynu 顯示');
         await page.selectOption(provSel, 'duckdns');
@@ -645,7 +645,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         check(/不是常見的 Dynu 免費網域/.test(await page.textContent(`${field('ddns.records')} .name-hint`)) && !(await page.isVisible(`${field('ddns.records')} .err-text`))
             && !(await page.isDisabled('#btn-save')), '選 Dynu：不在 Dynu 的免費網域底下只提示、不擋');
         await page.fill(`${field('ddns.records')} textarea`, 'example.dynu.net');
-        check(!(await page.locator(`${field('ddns.records')} .name-hint`).count()), '選 Dynu：<名稱>.dynu.net 沒有提示');
+        check(!(await page.locator(`${field('ddns.records')} .name-hint`).count()), '選 Dynu：Dynu 的網域（example.dynu.net）沒有提示');
         await shot('06e2-provider-dynu');
         await page.selectOption(provSel, 'desec');
         check(await page.isHidden(field('ddns.apiId')), '換成 deSEC：Client ID 欄位收起來（不會送給別家）');

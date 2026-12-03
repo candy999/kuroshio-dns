@@ -1,4 +1,4 @@
-//! Dynu（3.6.1 P8，規格 12 第 7B 節）：免費的 `<名稱>.dynu.net` 等子網域，也可以管自己的網域
+//! Dynu（3.6.1 P8，規格 12 第 7B 節）：免費的 `<名稱>.freeddns.org` 等子網域（`dynu.net` 只給企業帳號），也可以管自己的網域
 //!
 //! - 網址 `https://api.dynu.com/v2`（`ddns.api` 可以覆寫，測試用）；欄位照 Dynu 的 OpenAPI 規格（`Dynu.API.OAS`）
 //! - 認證：OAuth2 的 Client ID＋Secret，`GET /oauth2/token` 用 Basic 認證拿 bearer（8 小時有效）。bearer 只記在記憶體，

@@ -198,7 +198,7 @@ WantedBy=multi-user.target
 
 ### Padavan（padavan-tw）：DNS 業者與憑證（3.6.0 起）
 
-3.6.0 起 DDNS 與憑證的 DNS 驗證除了 Cloudflare（自己的網域），還能用 deSEC（免費 `<名稱>.dedyn.io`）與 DuckDNS（免費 `<名稱>.duckdns.org`）；3.6.1 起再加 Dynu（免費 `<名稱>.dynu.net` 等）。規格見 [12-v3.6.0.md](docs/spec/12-v3.6.0.md) 第 5、6、7B 節，使用說明見[網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md)。
+3.6.0 起 DDNS 與憑證的 DNS 驗證除了 Cloudflare（自己的網域），還能用 deSEC（免費 `<名稱>.dedyn.io`）與 DuckDNS（免費 `<名稱>.duckdns.org`）；3.6.1 起再加 Dynu（免費 `<名稱>.freeddns.org` 等）。規格見 [12-v3.6.0.md](docs/spec/12-v3.6.0.md) 第 5、6、7B 節，使用說明見[網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md)。
 
 - **韌體要多打包** acme.sh 的 `dnsapi/dns_desec.sh`、`dnsapi/dns_duckdns.sh`、`dnsapi/dns_dynu.sh`（3.6.1；各幾 KB；`dns_cf.sh` 照舊）。
 - **DDNS**：UCI 文字檔照 OpenWrt 的鍵寫，黑潮就會自己做 DDNS（多出口的多個 IP、HTTPS 記錄；DuckDNS 只能放一個 IP、沒有 HTTPS 記錄）。每家的 token 分開存，換業者時不會蓋掉另一家的：
