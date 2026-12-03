@@ -652,6 +652,22 @@ impl DynuMock {
         v.sort();
         v
     }
+    /// 名稱伺服器實際回的（實測：網域本身有同名記錄時只回記錄，主要 IP 被蓋掉；沒有記錄才回主要 IP）
+    fn served(&self, t: &str) -> Vec<String> {
+        let recs = self.of("", t);
+        if !recs.is_empty() {
+            return recs;
+        }
+        let (flag, addr) = if t == "A" {
+            ("ipv4", "ipv4Address")
+        } else {
+            ("ipv6", "ipv6Address")
+        };
+        match self.domain[addr].as_str() {
+            Some(ip) if self.domain[flag] == true && !ip.is_empty() => vec![ip.to_string()],
+            _ => Vec::new(),
+        }
+    }
     fn https(&self, node: &str) -> Option<Value> {
         self.records
             .iter()
@@ -799,7 +815,8 @@ fn no_dynu_secret(s: &str) {
     }
 }
 
-/// 網域本身：第一個 IP 寫在主要 IP，多出口的其他 IP 加成記錄；子名稱全部用記錄；一樣不寫；IP 換了只改那一筆
+/// 網域本身多出口：每個 IP 一筆記錄（實測：有同名記錄時主要 IP 被蓋掉），主要 IP 寫其中一個；子名稱全部用記錄；
+/// 一樣不寫；IP 換了只改那一筆；剩一個 IP 時改回主要 IP、記錄刪掉
 #[tokio::test]
 async fn dynu_ddns_primary_and_records() {
     let st = Arc::new(Mutex::new(DynuMock::default()));
@@ -824,12 +841,13 @@ async fn dynu_ddns_primary_and_records() {
         assert_eq!(s.issued, 1, "bearer 記在記憶體，只拿一次");
         assert_eq!(
             s.domain["ipv4Address"], "198.51.100.7",
-            "主要 IP（Dynu 建立時的 192.0.2.1）改成第一個 IP"
+            "主要 IP（Dynu 建立時的 192.0.2.1）改成這一組裡的一個 IP"
         );
-        assert_eq!(s.of("", "A"), vec!["203.0.113.5"], "多出口的其他 IP 加成記錄（子名稱空白）");
+        assert_eq!(s.of("", "A"), vec!["198.51.100.7", "203.0.113.5"], "多出口：每個 IP 一筆記錄（子名稱空白）");
+        assert_eq!(s.served("A"), vec!["198.51.100.7", "203.0.113.5"], "兩個出口都發布出去");
         assert_eq!(s.of("home", "A"), vec!["198.51.100.7", "203.0.113.5"], "子名稱全部用記錄");
         assert_eq!(s.of("", "TXT"), vec!["v=spf1 -all"], "別的類型不碰");
-        assert_eq!(s.writes(), 4);
+        assert_eq!(s.writes(), 5, "網域本身兩筆記錄＋主要 IP、home 兩筆記錄：{:?}", s.calls);
         let post = &s.domain_posts[0];
         assert_eq!(
             (&post["group"], &post["ipv4WildcardAlias"], &post["ipv4"]),
@@ -865,9 +883,23 @@ async fn dynu_ddns_primary_and_records() {
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(w.iter().all(|c| c.starts_with("POST /dns/8358362/record/")), "就地更新：{w:?}");
         assert_eq!(s.domain["ipv4Address"], "198.51.100.7");
-        assert_eq!(s.of("", "A"), vec!["203.0.113.88"]);
+        assert_eq!(s.served("A"), vec!["198.51.100.7", "203.0.113.88"]);
         assert_eq!(s.of("home", "A"), vec!["198.51.100.7", "203.0.113.88"]);
     }
+
+    // 只剩一個出口：改回主要 IP，網域本身的記錄刪掉（不然記錄會蓋過主要 IP）
+    nics.lock().unwrap().truncate(1);
+    let mut c1 = dynu_cfg(addr, &["wan1"]);
+    c1.records = vec![DYNU_DOMAIN.into()];
+    c1.gone_runs = 1;
+    let r = ddns_with(c1, &nics).update(false).await;
+    {
+        let s = st.lock().unwrap();
+        assert!(s.of("", "A").is_empty(), "{r}");
+        assert_eq!(s.domain["ipv4Address"], "203.0.113.88");
+        assert_eq!(s.served("A"), vec!["203.0.113.88"]);
+    }
+    nics.lock().unwrap().push(iface("wan2", &["198.51.100.7"]));
 
     // TTL 有填照填
     let mut c = dynu_cfg(addr, &["wan1", "wan2"]);
@@ -898,7 +930,8 @@ async fn dynu_family_off() {
         let s = st.lock().unwrap();
         assert_eq!(s.domain["ipv6"], true, "{r}");
         assert!(s.domain["ipv6Address"].as_str().is_some_and(|a| a.starts_with("2001:db8::")));
-        assert_eq!(s.of("", "AAAA").len(), 1);
+        assert_eq!(s.of("", "AAAA"), vec!["2001:db8::5", "2001:db8::7"], "多出口：每個 IP 一筆記錄");
+        assert_eq!(s.served("AAAA").len(), 2);
     }
     c.ipv6 = false;
     let r = ddns_with(c, &nics).update(false).await;
@@ -910,6 +943,7 @@ async fn dynu_family_off() {
     assert_eq!(s.domain["ipv6"], false, "主要 IPv6 關掉開關");
     assert_eq!(s.domain["ttl"], 120, "清除時不動網域的 TTL");
     assert!(s.of("", "AAAA").is_empty(), "AAAA 記錄刪除");
+    assert!(s.served("AAAA").is_empty(), "外面查不到 AAAA");
     assert_eq!(s.domain["ipv4"], true, "IPv4 不動");
     assert_eq!(s.of("", "TXT"), vec!["v=spf1 -all"]);
 }

@@ -1017,7 +1017,7 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 
 - **認證**：`GET /oauth2/token` 用 Basic 認證（Client ID:Secret）換 bearer（8 小時有效），只記在記憶體，到期前 10 分鐘或收到 401 時重拿一次。Client ID、Secret、bearer 不出現在日誌、狀態、錯誤訊息；`/api/config` 照舊把 `apiToken` 遮成 `********`（`apiId` 不算密鑰，照常顯示）。
 - **找網域**：`GET /dns/getroot/<名稱>`（結果記在記憶體）；找不到時往上一層再找（最多 4 層，`_acme-challenge.…`、`_8443._https.…` 這類不存在的名稱用得到）。找不到時錯誤寫「這個 Dynu 帳號沒有 <名稱> 所屬的網域（請確認名稱與 Client ID／Secret）」。
-- **DDNS**：網域本身的第一個 IP 寫在網域物件的 `ipv4Address`／`ipv6Address`（`POST /dns/<id>`，只改 IP、`ipv4`／`ipv6` 開關與 TTL，其他欄位照讀回來的送回去），多出口的其他 IP 加成 A／AAAA 記錄（`/dns/<id>/record`，`nodeName` 空白）；子名稱全部用記錄，一筆一個 IP，IP 換了只改那一筆（`POST /dns/<id>/record/<記錄 id>`）。關掉一族時，網域本身的主要 IP 關掉開關（`ipv4`／`ipv6 = false`）、記錄刪除。
+- **DDNS**：網域本身只有一個 IP 時寫在網域物件的 `ipv4Address`／`ipv6Address`（`POST /dns/<id>`，只改 IP、`ipv4`／`ipv6` 開關與 TTL，其他欄位照讀回來的送回去），同名的 A／AAAA 記錄刪掉；多出口（兩個以上）時每個 IP 一筆 A／AAAA 記錄（`/dns/<id>/record`，`nodeName` 空白），主要 IP 開著、寫這一組裡的一個 IP（實測：同一個名稱有 A／AAAA 記錄時，Dynu 的名稱伺服器只回記錄，「主要 IP」被蓋掉；兩筆以上的同名記錄會一起回；讀回來對帳時，有同名記錄就只看記錄）；子名稱全部用記錄，一筆一個 IP，IP 換了只改那一筆（`POST /dns/<id>/record/<記錄 id>`）。關掉一族時，網域本身的主要 IP 關掉開關（`ipv4`／`ipv6 = false`）、記錄刪除。
 - **整組由黑潮管理**：Dynu 的記錄沒有註解，`ddns.records` 裡的名稱，它的 A／AAAA 全部當成黑潮的；其他名稱、其他類型不碰。`caps.ownerMark` 是 `false`。
 - **同名多筆被拒**：新增同一個名稱的第二筆被 Dynu 拒絕（參數錯誤一類的回應）時，那一族改成只發布一個 IP，`caps.multiIp` 變成 `false`，`skipped` 多 `{ "what": "multiIp", "note": "Dynu 不接受同一個名稱多筆 IPv4，其他出口沒有發布（只發布 …；24 小時後再試多筆）" }`；24 小時後再試一次（重新載入也會重試）。被拒的那一輪 `records[]` 有一筆 `action: "error"`。
 - **TTL**：`ddns.ttl = 1` 用網域物件上的 `ttl`（不改它）；其他值照填。`records[]` 多 `ttl`（實際用的）。

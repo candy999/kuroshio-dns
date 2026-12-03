@@ -4,9 +4,10 @@
 //! - 認證：OAuth2 的 Client ID＋Secret，`GET /oauth2/token` 用 Basic 認證拿 bearer（8 小時有效）。bearer 只記在記憶體，
 //!   到期前 10 分鐘或收到 401 時重拿一次；重拿也失敗就照共用的錯誤處理（下一輪再試）
 //! - 找所屬的網域：`GET /dns/getroot/<名稱>` → 網域 `id`、`domainName`、`node`（子名稱）。找不到時往上一層再找（最多 4 層）
-//! - 網域本身有「主要 IP」（網域物件的 `ipv4Address` / `ipv6Address`，開關是 `ipv4` / `ipv6`）：第一個 IP 寫在這裡
-//!   （`POST /dns/<id>`，只改 IP、開關與 TTL，其他欄位照讀回來的送回去），多出口的其他 IP 加成 A / AAAA 記錄（子名稱空白）。
-//!   子名稱全部用記錄（`/dns/<id>/record`，一筆一個 IP，每筆有自己的 `id`）
+//! - 網域本身有「主要 IP」（網域物件的 `ipv4Address` / `ipv6Address`，開關是 `ipv4` / `ipv6`；`POST /dns/<id>`，只改 IP、
+//!   開關與 TTL，其他欄位照讀回來的送回去）。實測：同一個名稱有 A / AAAA 記錄時，Dynu 的名稱伺服器只回記錄、主要 IP 被蓋掉。
+//!   所以網域本身只有一個 IP 時寫在主要 IP；多出口（兩個以上）時每個 IP 一筆記錄（子名稱空白），主要 IP 寫第一個 IP
+//!   （記錄沒了才生效）。子名稱全部用記錄（`/dns/<id>/record`，一筆一個 IP，每筆有自己的 `id`）
 //! - 記錄沒有註解：`ddns.records` 裡的名稱，它的 A / AAAA **整組由黑潮管理**；其他名稱、其他類型一律不碰
 //! - 同一個名稱多筆被 Dynu 拒絕時：那一族改成只放一個 IP（同 DuckDNS，寫進 `skipped`），24 小時後再試一次多筆
 //! - HTTPS 記錄：`recordType: "HTTPS"`、`svcPriority`、`targetName`、`svcParams`（`[{ "type": "ALPN", "alpnIds": [...] },
@@ -105,6 +106,15 @@ fn norm_ip(s: &str) -> String {
         .parse::<IpAddr>()
         .map(|i| i.to_string())
         .unwrap_or_else(|_| s.trim().to_string())
+}
+
+/// A / AAAA 記錄的位址（沒有位址欄位時看 `content`）
+fn rec_ip(r: &Value, rtype: RType) -> String {
+    r[primary_keys(rtype).1]
+        .as_str()
+        .or(r["content"].as_str())
+        .map(norm_ip)
+        .unwrap_or_default()
 }
 
 fn ttl_of(v: &Value) -> Option<u32> {
@@ -442,6 +452,122 @@ impl Dynu {
         Value::Object(m)
     }
 
+    /// 新增一筆 A / AAAA 記錄。`count` = 這個名稱、這種類型現在已經有幾筆：有了還被拒（參數錯誤一類）就是 Dynu 不接受
+    /// 同一個名稱多筆，這一族改成只放一個 IP，24 小時後再試
+    async fn create_record(&self, name: &str, root: &Root, rtype: RType, ip: &str, ttl: u32, count: usize) -> Result<()> {
+        let body = Self::record_body(root, rtype, ip, ttl);
+        match self.call_raw("POST", &format!("/dns/{}/record", root.id), Some(&body)).await? {
+            Ok(_) => Ok(()),
+            Err(e) if count >= 1 && e.rejected() => {
+                self.single.lock().unwrap()[fam(rtype)] = Some(Instant::now() + SINGLE_RETRY);
+                warn!(
+                    "DDNS {name} {}：Dynu 不接受同一個名稱多筆記錄，改成只發布一個 IP（{}）",
+                    rtype.as_str(),
+                    e.text()
+                );
+                bail!(
+                    "Dynu 不接受同一個名稱多筆 {} 記錄，下一輪改成只發布一個 IP（{}）",
+                    rtype.as_str(),
+                    e.text()
+                );
+            }
+            Err(e) => bail!("Dynu API POST /dns/{}/record：{}", root.id, e.text()),
+        }
+    }
+
+    /// 網域本身：照計畫執行之後的一整組 IP（`plan.final_set()`）對帳，回傳寫了幾次。
+    ///
+    /// 實測（3.6.1）：同一個名稱有記錄時，Dynu 的名稱伺服器只回記錄，網域物件上的主要 IP 被蓋掉；兩筆以上的同名記錄會一起回。
+    /// 所以：
+    /// - 一個 IP：寫在主要 IP，同名記錄全部刪掉；
+    /// - 兩個以上：每個 IP 一筆記錄（IP 換了就地改那一筆），主要 IP 開著、寫這一組裡的一個 IP（有記錄時被蓋掉，記錄沒了才生效）；
+    /// - 沒有（這一族關掉）：主要 IP 關掉開關，記錄刪掉。
+    ///
+    /// 順序：先讓要留下的 IP 都發布出去，再刪多的，中間不會整組空掉
+    async fn apply_apex(&self, name: &str, rtype: RType, root: &Root, plan: &Plan) -> Result<u32> {
+        let ttl = plan.settings.ttl;
+        let want = plan.final_set();
+        let (flag, addr) = primary_keys(rtype);
+        let dom = self.domain(root.id).await?;
+        let p_on = dom[flag].as_bool() != Some(false);
+        let p_ip = dom[addr].as_str().map(norm_ip).unwrap_or_default();
+        let ttl_differs = |t: Option<u32>| ttl > 1 && t != Some(ttl);
+        let p_stale = |ip: &str| !p_on || p_ip != ip || ttl_differs(ttl_of(&dom));
+        let mut recs: Vec<(u64, String, bool)> = self
+            .records_of(root, rtype.as_str())
+            .await?
+            .iter()
+            .filter_map(|r| {
+                let ok = r["state"].as_bool() != Some(false) && !ttl_differs(ttl_of(r));
+                r["id"].as_u64().map(|id| (id, rec_ip(r, rtype), ok))
+            })
+            .collect();
+        // 要刪的排前面（不在這一組的先刪）
+        recs.sort_by_key(|(_, ip, _)| want.contains(ip));
+        let mut writes = 0;
+        if want.len() <= 1 {
+            let wrote = match want.first() {
+                Some(ip) if p_stale(ip) => {
+                    self.set_primary(root.id, rtype, Some(ip), ttl).await?;
+                    true
+                }
+                None if p_on => {
+                    self.set_primary(root.id, rtype, None, ttl).await?;
+                    true
+                }
+                _ => false,
+            };
+            writes += u32::from(wrote);
+            for (id, _, _) in &recs {
+                self.call("DELETE", &format!("/dns/{}/record/{id}", root.id), None).await?;
+                writes += 1;
+            }
+            return Ok(writes);
+        }
+        let mut used: Vec<u64> = Vec::new();
+        let mut missing: Vec<&String> = Vec::new();
+        for ip in &want {
+            match recs.iter().find(|(id, r_ip, _)| r_ip == ip && !used.contains(id)) {
+                Some((id, _, ok)) => {
+                    used.push(*id);
+                    if !ok {
+                        let body = Self::record_body(root, rtype, ip, ttl);
+                        self.call("POST", &format!("/dns/{}/record/{id}", root.id), Some(&body)).await?;
+                        writes += 1;
+                    }
+                }
+                None => missing.push(ip),
+            }
+        }
+        // 這個名稱現在有幾筆（沒有記錄時，開著的主要 IP 算一筆）：判斷「同名第二筆被拒」用
+        let mut count = recs.len().max(usize::from(p_on && !p_ip.is_empty()));
+        for ip in missing {
+            // 不在這一組的舊記錄就地改（IP 換了只改那一筆）；沒有舊記錄才新增
+            match recs.iter().find(|(id, _, _)| !used.contains(id)) {
+                Some((id, _, _)) => {
+                    used.push(*id);
+                    let body = Self::record_body(root, rtype, ip, ttl);
+                    self.call("POST", &format!("/dns/{}/record/{id}", root.id), Some(&body)).await?;
+                }
+                None => {
+                    self.create_record(name, root, rtype, ip, ttl, count).await?;
+                    count += 1;
+                }
+            }
+            writes += 1;
+        }
+        // 主要 IP：開著、是這一組裡的一個 IP 就不動（有記錄時被蓋掉，只剩一個 IP 時才用得到）
+        if !p_on || !want.contains(&p_ip) || ttl_differs(ttl_of(&dom)) {
+            self.set_primary(root.id, rtype, Some(&want[0]), ttl).await?;
+            writes += 1;
+        }
+        for (id, _, _) in recs.iter().filter(|(id, _, _)| !used.contains(id)) {
+            self.call("DELETE", &format!("/dns/{}/record/{id}", root.id), None).await?;
+            writes += 1;
+        }
+        Ok(writes)
+    }
+
     /// HTTPS 記錄：沒有就建立、不一樣就改第一筆。回傳 `created` / `updated` / `unchanged`
     pub async fn https_upsert(&self, name: &str, target: &str, value: &str) -> Result<&'static str> {
         let root = self.root(name).await?;
@@ -554,30 +680,16 @@ impl DnsProvider for Dynu {
         }
     }
 
-    /// 網域本身：主要 IP（開關開著、有位址時）＋子名稱空白的記錄；子名稱：那個子名稱的記錄。停用中的記錄 TTL 寫 0（計畫會把它改回啟用）
+    /// 網域本身：同名記錄有的話就是那些記錄（Dynu 有記錄時只回記錄，主要 IP 被蓋掉），沒有的話是主要 IP（開關開著、有位址時）；
+    /// 子名稱：那個子名稱的記錄。停用中的記錄 TTL 寫 0（計畫會把它改回啟用）
     async fn read(&self, name: &str, rtype: RType) -> Result<Option<Vec<Rec>>> {
         let root = self.root(name).await?;
         let dom = self.read_domain(root.id).await?;
         let def_ttl = ttl_of(&dom).unwrap_or(0);
         let mut out = Vec::new();
-        if root.node.is_empty() {
-            let (flag, addr) = primary_keys(rtype);
-            let ip = dom[addr].as_str().map(norm_ip).unwrap_or_default();
-            if dom[flag].as_bool() != Some(false) && !ip.is_empty() {
-                out.push(Rec {
-                    id: Some(PRIMARY.into()),
-                    ttl: def_ttl,
-                    ..Rec::new(&ip)
-                });
-            }
-        }
         for r in self.records_of(&root, rtype.as_str()).await? {
             let Some(rid) = r["id"].as_u64() else { continue };
-            let ip = r[primary_keys(rtype).1]
-                .as_str()
-                .or(r["content"].as_str())
-                .map(norm_ip)
-                .unwrap_or_default();
+            let ip = rec_ip(&r, rtype);
             if ip.is_empty() {
                 continue;
             }
@@ -592,10 +704,21 @@ impl DnsProvider for Dynu {
                 ..Rec::new(&ip)
             });
         }
+        if root.node.is_empty() && out.is_empty() {
+            let (flag, addr) = primary_keys(rtype);
+            let ip = dom[addr].as_str().map(norm_ip).unwrap_or_default();
+            if dom[flag].as_bool() != Some(false) && !ip.is_empty() {
+                out.push(Rec {
+                    id: Some(PRIMARY.into()),
+                    ttl: def_ttl,
+                    ..Rec::new(&ip)
+                });
+            }
+        }
         Ok(Some(out))
     }
 
-    /// 逐筆呼叫（順序照計畫）。網域本身：主要 IP 空著時，建立的第一個 IP 放在主要 IP；主要 IP 要拿掉時關掉開關
+    /// 網域本身照計畫執行之後的一整組 IP 對帳（[`Self::apply_apex`]）；子名稱逐筆呼叫（順序照計畫）
     async fn apply(&self, name: &str, rtype: RType, plan: &Plan) -> std::result::Result<Applied, ApplyError> {
         let mut out = Applied::default();
         if !plan.has_writes() {
@@ -603,19 +726,17 @@ impl DnsProvider for Dynu {
             return Ok(out);
         }
         let root = self.root(name).await?;
+        if root.node.is_empty() {
+            return match self.apply_apex(name, rtype, &root, plan).await {
+                Ok(writes) => Ok(Applied {
+                    done: plan.ops.len(),
+                    writes,
+                    action: None,
+                }),
+                Err(error) => Err(ApplyError { done: 0, error }),
+            };
+        }
         let ttl = plan.settings.ttl;
-        let is_primary = |r: &Rec| r.id.as_deref() == Some(PRIMARY);
-        // 主要 IP 這一輪之後還在用嗎（不在用的話，建立的第一個 IP 放在主要 IP，取代「拿掉主要 IP」）
-        let primary_dropped = plan.ops.iter().any(|o| matches!(o, Op::Delete { rec, .. } if is_primary(rec)));
-        let primary_now = if root.node.is_empty() {
-            let dom = self.domain(root.id).await?;
-            let (flag, addr) = primary_keys(rtype);
-            dom[flag].as_bool() != Some(false) && dom[addr].as_str().is_some_and(|s| !s.trim().is_empty())
-        } else {
-            true // 子名稱沒有主要 IP
-        };
-        let mut primary_free = root.node.is_empty() && (!primary_now || primary_dropped);
-        let mut primary_taken = false;
         // 這一組現在有幾筆（判斷「同名第二筆被拒」用）
         let mut count = plan
             .ops
@@ -631,45 +752,14 @@ impl DnsProvider for Dynu {
         for (i, op) in plan.ops.iter().enumerate() {
             let r: Result<bool> = async {
                 match op {
-                    Op::Update { rec, content, .. } if is_primary(rec) => {
-                        self.set_primary(root.id, rtype, Some(content), ttl).await?;
-                    }
                     Op::Update { rec, content, .. } => {
                         let body = Self::record_body(&root, rtype, content, ttl);
                         self.call("POST", &format!("/dns/{}/record/{}", root.id, id_of(rec)?), Some(&body))
                             .await?;
                     }
-                    Op::Create { content } if primary_free => {
-                        self.set_primary(root.id, rtype, Some(content), ttl).await?;
-                        primary_free = false;
-                        primary_taken = true;
-                        count += 1;
-                    }
                     Op::Create { content } => {
-                        let body = Self::record_body(&root, rtype, content, ttl);
-                        match self.call_raw("POST", &format!("/dns/{}/record", root.id), Some(&body)).await? {
-                            Ok(_) => count += 1,
-                            Err(e) if count >= 1 && e.rejected() => {
-                                // 同一個名稱多筆被拒：這一族改成只放一個 IP，24 小時後再試
-                                self.single.lock().unwrap()[fam(rtype)] = Some(Instant::now() + SINGLE_RETRY);
-                                warn!(
-                                    "DDNS {name} {}：Dynu 不接受同一個名稱多筆記錄，改成只發布一個 IP（{}）",
-                                    rtype.as_str(),
-                                    e.text()
-                                );
-                                bail!(
-                                    "Dynu 不接受同一個名稱多筆 {} 記錄，下一輪改成只發布一個 IP（{}）",
-                                    rtype.as_str(),
-                                    e.text()
-                                );
-                            }
-                            Err(e) => bail!("Dynu API POST /dns/{}/record：{}", root.id, e.text()),
-                        }
-                    }
-                    // 建立的 IP 已經放進主要 IP：不用再拿掉
-                    Op::Delete { rec, .. } if is_primary(rec) && primary_taken => return Ok(false),
-                    Op::Delete { rec, .. } if is_primary(rec) => {
-                        self.set_primary(root.id, rtype, None, ttl).await?;
+                        self.create_record(name, &root, rtype, content, ttl, count).await?;
+                        count += 1;
                     }
                     Op::Delete { rec, .. } => {
                         self.call("DELETE", &format!("/dns/{}/record/{}", root.id, id_of(rec)?), None)
