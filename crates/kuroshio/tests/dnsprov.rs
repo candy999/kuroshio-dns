@@ -843,7 +843,11 @@ async fn dynu_ddns_primary_and_records() {
             s.domain["ipv4Address"], "198.51.100.7",
             "主要 IP（Dynu 建立時的 192.0.2.1）改成這一組裡的一個 IP"
         );
-        assert_eq!(s.of("", "A"), vec!["198.51.100.7", "203.0.113.5"], "多出口：每個 IP 一筆記錄（子名稱空白）");
+        assert_eq!(
+            s.of("", "A"),
+            vec!["198.51.100.7", "203.0.113.5"],
+            "多出口：每個 IP 一筆記錄（子名稱空白）"
+        );
         assert_eq!(s.served("A"), vec!["198.51.100.7", "203.0.113.5"], "兩個出口都發布出去");
         assert_eq!(s.of("home", "A"), vec!["198.51.100.7", "203.0.113.5"], "子名稱全部用記錄");
         assert_eq!(s.of("", "TXT"), vec!["v=spf1 -all"], "別的類型不碰");
