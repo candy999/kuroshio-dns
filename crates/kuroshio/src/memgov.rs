@@ -959,8 +959,11 @@ pub const FLAP_GIVE_UP: u32 = 3;
 /// 配置器的整理紀錄（用 mimalloc 時，3.6.0 F3；[`Governor::set_allocator`] 沒有設定時一直是空的）
 #[derive(Debug, Clone, Copy, Default)]
 struct AllocStat {
-    /// 上一次整理之後的「其他」（RSS − 分項加總）：估計配置器留著多少的基準（[`allocator_retained`]）
+    /// 上一次整理之後的「其他」（RSS − 分項加總）：估計配置器留著多少的基準（[`allocator_retained`]）。
+    /// 開機 [`ALLOC_BASE_AFTER_SECS`] 秒內不定（3.6.1）：開機工作還在進行，那時的「其他」不能當基準
     base: Option<u64>,
+    /// 基準是什麼時候定的（[`steady_secs`]；0 = 還沒有）
+    base_at: u64,
     /// 上一次整理的時間（[`steady_secs`]；0 = 還沒整理過）
     at: u64,
     /// 上一次整理量到還給系統的量、啟動以來合計（[`allocator_released`]）
@@ -994,12 +997,16 @@ pub const RESTART_GAP_NOTE_SECS: u64 = 3600;
 pub const ALLOC_REFRESH_SECS: u64 = 600;
 /// 不寬裕、但這一輪沒有讓出（沒有能做的步驟、在等）時多久整理一次（秒）。讓出的那一輪每一輪都先整理
 pub const ALLOC_PRESSED_SECS: u64 = 60;
+/// 記憶體控制啟動後這麼久之內的整理不定基準（秒；3.6.1）。開機工作（讀狀態檔、建過濾清單、載入 CDN 網域資料庫、
+/// 開機預熱：2,000 個名稱每秒 5～20 筆最多約 7 分鐘）還在進行時，「其他」只有程式本身，之後長出來的真正資料都會被算成
+/// 配置器留著的（D3 實機：開機時顯示 33 MB、20 分鐘後 0.3 MB，RSS 沒變）。之後第一次整理（寬裕時 10 分鐘一次）才定
+pub const ALLOC_BASE_AFTER_SECS: u64 = 600;
 
 /// 配置器留著、沒在用的估計（bytes）。mimalloc 沒有便宜又不必停下其他執行緒的「正在用」的總量
 /// （正式建置不維護配置量的統計；走訪全部的頁要其他執行緒都停下來），所以用近似：
 /// 上一次整理（`mi_collect(true)`）之後「其他」（RSS − 分項加總）多出來的，都算配置器留著的。
 /// 剛整理完是 0；連線、背景工作用掉的也會算進來，所以是偏高的估計（上限是「其他」本身）。
-/// 還沒整理過（`base` 是 None）或量不到 RSS 時是 0
+/// 還沒有基準（`base` 是 None：開機 [`ALLOC_BASE_AFTER_SECS`] 秒內）或量不到 RSS 時是 0（狀態頁寫 null）
 pub fn allocator_retained(rss: Option<u64>, accounted: u64, base: Option<u64>) -> u64 {
     match (rss, base) {
         (Some(rss), Some(base)) => rss.saturating_sub(accounted).saturating_sub(base),
@@ -1109,6 +1116,8 @@ pub struct Governor {
     load_probe: Mutex<Option<Box<dyn Fn() -> u64 + Send + Sync>>>,
     /// 整理配置器（用 mimalloc 時，3.6.0 F3；[`set_allocator`](Self::set_allocator)）。沒有設定時（系統的配置器、測試）不整理、不估計
     allocator: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// 建立的時間（[`steady_secs`]）：開機工作做完之前不定配置器的基準（[`ALLOC_BASE_AFTER_SECS`]）
+    started: u64,
 }
 
 const MAX_EVENTS: usize = 20;
@@ -1150,6 +1159,7 @@ impl Governor {
             restart: AtomicBool::new(false),
             load_probe: Mutex::new(None),
             allocator: Mutex::new(None),
+            started: now,
         }
     }
 
@@ -1178,11 +1188,16 @@ impl Governor {
         (sizes, accounted)
     }
 
-    /// 剛整理完配置器：重算「配置器留著多少」的基準（[`allocator_retained`]）。`after` 是整理之後的量測
+    /// 剛整理完配置器：重算「配置器留著多少」的基準（[`allocator_retained`]）。`after` 是整理之後的量測。
+    /// 啟動後 [`ALLOC_BASE_AFTER_SECS`] 秒內只記整理的時間、不定基準（3.6.1：開機工作還在進行）
     fn rebase_allocator(&self, after: &Reading, now: u64) {
+        let settled = now >= self.started.saturating_add(ALLOC_BASE_AFTER_SECS);
         let (_, accounted) = self.sizes();
         let mut i = self.inner.lock().unwrap();
-        i.alloc.base = after.rss.map(|rss| rss.saturating_sub(accounted));
+        if settled {
+            i.alloc.base = after.rss.map(|rss| rss.saturating_sub(accounted));
+            i.alloc.base_at = now;
+        }
         i.alloc.at = now;
     }
 
@@ -1866,8 +1881,9 @@ impl Governor {
         // 3.6.0 F3（用 mimalloc 時才有）：配置器留著、沒在用的估計（[`allocator_retained`]），從「其他」扣掉。
         // 系統的配置器沒有這個欄位，「其他」照舊
         let retained = if has_alloc {
+            // 3.6.1：還沒有基準（開機 10 分鐘內）是 null，不把開機時長出來的真正資料算成配置器留著的
             let b = allocator_retained(r.rss, accounted, i.alloc.base);
-            sizes.insert("allocatorRetainedBytes".into(), json!(b));
+            sizes.insert("allocatorRetainedBytes".into(), json!(i.alloc.base.map(|_| b)));
             b
         } else {
             0
@@ -1930,6 +1946,8 @@ impl Governor {
                 "name": crate::allocator::NAME,
                 "purgeDelayMs": crate::allocator::purge_delay_ms(),
                 "lastCollectAt": (i.alloc.at > 0).then(|| steady_to_wall_ms(i.alloc.at)),
+                // 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的（開機 10 分鐘後第一次整理；之後每次整理重定）；null = 還沒有
+                "baseAt": (i.alloc.base_at > 0).then(|| steady_to_wall_ms(i.alloc.base_at)),
                 "lastReleasedBytes": i.alloc.released,
                 "releasedTotalBytes": i.alloc.released_total,
             });
@@ -4421,5 +4439,34 @@ mod tests {
         now += 5;
         assert_eq!(g.tick(rd(46), now).await.as_deref(), Some("shed:filter"));
         assert_eq!(g.inner.lock().unwrap().last_useful_shed, first, "剛恢復又讓出的不算");
+    }
+
+    /// 3.6.1：開機 10 分鐘內（開機工作還在進行）整理配置器照做，但不定基準：`allocatorRetainedBytes` 是 null，
+    /// 不把開機時長出來的真正資料算成配置器留著的（D3：開機時顯示 33 MB，20 分鐘後 0.3 MB，RSS 沒變）
+    #[tokio::test]
+    async fn allocator_base_waits_for_boot_to_settle() {
+        let size = Arc::new(Mutex::new(10 * MB));
+        let g = Governor::new(res100(), vec![Box::new(Sized(size.clone())) as Box<dyn Step>], 1000);
+        let (m, calls) = fake_allocator(&g, mem(20, 900), 0);
+        g.tick(mem(20, 900), 1001).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "開機第一輪照樣整理（還給系統）");
+        // 開機工作：清單、CDN 資料庫、預熱長了 33 MB（分項只看得到 3 MB）
+        *size.lock().unwrap() = 13 * MB;
+        *m.lock().unwrap() = mem(53, 900);
+        g.inner.lock().unwrap().last = mem(53, 900);
+        let st = g.status_json();
+        assert!(st["sizes"]["allocatorRetainedBytes"].is_null(), "還沒有基準：{}", st["sizes"]);
+        assert_eq!(st["sizes"]["otherBytes"], 40 * MB, "沒有基準時全部算在「其他」");
+        assert!(st["allocator"]["baseAt"].is_null());
+        // 10 分鐘後（寬裕時的定時整理）：定基準
+        g.tick(mem(53, 900), 1000 + ALLOC_BASE_AFTER_SECS + 1).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        g.inner.lock().unwrap().last = mem(53, 900);
+        let st = g.status_json();
+        assert_eq!(st["sizes"]["allocatorRetainedBytes"], 0);
+        assert!(st["allocator"]["baseAt"].is_u64());
+        // 之後多出來的才算
+        g.inner.lock().unwrap().last = mem(57, 900);
+        assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 4 * MB);
     }
 }
