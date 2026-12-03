@@ -23,8 +23,8 @@
  *   pathsView(paths, stale, tr)     /api/dashboard 的 paths、stale（3.5.0 E8）→ 兩條路對照
  *   historySeries(h)                /api/dashboard 的 history（3.5.0 E9）→ 畫圖用的點
  *   ispGroupText(ig, tr)            /api/community/status 的 ispGroup（3.5.0 E10）→「你的群組：cht」
- *   dnsProvider(id, tr)             DNS 業者（3.6.0）的名稱、註冊步驟、token 欄位標題、能力不足的說明
- *   dnsProviders(tr)                三家業者（下拉選單用）
+ *   dnsProvider(id, tr)             DNS 業者（3.6.0；Dynu 3.6.1）的名稱、註冊步驟、token 欄位標題、能力不足的說明
+ *   dnsProviders(tr)                四家業者（下拉選單用）
  *   dnsNameHints(p, names, kind, tr)  記錄名稱 / 憑證網域跟業者對不上時的提示（DuckDNS 要擋下來的標 block）
  *   ddnsView(st, tr, now)           /api/ddns 的 provider、skipped、throttledUntil（3.6.0）→ 狀態區塊顯示用
  *   desecForm(f, tr)                在設定頁註冊 deSEC：表單檢查（email、名稱、驗證碼、同意條款）
@@ -651,8 +651,9 @@
 	 * 第三方韌體）的業者名稱、註冊步驟、token 欄位標題、能力不足的說明都從這裡拿，業者相關的文字只放這一個地方。
 	 * caps 跟核心 dnsprov::Caps 一樣（/api/ddns 的 caps）；文字要跟核心 ddns.rs 的 skipped 說明意思一致。
 	 */
-	// 順序：Cloudflare（自己的網域，沒寫業者的舊設定就是它），免費子網域 DuckDNS 排第一（deSEC 2026-09 起暫停新的 dedyn.io 註冊，3.6.1）
-	var DNS_IDS = ['cloudflare', 'duckdns', 'desec'];
+	// 順序：Cloudflare（自己的網域，沒寫業者的舊設定就是它），免費子網域 DuckDNS 排第一、Dynu 第二
+	// （deSEC 2026-09 起暫停新的 dedyn.io 註冊，3.6.1）
+	var DNS_IDS = ['cloudflare', 'duckdns', 'dynu', 'desec'];
 	var DNS_INFO = {
 		cloudflare: {
 			label: 'Cloudflare', option: 'Cloudflare（自己的網域）', tokenLabel: 'Cloudflare API Token', zone: null,
@@ -674,8 +675,20 @@
 			caps: { multiIp: false, httpsRecord: false, txt: true, ownerMark: false, proxied: false, readBack: false },
 			steps: ['到 duckdns.org 用 GitHub 或 Google 帳號登入', '輸入想要的名稱，按 add domain', '複製頁面上方的 token 貼到這裡'],
 			notes: ['同一張憑證不能同時申請 <名稱>.duckdns.org 與 *.<名稱>.duckdns.org（DuckDNS 一個名稱一次只能放一筆驗證記錄）。']
+		},
+		// 3.6.1 P8：OAuth2 的 Client ID＋Secret（兩個欄位；OpenWrt 的 acme.sh dns_dynu 用同一組）
+		dynu: {
+			label: 'Dynu', option: 'Dynu（免費 <名稱>.dynu.net 等）', tokenLabel: 'Dynu Secret', idLabel: 'Dynu Client ID', zone: 'dynu.net',
+			site: 'https://www.dynu.com/', siteText: 'dynu.com',
+			caps: { multiIp: true, httpsRecord: true, txt: true, ownerMark: false, proxied: false, readBack: true },
+			steps: ['到 dynu.com 註冊（email），收信啟用帳號', '控制台「DDNS Services」新增，選一個免費的網域（例如 <名稱>.dynu.net）', '控制台「API Credentials」複製 OAuth2 的 Client ID 與 Secret，貼到這裡'],
+			notes: ['這個名稱的 A／AAAA 整組由黑潮管理：別人手動加在同一組的 IP 會被換掉。其他名稱、其他類型（例如 TXT、MX）不會碰。',
+				'網域本身的第一個 IP 寫在 Dynu 的主要 IP，多出口的其他 IP 加成記錄；Dynu 不接受同一個名稱多筆時，自動改成只發布一個 IP。Dynu 自己的更新程式（或路由器內建的 Dynu DDNS）不要同時更新同一個名稱。']
 		}
 	};
+	/** Dynu 常見的免費網域（名稱提示用；Dynu 也能管自己的網域，不在這裡面只提示、不擋） */
+	var DYNU_ZONES = ['dynu.net', 'dynuddns.net', 'freeddns.org', 'mywire.org', 'ddnsfree.com', 'ddnsgeek.com', 'giize.com', 'gleeze.com',
+		'kozow.com', 'loseyourip.com', 'ooguy.com', 'theworkpc.com', 'webredirect.org', 'accesscam.org', 'camdvr.org', 'casacam.net'];
 	/** 能力不足的功能（順序固定）與原因；%s = 業者名稱 */
 	var DNS_LIMITS = [
 		['multiIp', '%s 只能放一個 IP，多出口時只發布預設路由的（有勾選出口時用第一個偵測成功的）'],
@@ -685,7 +698,8 @@
 	var DNS_WHAT = { multiIp: '多出口', httpsRecord: 'HTTPS 記錄', proxied: '代理' };
 
 	/**
-	 * 一家 DNS 業者的說明：{ id, known, label, option（下拉選單的文字）, tokenLabel, zone（免費子網域的網域，Cloudflare 是 null）,
+	 * 一家 DNS 業者的說明：{ id, known, label, option（下拉選單的文字）, tokenLabel, idLabel（除了 token 還要另一個 ID 的業者才有，
+	 *   例如 Dynu 的「Dynu Client ID」；其他業者沒有這個屬性）, zone（免費子網域的網域，Cloudflare 是 null）,
 	 *   site, siteText, steps[]（註冊步驟）, notes[]（要特別說明的，例如 deSEC 整組由黑潮管理）, caps, limits: [{ what, text }] }。
 	 * 不認識的業者（核心會記錯誤並停用 DDNS）：known = false、label = 原值、沒有步驟
 	 */
@@ -695,19 +709,19 @@
 		var d = Object.prototype.hasOwnProperty.call(DNS_INFO, key) ? DNS_INFO[key] : null;
 		if (!d) {
 			return { id: key, known: false, label: key, option: key, tokenLabel: t('API Token'), zone: null, site: null, siteText: null,
-				steps: [], notes: [format(t('不認識的 DNS 業者「%s」：DDNS 會停用。請改選 Cloudflare、DuckDNS 或 deSEC'), [key])],
+				steps: [], notes: [format(t('不認識的 DNS 業者「%s」：DDNS 會停用。請改選 Cloudflare、DuckDNS、Dynu 或 deSEC'), [key])],
 				caps: { multiIp: false, httpsRecord: false, txt: false, ownerMark: false, proxied: false, readBack: false }, limits: [] };
 		}
 		var caps = {};
 		Object.keys(d.caps).forEach(function (k) { caps[k] = d.caps[k]; });
 		return {
-			id: key, known: true, label: d.label, option: t(d.option), tokenLabel: d.tokenLabel, zone: d.zone, site: d.site, siteText: d.siteText,
+			id: key, known: true, label: d.label, option: t(d.option), tokenLabel: d.tokenLabel, idLabel: d.idLabel, zone: d.zone, site: d.site, siteText: d.siteText,
 			steps: d.steps.map(function (s) { return t(s); }), notes: d.notes.map(function (s) { return t(s); }), caps: caps,
 			limits: DNS_LIMITS.filter(function (l) { return !caps[l[0]]; }).map(function (l) { return { what: l[0], text: format(t(l[1]), [d.label]) }; })
 		};
 	}
 
-	/** 下拉選單用：三家業者（順序固定）的 dnsProvider() */
+	/** 下拉選單用：四家業者（順序固定）的 dnsProvider() */
 	function dnsProviders(tr) {
 		return DNS_IDS.map(function (id) { return dnsProvider(id, tr); });
 	}
@@ -715,13 +729,14 @@
 	/**
 	 * 名稱檢查（規格 12 第 5.2 節）：names = DDNS 的記錄或憑證的網域；kind = 'ddns' | 'acme'。
 	 * 回 [{ name, block, text }]：block = true 是這家業者一定做不到（DuckDNS 只能更新 duckdns.org 底下的名稱；
-	 * 憑證同一個 DuckDNS 名稱只能放一筆驗證記錄），介面要擋下來；false 只是提示（deSEC 也能管自己的網域）。
+	 * 憑證同一個 DuckDNS 名稱只能放一筆驗證記錄），介面要擋下來；false 只是提示（deSEC、Dynu 也能管自己的網域）。
 	 * 跟核心 dnsprov::duckdns::check_acme 同一套規則（更深一層的名稱在 DuckDNS 上是同一個名稱）
 	 */
 	function dnsNameHints(provider, names, kind, tr) {
 		var t = typeof tr === 'function' ? tr : function (s) { return s; };
 		var p = provider == null || provider === '' ? 'cloudflare' : String(provider), out = [], seen = {};
 		var under = function (n, z) { return n.length > z.length + 1 && n.slice(-(z.length + 1)) === '.' + z; };
+		var dynuName = function (n) { return DYNU_ZONES.some(function (z) { return under(n, z); }); };
 		[].concat(names || []).forEach(function (raw) {
 			var n = String(raw == null ? '' : raw).trim().toLowerCase().replace(/\.$/, '');
 			if (!n) return;
@@ -739,9 +754,14 @@
 				if (!under(bare, 'dedyn.io')) {
 					out.push({ name: n, block: false, text: format(t('%s 不在 dedyn.io 底下：deSEC 也能管自己的網域（網域要先加進這個 deSEC 帳號），確定是自己的網域就不用改'), [n]) });
 				}
+			} else if (p === 'dynu') {
+				if (!dynuName(bare)) {
+					out.push({ name: n, block: false, text: format(t('%s 不是常見的 Dynu 免費網域（例如 dynu.net）：Dynu 也能管自己的網域（網域要先加進這個 Dynu 帳號），確定這個名稱在你的 Dynu 帳號裡就不用改'), [n]) });
+				}
 			} else if (p === 'cloudflare') {
 				if (under(bare, 'dedyn.io')) out.push({ name: n, block: false, text: format(t('%s 是 deSEC 的名稱：DNS 業者要選 deSEC'), [n]) });
 				else if (under(bare, 'duckdns.org')) out.push({ name: n, block: false, text: format(t('%s 是 DuckDNS 的名稱：DNS 業者要選 DuckDNS'), [n]) });
+				else if (dynuName(bare)) out.push({ name: n, block: false, text: format(t('%s 是 Dynu 的名稱：DNS 業者要選 Dynu'), [n]) });
 			}
 		});
 		return out;

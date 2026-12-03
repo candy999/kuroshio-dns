@@ -1,8 +1,9 @@
 //! DNS 業者介面（3.6.0 P1，規格 12 第 2 節）：DDNS 與內建 ACME 共用
 //!
-//! - 業者：Cloudflare（自己的網域）、deSEC（`<名稱>.dedyn.io`）、DuckDNS（`<名稱>.duckdns.org`）
+//! - 業者：Cloudflare（自己的網域）、deSEC（`<名稱>.dedyn.io`）、DuckDNS（`<名稱>.duckdns.org`）、
+//!   Dynu（`<名稱>.dynu.net` 等，3.6.1）
 //! - 以「一個名稱、一種類型的一整組記錄」為單位：先讀（[`DnsProvider::read`]），用純函式 [`plan`] 算出每筆要怎麼做，
-//!   再交給業者照計畫寫入（[`DnsProvider::apply`]：Cloudflare 逐筆、deSEC 整組 `PUT`、DuckDNS 一次更新）
+//!   再交給業者照計畫寫入（[`DnsProvider::apply`]：Cloudflare、Dynu 逐筆、deSEC 整組 `PUT`、DuckDNS 一次更新）
 //! - 共用的錯誤處理：HTTP 429 照 `Retry-After`（沒給就 60 秒，最多 1 小時），這段期間這個業者的請求全部延後；
 //!   錯誤訊息只寫業者名稱、方法、路徑（不含查詢字串）與業者回的訊息，不寫 token
 
@@ -10,6 +11,7 @@ pub mod cloudflare;
 pub mod desec;
 pub mod desec_signup;
 pub mod duckdns;
+pub mod dynu;
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -22,18 +24,20 @@ use tracing::warn;
 pub use cloudflare::Cloudflare;
 pub use desec::Desec;
 pub use duckdns::DuckDns;
+pub use dynu::Dynu;
 
 /// 黑潮 DNS 建立 / 接手的記錄在 Cloudflare 上的註解（comment）：只有帶這個標記的記錄才會被刪除
 pub const MARK: &str = "kuroshio-ddns";
 
 /// 認得的業者（`ddns.provider`、`acme.provider`）
-pub const PROVIDERS: [&str; 3] = ["cloudflare", "desec", "duckdns"];
+pub const PROVIDERS: [&str; 4] = ["cloudflare", "desec", "duckdns", "dynu"];
 
 /// 業者的顯示名稱
 pub fn label(id: &str) -> &'static str {
     match id {
         "desec" => "deSEC",
         "duckdns" => "DuckDNS",
+        "dynu" => "Dynu",
         _ => "Cloudflare",
     }
 }
@@ -43,8 +47,25 @@ pub fn token_label(id: &str) -> &'static str {
     match id {
         "desec" => "deSEC Token",
         "duckdns" => "DuckDNS Token",
+        "dynu" => "Dynu Secret",
         _ => "Cloudflare API Token",
     }
+}
+
+/// 除了 token 還要另外一個 ID 的業者（Dynu 的 OAuth2 Client ID，`ddns.apiId` / `acme.apiId`）：欄位的名稱
+pub fn id_label(id: &str) -> Option<&'static str> {
+    match id {
+        "dynu" => Some("Dynu Client ID"),
+        _ => None,
+    }
+}
+
+/// 少了哪一個認證資料（狀態、錯誤訊息用）：None = 都有
+pub fn missing_credential(provider: &str, api_id: &str, token: &str) -> Option<&'static str> {
+    if let Some(l) = id_label(provider).filter(|_| api_id.trim().is_empty()) {
+        return Some(l);
+    }
+    token.trim().is_empty().then(|| token_label(provider))
 }
 
 /// 業者 API 的預設網址（`ddns.api`、`acme.api` 可以覆寫，測試用）
@@ -52,14 +73,15 @@ pub fn default_api(id: &str) -> &'static str {
     match id {
         "desec" => desec::API,
         "duckdns" => duckdns::API,
+        "dynu" => dynu::API,
         _ => cloudflare::API,
     }
 }
 
-/// 內建 ACME 加完驗證記錄後預設等多久（`acme.propagationSec = 0` 時；deSEC、DuckDNS 待實測後定案）
+/// 內建 ACME 加完驗證記錄後預設等多久（`acme.propagationSec = 0` 時；deSEC、DuckDNS、Dynu 待實測後定案）
 pub fn default_propagation(id: &str) -> Duration {
     Duration::from_secs(match id {
-        "desec" | "duckdns" => 60,
+        "desec" | "duckdns" | "dynu" => 60,
         _ => 15,
     })
 }
@@ -457,14 +479,14 @@ impl From<anyhow::Error> for ApplyError {
 pub struct TxtHandle {
     pub name: String,
     pub value: String,
-    /// 業者的記錄 id（Cloudflare）
+    /// 業者的記錄 id（Cloudflare：記錄 id；Dynu：`<網域 id>/<記錄 id>`）
     pub id: Option<String>,
 }
 
 /// 業者介面（以「一個名稱、一種類型的一整組記錄」為單位）
 #[allow(async_fn_in_trait)]
 pub trait DnsProvider {
-    /// `cloudflare` / `desec` / `duckdns`
+    /// `cloudflare` / `desec` / `duckdns` / `dynu`
     fn id(&self) -> &'static str;
     fn caps(&self) -> Caps;
     /// 讀目前的記錄（`read_back` 為 false 的業者回 None）
@@ -489,6 +511,7 @@ pub enum Provider {
     Cloudflare(Cloudflare),
     Desec(Desec),
     Duckdns(DuckDns),
+    Dynu(Dynu),
 }
 
 macro_rules! each {
@@ -497,6 +520,7 @@ macro_rules! each {
             Provider::Cloudflare($p) => $e,
             Provider::Desec($p) => $e,
             Provider::Duckdns($p) => $e,
+            Provider::Dynu($p) => $e,
         }
     };
 }
@@ -504,12 +528,24 @@ macro_rules! each {
 impl Provider {
     /// `state` = DuckDNS 記住自己發布過什麼的檔案（沒有讀取的 API；None = 只記在記憶體）
     pub fn new(id: &str, api: &str, token: &str, zone: &str, state: Option<PathBuf>) -> std::result::Result<Provider, String> {
+        Provider::open(id, api, "", token, zone, state)
+    }
+    /// 同 [`Provider::new`]，多一個 `api_id`（Dynu 的 OAuth2 Client ID；其他業者不用）
+    pub fn open(
+        id: &str,
+        api: &str,
+        api_id: &str,
+        token: &str,
+        zone: &str,
+        state: Option<PathBuf>,
+    ) -> std::result::Result<Provider, String> {
         match id {
             "cloudflare" => Ok(Provider::Cloudflare(Cloudflare::new(api, token, zone))),
             "desec" => Ok(Provider::Desec(Desec::new(api, token))),
             "duckdns" => Ok(Provider::Duckdns(DuckDns::new(api, token, state))),
+            "dynu" => Ok(Provider::Dynu(Dynu::new(api, api_id, token))),
             other => Err(format!(
-                "不認識的 DNS 業者「{}」（只支援 cloudflare / desec / duckdns）",
+                "不認識的 DNS 業者「{}」（只支援 cloudflare / desec / duckdns / dynu）",
                 kuroshio_net::text::clean_text(other, 32)
             )),
         }
@@ -541,11 +577,19 @@ impl Provider {
     pub fn write_limit(&self, want: usize) -> usize {
         each!(self, p => p.write_limit(want))
     }
+    /// 這一族（`v6`）同一個名稱可以放多筆嗎：能力表的 `multi_ip`；Dynu 被拒過時暫時不行
+    pub fn multi_ip(&self, v6: bool) -> bool {
+        match self {
+            Provider::Dynu(p) => p.multi_ip(v6),
+            p => p.caps().multi_ip,
+        }
+    }
     /// HTTPS 記錄（只有 `https_record` 的業者）：回傳 `created` / `updated` / `unchanged`
     pub async fn https(&self, name: &str, target: &str, value: &str) -> Result<&'static str> {
         match self {
             Provider::Cloudflare(p) => p.https_upsert(name, target, value).await,
             Provider::Desec(p) => p.https_upsert(name, target, value).await,
+            Provider::Dynu(p) => p.https_upsert(name, target, value).await,
             Provider::Duckdns(_) => anyhow::bail!("DuckDNS 不支援 HTTPS 記錄"),
         }
     }

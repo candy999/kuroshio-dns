@@ -1,9 +1,10 @@
-//! DDNS（對齊 2.x 的 lib/ddns.js）：公網 IP 變了就透過 DNS 業者（Cloudflare / deSEC / DuckDNS）更新 DNS 記錄
+//! DDNS（對齊 2.x 的 lib/ddns.js）：公網 IP 變了就透過 DNS 業者（Cloudflare / deSEC / DuckDNS / Dynu）更新 DNS 記錄
 //!
 //! - IP 來源：`web` = 問 Cloudflare 的 /cdn-cgi/trace（用 IP 位址連線，分得出 IPv4 / IPv6）；`interface` = 讀本機網卡
 //! - 多網卡 / 多出口（`ddns.interfaces`）：每張網卡各偵測一次（`web` 會從那張網卡連出去問），
 //!   一個名稱可以同時有好幾筆 A / AAAA 記錄；沒有指定網卡 = 系統預設路由。
-//!   業者只能放一個 IP（DuckDNS）時只發布預設路由的（有指定網卡時用清單裡第一個偵測成功的），其他寫進狀態的 `skipped`
+//!   業者只能放一個 IP（DuckDNS；Dynu 不接受同名多筆時）只發布預設路由的（有指定網卡時用清單裡第一個偵測成功的），
+//!   其他寫進狀態的 `skipped`
 //! - IPv6 預設不發布（`ddns.ipv6 = false`）：中華電信的線路常常擋掉連入的 IPv6
 //! - 只在 IP 變了、或距上次確認超過 forceHours 才呼叫 API（業者 API 有頻率限制）；
 //!   連續失敗第 3 次起間隔加倍（最多 1 小時），被限制請求頻率（429）時照 `Retry-After` 延後
@@ -11,7 +12,7 @@
 //!   - 偵測失敗（問不到）不代表出口不見了：保留上次的記錄，整族都問不到時完全不動
 //!   - 只有在同一族還有其他出口偵測成功、而且這個 IP 連續 `GONE_RUNS` 次都確定不在了，才刪除
 //!   - 只刪除黑潮 DNS 自己建立 / 接手的記錄（Cloudflare：記錄的 comment 有 `kuroshio-ddns`；
-//!     deSEC：`ddns.records` 裡的名稱的 A / AAAA 整組由黑潮管理）；其他類型、其他名稱、別人手動加的記錄一律不動
+//!     deSEC、Dynu：`ddns.records` 裡的名稱的 A / AAAA 整組由黑潮管理）；其他類型、其他名稱、別人手動加的記錄一律不動
 //!   - 關掉某一族（例如 `ddns.ipv6 = false`）：下次執行時刪掉自己發布的那一族記錄並記到日誌
 //!   - 每個名稱每一族一輪的寫入次數有上限，超過的留到下一輪
 //! - 選用：發布網域的 HTTPS 記錄（`alpn="h3,h2"`），讓瀏覽器第一次連線就用 HTTP/3（規格 07 第 2.3 節）
@@ -54,8 +55,11 @@ impl IfaceSel {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// DNS 業者：`cloudflare` / `desec` / `duckdns`（其他值：記錯誤並停用 DDNS，不猜）
+    /// DNS 業者：`cloudflare` / `desec` / `duckdns` / `dynu`（其他值：記錯誤並停用 DDNS，不猜）
     pub provider: String,
+    /// 除了 token 還要的 ID（`ddns.apiId`：Dynu 的 OAuth2 Client ID；其他業者不用）
+    pub api_id: String,
+    /// 業者的 token（Dynu：OAuth2 的 Secret）
     pub api_token: String,
     pub records: Vec<String>,
     pub zone: String,
@@ -85,6 +89,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             provider: "cloudflare".into(),
+            api_id: String::new(),
             api_token: String::new(),
             records: Vec::new(),
             zone: String::new(),
@@ -193,6 +198,7 @@ impl Config {
                 .unwrap_or(false);
         let provider = s("provider", "cloudflare").trim().to_string();
         Some(Config {
+            api_id: s("apiId", "").trim().to_string(),
             api_token: dnsprov::resolve_token(cfg, &provider, s("apiToken", "").trim()),
             records: g("records")
                 .and_then(Value::as_array)
@@ -465,7 +471,7 @@ impl Ddns {
             .as_ref()
             .filter(|_| cfg.provider == "duckdns")
             .map(|d| d.join("ddns-duckdns.json"));
-        let prov = Provider::new(&cfg.provider, &cfg.api, &cfg.api_token, &cfg.zone, state);
+        let prov = Provider::open(&cfg.provider, &cfg.api, &cfg.api_id, &cfg.api_token, &cfg.zone, state);
         let mut st = json!({ "enabled": true, "provider": cfg.provider });
         match &prov {
             Ok(p) => st["caps"] = p.caps().json(),
@@ -628,8 +634,8 @@ impl Ddns {
             }
         }
         let mut results: Vec<Value> = plan.ops.iter().map(|op| result_of(name, rtype, op, action)).collect();
-        if prov.id() == "desec" {
-            // deSEC：寫出實際用的 TTL（網域的最小 TTL）
+        if matches!(prov.id(), "desec" | "dynu") {
+            // deSEC、Dynu：寫出實際用的 TTL（deSEC：網域的最小 TTL；Dynu：網域物件上的 TTL）
             for v in results.iter_mut() {
                 v["ttl"] = json!(ttl);
             }
@@ -748,8 +754,8 @@ impl Ddns {
         });
         let mut skipped: Vec<Value> = Vec::new();
         let (mut had_err, mut throttle_hit) = (false, false);
-        if c.api_token.is_empty() {
-            st["error"] = json!(format!("沒有設定 {}", dnsprov::token_label(prov.id())));
+        if let Some(what) = dnsprov::missing_credential(prov.id(), &c.api_id, &c.api_token) {
+            st["error"] = json!(format!("沒有設定 {what}"));
         } else if c.records.is_empty() {
             st["error"] = json!("沒有設定要更新的記錄");
         } else {
@@ -772,16 +778,23 @@ impl Ddns {
                 let srcs = self.detect(v6, &ifs).await;
                 sources.extend(srcs.iter().map(Source::json));
                 let mut ok: BTreeSet<IpAddr> = srcs.iter().filter(|s| s.state == State::Ok).filter_map(|s| s.ip).collect();
-                // 只能放一個 IP 的業者：預設路由的那個出口（有指定網卡時是清單裡第一個偵測成功的）
-                let single = (!caps.multi_ip)
+                // 只能放一個 IP 的業者：預設路由的那個出口（有指定網卡時是清單裡第一個偵測成功的）。
+                // Dynu 本來可以多筆，但這一族同名多筆被拒過時也一樣（24 小時後再試）
+                let multi = prov.multi_ip(v6);
+                let single = (!multi)
                     .then(|| srcs.iter().find(|s| s.state == State::Ok).and_then(|s| s.ip))
                     .flatten();
                 if let Some(ip) = single {
                     if ok.len() > 1 {
-                        skipped.push(json!({
-                            "what": "multiIp",
-                            "note": format!("{} 只能放一個 IPv{fam}，其他出口沒有發布（只發布 {ip}）", prov.label()),
-                        }));
+                        let note = if prov.id() == "dynu" {
+                            format!(
+                                "{} 不接受同一個名稱多筆 IPv{fam}，其他出口沒有發布（只發布 {ip}；24 小時後再試多筆）",
+                                prov.label()
+                            )
+                        } else {
+                            format!("{} 只能放一個 IPv{fam}，其他出口沒有發布（只發布 {ip}）", prov.label())
+                        };
+                        skipped.push(json!({ "what": "multiIp", "note": note }));
                     }
                     ok = BTreeSet::from([ip]);
                 }
@@ -819,7 +832,7 @@ impl Ddns {
                         let key = (iface.to_string(), v6);
                         match state {
                             State::Failed => {
-                                if caps.multi_ip {
+                                if multi {
                                     want.extend(m.last_src.get(&key).into_iter().flatten().map(|i| i.to_string()));
                                 }
                             }

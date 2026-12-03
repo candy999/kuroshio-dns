@@ -358,12 +358,13 @@ return baseclass.extend({
 		var x = core();
 		if (x && typeof x.dnsProvider === 'function') return x.dnsProvider(id, function(s) { return _(s); });
 		var p = id || 'cloudflare';
-		return { id: p, known: true, label: p, option: p, tokenLabel: 'API Token', zone: null, site: null, siteText: null, steps: [], notes: [], caps: {}, limits: [] };
+		return { id: p, known: true, label: p, option: p, tokenLabel: 'API Token', idLabel: p === 'dynu' ? 'Dynu Client ID' : undefined,
+			zone: null, site: null, siteText: null, steps: [], notes: [], caps: {}, limits: [] };
 	},
 	dnsProviders: function() {
 		var x = core(), self = this;
 		if (x && typeof x.dnsProviders === 'function') return x.dnsProviders(function(s) { return _(s); });
-		return ['cloudflare', 'duckdns', 'desec'].map(function(id) { return self.dnsProvider(id); });
+		return ['cloudflare', 'duckdns', 'dynu', 'desec'].map(function(id) { return self.dnsProvider(id); });
 	},
 	/** 記錄名稱 / 憑證網域跟業者對不上時的提示：[{ name, block, text }]（block = 一定做不到，要擋下來） */
 	dnsNameHints: function(provider, names, kind) {

@@ -645,6 +645,12 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         "cloudflare" => s("cf_account", "api_token"),
         "desec" => s("dns_account", "desec_token"),
         "duckdns" => s("dns_account", "duckdns_token"),
+        "dynu" => s("dns_account", "dynu_secret"),
+        _ => String::new(),
+    };
+    // 除了 token 還要的 ID（3.6.1：Dynu 的 OAuth2 Client ID）。只有用得到、而且有填時才輸出（別家的輸出跟 3.6.0 一字不差）
+    let id_of = |p: &str| match p {
+        "dynu" => s("dns_account", "dynu_client_id"),
         _ => String::new(),
     };
     let mut ddns = json!({
@@ -665,14 +671,18 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     if !ifaces.is_empty() {
         ddns["interfaces"] = json!(ifaces);
     }
+    if !id_of(&provider).is_empty() {
+        ddns["apiId"] = json!(id_of(&provider));
+    }
     out.insert("ddns".into(), ddns);
     // 憑證驗證用的 DNS 業者：`tls.acme_provider` 空白 = 跟 DDNS 同一家（不輸出，核心沿用 ddns 的業者與 token）
     let acme_provider = s("tls", "acme_provider").trim().to_string();
     if !acme_provider.is_empty() {
-        out.insert(
-            "acme".into(),
-            json!({ "provider": acme_provider, "apiToken": token_of(&acme_provider) }),
-        );
+        let mut acme = json!({ "provider": acme_provider, "apiToken": token_of(&acme_provider) });
+        if !id_of(&acme_provider).is_empty() {
+            acme["apiId"] = json!(id_of(&acme_provider));
+        }
+        out.insert("acme".into(), acme);
     }
 
     // ---------------- 社群共享 ----------------

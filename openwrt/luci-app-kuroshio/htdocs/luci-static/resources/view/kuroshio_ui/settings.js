@@ -428,9 +428,12 @@ return view.extend({
 		var pro = common.isPro();
 		var m, s, o, self = this;
 
-		// DNS 業者（3.6.0）：每家的 token 分開存（cf_account.api_token、dns_account.desec_token、dns_account.duckdns_token）
+		// DNS 業者（3.6.0）：每家的 token 分開存（cf_account.api_token、dns_account.desec_token、dns_account.duckdns_token、
+		// dns_account.dynu_secret）。Dynu（3.6.1）另外要 Client ID（dns_account.dynu_client_id），只會送給 Dynu
 		var providers = common.dnsProviders();
-		var TOKEN_AT = { cloudflare: ['cf_account', 'api_token'], desec: ['dns_account', 'desec_token'], duckdns: ['dns_account', 'duckdns_token'] };
+		var TOKEN_AT = { cloudflare: ['cf_account', 'api_token'], desec: ['dns_account', 'desec_token'], duckdns: ['dns_account', 'duckdns_token'],
+			dynu: ['dns_account', 'dynu_secret'] };
+		var ID_AT = { dynu: ['dns_account', 'dynu_client_id'] };
 		// 舊版升級上來還沒有這兩個區段時先建立（不然 token 存不進去）
 		['cf_account', 'dns_account'].forEach(function(n) { if (!uci.get('kuroshio', n)) uci.add('kuroshio', n, n); });
 		var ddnsProvider = uci.get('kuroshio', 'ddns', 'provider') || 'cloudflare';
@@ -447,6 +450,14 @@ return view.extend({
 			opt.ucioption = TOKEN_AT[id][1];
 			opt.password = true;
 			opt.retain = true;
+			return opt;
+		};
+		/** 這家的 ID 欄位（Dynu 的 Client ID；不是密碼，照樣分開存、隱藏時保留） */
+		var idOption = function(opt, id) {
+			opt.ucisection = ID_AT[id][0];
+			opt.ucioption = ID_AT[id][1];
+			opt.retain = true;
+			opt.validate = function(sid, v) { return !v || /^[\x21-\x7e]{1,200}$/.test(v) || _('Client ID 只能有英數字與符號，不能有空白'); };
 			return opt;
 		};
 		/** 業者只能放一個 IP 時，出口欄位多一句原因（DuckDNS） */
@@ -650,7 +661,7 @@ return view.extend({
 
 		// ---------------- 網域與憑證 ----------------
 		s = m.section(form.NamedSection, 'tls', 'tls', _('網域與憑證'),
-			_('DoH / DoT / DoQ 共用同一個網域與憑證。自動申請用 DNS 驗證（Cloudflare、deSEC、DuckDNS），不需要開 80 埠；剩下的天數少於憑證效期的 1/3 就自動續期（90 天的憑證剩 30 天、64 天剩 21 天）。已經有憑證（例如其他服務在維護）就選「使用我自己的憑證檔」。'));
+			_('DoH / DoT / DoQ 共用同一個網域與憑證。自動申請用 DNS 驗證（Cloudflare、DuckDNS、Dynu、deSEC），不需要開 80 埠；剩下的天數少於憑證效期的 1/3 就自動續期（90 天的憑證剩 30 天、64 天剩 21 天）。已經有憑證（例如其他服務在維護）就選「使用我自己的憑證檔」。'));
 		o = s.option(form.Value, 'domain', _('綁定網域'), _('固定網域或 DDNS 名稱，例如 dns.example.com。憑證、社群、DDNS 記錄沒有另外填時都用它。'));
 		o.datatype = 'hostname';
 		o.placeholder = 'dns.example.com';
@@ -675,14 +686,18 @@ return view.extend({
 		providers.forEach(function(p) { o.value(p.id, p.option); });
 		o.depends('cert_mode', 'acme');
 		providers.forEach(function(p) {
-			var t = s.option(form.Value, '_acme_token_' + p.id, p.tokenLabel, _('「驗證用的 DNS 業者」跟 DDNS 不同時才需要；跟 DDNS 區塊的 %s 是同一個。').format(p.tokenLabel));
-			tokenOption(t, p.id);
+			var opts = [];
+			if (p.idLabel && ID_AT[p.id])
+				opts.push(idOption(s.option(form.Value, '_acme_id_' + p.id, p.idLabel, _('「驗證用的 DNS 業者」跟 DDNS 不同時才需要；跟 DDNS 區塊的 %s 是同一個。').format(p.idLabel)), p.id));
+			opts.push(tokenOption(s.option(form.Value, '_acme_token_' + p.id, p.tokenLabel, _('「驗證用的 DNS 業者」跟 DDNS 不同時才需要；跟 DDNS 區塊的 %s 是同一個。').format(p.tokenLabel)), p.id));
 			// 跟 DDNS 的業者不同時才顯示（同一家時在 DDNS 區塊填）
-			providers.forEach(function(q) {
-				if (q.id === p.id) return;
-				var d = { 'acme_provider': p.id };
-				d['kuroshio.ddns.provider'] = q.id;
-				t.depends(d);
+			opts.forEach(function(t) {
+				providers.forEach(function(q) {
+					if (q.id === p.id) return;
+					var d = { 'acme_provider': p.id };
+					d['kuroshio.ddns.provider'] = q.id;
+					t.depends(d);
+				});
 			});
 		});
 		if (pro) {
@@ -715,7 +730,7 @@ return view.extend({
 
 		common.panel(s, '_cert_status', _('目前憑證'), function() { return certPanel(paths, acme); }, _('已套用的設定。修改後請先「儲存並套用」。'));
 
-		o = s.option(form.Button, '_issue', _('立即申請'), _('請先「儲存並套用」網域與 DNS 業者的 token。申請約需 1～3 分鐘（deSEC、DuckDNS 要多等 1 分鐘讓驗證記錄生效）。'));
+		o = s.option(form.Button, '_issue', _('立即申請'), _('請先「儲存並套用」網域與 DNS 業者的 token。申請約需 1～3 分鐘（deSEC、DuckDNS、Dynu 要多等 1 分鐘讓驗證記錄生效）。'));
 		o.inputtitle = _('申請 / 更新憑證');
 		o.inputstyle = 'apply';
 		o.depends('cert_mode', 'acme');
@@ -736,7 +751,7 @@ return view.extend({
 
 		// ---------------- DDNS（DNS 業者在最上面；3.6.0）----------------
 		s = m.section(form.NamedSection, 'ddns', 'ddns', _('DDNS（網域的 IP 由誰更新）'),
-			_('固定網域：IP 不會變，或已經由其他服務在更新，只要在上面填綁定網域。自動更新：公網 IP 變了就更新 DNS 業者的記錄。沒有自己的網域可以用 DuckDNS 的免費名稱（deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有帳號的照常可以用）。憑證的 DNS 驗證預設也用這裡的業者與 token。'));
+			_('固定網域：IP 不會變，或已經由其他服務在更新，只要在上面填綁定網域。自動更新：公網 IP 變了就更新 DNS 業者的記錄。沒有自己的網域可以用 DuckDNS 或 Dynu 的免費名稱（要多出口或 HTTPS 記錄用 Dynu；deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有帳號的照常可以用）。憑證的 DNS 驗證預設也用這裡的業者與 token。'));
 		o = s.option(form.ListValue, 'provider', _('DNS 業者'), _('DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「網域與憑證」另外選）。每家的 token 分開存，換業者不會蓋掉另一家的。'));
 		providers.forEach(function(p) { o.value(p.id, p.option); });
 		o.default = 'cloudflare';
@@ -750,6 +765,11 @@ return view.extend({
 		};
 		common.panel(s, '_provider_info', _('註冊與限制'), function() { return providerInfo(ddnsProvider, recordNames()); });
 		providers.forEach(function(p) {
+			if (p.idLabel && ID_AT[p.id]) {
+				o = s.option(form.Value, '_id_' + p.id, p.idLabel, p.id === 'dynu' ? _('Dynu 控制台「API Credentials」的 OAuth2 Client ID（Secret 填在下一欄）。') : null);
+				idOption(o, p.id);
+				o.depends('provider', p.id);
+			}
 			o = s.option(form.Value, '_token_' + p.id, p.tokenLabel, p.id === 'cloudflare' ? _('權限：區域 → DNS → 編輯、區域 → 區域 → 讀取。') : null);
 			tokenOption(o, p.id);
 			o.depends('provider', p.id);
@@ -762,9 +782,9 @@ return view.extend({
 		o.rmempty = false;
 		// 改回固定網域時，底下的設定留著（之後再打開不用重填）
 		var dd = function(opt) { opt.depends('enabled', '1'); opt.retain = true; return opt; };
-		o = dd(s.option(form.DynamicList, 'record', _('要更新的記錄'), _('完整網域名稱，例如 home.example.com。空白 = 用綁定網域。記錄不存在會自動建立。deSEC 填 <名稱>.dedyn.io、DuckDNS 填 <名稱>.duckdns.org。')));
+		o = dd(s.option(form.DynamicList, 'record', _('要更新的記錄'), _('完整網域名稱，例如 home.example.com。空白 = 用綁定網域。記錄不存在會自動建立。DuckDNS 填 <名稱>.duckdns.org、Dynu 填 <名稱>.dynu.net（或 Dynu 帳號裡的其他網域）、deSEC 填 <名稱>.dedyn.io。')));
 		o.datatype = 'hostname';
-		// DuckDNS 只能更新 duckdns.org 底下的名稱：擋下來；deSEC 也能管自己的網域：只在上面的說明提示
+		// DuckDNS 只能更新 duckdns.org 底下的名稱：擋下來；deSEC、Dynu 也能管自己的網域：只在上面的說明提示
 		o.validate = function(sid, v) {
 			if (!v) return true;
 			var p = this.section.formvalue(sid, 'provider') || ddnsProvider;
@@ -812,7 +832,7 @@ return view.extend({
 			o = s.option(form.Flag, 'proxied', _('經過 Cloudflare 代理（橘色雲朵）'), _('DoT 不能經過代理，給 DoH / DoT 用的記錄請保持關閉。'));
 			o.depends({ enabled: '1', provider: 'cloudflare' });
 			o.retain = true;
-			o = dd(s.option(form.Value, 'ttl', _('TTL（秒）'), _('1 = 業者自動（Cloudflare 自動、deSEC 用網域的最小 TTL、DuckDNS 固定）；其他值照填，但不低於業者的最小值。')));
+			o = dd(s.option(form.Value, 'ttl', _('TTL（秒）'), _('1 = 業者自動（Cloudflare 自動、deSEC 用網域的最小 TTL、DuckDNS 固定、Dynu 用網域的 TTL）；其他值照填，但不低於業者的最小值。')));
 			o.datatype = 'uinteger';
 			o.placeholder = '1';
 			o = s.option(form.Value, 'zone', _('Zone'), _('只有 Cloudflare 用。空白 = 從記錄名稱自動判斷'));

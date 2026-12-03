@@ -911,13 +911,13 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 
 ## DNS 業者（3.6.0 起）
 
-DDNS 與內建 ACME 從「只有 Cloudflare」改成「DNS 業者」：`ddns.provider` 是 `cloudflare`（預設）、`desec` 或 `duckdns`，`acme.provider` 空白 = 跟 DDNS 同一家。規格見 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 2～4 節，使用說明見[網域、憑證與 DDNS](guide/domain-acme-ddns.md)。
+DDNS 與內建 ACME 從「只有 Cloudflare」改成「DNS 業者」：`ddns.provider` 是 `cloudflare`（預設）、`desec`、`duckdns` 或 `dynu`（3.6.1 起，見下面「[Dynu](#dynu361-起)」），`acme.provider` 空白 = 跟 DDNS 同一家。規格見 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 2～4 節（Dynu 是第 7B 節），使用說明見[網域、憑證與 DDNS](guide/domain-acme-ddns.md)。
 
 `GET /api/ddns`（與 `POST /api/ddns/update` 的回應）多：
 
 | 欄位 | 型別 | 說明 |
 |---|---|---|
-| `provider` | string | `cloudflare`／`desec`／`duckdns`；設定的值不認識時照原樣，`error` 寫「不認識的 DNS 業者…」，DDNS 停用 |
+| `provider` | string | `cloudflare`／`desec`／`duckdns`／`dynu`；設定的值不認識時照原樣，`error` 寫「不認識的 DNS 業者…」，DDNS 停用 |
 | `caps` | object | 這家業者的能力：`multiIp`（同一個名稱多個 IP）、`httpsRecord`、`txt`、`ownerMark`（能標記黑潮建立的記錄）、`proxied`、`readBack`（讀得到目前的記錄） |
 | `skipped` | array | 因為業者能力不足而略過的功能：`[{ "what": "multiIp"｜"httpsRecord"｜"proxied", "note": 說明 }]`；`note` 是給人看的文字，介面請當純文字顯示 |
 | `throttledUntil` | number \| null | 業者限制請求頻率（HTTP 429）時，到什麼時候（Unix 毫秒）不再呼叫它的 API；這段期間 `error` 是「業者限制請求頻率，N 秒後再試」，`records`、`sources` 保留上次的結果 |
@@ -935,14 +935,16 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 
 | UCI 鍵 | 對應 | 說明 |
 |---|---|---|
-| `ddns.provider` | `ddns.provider` | `cloudflare`（不寫 = 這個，舊設定行為不變）／`desec`／`duckdns` |
+| `ddns.provider` | `ddns.provider` | `cloudflare`（不寫 = 這個，舊設定行為不變）／`desec`／`duckdns`／`dynu` |
 | `cf_account.api_token` | Cloudflare 的 token | 沿用 |
 | `dns_account.desec_token` | deSEC 的 token | 3.6.0 新增的區段 `config dns_account 'dns_account'`（套件升級時自動補上） |
 | `dns_account.duckdns_token` | DuckDNS 的 token | 同上 |
+| `dns_account.dynu_client_id` | `ddns.apiId`／`acme.apiId`（選 Dynu 時） | Dynu 的 OAuth2 Client ID（3.6.1；沒寫 = 空的，核心記「沒有設定 Dynu Client ID」） |
+| `dns_account.dynu_secret` | `ddns.apiToken`／`acme.apiToken`（選 Dynu 時） | Dynu 的 OAuth2 Secret（3.6.1） |
 | `tls.acme_provider` | `acme.provider` | 憑證驗證用的業者；空白 = 跟 DDNS 同一家 |
 | `tls.acme_renew_days` | （只有 acme.sh 用） | 剩幾天續期；沒寫或 `0` = 自動（效期的 1/3） |
 
-- `ddns.apiToken` 照 `ddns.provider` 取對應的那一個 token；`acme.apiToken` 照 `tls.acme_provider` 取（空白就跟 DDNS 同一家）。每家的 token 分開存，換業者時不會蓋掉另一家的。
+- `ddns.apiToken` 照 `ddns.provider` 取對應的那一個 token；`acme.apiToken` 照 `tls.acme_provider` 取（空白就跟 DDNS 同一家）。每家的 token 分開存，換業者時不會蓋掉另一家的。`ddns.apiId`／`acme.apiId` 只有 Dynu 有值（`dns_account.dynu_client_id`），其他業者輸出空字串。
 - LuCI 呼叫的管理 API 白名單（`rpcd.sh`）：`/api/ddns`、`POST /api/ddns/update` 本來就在裡面；在設定頁註冊 deSEC 的 API 見下一節。OpenWrt 的憑證由 acme.sh 申請，不用 `/api/acme`。
 - OpenWrt 的 `acme.sh`（`/usr/libexec/kuroshio/acme.sh`）照下表呼叫 acme.sh，token 放在環境變數（不寫進指令列）：
 
@@ -951,6 +953,7 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
   | Cloudflare | `--dns dns_cf` | `CF_Token` |
   | deSEC | `--dns dns_desec --dnssleep 60` | `DEDYN_TOKEN`（網域在 `dedyn.io` 底下時另外帶 `DEDYN_NAME=<名稱>.dedyn.io`：較舊版的 `dns_desec.sh` 需要，新版忽略） |
   | DuckDNS | `--dns dns_duckdns --dnssleep 60` | `DuckDNS_Token` |
+  | Dynu（3.6.1） | `--dns dns_dynu --dnssleep 60` | `Dynu_ClientId`、`Dynu_Secret`（`acme-acmesh-dnsapi` 本來就有 `dns_dynu.sh`） |
 
   `acme.sh cron`（每天一次）用 `kuroshio cert-info` 讀剩幾天與效期，剩下的天數少於效期的 1/3 才 `--renew --force`，沒到就不呼叫 acme.sh；讀不到憑證時照 `issue` 申請；憑證沒有涵蓋綁定網域、或 acme.sh 記錄的驗證方式跟現在的業者不同時，照現在的設定重新申請。結果記在 `/tmp/kuroshio-acme.log`。`acme.sh status` 照舊。第三方韌體的做法見 [PORTING.md](../PORTING.md#padavanpadavan-twdns-業者與憑證360-起)。
 
@@ -1000,6 +1003,27 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 - OpenWrt 的 `rpcd.sh`：`api` 開放 `/api/ddns/desec/signup`（看狀態），`action` 開放 `/api/ddns/desec/captcha`、`/api/ddns/desec/signup`、`/api/ddns/desec/signup/check`、`/api/ddns/desec/signup/apply`、`/api/ddns/desec/signup/cancel`。參數照 `query` 傳（email 的 `@` 寫成 `%40`；`+` 寫成 `%2B`）。
 - **`rpcd=1`**：rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的內容，錯誤原因會不見。這幾個 API 的參數多帶 `rpcd=1` 時，錯誤一律回 `200`，內容是 `{ "error": "…", "status": 原本的狀態碼, "retryAfter"?, "newCaptcha"? }`（等待中的狀態本來就有 `error` 欄位，要用 `status` 分辨是不是錯誤）。LuCI 一律帶；直接呼叫 HTTP 的不用帶。3.6.1 起所有管理 API 都這樣（見下面「[`rpcd=1`：錯誤用 200 回](#rpcd1錯誤用-200-回361-起)」）。
 - 3.6.1 起，名稱格式正確、核心自己查 `<名稱>.dedyn.io` 的 NS 確定沒人用，`POST /api/ddns/desec/signup` 卻被 deSEC 用 `domain` 欄位的「This domain name conflicts with an existing domain, or is disallowed by policy.」拒絕時（deSEC 2026-09-21 起暫停新的 `dedyn.io` 註冊），`error` 改成白話：「deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS（免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。（deSEC 原文：…）」。狀態碼照舊是 400、`newCaptcha: true`。NS 查不到結果（逾時）、或是其他名稱錯誤時照舊寫「deSEC 不接受這個名稱：<原文>」。
+
+### Dynu（3.6.1 起）
+
+第四家 DNS 業者（規格 [12-v3.6.0.md](spec/12-v3.6.0.md) 第 7B 節）：免費的 `<名稱>.dynu.net` 等子網域，也能管自己的網域。API 是 `https://api.dynu.com/v2`（`ddns.api` 可以覆寫，測試用）。
+
+| 設定鍵 | 預設 | 說明 |
+|---|---|---|
+| `ddns.provider` | `cloudflare` | 填 `dynu` |
+| `ddns.apiId` | `""` | Dynu 控制台「API Credentials」的 OAuth2 **Client ID**（3.6.1 新增；其他業者不用） |
+| `ddns.apiToken` | `""` | 同一頁的 OAuth2 **Secret** |
+| `acme.apiId` | `""` | 憑證另外選 Dynu（`acme.provider = "dynu"`，DDNS 是別家）時的 Client ID；跟 DDNS 同一家時空白 = 用 `ddns.apiId` |
+
+- **認證**：`GET /oauth2/token` 用 Basic 認證（Client ID:Secret）換 bearer（8 小時有效），只記在記憶體，到期前 10 分鐘或收到 401 時重拿一次。Client ID、Secret、bearer 不出現在日誌、狀態、錯誤訊息；`/api/config` 照舊把 `apiToken` 遮成 `********`（`apiId` 不算密鑰，照常顯示）。
+- **找網域**：`GET /dns/getroot/<名稱>`（結果記在記憶體）；找不到時往上一層再找（最多 4 層，`_acme-challenge.…`、`_8443._https.…` 這類不存在的名稱用得到）。找不到時錯誤寫「這個 Dynu 帳號沒有 <名稱> 所屬的網域（請確認名稱與 Client ID／Secret）」。
+- **DDNS**：網域本身的第一個 IP 寫在網域物件的 `ipv4Address`／`ipv6Address`（`POST /dns/<id>`，只改 IP、`ipv4`／`ipv6` 開關與 TTL，其他欄位照讀回來的送回去），多出口的其他 IP 加成 A／AAAA 記錄（`/dns/<id>/record`，`nodeName` 空白）；子名稱全部用記錄，一筆一個 IP，IP 換了只改那一筆（`POST /dns/<id>/record/<記錄 id>`）。關掉一族時，網域本身的主要 IP 關掉開關（`ipv4`／`ipv6 = false`）、記錄刪除。
+- **整組由黑潮管理**：Dynu 的記錄沒有註解，`ddns.records` 裡的名稱，它的 A／AAAA 全部當成黑潮的；其他名稱、其他類型不碰。`caps.ownerMark` 是 `false`。
+- **同名多筆被拒**：新增同一個名稱的第二筆被 Dynu 拒絕（參數錯誤一類的回應）時，那一族改成只發布一個 IP，`caps.multiIp` 變成 `false`，`skipped` 多 `{ "what": "multiIp", "note": "Dynu 不接受同一個名稱多筆 IPv4，其他出口沒有發布（只發布 …；24 小時後再試多筆）" }`；24 小時後再試一次（重新載入也會重試）。被拒的那一輪 `records[]` 有一筆 `action: "error"`。
+- **TTL**：`ddns.ttl = 1` 用網域物件上的 `ttl`（不改它）；其他值照填。`records[]` 多 `ttl`（實際用的）。
+- **HTTPS 記錄**：`recordType: "HTTPS"`、`svcPriority: 1`、`targetName`（DoH 在 443 是 `.`，其他埠是網域本身）、`svcParams`（`{ "type": "ALPN", "alpnIds": ["h3","h2"] }`、`{ "type": "Port", "port": 8443 }`、`{ "type": "NoDefaultALPN" }`），TTL 300，一天確認一次。
+- **ACME**：`POST /dns/<id>/record`（`recordType: "TXT"`、`nodeName: "_acme-challenge[.<子名稱>]"`、`textData`、TTL 90），回傳的 `id` 用來刪除（`DELETE /dns/<id>/record/<記錄 id>`）；同一個名稱可以同時兩筆（網域本身加萬用字元）。`acme.propagationSec = 0` 時等 60 秒。
+- **錯誤**：Dynu 有時回 HTTP 200 但內容是 `exception: { statusCode, type, message }`，一樣當錯誤；429 照共用的做法（`Retry-After`，沒給 60 秒，最多 1 小時）。錯誤訊息寫「Dynu API <方法> <路徑>：<type>：<message>（<代碼>）」。
 
 ## 3.6.1 的修正
 

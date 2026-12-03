@@ -363,3 +363,36 @@ fn duckdns_names() {
         "DuckDNS 一次只能放一筆驗證記錄，不能同時申請 example.duckdns.org 與 *.example.duckdns.org"
     );
 }
+
+/// Dynu（3.6.1）：名稱、認證欄位、預設網址與等待時間；HTTPS 記錄的參數照 Dynu 的 svcParams 結構
+#[test]
+fn dynu_basics() {
+    assert!(PROVIDERS.contains(&"dynu"));
+    assert_eq!(
+        (label("dynu"), token_label("dynu"), id_label("dynu")),
+        ("Dynu", "Dynu Secret", Some("Dynu Client ID"))
+    );
+    assert_eq!(id_label("desec"), None, "其他業者不用 ID");
+    assert_eq!(default_api("dynu"), "https://api.dynu.com/v2");
+    assert_eq!(default_propagation("dynu"), Duration::from_secs(60));
+    assert_eq!(missing_credential("dynu", "", "s"), Some("Dynu Client ID"));
+    assert_eq!(missing_credential("dynu", "id", ""), Some("Dynu Secret"));
+    assert_eq!(missing_credential("dynu", "id", "s"), None);
+    assert_eq!(missing_credential("desec", "", "t"), None, "deSEC 不用 ID");
+    assert_eq!(missing_credential("duckdns", "", ""), Some("DuckDNS Token"));
+    assert_eq!(
+        dynu::svc_params("alpn=\"h3,h2\""),
+        vec![json!({ "type": "ALPN", "alpnIds": ["h3", "h2"] })]
+    );
+    assert_eq!(
+        dynu::svc_params("alpn=\"h3\" no-default-alpn port=8444"),
+        vec![
+            json!({ "type": "ALPN", "alpnIds": ["h3"] }),
+            json!({ "type": "NoDefaultALPN" }),
+            json!({ "type": "Port", "port": 8444 })
+        ]
+    );
+    let p = Provider::open("dynu", "http://192.0.2.1", "id", "secret", "", None).unwrap();
+    assert_eq!((p.id(), p.label()), ("dynu", "Dynu"));
+    assert!(p.multi_ip(false) && p.multi_ip(true), "還沒被拒過：可以多筆");
+}

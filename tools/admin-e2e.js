@@ -609,7 +609,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             && !(await page.isDisabled(`${field('ddns.httpsRecord')} input`)) && !(await page.isDisabled(`${field('ddns.proxied')} input`)),
             '業者預設 Cloudflare：token 標題、註冊步驟，HTTPS 記錄與代理可以選', `${await lab('ddns.apiToken')} / ${await provText()}`);
         const provOpts = await page.$$eval(`${provSel} option`, os => os.map(o => o.textContent));
-        check(provOpts.some(o => /deSEC（免費 <名稱>\.dedyn\.io）/.test(o)) && provOpts.some(o => /DuckDNS（免費 <名稱>\.duckdns\.org）/.test(o)), '業者下拉選單：三家', provOpts.join(' / '));
+        const provIds = await page.$$eval(`${provSel} option`, os => os.map(o => o.value).filter(Boolean));
+        check(provOpts.some(o => /deSEC（免費 <名稱>\.dedyn\.io）/.test(o)) && provOpts.some(o => /DuckDNS（免費 <名稱>\.duckdns\.org）/.test(o))
+            && provOpts.some(o => /Dynu（免費 <名稱>\.dynu\.net 等）/.test(o)) && provIds.join(',') === 'cloudflare,duckdns,dynu,desec',
+            '業者下拉選單：四家（Cloudflare、DuckDNS、Dynu、deSEC）', provOpts.join(' / '));
+        check(await page.isHidden(field('ddns.apiId')), 'Client ID 欄位只有 Dynu 顯示');
         await page.selectOption(provSel, 'duckdns');
         const duckInfo = await provText();
         check(await lab('ddns.apiToken') === 'DuckDNS Token', '選 DuckDNS：token 欄位標題跟著換', await lab('ddns.apiToken'));
@@ -627,7 +631,24 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.fill(`${field('ddns.records')} textarea`, 'example.duckdns.org');
         check(!(await page.isVisible(`${field('ddns.records')} .err-text`)) && !(await page.isDisabled('#btn-save')), '選 DuckDNS：<名稱>.duckdns.org 可以儲存');
         await shot('06e-provider-duckdns');
+        // Dynu（3.6.1 P8）：Client ID＋Secret 兩個欄位、註冊步驟與官網、HTTPS 記錄可以選、代理停用、整組由黑潮管理、名稱只提示不擋
+        await page.selectOption(provSel, 'dynu');
+        const dynuInfo = await provText();
+        check(await page.isVisible(field('ddns.apiId')) && await lab('ddns.apiId') === 'Dynu Client ID' && await lab('ddns.apiToken') === 'Dynu Secret',
+            '選 Dynu：兩個欄位「Dynu Client ID」「Dynu Secret」', `${await lab('ddns.apiId')} / ${await lab('ddns.apiToken')}`);
+        check(/API Credentials/.test(dynuInfo) && /DDNS Services/.test(dynuInfo) && /整組由黑潮管理/.test(dynuInfo)
+            && await page.getAttribute('#dns-provider-info .prov-site a', 'href') === 'https://www.dynu.com/', '選 Dynu：註冊步驟、官網連結、整組由黑潮管理', dynuInfo);
+        check(!(await page.isDisabled(`${field('ddns.httpsRecord')} input`)) && !(await page.locator(`${field('ddns.interfaces')} .cap-note`).count())
+            && await page.isDisabled(`${field('ddns.proxied')} input`) && /Dynu 沒有代理功能/.test(await page.textContent(`${field('ddns.proxied')} .cap-note`)),
+            '選 Dynu：HTTPS 記錄、多出口可以用，代理停用並寫原因');
+        await page.fill(`${field('ddns.records')} textarea`, 'dns.example.com');
+        check(/不是常見的 Dynu 免費網域/.test(await page.textContent(`${field('ddns.records')} .name-hint`)) && !(await page.isVisible(`${field('ddns.records')} .err-text`))
+            && !(await page.isDisabled('#btn-save')), '選 Dynu：不在 Dynu 的免費網域底下只提示、不擋');
+        await page.fill(`${field('ddns.records')} textarea`, 'example.dynu.net');
+        check(!(await page.locator(`${field('ddns.records')} .name-hint`).count()), '選 Dynu：<名稱>.dynu.net 沒有提示');
+        await shot('06e2-provider-dynu');
         await page.selectOption(provSel, 'desec');
+        check(await page.isHidden(field('ddns.apiId')), '換成 deSEC：Client ID 欄位收起來（不會送給別家）');
         check(await lab('ddns.apiToken') === 'deSEC Token' && /整組由黑潮管理/.test(await provText()) && /desec\.io/.test(await provText()), '選 deSEC：token 標題、註冊步驟、整組由黑潮管理');
         check(!(await page.isDisabled(`${field('ddns.httpsRecord')} input`)) && !(await page.locator(`${field('ddns.httpsRecord')} .cap-note`).count())
             && await page.isDisabled(`${field('ddns.proxied')} input`), '選 deSEC：HTTPS 記錄可以選，代理停用');
@@ -650,8 +671,18 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             && await page.isDisabled('#btn-save') && await page.isVisible(field('acme.zone')), '憑證：另外選 Cloudflare 時要填那一家的 token（沒填不能存）');
         await page.fill(`${field('acme.apiToken')} input`, 'example-cf-token');
         check(!(await page.isVisible(`${field('acme.apiToken')} .err-text`)), '憑證：填了 token 就可以存');
+        // 憑證另外選 Dynu：Client ID 也要填
+        check(await page.isHidden(field('acme.apiId')), '憑證：Client ID 欄位只有選 Dynu 時顯示');
+        await page.selectOption(`${field('acme.provider')} select`, 'dynu');
+        check(await page.isVisible(field('acme.apiId')) && await lab('acme.apiId') === 'Dynu Client ID' && await lab('acme.apiToken') === 'Dynu Secret'
+            && /要填 Dynu Client ID/.test(await page.textContent(`${field('acme.apiId')} .err-text`)) && await page.isDisabled('#btn-save'),
+            '憑證：另外選 Dynu 時兩個欄位都要填（沒填 Client ID 不能存）', await lab('acme.apiId'));
+        await page.fill(`${field('acme.apiId')} input`, 'example-dynu-id');
+        check(!(await page.isVisible(`${field('acme.apiId')} .err-text`)), '憑證：填了 Client ID 就可以存');
+        await page.fill(`${field('acme.apiId')} input`, '');
+        await page.selectOption(`${field('acme.provider')} select`, 'cloudflare');
         check(/預設：自動（效期的 1\/3）/.test(await page.textContent(`${field('acme.renewDays')} .meta`)) && /預設：業者預設/.test(await page.textContent(`${field('acme.propagationSec')} .meta`))
-            && /1\/3/.test(await page.textContent(`${field('acme.renewDays')} .help`)) && /deSEC 與 DuckDNS 60 秒/.test(await page.textContent(`${field('acme.propagationSec')} .help`)),
+            && /1\/3/.test(await page.textContent(`${field('acme.renewDays')} .help`)) && /deSEC、DuckDNS 與 Dynu 60 秒/.test(await page.textContent(`${field('acme.propagationSec')} .help`)),
             '憑證：續期天數與等待秒數的 0 = 自動');
         await page.fill(`${field('acme.renewDays')} input`, '0');
         check(!(await page.isVisible(`${field('acme.renewDays')} .err-text`)), '憑證：續期天數可以填 0');

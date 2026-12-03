@@ -1,7 +1,7 @@
 'use strict';
 // CI：OpenWrt 的憑證腳本 openwrt/kuroshio/files/acme.sh（3.6.0 P5、P6）。用假的 acme.sh、kuroshio cert-info、uci、jsonfilter
 // 在暫存目錄跑真正的腳本（KUROSHIO_TEST_ROOT），檢查：
-//   - 三家業者的 acme.sh 參數（--dns、--dnssleep）與 token 的環境變數（不出現在指令列）、錯誤訊息
+//   - 四家業者的 acme.sh 參數（--dns、--dnssleep）與 token 的環境變數（不出現在指令列）、錯誤訊息（Dynu：3.6.1）
 //   - 續期照憑證效期的 1/3（90 天剩 30、64 天剩 21、45 天剩 15），沒到就不呼叫 acme.sh；tls.acme_renew_days 有填照填
 //   - 讀不到憑證時照 issue 申請；換過業者時照現在的設定重新申請（不用 acme.sh 記錄的舊業者）
 //   node openwrt/tools/test-acme-sh.js
@@ -44,6 +44,7 @@ console.log(typeof v === 'object' ? JSON.stringify(v) : String(v));
     write(path.join(r, 'usr/lib/acme/client/acme.sh'), `#!/bin/sh
 echo "CF_Token=\${CF_Token-unset} DEDYN_TOKEN=\${DEDYN_TOKEN-unset} DuckDNS_Token=\${DuckDNS_Token-unset} ARGS=$*" >> "${r}/acme-calls.log"
 echo "DEDYN_NAME=\${DEDYN_NAME-unset}" >> "${r}/acme-env.log"
+echo "Dynu_ClientId=\${Dynu_ClientId-unset} Dynu_Secret=\${Dynu_Secret-unset}" >> "${r}/acme-dynu.log"
 exit "$(cat "${r}/acme-rc" 2>/dev/null || echo 0)"
 `, 0o755);
     // 假的 kuroshio：cert-info 印 certinfo.json（沒有 = 還沒有憑證）
@@ -72,7 +73,8 @@ function run(o, cmd) {
     const { r, bin } = setup(o);
     const p = spawnSync('sh', [SCRIPT, cmd], { encoding: 'utf-8', env: { ...process.env, KUROSHIO_TEST_ROOT: r, PATH: `${bin}:${process.env.PATH}` } });
     const read = f => { try { return fs.readFileSync(path.join(r, f), 'utf-8'); } catch (e) { return ''; } };
-    const out = { status: p.status, stdout: p.stdout + p.stderr, calls: read('acme-calls.log').split('\n').filter(Boolean), env: read('acme-env.log').split('\n').filter(Boolean), log: read('tmp/kuroshio-acme.log') };
+    const lines = f => read(f).split('\n').filter(Boolean);
+    const out = { status: p.status, stdout: p.stdout + p.stderr, calls: lines('acme-calls.log'), env: lines('acme-env.log'), dynu: lines('acme-dynu.log'), log: read('tmp/kuroshio-acme.log') };
     fs.rmSync(r, { recursive: true, force: true });
     return out;
 }
@@ -134,6 +136,27 @@ x = run({ rc: 1, uci: { 'tls.domain': 'example.dedyn.io', 'ddns.provider': 'dese
 check(/申請失敗（代碼 1，deSEC DNS 驗證；請確認 deSEC Token 與網域）/.test(x.stdout) && !/desec-secret/.test(x.stdout), '申請失敗：錯誤訊息寫業者，不寫 token', x.stdout);
 x = run({ cert: { left: 10, life: 64 }, hook: 'dns_duckdns', uci: { 'tls.domain': 'example.duckdns.org', 'ddns.provider': 'duckdns', 'dns_account.duckdns_token': 'duck-secret' } }, 'cron');
 check(/^CF_Token=unset DEDYN_TOKEN=unset DuckDNS_Token=duck-secret ARGS=.* --renew -d example\.duckdns\.org --force --ecc$/.test(renewCall(x.calls)), 'DuckDNS 的續期：--renew --force、DuckDNS_Token', x.calls.join('\n'));
+
+console.log('Dynu（3.6.1）');
+const DYNU = { 'dns_account.dynu_client_id': 'dynu-id-value', 'dns_account.dynu_secret': 'dynu-secret' };
+x = run({ uci: Object.assign({ 'tls.domain': 'example.dynu.net', 'ddns.provider': 'dynu' }, DYNU) }, 'issue');
+check(/^CF_Token=unset DEDYN_TOKEN=unset DuckDNS_Token=unset ARGS=.* --issue --dns dns_dynu --dnssleep 60 -d example\.dynu\.net /.test(issueCall(x.calls)) && /Dynu DNS 驗證，驗證記錄等 60 秒/.test(x.stdout),
+    'Dynu（跟 DDNS 同一家）：--dns dns_dynu --dnssleep 60', x.stdout + issueCall(x.calls));
+check(x.dynu[0] === 'Dynu_ClientId=dynu-id-value Dynu_Secret=dynu-secret', 'Dynu：Client ID 與 Secret 放在 Dynu_ClientId、Dynu_Secret', x.dynu.join('\n'));
+check(x.calls.every(c => !/dynu-(id-value|secret)/.test(c.replace(/^.*? ARGS=/, ''))), 'Dynu 的 Client ID、Secret 不出現在 acme.sh 的指令列', x.calls.join('\n'));
+x = run({ uci: Object.assign({ 'tls.domain': 'home.example.dynu.net', 'ddns.provider': 'cloudflare', 'tls.acme_provider': 'dynu' }, DYNU) }, 'issue');
+check(/--issue --dns dns_dynu --dnssleep 60 -d home\.example\.dynu\.net /.test(issueCall(x.calls)) && /^CF_Token=unset /.test(issueCall(x.calls)) && x.dynu[0] === 'Dynu_ClientId=dynu-id-value Dynu_Secret=dynu-secret',
+    'Dynu（tls.acme_provider 另外選）：不帶 Cloudflare 的 token', issueCall(x.calls) + '\n' + x.dynu.join('\n'));
+x = run({ uci: { 'tls.domain': 'dns.example.com', 'ddns.provider': 'cloudflare' } }, 'issue');
+check(x.dynu.length > 0 && x.dynu.every(l => l === 'Dynu_ClientId=unset Dynu_Secret=unset'), '別家：不帶 Dynu 的環境變數', x.dynu.join('\n'));
+x = run({ uci: { 'tls.domain': 'example.dynu.net', 'ddns.provider': 'dynu', 'dns_account.dynu_secret': 'dynu-secret' } }, 'issue');
+check(x.calls.length === 0 && /沒有設定 Dynu Client ID/.test(x.stdout) && x.status !== 0, '沒有 Client ID：「沒有設定 Dynu Client ID」，不呼叫 acme.sh', x.stdout);
+x = run({ uci: { 'tls.domain': 'example.dynu.net', 'ddns.provider': 'dynu', 'dns_account.dynu_client_id': 'dynu-id-value' } }, 'issue');
+check(x.calls.length === 0 && /沒有設定 Dynu Secret/.test(x.stdout), '沒有 Secret：「沒有設定 Dynu Secret」', x.stdout);
+x = run({ rc: 1, uci: Object.assign({ 'tls.domain': 'example.dynu.net', 'ddns.provider': 'dynu' }, DYNU) }, 'issue');
+check(/申請失敗（代碼 1，Dynu DNS 驗證；請確認 Dynu Secret 與網域）/.test(x.stdout) && !/dynu-(id-value|secret)/.test(x.stdout), 'Dynu 申請失敗：錯誤訊息不寫 Client ID、Secret', x.stdout);
+x = run({ cert: { left: 10, life: 64 }, hook: 'dns_dynu', uci: Object.assign({ 'tls.domain': 'example.dynu.net', 'ddns.provider': 'dynu' }, DYNU) }, 'cron');
+check(/ --renew -d example\.dynu\.net --force --ecc$/.test(renewCall(x.calls)) && x.dynu[0] === 'Dynu_ClientId=dynu-id-value Dynu_Secret=dynu-secret', 'Dynu 的續期：--renew --force、Dynu_ClientId／Dynu_Secret', x.calls.join('\n'));
 
 console.log(`\nacme.sh：通過 ${pass}，失敗 ${fail}`);
 process.exit(fail ? 1 : 0);

@@ -1,14 +1,15 @@
 //! 內建 ACME（Let's Encrypt，DNS-01，規格 07 第 3 節、規格 12 第 2～4、7 節）
 //!
 //! - 不用開 80 埠：在 `_acme-challenge.<網域>` 加 TXT 記錄驗證，完成後刪掉
-//! - DNS 業者：`acme.provider`（空白 = 跟著 `ddns.provider`）：Cloudflare、deSEC、DuckDNS
+//! - DNS 業者：`acme.provider`（空白 = 跟著 `ddns.provider`）：Cloudflare、deSEC、DuckDNS、Dynu（3.6.1）
 //! - 憑證存成 PEM（DoT / DoQ / DoH / DoH3 用），CertStore 10 秒內自動換上，不用重啟
 //! - 開機或重新載入後在背景檢查：憑證不存在或快到期就申請，之後每天檢查一次。申請不擋啟動（3.6.1）：管理介面、
 //!   DNS 先起來，DoT / DoH 等憑證的監聽在憑證檔出現後 10 秒內自動換上。`acme.renewDays = 0`（預設）= 剩下的天數少於
 //!   這張憑證效期的 1/3 就續期（90 天的是 30 天、64 天的是 21 天、45 天的是 15 天）
 //! - `acme.server` 是正式環境、手上的憑證卻是 Let's Encrypt 測試環境發的（發行者名稱有 `(STAGING)`、`Fake LE`）：
 //!   當成要重新申請（3.6.1）
-//! - token 預設跟 DDNS 共用（同一家業者時；Cloudflare 的權限：Zone → DNS → Edit、Zone → Zone → Read）
+//! - token 預設跟 DDNS 共用（同一家業者時；Cloudflare 的權限：Zone → DNS → Edit、Zone → Zone → Read）；
+//!   Dynu 另外要 Client ID（`acme.apiId`，同一家時沿用 `ddns.apiId`）
 //! - OpenWrt 用 acme.sh（`/usr/libexec/kuroshio/acme.sh`）；ACME 用戶端只編進 `acme` 功能（Windows 版）
 
 use crate::dnsprov::{self, Provider, TxtHandle};
@@ -25,7 +26,7 @@ pub const LETSENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.
 
 #[derive(Debug, Clone)]
 pub struct AcmeConfig {
-    /// DNS 業者：`cloudflare` / `desec` / `duckdns`
+    /// DNS 業者：`cloudflare` / `desec` / `duckdns` / `dynu`
     pub provider: String,
     pub directory: String,
     pub email: String,
@@ -33,13 +34,15 @@ pub struct AcmeConfig {
     /// 剩幾天續期；`0` = 自動（效期的 1/3）
     pub renew_days: i64,
     pub token: String,
+    /// 除了 token 還要的 ID（Dynu 的 OAuth2 Client ID）
+    pub api_id: String,
     pub api: String,
     pub zone: String,
     pub cert: PathBuf,
     pub key: PathBuf,
     /// ACME 帳號金鑰（只寫一次）
     pub account: PathBuf,
-    /// 加完 TXT 記錄後等多久再通知 CA（`acme.propagationSec = 0` = 業者預設：Cloudflare 15 秒、deSEC / DuckDNS 60 秒）
+    /// 加完 TXT 記錄後等多久再通知 CA（`acme.propagationSec = 0` = 業者預設：Cloudflare 15 秒、deSEC / DuckDNS / Dynu 60 秒）
     pub propagation: Duration,
 }
 
@@ -126,6 +129,7 @@ impl AcmeConfig {
             domains,
             renew_days: get(cfg, "acme.renewDays").and_then(Value::as_i64).unwrap_or(0).max(0),
             token,
+            api_id: pick("acme.apiId", "ddns.apiId").unwrap_or_default(),
             api: pick("acme.api", "ddns.api").unwrap_or_else(|| dnsprov::default_api(&provider).into()),
             zone: [s("acme.zone"), s("ddns.zone")]
                 .into_iter()
@@ -148,15 +152,17 @@ impl AcmeConfig {
         }
         if !dnsprov::PROVIDERS.contains(&self.provider.as_str()) {
             bail!(
-                "不認識的 DNS 業者「{}」（acme.provider 只支援 cloudflare / desec / duckdns）",
+                "不認識的 DNS 業者「{}」（acme.provider 只支援 cloudflare / desec / duckdns / dynu）",
                 kuroshio_net::text::clean_text(&self.provider, 32)
             );
         }
-        if self.token.is_empty() {
-            bail!(
-                "沒有設定 {}（acme.apiToken 或 ddns.apiToken）",
-                dnsprov::token_label(&self.provider)
-            );
+        if let Some(what) = dnsprov::missing_credential(&self.provider, &self.api_id, &self.token) {
+            let keys = if self.token.is_empty() {
+                "acme.apiToken 或 ddns.apiToken"
+            } else {
+                "acme.apiId 或 ddns.apiId"
+            };
+            bail!("沒有設定 {what}（{keys}）");
         }
         if self.provider == "duckdns" {
             dnsprov::duckdns::check_acme(&self.domains)?;
@@ -293,7 +299,7 @@ pub struct Acme {
 
 impl Acme {
     pub fn new(cfg: AcmeConfig) -> Arc<Acme> {
-        let prov = Provider::new(&cfg.provider, &cfg.api, &cfg.token, &cfg.zone, None);
+        let prov = Provider::open(&cfg.provider, &cfg.api, &cfg.api_id, &cfg.token, &cfg.zone, None);
         Arc::new(Acme {
             status: Mutex::new(json!({ "enabled": true, "provider": cfg.provider, "domains": cfg.domains, "cert": cfg.cert })),
             cfg,
@@ -678,6 +684,26 @@ mod tests {
             ("desec", "t", dnsprov::desec::API)
         );
         assert_eq!(c.propagation, Duration::from_secs(60));
+        // Dynu（3.6.1）：同一家時 Client ID 與 Secret 都沿用 DDNS 的；預設等 60 秒
+        let c = a(
+            json!({ "domain": "example.dynu.net", "acme": { "enabled": true }, "ddns": { "provider": "dynu", "apiId": "id", "apiToken": "s" } }),
+        );
+        assert_eq!(
+            (c.provider.as_str(), c.api_id.as_str(), c.token.as_str(), c.api.as_str()),
+            ("dynu", "id", "s", dnsprov::dynu::API)
+        );
+        assert_eq!(c.propagation, Duration::from_secs(60));
+        assert!(c.check().is_ok());
+        // 憑證另外選 Dynu：Client ID 也要另外填，不沿用別家的 ddns.apiId
+        let c = a(
+            json!({ "domain": "example.dynu.net", "acme": { "enabled": true, "provider": "dynu", "apiToken": "s" },
+                          "ddns": { "provider": "duckdns", "apiId": "x", "apiToken": "d" } }),
+        );
+        assert_eq!((c.api_id.as_str(), c.token.as_str()), ("", "s"));
+        assert_eq!(
+            c.check().unwrap_err().to_string(),
+            "沒有設定 Dynu Client ID（acme.apiId 或 ddns.apiId）"
+        );
         // DDNS 用 DuckDNS、憑證用 Cloudflare 的自己網域：token 要另外填，不沿用 DuckDNS 的
         let mut v = json!({ "domain": "dns.example.com", "acme": { "enabled": true, "provider": "cloudflare" },
                             "ddns": { "provider": "duckdns", "apiToken": "d", "api": "http://192.0.2.1/update" } });
