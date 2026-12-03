@@ -922,13 +922,48 @@ struct Inner {
     restart_note_at: u64,
     /// 配置器的整理（用 mimalloc 時，3.6.0 F3）
     alloc: AllocStat,
+    /// 各步驟恢復之後很快又讓出的紀錄（3.6.1，跟 `steps` 同順序；[`StepFlap`]）
+    flaps: Vec<StepFlap>,
 }
+
+/// 一步「恢復之後很快又讓出」的紀錄（3.6.1）。以前的退避（`Inner::flap`）只在**狀態變嚴重**時加一：
+/// 只在「真的不足」時做的步驟是在狀態還是不足的時候先恢復（[`Governor::partial_restore`]），恢復後又不足、
+/// 狀態沒有變，所以一直不加倍；擋住它的只有「讓出後至少隔 `dwell`」，D3 128 MB 壓測後就固定每 3.5 分鐘
+/// 「重新啟用 7 份清單 → 3 秒後又停用」、只轉送每 3～4 分鐘解除又進入。現在每一步各自記：
+///
+/// - 恢復後 [`FLAP_WINDOW_SECS`] 內又讓出 = 這次恢復失敗：次數加一，下一次恢復最快在讓出後 `dwell × 2^次數`（最多 [`RESTORE_BACKOFF_MAX`]）
+/// - 連續 [`FLAP_GIVE_UP`] 次：不在不足／吃緊的時候先恢復這一步，等整體回到寬裕（而且穩定 `dwell`）才再試
+/// - 還記下那次恢復實際讓可用記憶體掉了多少（`cost`）：在不足／吃緊時先恢復，要的空間取估計與它較大的，
+///   同樣的空間不會再試第二次
+/// - 恢復之後穩定 `dwell × 10`（預設 30 分鐘）沒有再讓出：全部歸零
+#[derive(Debug, Clone, Copy, Default)]
+struct StepFlap {
+    /// 上一次恢復的時間（[`steady_secs`]）與那時的系統可用記憶體；讓出時清掉
+    restored_at: Option<u64>,
+    avail_at_restore: Option<u64>,
+    /// 連續幾次恢復之後很快又讓出
+    count: u32,
+    /// 這個時間之前不恢復這一步
+    not_before: u64,
+    /// 失敗的那幾次恢復實際讓可用記憶體掉了多少（最大的一次，bytes）
+    cost: u64,
+}
+
+/// 恢復之後這麼久內又讓出同一步，算這次恢復失敗（秒；跟整體的退避 `Inner::flap` 同一個窗）
+pub const FLAP_WINDOW_SECS: u64 = 600;
+/// 同一步恢復的退避上限（秒）
+pub const RESTORE_BACKOFF_MAX: u64 = 3600;
+/// 同一步連續恢復失敗這麼多次，就等整體回到寬裕才再試
+pub const FLAP_GIVE_UP: u32 = 3;
 
 /// 配置器的整理紀錄（用 mimalloc 時，3.6.0 F3；[`Governor::set_allocator`] 沒有設定時一直是空的）
 #[derive(Debug, Clone, Copy, Default)]
 struct AllocStat {
-    /// 上一次整理之後的「其他」（RSS − 分項加總）：估計配置器留著多少的基準（[`allocator_retained`]）
+    /// 上一次整理之後的「其他」（RSS − 分項加總）：估計配置器留著多少的基準（[`allocator_retained`]）。
+    /// 開機 [`ALLOC_BASE_AFTER_SECS`] 秒內不定（3.6.1）：開機工作還在進行，那時的「其他」不能當基準
     base: Option<u64>,
+    /// 基準是什麼時候定的（[`steady_secs`]；0 = 還沒有）
+    base_at: u64,
     /// 上一次整理的時間（[`steady_secs`]；0 = 還沒整理過）
     at: u64,
     /// 上一次整理量到還給系統的量、啟動以來合計（[`allocator_released`]）
@@ -962,12 +997,16 @@ pub const RESTART_GAP_NOTE_SECS: u64 = 3600;
 pub const ALLOC_REFRESH_SECS: u64 = 600;
 /// 不寬裕、但這一輪沒有讓出（沒有能做的步驟、在等）時多久整理一次（秒）。讓出的那一輪每一輪都先整理
 pub const ALLOC_PRESSED_SECS: u64 = 60;
+/// 記憶體控制啟動後這麼久之內的整理不定基準（秒；3.6.1）。開機工作（讀狀態檔、建過濾清單、載入 CDN 網域資料庫、
+/// 開機預熱：2,000 個名稱每秒 5～20 筆最多約 7 分鐘）還在進行時，「其他」只有程式本身，之後長出來的真正資料都會被算成
+/// 配置器留著的（D3 實機：開機時顯示 33 MB、20 分鐘後 0.3 MB，RSS 沒變）。之後第一次整理（寬裕時 10 分鐘一次）才定
+pub const ALLOC_BASE_AFTER_SECS: u64 = 600;
 
 /// 配置器留著、沒在用的估計（bytes）。mimalloc 沒有便宜又不必停下其他執行緒的「正在用」的總量
 /// （正式建置不維護配置量的統計；走訪全部的頁要其他執行緒都停下來），所以用近似：
 /// 上一次整理（`mi_collect(true)`）之後「其他」（RSS − 分項加總）多出來的，都算配置器留著的。
 /// 剛整理完是 0；連線、背景工作用掉的也會算進來，所以是偏高的估計（上限是「其他」本身）。
-/// 還沒整理過（`base` 是 None）或量不到 RSS 時是 0
+/// 還沒有基準（`base` 是 None：開機 [`ALLOC_BASE_AFTER_SECS`] 秒內）或量不到 RSS 時是 0（狀態頁寫 null）
 pub fn allocator_retained(rss: Option<u64>, accounted: u64, base: Option<u64>) -> u64 {
     match (rss, base) {
         (Some(rss), Some(base)) => rss.saturating_sub(accounted).saturating_sub(base),
@@ -1077,6 +1116,8 @@ pub struct Governor {
     load_probe: Mutex<Option<Box<dyn Fn() -> u64 + Send + Sync>>>,
     /// 整理配置器（用 mimalloc 時，3.6.0 F3；[`set_allocator`](Self::set_allocator)）。沒有設定時（系統的配置器、測試）不整理、不估計
     allocator: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// 建立的時間（[`steady_secs`]）：開機工作做完之前不定配置器的基準（[`ALLOC_BASE_AFTER_SECS`]）
+    started: u64,
 }
 
 const MAX_EVENTS: usize = 20;
@@ -1110,6 +1151,7 @@ impl Governor {
                 restart_blocked_until: 0,
                 restart_note_at: 0,
                 alloc: AllocStat::default(),
+                flaps: vec![StepFlap::default(); n_steps],
             }),
             gap: 5,
             dwell: 180,
@@ -1117,6 +1159,7 @@ impl Governor {
             restart: AtomicBool::new(false),
             load_probe: Mutex::new(None),
             allocator: Mutex::new(None),
+            started: now,
         }
     }
 
@@ -1145,11 +1188,16 @@ impl Governor {
         (sizes, accounted)
     }
 
-    /// 剛整理完配置器：重算「配置器留著多少」的基準（[`allocator_retained`]）。`after` 是整理之後的量測
+    /// 剛整理完配置器：重算「配置器留著多少」的基準（[`allocator_retained`]）。`after` 是整理之後的量測。
+    /// 啟動後 [`ALLOC_BASE_AFTER_SECS`] 秒內只記整理的時間、不定基準（3.6.1：開機工作還在進行）
     fn rebase_allocator(&self, after: &Reading, now: u64) {
+        let settled = now >= self.started.saturating_add(ALLOC_BASE_AFTER_SECS);
         let (_, accounted) = self.sizes();
         let mut i = self.inner.lock().unwrap();
-        i.alloc.base = after.rss.map(|rss| rss.saturating_sub(accounted));
+        if settled {
+            i.alloc.base = after.rss.map(|rss| rss.saturating_sub(accounted));
+            i.alloc.base_at = now;
+        }
         i.alloc.at = now;
     }
 
@@ -1196,7 +1244,10 @@ impl Governor {
     ///
     /// `recovered`：可用記憶體已經回到保留量 + 遲滯以上、狀態還在等穩定（3.5.1 測試版第三版）。這時候的空間照寬裕時的算法
     /// （可用 − 保留量 − 遲滯，[`restore_room`]），跟狀態降回寬裕之後的恢復一致，不比它寬鬆
-    fn partial_restore(&self, i: &Inner, r: &Reading, now: u64, recovered: bool) -> Option<(usize, u64)> {
+    ///
+    /// 3.6.1：這一步上一次恢復之後很快又讓出（[`StepFlap`]）時，要等退避的時間過了；要的空間取估計與上一次失敗實際掉的較大的；
+    /// 連續 [`FLAP_GIVE_UP`] 次失敗就不走這條路，等整體回到寬裕。擋住時 `waiting` 寫原因
+    fn partial_restore(&self, i: &mut Inner, r: &Reading, now: u64, recovered: bool) -> Option<(usize, u64)> {
         if now < i.next_restore_at || i.futile.on || !r.psi.is_none_or(|p| p.calm()) {
             return None;
         }
@@ -1209,12 +1260,89 @@ impl Governor {
         if now.saturating_sub(last_shed) < self.dwell {
             return None;
         }
+        let f = i.flaps[k];
+        if f.count >= FLAP_GIVE_UP {
+            i.waiting = Some(format!(
+                "「{}」連續 {} 次恢復之後很快又不足：等記憶體整體回到寬裕、穩定 {} 秒再恢復",
+                s.label(),
+                f.count,
+                self.dwell
+            ));
+            return None;
+        }
+        if now < f.not_before {
+            i.waiting = Some(format!(
+                "「{}」上一次恢復之後很快又不足（第 {} 次）：約 {} 分鐘後再試",
+                s.label(),
+                f.count,
+                (f.not_before - now).div_ceil(60)
+            ));
+            return None;
+        }
         let room = if recovered {
             restore_room(r, &self.reserve)
         } else {
             r.avail?.saturating_sub(self.reserve.bytes / 2)
         };
-        (room as u128 >= s.restore_need() as u128 * 13 / 10).then_some((k, room))
+        let need = s.restore_need().max(f.cost);
+        if (room as u128) < need as u128 * 13 / 10 {
+            if f.cost > 0 {
+                i.waiting = Some(format!(
+                    "「{}」上一次恢復讓可用記憶體掉了約 {} KB：等空間有它的 1.3 倍（目前約 {} KB）",
+                    s.label(),
+                    f.cost / 1024,
+                    room / 1024
+                ));
+            }
+            return None;
+        }
+        Some((k, room))
+    }
+
+    /// 讓出了第 `k` 步：如果它恢復之後 [`FLAP_WINDOW_SECS`] 內就又讓出，算這次恢復失敗（3.6.1，[`StepFlap`]）：
+    /// 次數加一、下一次恢復最快在 `dwell × 2^次數` 秒後（最多 [`RESTORE_BACKOFF_MAX`]）、記下那次恢復實際讓可用記憶體掉了多少。
+    /// 回傳是不是這種「剛恢復又讓出」
+    fn note_reshed(&self, i: &mut Inner, k: usize, r: &Reading, now: u64) -> bool {
+        let f = &mut i.flaps[k];
+        let flapped = f.restored_at.is_some_and(|t| now.saturating_sub(t) < FLAP_WINDOW_SECS);
+        let ago = f.restored_at.map_or(0, |t| now.saturating_sub(t));
+        let drop = match (f.avail_at_restore, r.avail) {
+            (Some(b), Some(a)) => b.saturating_sub(a),
+            _ => 0,
+        };
+        f.restored_at = None;
+        f.avail_at_restore = None;
+        if !flapped {
+            return false;
+        }
+        f.count = (f.count + 1).min(16);
+        f.cost = f.cost.max(drop);
+        let wait = self.dwell.max(1).saturating_mul(1 << f.count.min(16)).min(RESTORE_BACKOFF_MAX);
+        f.not_before = now + wait;
+        let count = f.count;
+        let label = self.steps[k].label();
+        let then = if count >= FLAP_GIVE_UP {
+            format!("連續 {count} 次，等記憶體整體回到寬裕、穩定 {} 秒再恢復", self.dwell)
+        } else {
+            format!("第 {count} 次，最快 {} 分鐘後再恢復", wait.div_ceil(60))
+        };
+        let msg = format!(
+            "「{label}」恢復 {ago} 秒後又不足、再讓出（那次恢復之後可用記憶體掉了約 {} KB）：{then}",
+            drop / 1024
+        );
+        warn!("記憶體控制：{msg}");
+        Self::event(i, now, msg);
+        true
+    }
+
+    /// 恢復之後穩定夠久（`dwell × 10`）的步驟：「恢復之後很快又讓出」的紀錄歸零（3.6.1）
+    fn forget_flaps(&self, i: &mut Inner, now: u64) {
+        let calm = self.dwell.saturating_mul(10);
+        for f in i.flaps.iter_mut() {
+            if f.count > 0 && f.restored_at.is_some_and(|t| now.saturating_sub(t) >= calm) {
+                *f = StepFlap::default();
+            }
+        }
     }
 
     /// 最近 15 分鐘的查詢數從哪裡來（離峰判斷；3.5.1 N1）
@@ -1368,6 +1496,7 @@ impl Governor {
             let mut g = self.inner.lock().unwrap();
             let i = &mut *g;
             i.last = r;
+            self.forget_flaps(i, now);
             // 上一步的實際效果（系統可用記憶體差多少）
             for s in i.shed.iter_mut().filter(|s| s.avail_delta.is_none()) {
                 if let (Some(b), Some(n)) = (s.avail_before, r.avail) {
@@ -1467,7 +1596,10 @@ impl Governor {
                 match self.partial_restore(i, &r, now, true) {
                     Some((k, room)) => Some(Plan::Restore(k, room)),
                     None => {
-                        i.waiting = Some("可用記憶體已經回到保留量以上，等狀態穩定，不再讓出".to_string());
+                        // 恢復被退避擋住時 `partial_restore` 已經寫了原因
+                        if i.waiting.is_none() {
+                            i.waiting = Some("可用記憶體已經回到保留量以上，等狀態穩定，不再讓出".to_string());
+                        }
                         None
                     }
                 }
@@ -1487,6 +1619,17 @@ impl Governor {
                 None
             } else if now.saturating_sub(i.hyst.changed_at) >= self.dwell && now >= i.next_restore_at {
                 match self.steps.iter().rposition(|s| s.is_shed()) {
+                    // 3.6.1：這一步上一次恢復之後很快又讓出，退避的時間還沒到（最多 1 小時）。
+                    // 寬裕時的恢復不看上一次失敗實際掉了多少（`cost`）：整體已經寬裕而且穩定，壓力真的解除了一定恢復得了
+                    Some(k) if now < i.flaps[k].not_before => {
+                        i.waiting = Some(format!(
+                            "「{}」上一次恢復之後很快又不足（第 {} 次）：約 {} 分鐘後再試",
+                            self.steps[k].label(),
+                            i.flaps[k].count,
+                            (i.flaps[k].not_before - now).div_ceil(60)
+                        ));
+                        None
+                    }
                     Some(k) => {
                         let need = self.steps[k].restore_need();
                         let room = restore_room(&r, &self.reserve);
@@ -1573,7 +1716,10 @@ impl Governor {
                             }
                             i.freed_total += o.bytes;
                             freed += o.bytes;
-                            if o.bytes >= USEFUL_SHED_BYTES {
+                            let flapped = self.note_reshed(i, k, &r, now);
+                            // 剛恢復又讓出的不算「還有東西可以讓」：來回只是把同一份記憶體拿回來又放掉，
+                            // 不能因此一直不做原地重新啟動（第 13 節）
+                            if o.bytes >= USEFUL_SHED_BYTES && !flapped {
                                 i.last_useful_shed = now;
                             }
                             Self::event(i, now, format!("釋出：{} {}（約 {} KB）", s.label(), o.detail, o.bytes / 1024));
@@ -1621,6 +1767,8 @@ impl Governor {
                         info!("記憶體恢復：取消「{}」{}", s.label(), o.detail);
                         i.restore_fails = 0;
                         i.last_restore_at = Some(now);
+                        i.flaps[k].restored_at = Some(now);
+                        i.flaps[k].avail_at_restore = r.avail;
                         i.next_restore_at = now + ((self.gap * 6) << i.flap).min(MAX_BACKOFF);
                         if !s.is_shed() {
                             i.shed.retain(|x| x.key != s.key());
@@ -1733,8 +1881,9 @@ impl Governor {
         // 3.6.0 F3（用 mimalloc 時才有）：配置器留著、沒在用的估計（[`allocator_retained`]），從「其他」扣掉。
         // 系統的配置器沒有這個欄位，「其他」照舊
         let retained = if has_alloc {
+            // 3.6.1：還沒有基準（開機 10 分鐘內）是 null，不把開機時長出來的真正資料算成配置器留著的
             let b = allocator_retained(r.rss, accounted, i.alloc.base);
-            sizes.insert("allocatorRetainedBytes".into(), json!(b));
+            sizes.insert("allocatorRetainedBytes".into(), json!(i.alloc.base.map(|_| b)));
             b
         } else {
             0
@@ -1781,6 +1930,12 @@ impl Governor {
             // 只差「6 小時最多一次」而沒有原地重新啟動時，最快什麼時候會再做（Unix 毫秒；3.5.1 8 號單）
             "restartBlockedUntil": (i.restart_blocked_until > 0).then(|| i.restart_blocked_until.saturating_mul(1000)),
             "nextRestoreAt": (i.next_restore_at > 0 && !i.shed.is_empty()).then(|| steady_to_wall_ms(i.next_restore_at)),
+            // 3.6.1：恢復之後很快又讓出的步驟（只列有紀錄的）：連續幾次、最快什麼時候再恢復、那幾次恢復實際讓可用記憶體掉了多少、
+            // 是不是要等整體回到寬裕
+            "restoreBackoff": self.steps.iter().zip(&i.flaps).filter(|(_, f)| f.count > 0).map(|(s, f)| json!({
+                "step": s.key(), "flaps": f.count, "notBefore": steady_to_wall_ms(f.not_before),
+                "costBytes": f.cost, "waitComfortable": f.count >= FLAP_GIVE_UP,
+            })).collect::<Vec<_>>(),
             "events": i.events.iter().rev().map(|e| json!({ "at": steady_to_wall_ms(e.at), "msg": e.msg })).collect::<Vec<_>>(),
             // 測試開關（3.5.0 C9）：模擬可用記憶體中（null = 沒開）
             "simulated": simulation_json(simulation(steady_secs()), steady_secs()),
@@ -1791,6 +1946,8 @@ impl Governor {
                 "name": crate::allocator::NAME,
                 "purgeDelayMs": crate::allocator::purge_delay_ms(),
                 "lastCollectAt": (i.alloc.at > 0).then(|| steady_to_wall_ms(i.alloc.at)),
+                // 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的（開機 10 分鐘後第一次整理；之後每次整理重定）；null = 還沒有
+                "baseAt": (i.alloc.base_at > 0).then(|| steady_to_wall_ms(i.alloc.base_at)),
                 "lastReleasedBytes": i.alloc.released,
                 "releasedTotalBytes": i.alloc.released_total,
             });
@@ -2213,8 +2370,10 @@ impl Step for FilterStep {
     fn is_shed(&self) -> bool {
         !self.filter.unloaded().is_empty()
     }
+    /// 恢復最後停用的那一份要的記憶體：重建的尖峰（3.6.1，`filtering::rebuild_peak`：留著的清單層要整個重建、
+    /// 新舊兩份並存，加上建置暫存），不只是那一份建好的大小
     fn restore_need(&self) -> u64 {
-        self.filter.next_restore_bytes().unwrap_or(0)
+        self.filter.restore_peak(1).unwrap_or(0)
     }
     fn sizes(&self, out: &mut serde_json::Map<String, Value>) {
         out.insert("filterListsBytes".into(), json!(self.filter.lists_bytes()));
@@ -2262,6 +2421,10 @@ pub type CdnParts = (
     Vec<crate::app::SnapSource>,
 );
 
+/// 快取一筆大約多少記憶體（只用來估「解除只轉送之後會長回多少」；`Cache::approx_bytes` 的一筆 A 記錄約 260 bytes，
+/// 加上雜湊表與 CNAME 鏈取整）
+pub const CACHE_ENTRY_GUESS: u64 = 320;
+
 /// 第 5 步：最低限度（只轉送）：暫停 CDN 調整、整個 CDN 資料庫移到磁碟、快取只留 [`floor_cache`] 筆。
 /// 監聽、轉送、上游連線不動：區網的明文 DNS 照樣回答（答案照上游原樣，不做 CDN 調整）
 pub struct FloorStep {
@@ -2300,6 +2463,18 @@ impl Step for FloorStep {
     }
     fn is_shed(&self) -> bool {
         self.on.load(Ordering::Relaxed)
+    }
+    /// 解除只轉送之後快取上限回到第 2 步的下限以上，會慢慢長回來（3.6.1；以前是 0：只要「真的不足」不成立就解除）。
+    /// 估計 = 多出來的筆數 × [`CACHE_ENTRY_GUESS`]；不拿快取的鎖。CDN 調整恢復後查到時讀回的那部分估不準，
+    /// 由記憶體控制記下「上一次解除之後很快又不足時實際掉了多少」補上（[`Governor`] 的恢復退避）
+    fn restore_need(&self) -> u64 {
+        let cap = {
+            let mut c = *self.cap.lock().unwrap();
+            let now = c.effective();
+            c.floor = false;
+            c.effective().saturating_sub(now)
+        };
+        cap as u64 * CACHE_ENTRY_GUESS
     }
     fn shed<'a>(&'a self, _r: &'a Reading) -> BoxFut<'a, anyhow::Result<Outcome>> {
         Box::pin(async move {
@@ -2374,8 +2549,9 @@ impl Step for ProtectedStep {
     fn is_shed(&self) -> bool {
         self.filter.all_suspended()
     }
+    /// 重新建一份暫停前的清單層：建好的大小加上建置暫存（3.6.1，`filtering::rebuild_peak`）
     fn restore_need(&self) -> u64 {
-        self.filter.suspended_bytes()
+        self.filter.resume_peak()
     }
     fn shed<'a>(&'a self, _r: &'a Reading) -> BoxFut<'a, anyhow::Result<Outcome>> {
         Box::pin(async move {
@@ -4093,5 +4269,204 @@ mod tests {
         g.trim(60, 1010).await;
         g.inner.lock().unwrap().last = mem(70, 900);
         assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 0);
+    }
+
+    /// 只有「停用過濾清單」一步的記憶體控制（保留量 100 MB，「真的不足」是 50 MB 以下），先讓它停用一次
+    async fn flap_rig(log: &Arc<Mutex<Vec<String>>>) -> (Governor, u64) {
+        let mut f = Fake::new("filter", State::Critical, 1, 2 * MB, log);
+        f.bytes = MB;
+        let g = Governor::new(res100(), vec![f], 0);
+        let now = 1000;
+        assert_eq!(g.tick(rd(30), now).await.as_deref(), Some("shed:filter"));
+        (g, now)
+    }
+
+    /// 3.6.1：D3 128 MB 壓測後的情境。可用記憶體停在保留量附近（清單停用時 58 MB：比「真的不足」的 50 MB 多一點），
+    /// 恢復清單實際會讓可用記憶體掉 12 MB（重建的尖峰、musl 不還），估計卻只說要 2 MB。
+    /// 以前每 `dwell` + 幾秒就「恢復 → 下一輪又不足、停用」一次（固定間隔、不加倍）；現在恢復一次失敗之後，
+    /// 同樣的空間不再試，壓力真的解除才恢復，之後穩定 30 分鐘紀錄歸零
+    #[tokio::test]
+    async fn d3_partial_restore_does_not_flap_at_fixed_interval() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (g, mut now) = flap_rig(&log).await;
+        let filter_off = |g: &Governor| g.steps[0].is_shed();
+        let mut restores = Vec::new();
+        let mut sheds = Vec::new();
+        // 2 小時，每 5 秒一輪
+        for _ in 0..(2 * 3600 / 5) {
+            now += 5;
+            let avail = if filter_off(&g) { 58 } else { 46 };
+            match g.tick(rd(avail), now).await.as_deref() {
+                Some("restore:filter") => restores.push(now),
+                Some("shed:filter") => sheds.push(now),
+                _ => {}
+            }
+        }
+        assert_eq!(g.state(), State::Critical);
+        // 以前：2 小時來回約 38 次
+        assert_eq!(restores.len(), 1, "恢復一次失敗之後，同樣的空間不再試：{restores:?}");
+        assert_eq!(sheds.len(), 1);
+        assert!(sheds[0] - restores[0] <= 10, "恢復後下一輪就又不足");
+        let st = g.status_json();
+        let b = &st["restoreBackoff"][0];
+        assert_eq!(b["step"], "filter");
+        assert_eq!(b["flaps"], 1);
+        assert_eq!(b["costBytes"], 12 * MB, "記下那次恢復實際讓可用記憶體掉了多少");
+        assert!(st["waiting"].as_str().unwrap().contains("掉了約"), "{}", st["waiting"]);
+        assert!(
+            g.status_json()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["msg"].as_str().unwrap().contains("又不足")),
+            "事件寫明恢復之後很快又不足"
+        );
+        // 空間比上一次失敗時多（可用 70 MB：保留量一半以上 20 MB ≥ 12 MB × 1.3），而且恢復之後不會再掉到不足：恢復、留著
+        let mut restored_at = None;
+        for _ in 0..(3600 / 5) {
+            now += 5;
+            let avail = if filter_off(&g) { 70 } else { 58 };
+            if g.tick(rd(avail), now).await.as_deref() == Some("restore:filter") {
+                restored_at.get_or_insert(now);
+            }
+        }
+        let t = restored_at.expect("壓力解除後要恢復");
+        assert!(!filter_off(&g));
+        assert!(now - t >= g.dwell * 10);
+        assert_eq!(
+            g.status_json()["restoreBackoff"].as_array().unwrap().len(),
+            0,
+            "恢復之後穩定 30 分鐘：紀錄歸零"
+        );
+    }
+
+    /// 3.6.1：恢復之後很快又讓出，下一次恢復的間隔加倍（`dwell` × 2、× 4），連續 3 次就不在不足時恢復，
+    /// 等整體回到寬裕（穩定 `dwell`）；退避最多 1 小時，壓力真的解除後一定恢復
+    #[tokio::test]
+    async fn partial_restore_backoff_doubles_then_waits_for_comfortable() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (g, mut now) = flap_rig(&log).await;
+        let mut last_shed = now;
+        // 清單停用時的可用記憶體：每次失敗之後拉高到比「上一次掉的 × 1.3」多，讓空間不是擋住它的原因、只看間隔
+        let mut base = 60u64;
+        let mut waits = Vec::new();
+        while waits.len() < 3 && now < 4 * 3600 {
+            now += 5;
+            let off = g.steps[0].is_shed();
+            // 恢復之後馬上掉到 49 MB（「真的不足」）
+            let avail = if off { base } else { 49 };
+            match g.tick(rd(avail), now).await.as_deref() {
+                Some("restore:filter") => waits.push(now - last_shed),
+                Some("shed:filter") => {
+                    last_shed = now;
+                    let cost = base - 49;
+                    base = 50 + (cost * 13).div_ceil(10) + 2;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(waits.len(), 3, "{waits:?}");
+        assert!(waits[0] >= g.dwell && waits[0] < g.dwell * 2, "第一次照舊等 dwell：{waits:?}");
+        assert!(waits[1] >= g.dwell * 2, "加倍：{waits:?}");
+        assert!(waits[2] >= g.dwell * 4, "再加倍：{waits:?}");
+        // 第三次恢復之後又不足：連續 3 次
+        now += 5;
+        assert_eq!(g.tick(rd(49), now).await.as_deref(), Some("shed:filter"));
+        last_shed = now;
+        let st = g.status_json();
+        assert_eq!(st["restoreBackoff"][0]["flaps"], 3);
+        assert_eq!(st["restoreBackoff"][0]["waitComfortable"], true);
+        // 不足／吃緊時不再先恢復這一步，空間再多也一樣（可用 95 MB：還在保留量以下）
+        for _ in 0..(2 * 3600 / 5) {
+            now += 5;
+            assert_eq!(g.tick(rd(95), now).await, None, "連續 3 次之後不在不足時恢復");
+        }
+        assert!(g.status_json()["waiting"].as_str().unwrap().contains("寬裕"));
+        // 壓力真的解除（可用 300 MB）：狀態一級一級回到寬裕、穩定 dwell，退避也到了（第 3 次是 dwell × 8，最多 1 小時）就恢復
+        let mut restored = None;
+        let relief = now;
+        for _ in 0..(2 * 3600 / 5) {
+            now += 5;
+            let avail = if g.steps[0].is_shed() { 300 } else { 288 };
+            if g.tick(rd(avail), now).await.as_deref() == Some("restore:filter") {
+                restored.get_or_insert(now);
+            }
+        }
+        let t = restored.expect("壓力解除後一定恢復");
+        assert!(t - last_shed >= g.dwell * 8, "第 3 次的退避 dwell × 8");
+        assert!(
+            t - relief <= g.dwell * 3 + 15,
+            "退避早就過了：狀態回到寬裕（兩級各 dwell）再穩定 dwell 就恢復"
+        );
+        assert!(!g.steps[0].is_shed());
+        assert_eq!(g.state(), State::Comfortable);
+    }
+
+    #[test]
+    fn restore_backoff_is_capped_at_one_hour() {
+        let g = Governor::new(res100(), vec![Fake::new("filter", State::Critical, 1, 0, &Default::default())], 0);
+        let mut i = g.inner.lock().unwrap();
+        let mut now = 1000;
+        let mut waits = Vec::new();
+        // 退避上限 1 小時：寬裕之後最多再等這麼久
+        for _ in 0..10 {
+            i.flaps[0].restored_at = Some(now);
+            now += 5;
+            assert!(g.note_reshed(&mut i, 0, &rd(40), now));
+            waits.push(i.flaps[0].not_before - now);
+        }
+        assert_eq!(&waits[..4], [360, 720, 1440, 2880]);
+        assert!(waits[4..].iter().all(|&w| w == RESTORE_BACKOFF_MAX), "{waits:?}");
+        // 恢復之後超過 10 分鐘才讓出：不算這次恢復失敗
+        i.flaps[0] = StepFlap::default();
+        i.flaps[0].restored_at = Some(now);
+        now += FLAP_WINDOW_SECS;
+        assert!(!g.note_reshed(&mut i, 0, &rd(40), now));
+        assert_eq!(i.flaps[0].count, 0);
+    }
+
+    /// 3.6.1：剛恢復又讓出不算「還有東西可以讓」，來回不會一直擋住原地重新啟動（第 13 節）
+    #[tokio::test]
+    async fn reshed_after_restore_is_not_a_useful_shed() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (g, mut now) = flap_rig(&log).await;
+        let first = g.inner.lock().unwrap().last_useful_shed;
+        assert_eq!(first, now, "第一次讓出 1 MB 算");
+        while g.steps[0].is_shed() {
+            now += 5;
+            g.tick(rd(58), now).await;
+        }
+        now += 5;
+        assert_eq!(g.tick(rd(46), now).await.as_deref(), Some("shed:filter"));
+        assert_eq!(g.inner.lock().unwrap().last_useful_shed, first, "剛恢復又讓出的不算");
+    }
+
+    /// 3.6.1：開機 10 分鐘內（開機工作還在進行）整理配置器照做，但不定基準：`allocatorRetainedBytes` 是 null，
+    /// 不把開機時長出來的真正資料算成配置器留著的（D3：開機時顯示 33 MB，20 分鐘後 0.3 MB，RSS 沒變）
+    #[tokio::test]
+    async fn allocator_base_waits_for_boot_to_settle() {
+        let size = Arc::new(Mutex::new(10 * MB));
+        let g = Governor::new(res100(), vec![Box::new(Sized(size.clone())) as Box<dyn Step>], 1000);
+        let (m, calls) = fake_allocator(&g, mem(20, 900), 0);
+        g.tick(mem(20, 900), 1001).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "開機第一輪照樣整理（還給系統）");
+        // 開機工作：清單、CDN 資料庫、預熱長了 33 MB（分項只看得到 3 MB）
+        *size.lock().unwrap() = 13 * MB;
+        *m.lock().unwrap() = mem(53, 900);
+        g.inner.lock().unwrap().last = mem(53, 900);
+        let st = g.status_json();
+        assert!(st["sizes"]["allocatorRetainedBytes"].is_null(), "還沒有基準：{}", st["sizes"]);
+        assert_eq!(st["sizes"]["otherBytes"], 40 * MB, "沒有基準時全部算在「其他」");
+        assert!(st["allocator"]["baseAt"].is_null());
+        // 10 分鐘後（寬裕時的定時整理）：定基準
+        g.tick(mem(53, 900), 1000 + ALLOC_BASE_AFTER_SECS + 1).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        g.inner.lock().unwrap().last = mem(53, 900);
+        let st = g.status_json();
+        assert_eq!(st["sizes"]["allocatorRetainedBytes"], 0);
+        assert!(st["allocator"]["baseAt"].is_u64());
+        // 之後多出來的才算
+        g.inner.lock().unwrap().last = mem(57, 900);
+        assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 4 * MB);
     }
 }
