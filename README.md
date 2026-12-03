@@ -29,7 +29,7 @@
 - **分得出是誰的問題**：53 埠被業者接走、DoT／QUIC 被擋、答案被竄改，都照實際的路調整。
 - **保護家人**：廣告、遙測、惡意與詐騙分類過濾，內建 165 反詐騙等台灣清單。
 - **不依賴中央伺服器**：沒有帳號、沒有遙測；128 MB 的路由器就能跑，記憶體再緊也保留 DNS 轉送。
-- **不用買網域**：DDNS 與憑證支援 DuckDNS 的免費子網域（deSEC 也支援，但 2026 年 9 月起暫停新的 dedyn.io 註冊，已有帳號的照常可以用）。
+- **不用買網域**：DDNS 與憑證支援 DuckDNS、Dynu 的免費子網域（deSEC 也支援，但 2026 年 9 月起暫停新的 dedyn.io 註冊，已有帳號的照常可以用）。
 
 ## 原理
 
@@ -91,7 +91,7 @@ docker compose up -d
 | 只開放台灣 | 預設只讓台灣的 IP 加上區網連進來 | [只開放台灣](docs/guide/access.md) |
 | 好友互助 | 跟朋友的路由器交換台灣節點 | [好友互助](docs/guide/community.md) |
 | 備份與換機 | 學習資料帶到新機器、分享給朋友 | [備份、換機與分享](docs/guide/backup.md) |
-| 網域與憑證 | Let's Encrypt、自備憑證、DDNS（Cloudflare、DuckDNS、deSEC） | [網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md) |
+| 網域與憑證 | Let's Encrypt、自備憑證、DDNS（Cloudflare、DuckDNS、Dynu、deSEC） | [網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md) |
 | 儀表板與公開頁 | 看拉回台灣多少；給親友的設定說明頁 | [公開頁與儀表板](docs/guide/dashboard.md) |
 | 低階機器也穩 | 記憶體與 Flash 動態調整，DNS 不能斷 | [記憶體、Flash 與可靠性](docs/guide/memory-and-reliability.md) |
 | 隱私 | 沒有帳號、沒有官方伺服器、沒有遙測 | [隱私與安全](docs/guide/privacy.md) |

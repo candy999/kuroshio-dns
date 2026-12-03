@@ -666,6 +666,9 @@ mod tests {
         );
         assert_eq!(get(&d, "acme.provider"), Some(&json!("")), "空白 = 跟著 ddns.provider");
         assert_eq!(get(&d, "acme.apiToken"), Some(&json!("")), "空白 = 同一家業者時用 ddns.apiToken");
+        // 3.6.1 P8（規格 12 第 7B.1 節）：Dynu 的 OAuth2 Client ID（Secret 放 apiToken）；其他業者不用
+        assert_eq!(get(&d, "ddns.apiId"), Some(&json!("")));
+        assert_eq!(get(&d, "acme.apiId"), Some(&json!("")), "空白 = 同一家業者時用 ddns.apiId");
         assert_eq!(
             get(&d, "acme.propagationSec"),
             Some(&json!(0)),

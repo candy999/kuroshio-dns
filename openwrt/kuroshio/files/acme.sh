@@ -1,6 +1,6 @@
 #!/bin/sh
 # =====================================================================
-#  kuroshio — Let's Encrypt 憑證（acme.sh + DNS 驗證：Cloudflare、deSEC、DuckDNS）
+#  kuroshio — Let's Encrypt 憑證（acme.sh + DNS 驗證：Cloudflare、deSEC、DuckDNS、Dynu）
 #    acme.sh issue       申請 / 更新憑證，裝到 /etc/kuroshio/cert.pem、key.pem
 #    acme.sh issue-bg    背景執行 issue（LuCI 用），紀錄在 /tmp/kuroshio-acme.log
 #    acme.sh cron        每日續期檢查：剩下的天數少於憑證效期的 1/3 才續期（3.6.0）
@@ -8,7 +8,7 @@
 #    acme.sh status      目前憑證資訊（JSON）
 #  用 DNS 驗證，不需要開 80 / 443 埠。驗證用的業者是 tls.acme_provider，空白 = 跟 DDNS 同一家（ddns.provider）；
 #  token 每家分開存：cf_account.api_token（權限：Zone → DNS → Edit、Zone → Zone → Read）、
-#  dns_account.desec_token、dns_account.duckdns_token。
+#  dns_account.desec_token、dns_account.duckdns_token；Dynu 是 OAuth2 的 dns_account.dynu_client_id＋dynu_secret（3.6.1）。
 #  DoH / DoT 會偵測憑證檔案變更，10 秒內自動換上新憑證，不用重啟。
 #  測試（openwrt/tools/test-acme-sh.js）用 KUROSHIO_TEST_ROOT 把下面的路徑換到暫存目錄，正式環境不設。
 # =====================================================================
@@ -35,8 +35,10 @@ provider() {
 }
 
 # 業者對照表（規格 12 第 6.1 節）：acme.sh 的 dnsapi 腳本、token 放的環境變數與 UCI 選項、驗證記錄要等幾秒。
-# Cloudflare 的驗證記錄馬上生效，照舊讓 acme.sh 自己檢查；deSEC、DuckDNS 要等一下才查得到（跟核心的預設一樣是 60 秒）
+# Cloudflare 的驗證記錄馬上生效，照舊讓 acme.sh 自己檢查；deSEC、DuckDNS、Dynu 要等一下才查得到（跟核心的預設一樣是 60 秒）。
+# Dynu 除了 Secret 還要 Client ID（DNS_ID，放在 Dynu_ClientId）
 dns_setup() {
+	DNS_ID=; DNS_ID_LABEL=
 	case "$1" in
 	cloudflare) DNS_HOOK=dns_cf; DNS_ENV=CF_Token; DNS_LABEL='Cloudflare API Token'; DNS_NAME=Cloudflare
 		DNS_TOKEN=$(get cf_account.api_token); DNS_SLEEP= ;;
@@ -44,6 +46,9 @@ dns_setup() {
 		DNS_TOKEN=$(get dns_account.desec_token); DNS_SLEEP=60 ;;
 	duckdns) DNS_HOOK=dns_duckdns; DNS_ENV=DuckDNS_Token; DNS_LABEL='DuckDNS Token'; DNS_NAME=DuckDNS
 		DNS_TOKEN=$(get dns_account.duckdns_token); DNS_SLEEP=60 ;;
+	dynu) DNS_HOOK=dns_dynu; DNS_ENV=Dynu_Secret; DNS_LABEL='Dynu Secret'; DNS_NAME=Dynu
+		DNS_TOKEN=$(get dns_account.dynu_secret); DNS_ID=$(get dns_account.dynu_client_id); DNS_ID_LABEL='Dynu Client ID'
+		DNS_SLEEP=60 ;;
 	*) return 1 ;;
 	esac
 }
@@ -60,6 +65,7 @@ acme_run() {
 			DEDYN_TOKEN="$DNS_TOKEN" "$ACME" "$@"
 		fi ;;
 	DuckDNS_Token) DuckDNS_Token="$DNS_TOKEN" "$ACME" "$@" ;;
+	Dynu_Secret) Dynu_ClientId="$DNS_ID" Dynu_Secret="$DNS_TOKEN" "$ACME" "$@" ;;
 	*) return 1 ;;
 	esac
 }
@@ -69,7 +75,8 @@ precheck() { # <業者> <網域>
 	local p="$1" domain="$2"
 	[ -x "$ACME" ] || { echo "找不到 acme.sh，請安裝套件 acme-acmesh 與 acme-acmesh-dnsapi"; return 1; }
 	[ -n "$domain" ] || { echo "沒有設定網域"; return 1; }
-	dns_setup "$p" || { echo "不認識的 DNS 業者「$p」（tls.acme_provider 或 ddns.provider 要是 cloudflare、desec、duckdns）"; return 1; }
+	dns_setup "$p" || { echo "不認識的 DNS 業者「$p」（tls.acme_provider 或 ddns.provider 要是 cloudflare、desec、duckdns、dynu）"; return 1; }
+	[ -z "$DNS_ID_LABEL" ] || [ -n "$DNS_ID" ] || { echo "沒有設定 $DNS_ID_LABEL"; return 1; }
 	[ -n "$DNS_TOKEN" ] || { echo "沒有設定 $DNS_LABEL"; return 1; }
 	DNS_DEDYN_NAME=
 	case "$p:$domain" in

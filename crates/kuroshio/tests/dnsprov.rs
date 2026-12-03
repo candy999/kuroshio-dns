@@ -577,3 +577,523 @@ impl std::io::Write for Writer {
         Ok(())
     }
 }
+
+// ---------------- Dynu（3.6.1 P8，規格 12 第 7B 節） ----------------
+
+/// 一定不能出現在任何訊息裡的 Client ID、Secret、bearer
+const DYNU_ID: &str = "CLIENTID-6c3f0a9e-example";
+const DYNU_SECRET: &str = "SECRET-d2h5bm90LWEtc2VjcmV0";
+const DYNU_BEARER: &str = "BEARER-dGhpcy1pcy1hLWJlYXJlcg";
+const DYNU_DOMAIN: &str = "example.dynu.net";
+const DYNU_ID_NUM: u64 = 8358362;
+
+struct DynuMock {
+    /// 網域物件（GET /dns/<id> 回的；含唯讀欄位）
+    domain: Value,
+    records: Vec<Value>,
+    next: u64,
+    /// 「方法 路徑」
+    calls: Vec<String>,
+    /// 發過幾次 bearer
+    issued: u32,
+    /// 目前有效的 bearer
+    bearer: String,
+    /// 同一個名稱同一種類型的第二筆被拒（HTTP 501 Argument Exception）
+    reject_multi: bool,
+    /// 寫入回 429（帶這個 Retry-After）
+    throttle: Option<u32>,
+    /// POST /dns/<id> 收到的內容
+    domain_posts: Vec<Value>,
+}
+
+impl Default for DynuMock {
+    fn default() -> Self {
+        DynuMock {
+            domain: json!({ "id": DYNU_ID_NUM, "name": DYNU_DOMAIN, "unicodeName": DYNU_DOMAIN, "token": "domain-update-token",
+                            "state": "Complete", "group": "Office", "ipv4Address": "192.0.2.1", "ttl": 120, "ipv4": true,
+                            "ipv6": false, "ipv4WildcardAlias": true, "createdOn": "2026-01-01T00:00:00Z", "updatedOn": "2026-01-01T00:00:00Z" }),
+            records: vec![
+                json!({ "id": 7, "domainId": DYNU_ID_NUM, "nodeName": "", "recordType": "TXT", "ttl": 300, "state": true,
+                                  "textData": "v=spf1 -all", "content": "\"v=spf1 -all\"" }),
+            ],
+            next: 100,
+            calls: Vec::new(),
+            issued: 0,
+            bearer: String::new(),
+            reject_multi: false,
+            throttle: None,
+            domain_posts: Vec::new(),
+        }
+    }
+}
+
+impl DynuMock {
+    fn writes(&self) -> usize {
+        self.calls.iter().filter(|c| !c.starts_with("GET ")).count()
+    }
+    /// 這個子名稱、這種類型的記錄內容（A / AAAA 的位址、TXT 的文字），排序過
+    fn of(&self, node: &str, t: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .records
+            .iter()
+            .filter(|r| r["nodeName"] == node && r["recordType"] == t)
+            .map(|r| {
+                r["ipv4Address"]
+                    .as_str()
+                    .or(r["ipv6Address"].as_str())
+                    .or(r["textData"].as_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        v.sort();
+        v
+    }
+    fn https(&self, node: &str) -> Option<Value> {
+        self.records
+            .iter()
+            .find(|r| r["nodeName"] == node && r["recordType"] == "HTTPS")
+            .cloned()
+    }
+}
+
+fn dynu_fail(code: u16, kind: &str) -> (u16, String, String) {
+    (
+        code,
+        String::new(),
+        json!({ "statusCode": code, "exception": { "statusCode": code, "type": kind, "message": "Failed." } }).to_string(),
+    )
+}
+
+async fn dynu_mock(st: Arc<Mutex<DynuMock>>) -> SocketAddr {
+    use base64::Engine as _;
+    let basic = format!(
+        "Authorization: Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{DYNU_ID}:{DYNU_SECRET}"))
+    );
+    serve(Arc::new(move |method, path, head, body| {
+        let mut st = st.lock().unwrap();
+        st.calls.push(format!("{method} {path}"));
+        if path == "/oauth2/token" {
+            assert_eq!(method, "GET");
+            if !head.contains(&basic) {
+                return dynu_fail(401, "Authentication Exception");
+            }
+            st.issued += 1;
+            st.bearer = format!("{DYNU_BEARER}-{}", st.issued);
+            return (
+                200,
+                String::new(),
+                json!({ "access_token": st.bearer, "token_type": "bearer", "expires_in": 28800 }).to_string(),
+            );
+        }
+        if st.bearer.is_empty() || !head.contains(&format!("Authorization: Bearer {}\r\n", st.bearer)) {
+            return dynu_fail(401, "Authentication Exception");
+        }
+        if method != "GET" {
+            if let Some(t) = st.throttle {
+                return (429, format!("Retry-After: {t}\r\n"), String::new());
+            }
+        }
+        let ok = |mut v: Value| {
+            v["statusCode"] = json!(200);
+            (200, String::new(), v.to_string())
+        };
+        if let Some(h) = path.strip_prefix("/dns/getroot/") {
+            // 模擬「只認得存在的名稱」：底線開頭的（_acme-challenge、_8443._https）回 404（HTTP 200 加 exception），要往上一層找
+            if h.starts_with('_') || !(h == DYNU_DOMAIN || h.ends_with(".example.dynu.net")) {
+                let e = json!({ "exception": { "statusCode": 404, "type": "Request Exception", "message": "Invalid." } });
+                return (200, String::new(), e.to_string());
+            }
+            let node = h.strip_suffix(DYNU_DOMAIN).unwrap_or("").trim_end_matches('.');
+            return ok(json!({ "id": DYNU_ID_NUM, "domainName": DYNU_DOMAIN, "hostname": h, "node": node }));
+        }
+        let rest = path.strip_prefix(&format!("/dns/{DYNU_ID_NUM}")).expect(path);
+        let v: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body).unwrap()
+        };
+        match (method, rest) {
+            ("GET", "") => ok(st.domain.clone()),
+            ("POST", "") => {
+                for k in ["token", "id", "createdOn", "statusCode"] {
+                    assert!(v.get(k).is_none(), "唯讀欄位不送回去：{k}");
+                }
+                st.domain_posts.push(v.clone());
+                let d = st.domain.as_object_mut().unwrap();
+                for (k, x) in v.as_object().unwrap() {
+                    d.insert(k.clone(), x.clone());
+                }
+                ok(json!({}))
+            }
+            ("GET", "/record") => ok(json!({ "dnsRecords": st.records })),
+            ("POST", "/record") => {
+                let t = v["recordType"].as_str().unwrap().to_string();
+                let node = v["nodeName"].as_str().unwrap().to_string();
+                if st.reject_multi && (t == "A" || t == "AAAA") {
+                    let (flag, addr) = if t == "A" {
+                        ("ipv4", "ipv4Address")
+                    } else {
+                        ("ipv6", "ipv6Address")
+                    };
+                    let primary = node.is_empty() && st.domain[flag] == true && st.domain[addr].as_str().is_some_and(|s| !s.is_empty());
+                    if primary || st.records.iter().any(|r| r["nodeName"] == node && r["recordType"] == t) {
+                        return dynu_fail(501, "Argument Exception");
+                    }
+                }
+                st.next += 1;
+                let mut r = v.clone();
+                r["id"] = json!(st.next);
+                r["domainId"] = json!(DYNU_ID_NUM);
+                st.records.push(r.clone());
+                ok(r)
+            }
+            ("POST", p) if p.starts_with("/record/") => {
+                let id: u64 = p["/record/".len()..].parse().unwrap();
+                let r = st.records.iter_mut().find(|r| r["id"] == id).expect("要改的記錄存在");
+                let mut n = v.clone();
+                n["id"] = json!(id);
+                *r = n.clone();
+                ok(n)
+            }
+            ("DELETE", p) if p.starts_with("/record/") => {
+                let id: u64 = p["/record/".len()..].parse().unwrap();
+                let before = st.records.len();
+                st.records.retain(|r| r["id"] != id);
+                assert_eq!(st.records.len() + 1, before, "要刪的記錄存在");
+                ok(json!({}))
+            }
+            (m, p) => panic!("{m} {p}"),
+        }
+    }))
+    .await
+}
+
+fn dynu_cfg(addr: SocketAddr, names: &[&str]) -> Config {
+    Config {
+        provider: "dynu".into(),
+        api_id: DYNU_ID.into(),
+        api_token: DYNU_SECRET.into(),
+        records: vec![DYNU_DOMAIN.into()],
+        api: format!("http://{addr}"),
+        ip_source: "interface".into(),
+        interfaces: names.iter().map(|n| IfaceSel::both(n)).collect(),
+        ..Default::default()
+    }
+}
+
+fn no_dynu_secret(s: &str) {
+    for x in [DYNU_ID, DYNU_SECRET, DYNU_BEARER] {
+        assert!(!s.contains(x), "Client ID / Secret / bearer 不能出現：{s}");
+    }
+}
+
+/// 網域本身：第一個 IP 寫在主要 IP，多出口的其他 IP 加成記錄；子名稱全部用記錄；一樣不寫；IP 換了只改那一筆
+#[tokio::test]
+async fn dynu_ddns_primary_and_records() {
+    let st = Arc::new(Mutex::new(DynuMock::default()));
+    let addr = dynu_mock(st.clone()).await;
+    let nics: Nics = Arc::new(Mutex::new(vec![iface("wan1", &["203.0.113.5"]), iface("wan2", &["198.51.100.7"])]));
+    let mut c = dynu_cfg(addr, &["wan1", "wan2"]);
+    c.records = vec![DYNU_DOMAIN.into(), "home.example.dynu.net".into()];
+    c.proxied = true;
+    let d = ddns_with(c, &nics);
+    let r = d.update(false).await;
+    no_dynu_secret(&r.to_string());
+    assert_eq!(r["provider"], "dynu");
+    assert_eq!(r["caps"]["ownerMark"], false);
+    assert_eq!(r["caps"]["multiIp"], true);
+    assert_eq!(
+        r["skipped"],
+        json!([{ "what": "proxied", "note": "Dynu 沒有代理功能，已略過" }]),
+        "{r}"
+    );
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.issued, 1, "bearer 記在記憶體，只拿一次");
+        assert_eq!(
+            s.domain["ipv4Address"], "198.51.100.7",
+            "主要 IP（Dynu 建立時的 192.0.2.1）改成第一個 IP"
+        );
+        assert_eq!(s.of("", "A"), vec!["203.0.113.5"], "多出口的其他 IP 加成記錄（子名稱空白）");
+        assert_eq!(s.of("home", "A"), vec!["198.51.100.7", "203.0.113.5"], "子名稱全部用記錄");
+        assert_eq!(s.of("", "TXT"), vec!["v=spf1 -all"], "別的類型不碰");
+        assert_eq!(s.writes(), 4);
+        let post = &s.domain_posts[0];
+        assert_eq!(
+            (&post["group"], &post["ipv4WildcardAlias"], &post["ipv4"]),
+            (&json!("Office"), &json!(true), &json!(true)),
+            "其他欄位照讀回來的送回去"
+        );
+        assert_eq!(post["ttl"], 120, "TTL 1 = 不動網域的 TTL：{post}");
+        assert!(
+            s.records.iter().filter(|r| r["recordType"] == "A").all(|r| r["ttl"] == 120),
+            "TTL 1 = 網域物件上的 TTL"
+        );
+        let roots = s.calls.iter().filter(|c| c.starts_with("GET /dns/getroot/")).count();
+        assert_eq!(roots, 2, "所屬的網域找過就記住");
+    }
+    let recs = r["records"].as_array().unwrap();
+    assert_eq!(recs.iter().filter(|x| x["action"] == "created").count(), 3, "{r}");
+    assert_eq!(recs.iter().filter(|x| x["action"] == "updated").count(), 1, "{r}");
+    assert!(recs.iter().all(|x| x["ttl"] == 120), "狀態寫出實際用的 TTL：{r}");
+
+    // 一樣：不寫（強制確認也只讀）
+    let n = st.lock().unwrap().writes();
+    let r = d.update(true).await;
+    assert!(r["records"].as_array().unwrap().iter().all(|x| x["action"] == "unchanged"), "{r}");
+    assert_eq!(st.lock().unwrap().writes(), n);
+
+    // wan1 換 IP：只改那一筆（網域本身的記錄、home 的記錄各一次就地更新），主要 IP 不動
+    nics.lock().unwrap()[0] = iface("wan1", &["203.0.113.88"]);
+    let m = st.lock().unwrap().calls.len();
+    d.update(false).await;
+    {
+        let s = st.lock().unwrap();
+        let w: Vec<&String> = s.calls[m..].iter().filter(|c| !c.starts_with("GET ")).collect();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().all(|c| c.starts_with("POST /dns/8358362/record/")), "就地更新：{w:?}");
+        assert_eq!(s.domain["ipv4Address"], "198.51.100.7");
+        assert_eq!(s.of("", "A"), vec!["203.0.113.88"]);
+        assert_eq!(s.of("home", "A"), vec!["198.51.100.7", "203.0.113.88"]);
+    }
+
+    // TTL 有填照填
+    let mut c = dynu_cfg(addr, &["wan1", "wan2"]);
+    c.ttl = 300;
+    ddns_with(c, &nics).update(false).await;
+    let s = st.lock().unwrap();
+    assert_eq!(s.domain["ttl"], 300);
+    assert!(s
+        .records
+        .iter()
+        .filter(|r| r["recordType"] == "A" && r["nodeName"] == "")
+        .all(|r| r["ttl"] == 300));
+}
+
+/// 關掉一族：網域本身的主要 IP 關掉開關、記錄刪除；別的類型不碰
+#[tokio::test]
+async fn dynu_family_off() {
+    let st = Arc::new(Mutex::new(DynuMock::default()));
+    let addr = dynu_mock(st.clone()).await;
+    let nics: Nics = Arc::new(Mutex::new(vec![
+        iface("wan1", &["203.0.113.5", "2001:db8::5"]),
+        iface("wan2", &["198.51.100.7", "2001:db8::7"]),
+    ]));
+    let mut c = dynu_cfg(addr, &["wan1", "wan2"]);
+    c.ipv6 = true;
+    let r = ddns_with(c.clone(), &nics).update(false).await;
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.domain["ipv6"], true, "{r}");
+        assert!(s.domain["ipv6Address"].as_str().is_some_and(|a| a.starts_with("2001:db8::")));
+        assert_eq!(s.of("", "AAAA").len(), 1);
+    }
+    c.ipv6 = false;
+    let r = ddns_with(c, &nics).update(false).await;
+    no_dynu_secret(&r.to_string());
+    let aaaa: Vec<&Value> = r["records"].as_array().unwrap().iter().filter(|x| x["type"] == "AAAA").collect();
+    assert_eq!(aaaa.len(), 2, "{r}");
+    assert!(aaaa.iter().all(|x| x["action"] == "deleted"));
+    let s = st.lock().unwrap();
+    assert_eq!(s.domain["ipv6"], false, "主要 IPv6 關掉開關");
+    assert_eq!(s.domain["ttl"], 120, "清除時不動網域的 TTL");
+    assert!(s.of("", "AAAA").is_empty(), "AAAA 記錄刪除");
+    assert_eq!(s.domain["ipv4"], true, "IPv4 不動");
+    assert_eq!(s.of("", "TXT"), vec!["v=spf1 -all"]);
+}
+
+/// HTTPS 記錄：DoH 在 443 寫在網域本身（target "."）；其他埠寫在 `_<埠>._https`；svcParams 照 Dynu 的結構；一樣不寫
+#[tokio::test]
+async fn dynu_https_records() {
+    let st = Arc::new(Mutex::new(DynuMock::default()));
+    let addr = dynu_mock(st.clone()).await;
+    let nics: Nics = Arc::new(Mutex::new(vec![iface("wan", &["203.0.113.5"])]));
+    let mut c = dynu_cfg(addr, &["wan"]);
+    c.https_record = Some(DYNU_DOMAIN.into());
+    let h = |r: &Value| {
+        r["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "HTTPS")
+            .unwrap()
+            .clone()
+    };
+    let r = ddns_with(c.clone(), &nics).update(false).await;
+    assert_eq!(h(&r)["action"], "created", "{r}");
+    let rec = st.lock().unwrap().https("").unwrap();
+    assert_eq!(
+        (&rec["svcPriority"], &rec["targetName"], &rec["ttl"]),
+        (&json!(1), &json!("."), &json!(300))
+    );
+    assert_eq!(rec["svcParams"], json!([{ "type": "ALPN", "alpnIds": ["h3", "h2"] }]));
+    let r = ddns_with(c.clone(), &nics).update(true).await;
+    assert_eq!(h(&r)["action"], "unchanged");
+    // 8443：放在 _8443._https，target 是網域本身
+    c.https_ports = (8443, 8443);
+    ddns_with(c.clone(), &nics).update(false).await;
+    let rec = st.lock().unwrap().https("_8443._https").expect("_8443._https 的 HTTPS 記錄");
+    assert_eq!(rec["targetName"], DYNU_DOMAIN);
+    assert_eq!(
+        rec["svcParams"],
+        json!([{ "type": "ALPN", "alpnIds": ["h3", "h2"] }, { "type": "Port", "port": 8443 }])
+    );
+    // DoH3 用別的 UDP 埠：只宣告 h3（no-default-alpn），就地改
+    c.https_ports = (8443, 8444);
+    let r = ddns_with(c, &nics).update(false).await;
+    assert_eq!(h(&r)["action"], "updated", "{r}");
+    let s = st.lock().unwrap();
+    assert_eq!(s.records.iter().filter(|r| r["recordType"] == "HTTPS").count(), 2);
+    assert_eq!(
+        s.https("_8443._https").unwrap()["svcParams"],
+        json!([{ "type": "ALPN", "alpnIds": ["h3"] }, { "type": "NoDefaultALPN" }, { "type": "Port", "port": 8444 }])
+    );
+}
+
+/// ACME 的 TXT：同一個名稱兩筆（網域本身與萬用字元）、回傳的 id 拿來刪；只刪自己的
+#[tokio::test]
+async fn dynu_txt() {
+    let st = Arc::new(Mutex::new(DynuMock::default()));
+    let addr = dynu_mock(st.clone()).await;
+    let p = Provider::open("dynu", &format!("http://{addr}"), DYNU_ID, DYNU_SECRET, "", None).unwrap();
+    let caps = p.caps();
+    assert!(caps.multi_ip && caps.https_record && caps.txt && !caps.owner_mark && !caps.proxied && caps.read_back);
+    let name = "_acme-challenge.example.dynu.net";
+    let h1 = p.add_txt(name, "value-1").await.unwrap();
+    let h2 = p.add_txt(name, "value-2").await.unwrap();
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.of("_acme-challenge", "TXT"), vec!["value-1", "value-2"], "同一個名稱兩筆");
+        assert!(s
+            .records
+            .iter()
+            .filter(|r| r["nodeName"] == "_acme-challenge")
+            .all(|r| r["ttl"] == 90));
+    }
+    assert_ne!(h1.id, h2.id);
+    p.remove_txt(&h1).await.unwrap();
+    assert_eq!(st.lock().unwrap().of("_acme-challenge", "TXT"), vec!["value-2"], "只刪自己那一筆");
+    p.remove_txt(&h2).await.unwrap();
+    {
+        let s = st.lock().unwrap();
+        assert!(s.of("_acme-challenge", "TXT").is_empty());
+        assert_eq!(s.of("", "TXT"), vec!["v=spf1 -all"]);
+        assert!(s.calls.contains(&"DELETE /dns/8358362/record/101".to_string()), "{:?}", s.calls);
+    }
+    // 子名稱底下的驗證記錄
+    let h = p.add_txt("_acme-challenge.home.example.dynu.net", "v").await.unwrap();
+    assert_eq!(st.lock().unwrap().of("_acme-challenge.home", "TXT"), vec!["v"]);
+    p.remove_txt(&h).await.unwrap();
+    assert!(st.lock().unwrap().of("_acme-challenge.home", "TXT").is_empty());
+}
+
+/// 不接受同名多筆：建立第二筆被拒 → 這一族改成只發布一個 IP（寫進 skipped），不再試著建第二筆
+#[tokio::test]
+async fn dynu_single_ip_fallback() {
+    let st = Arc::new(Mutex::new(DynuMock {
+        reject_multi: true,
+        ..Default::default()
+    }));
+    let addr = dynu_mock(st.clone()).await;
+    let nics: Nics = Arc::new(Mutex::new(vec![iface("wan1", &["203.0.113.5"]), iface("wan2", &["198.51.100.7"])]));
+    let mut c = dynu_cfg(addr, &["wan1", "wan2"]);
+    c.records = vec!["home.example.dynu.net".into()];
+    let d = ddns_with(c, &nics);
+    let r = d.update(false).await;
+    no_dynu_secret(&r.to_string());
+    let err = r["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["action"] == "error")
+        .expect("第二筆被拒")
+        .clone();
+    assert!(err["error"].as_str().unwrap().contains("Dynu 不接受同一個名稱多筆 A 記錄"), "{err}");
+    assert_eq!(st.lock().unwrap().of("home", "A").len(), 1);
+    // 下一輪：只發布第一個出口的（清單裡第一個偵測成功的），其他寫進 skipped
+    let m = st.lock().unwrap().calls.len();
+    let r = d.update(false).await;
+    assert_eq!(r["ips4"], json!(["203.0.113.5"]), "{r}");
+    assert_eq!(r["caps"]["multiIp"], false);
+    assert_eq!(
+        r["skipped"],
+        json!([{ "what": "multiIp", "note": "Dynu 不接受同一個名稱多筆 IPv4，其他出口沒有發布（只發布 203.0.113.5；24 小時後再試多筆）" }])
+    );
+    assert!(r["records"].as_array().unwrap().iter().all(|x| x["ok"] == true), "{r}");
+    let s = st.lock().unwrap();
+    assert_eq!(s.of("home", "A"), vec!["203.0.113.5"]);
+    assert!(
+        !s.calls[m..].iter().any(|c| c == "POST /dns/8358362/record"),
+        "不再試著建第二筆：{:?}",
+        &s.calls[m..]
+    );
+}
+
+/// bearer：收到 401 重拿一次；Client ID / Secret 錯了寫清楚；429 照 Retry-After；Secret、bearer 不出現在錯誤訊息、日誌、狀態
+#[tokio::test]
+async fn dynu_auth_errors_and_throttle() {
+    let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = logs.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || Writer(sink.clone()))
+            .with_ansi(false)
+            .finish(),
+    );
+    let st = Arc::new(Mutex::new(DynuMock::default()));
+    let addr = dynu_mock(st.clone()).await;
+    let nics: Nics = Arc::new(Mutex::new(vec![iface("wan", &["203.0.113.5"])]));
+    let d = ddns_with(dynu_cfg(addr, &["wan"]), &nics);
+    d.update(false).await;
+    assert_eq!(st.lock().unwrap().issued, 1);
+    // bearer 被 Dynu 作廢（例如過期）：401 → 重拿一次，照樣完成
+    st.lock().unwrap().bearer = "revoked".into();
+    let r = d.update(true).await;
+    assert!(r["error"].is_null(), "{r}");
+    assert_eq!(st.lock().unwrap().issued, 2, "重拿一次");
+
+    // Secret 錯了
+    let mut bad = dynu_cfg(addr, &["wan"]);
+    bad.api_token = "WRONG-SECRET-value".into();
+    let r = ddns_with(bad, &nics).update(false).await;
+    let e = r["records"][0]["error"].as_str().unwrap();
+    assert!(e.starts_with("Dynu 不接受這組 Client ID／Secret"), "{e}");
+    assert!(!r.to_string().contains("WRONG-SECRET-value"));
+    // 沒填 Client ID
+    let mut no_id = dynu_cfg(addr, &["wan"]);
+    no_id.api_id = String::new();
+    assert_eq!(ddns_with(no_id, &nics).update(false).await["error"], "沒有設定 Dynu Client ID");
+    // 不是這個帳號的網域
+    let mut other = dynu_cfg(addr, &["wan"]);
+    other.records = vec!["home.example.net".into()];
+    let r = ddns_with(other, &nics).update(false).await;
+    assert_eq!(
+        r["records"][0]["error"],
+        "這個 Dynu 帳號沒有 home.example.net 所屬的網域（請確認名稱與 Client ID／Secret）"
+    );
+
+    // 429：照 Retry-After，這段期間 DDNS 與 ACME（同一個網址）都不連線
+    nics.lock().unwrap()[0] = iface("wan", &["203.0.113.9"]);
+    st.lock().unwrap().throttle = Some(120);
+    let r = d.update(false).await;
+    no_dynu_secret(&r.to_string());
+    assert!(r["throttledUntil"].as_u64().is_some(), "{r}");
+    assert!(r["records"][0]["error"].as_str().unwrap().contains("120 秒後再試"), "{r}");
+    st.lock().unwrap().throttle = None;
+    let n = st.lock().unwrap().calls.len();
+    d.update(true).await;
+    let p = Provider::open("dynu", &format!("http://{addr}"), DYNU_ID, DYNU_SECRET, "", None).unwrap();
+    let e = p.add_txt("_acme-challenge.example.dynu.net", "x").await.unwrap_err();
+    assert!(e.to_string().contains("業者限制請求頻率"));
+    assert_eq!(st.lock().unwrap().calls.len(), n, "120 秒內沒有任何請求");
+
+    // 連不上：錯誤訊息只寫路徑
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let p = Provider::open("dynu", &format!("http://{dead}"), DYNU_ID, DYNU_SECRET, "", None).unwrap();
+    let e = format!("{:#}", p.add_txt("_acme-challenge.example.dynu.net", "v").await.unwrap_err());
+    assert!(e.starts_with("Dynu API GET /oauth2/token："), "{e}");
+    no_dynu_secret(&e);
+    no_dynu_secret(&String::from_utf8_lossy(&logs.lock().unwrap()));
+}

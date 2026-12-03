@@ -7,7 +7,7 @@
 - **固定網域**：只填 `domain` 就能用，不需要 DDNS。
 - **憑證**：內建 Let's Encrypt（DNS 驗證，不用開 80 埠），或用自己的憑證。
 - **浮動 IP**：用內建的 DDNS。
-- **沒有自己的網域**（3.6.0 起）：用 DuckDNS（免費的 `<名稱>.duckdns.org`，用 GitHub 或 Google 帳號登入就能拿到名稱），DDNS 與憑證都能用。deSEC（免費的 `<名稱>.dedyn.io`）**自 2026 年 9 月 21 日起暫停新的 `dedyn.io` 註冊**（恢復時間未定），已經有 deSEC 帳號的照常可以用。
+- **沒有自己的網域**（3.6.0 起）：用 DuckDNS（免費的 `<名稱>.duckdns.org`，用 GitHub 或 Google 帳號登入就能拿到名稱），DDNS 與憑證都能用。要多出口（同一個名稱多個 IP）或 HTTPS 記錄，用 Dynu（3.6.1 起；免費的 `<名稱>.dynu.net` 等，用 email 註冊）。deSEC（免費的 `<名稱>.dedyn.io`）**自 2026 年 9 月 21 日起暫停新的 `dedyn.io` 註冊**（恢復時間未定），已經有 deSEC 帳號的照常可以用。
 
 ## 設定
 
@@ -16,9 +16,10 @@
 | `domain` | 空 | 這台的網域，例如 `dns.example.net` |
 | `tls.cert` / `tls.key` | 空 | 自己的憑證與私鑰（程式只讀不寫） |
 | `ddns.enabled` | `false` | 內建 DDNS |
-| `ddns.provider` | `cloudflare` | DNS 業者：`cloudflare`（自己的網域）／`desec`／`duckdns`。其他值會記錯誤並停用 DDNS |
-| `ddns.apiToken` | 空 | 選到的業者的 token |
-| `ddns.ttl` | `1` | `1` = 業者自動（Cloudflare 自動、deSEC 用網域的最小 TTL、DuckDNS 固定）；其他值照填，但不低於業者的最小值 |
+| `ddns.provider` | `cloudflare` | DNS 業者：`cloudflare`（自己的網域）／`desec`／`duckdns`／`dynu`（3.6.1）。其他值會記錯誤並停用 DDNS |
+| `ddns.apiId` | 空 | 除了 token 還要的 ID：Dynu 的 OAuth2 Client ID（3.6.1；其他業者不用） |
+| `ddns.apiToken` | 空 | 選到的業者的 token（Dynu 是 OAuth2 的 Secret） |
+| `ddns.ttl` | `1` | `1` = 業者自動（Cloudflare 自動、deSEC 用網域的最小 TTL、DuckDNS 固定、Dynu 用網域的 TTL）；其他值照填，但不低於業者的最小值 |
 | `ddns.ipv4` / `ddns.ipv6` | `true` / `false` | 發布 A／AAAA；IPv6 預設不發布，要用再開 |
 | `ddns.httpsRecord` | `true` | 順便發布 HTTPS 記錄（DuckDNS 不支援） |
 | `ddns.proxied` | `false` | Cloudflare 代理（只有 Cloudflare 有） |
@@ -26,20 +27,23 @@
 | `ddns.zone` | 空 | 只有 Cloudflare 用；其他業者自己找所屬的網域 |
 | `acme.enabled` | `false` | 內建 ACME（Let's Encrypt，DNS 驗證） |
 | `acme.provider` | 空 | 驗證用的 DNS 業者；空白 = 跟 DDNS 同一家。可以另外選，例如 DDNS 用 DuckDNS、憑證用 Cloudflare 的自己網域 |
+| `acme.apiId` | 空 | Dynu 的 Client ID；空白 = 跟 DDNS 同一家時用 `ddns.apiId`；另外選 Dynu 時一定要填 |
 | `acme.apiToken` | 空 | 空白 = 跟 DDNS 同一家時用 `ddns.apiToken`；另外選業者時一定要填那一家的 token |
-| `acme.propagationSec` | `0` | 加完驗證記錄後等幾秒；`0` = 業者預設（Cloudflare 15 秒、deSEC 與 DuckDNS 60 秒） |
+| `acme.propagationSec` | `0` | 加完驗證記錄後等幾秒；`0` = 業者預設（Cloudflare 15 秒，deSEC、DuckDNS 與 Dynu 60 秒） |
 | `acme.renewDays` | `0` | 剩幾天續期；`0` = 自動，剩下的天數少於這張憑證效期的 1/3 就續期（見下面「續期時間」） |
 
 ## 選哪一家
 
-| 能力 | Cloudflare | deSEC | DuckDNS |
-|---|---|---|---|
-| 網域 | 自己買的網域 | 免費 `<名稱>.dedyn.io`（也可以管自己的網域；2026-09-21 起暫停新的註冊） | 免費 `<名稱>.duckdns.org` |
-| 多出口（同一個名稱多個 IP） | ✅ | ✅ | ❌ 只放一個 IPv4、一個 IPv6 |
-| HTTPS 記錄（瀏覽器第一次連線就用 HTTP/3） | ✅ | ✅ | ❌ 第一次連線先走 HTTP/2，之後照常換成 HTTP/3 |
-| 憑證的 DNS 驗證 | ✅ | ✅ | ✅ 一次只能放一筆驗證記錄 |
-| 分辨「黑潮建立的記錄」 | ✅（記錄的註解） | ❌ 整組由黑潮管理 | ❌ |
-| 代理 | ✅ | ❌ | ❌ |
+| 能力 | Cloudflare | DuckDNS | Dynu（3.6.1） | deSEC |
+|---|---|---|---|---|
+| 網域 | 自己買的網域 | 免費 `<名稱>.duckdns.org` | 免費 `<名稱>.dynu.net` 等（也可以管自己的網域） | 免費 `<名稱>.dedyn.io`（也可以管自己的網域；2026-09-21 起暫停新的註冊） |
+| 註冊 | — | GitHub 或 Google 帳號 | email | email（暫停中） |
+| 認證 | API Token | Token | OAuth2 Client ID＋Secret | Token |
+| 多出口（同一個名稱多個 IP） | ✅ | ❌ 只放一個 IPv4、一個 IPv6 | ✅（網域本身：主要 IP＋記錄；Dynu 不接受時自動改成一個） | ✅ |
+| HTTPS 記錄（瀏覽器第一次連線就用 HTTP/3） | ✅ | ❌ 第一次連線先走 HTTP/2，之後照常換成 HTTP/3 | ✅ | ✅ |
+| 憑證的 DNS 驗證 | ✅ | ✅ 一次只能放一筆驗證記錄 | ✅ | ✅ |
+| 分辨「黑潮建立的記錄」 | ✅（記錄的註解） | ❌ | ❌ 整組由黑潮管理 | ❌ 整組由黑潮管理 |
+| 代理 | ✅ | ❌ | ❌ | ❌ |
 
 - **Cloudflare**：API Token 要有 Zone → DNS → Edit、Zone → Zone → Read 權限。只更新、刪除自己建立（註解有 `kuroshio-ddns`）的記錄，別人手動加的不動。
 - **DuckDNS**（沒有自己的網域時建議用這家）：
@@ -48,6 +52,17 @@
   3. 複製頁面上方的 token 貼到 `ddns.apiToken`。
 
   名稱必須是 `<名稱>.duckdns.org`（更深一層的 `a.<名稱>.duckdns.org` 在 DuckDNS 上跟 `<名稱>.duckdns.org` 是同一個）。多出口時只發布系統預設路由的那個出口（有指定 `ddns.interfaces` 時用清單裡第一個偵測成功的），其他出口寫在狀態的「略過」。同一張憑證不能同時申請 `<名稱>.duckdns.org` 與 `*.<名稱>.duckdns.org`（DuckDNS 一個名稱一次只能放一筆驗證記錄），申請前就會提示。
+- **Dynu**（3.6.1 起；要多出口或 HTTPS 記錄時用這家）：
+  1. 到 [dynu.com](https://www.dynu.com/) 註冊（email），收信啟用帳號；
+  2. 控制台「DDNS Services」新增，選一個免費的網域（例如 `<名稱>.dynu.net`）；
+  3. 控制台「API Credentials」複製 OAuth2 的 **Client ID** 與 **Secret**，分別貼到 `ddns.apiId`、`ddns.apiToken`（設定頁的「Dynu Client ID」「Dynu Secret」）。
+
+  OpenWrt 的 acme.sh（`dns_dynu`）也用這一組，只要找一個地方的資料。黑潮用它們跟 Dynu 換一個 8 小時有效的登入憑據（只記在記憶體，到期前 10 分鐘重拿）；Secret 與登入憑據不會出現在日誌、狀態、錯誤訊息。
+
+  - 網域本身（`<名稱>.dynu.net`）的第一個 IP 寫在 Dynu 的「主要 IP」，多出口的其他 IP 加成 A／AAAA 記錄；子名稱（`home.<名稱>.dynu.net`）全部用記錄。Dynu 不接受同一個名稱多筆時，那一族自動改成只發布一個 IP（同 DuckDNS，寫在狀態的「略過」），24 小時後再試一次多筆。
+  - Dynu 的記錄沒有註解可以標記，所以 `ddns.records` 裡的名稱，它的 A／AAAA **整組由黑潮管理**：別人手動加在同一組的 IP 會被換掉。其他名稱、其他類型（例如 TXT、MX）不會碰。
+  - Dynu 自己的更新程式（或路由器內建的 Dynu DDNS）不要同時更新同一個名稱，不然會互相蓋掉。
+  - Dynu 也能管自己的網域：名稱不在 Dynu 常見的免費網域底下只提示、不擋。
 - **deSEC**：**自 2026 年 9 月 21 日起暫停新的 `dedyn.io` 註冊**（因為大量濫用註冊，恢復時間未定），暫停期間在 desec.io 或黑潮的設定頁註冊都會被拒絕（見下面「[在設定頁註冊 deSEC](#在設定頁註冊-desec)」）。已經有 deSEC 帳號、或自己的網域放在 deSEC 的，照下面的步驟手動貼 token：
   1. 登入 desec.io（還沒有帳號的：等 deSEC 恢復註冊之後，選 dynDNS 註冊，填 email 與想要的名稱，輸入驗證碼，到信箱點驗證連結）；
   2. 建立 token 貼到 `ddns.apiToken`。
@@ -126,23 +141,23 @@ OpenWrt 的 acme.sh 用同一套規則（3.6.0 起）：每天的檢查由黑潮
 
 Windows／Linux 的設定頁（「設定 → DDNS」）與 OpenWrt 的 LuCI（「服務 → 黑潮 DNS → 基本設定」的 DDNS 區塊）用法一樣：
 
-1. **DNS 業者**：DDNS 區塊最上面的下拉選單，選 Cloudflare（自己的網域）、DuckDNS（免費 `<名稱>.duckdns.org`）或 deSEC（免費 `<名稱>.dedyn.io`，2026-09-21 起暫停新的註冊）。3.6.1 起免費子網域 DuckDNS 排在前面。
+1. **DNS 業者**：DDNS 區塊最上面的下拉選單，選 Cloudflare（自己的網域）、DuckDNS（免費 `<名稱>.duckdns.org`）、Dynu（免費 `<名稱>.dynu.net` 等，3.6.1 起）或 deSEC（免費 `<名稱>.dedyn.io`，2026-09-21 起暫停新的註冊）。3.6.1 起免費子網域 DuckDNS 排在前面、Dynu 第二。
 2. 選了之後下面會列出：
    - **註冊步驟**與官網連結；
-   - 要特別注意的（例如 deSEC「這個名稱的 A／AAAA 整組由黑潮管理」）；
-   - **這家沒有的功能**與原因。DuckDNS 的 HTTPS 記錄、代理，deSEC 的代理，在設定頁會停用（LuCI 不顯示）；DuckDNS 的「要發布的出口」還是可以勾（決定用哪一個出口，有勾好幾個時用第一個偵測成功的），旁邊寫著只能放一個 IP。
-3. **token**：欄位標題跟著業者換（「Cloudflare API Token」「deSEC Token」「DuckDNS Token」）。
-   - LuCI 每家的 token 分開存（`cf_account.api_token`、`dns_account.desec_token`、`dns_account.duckdns_token`），換業者時不會蓋掉另一家的，換回來也不用重填。
-   - Windows／Linux 的設定檔只有一個 `ddns.apiToken`：換了業者、token 還是原本那一家的時候設定頁不讓你存，要改填新的業者的 token（或清空），原本那一家的 token 不會被送到別家。
-4. **記錄名稱**：選 DuckDNS 時，不在 `duckdns.org` 底下的名稱不能存；選 deSEC 時，不在 `dedyn.io` 底下的名稱只提示（deSEC 也能管自己的網域）；選 Cloudflare 卻填了 `dedyn.io`／`duckdns.org` 的名稱時提示要換業者。
-5. **憑證**（Windows 是「設定 → 憑證」，LuCI 是「網域與憑證」區塊）：「驗證用的 DNS 業者」預設「跟 DDNS 同一家」。另外選時要填那一家的 token（Windows 沒填不能存；LuCI 會多出那一家的 token 欄位，跟 DDNS 區塊的是同一個）。DuckDNS 的網域本身與萬用字元不能放在同一張憑證。
+   - 要特別注意的（例如 deSEC、Dynu「這個名稱的 A／AAAA 整組由黑潮管理」）；
+   - **這家沒有的功能**與原因。DuckDNS 的 HTTPS 記錄、代理，deSEC、Dynu 的代理，在設定頁會停用（LuCI 不顯示）；DuckDNS 的「要發布的出口」還是可以勾（決定用哪一個出口，有勾好幾個時用第一個偵測成功的），旁邊寫著只能放一個 IP。
+3. **token**：欄位標題跟著業者換（「Cloudflare API Token」「deSEC Token」「DuckDNS Token」）；Dynu 是兩個欄位「Dynu Client ID」「Dynu Secret」。
+   - LuCI 每家的 token 分開存（`cf_account.api_token`、`dns_account.desec_token`、`dns_account.duckdns_token`、`dns_account.dynu_client_id`＋`dns_account.dynu_secret`），換業者時不會蓋掉另一家的，換回來也不用重填。
+   - Windows／Linux 的設定檔只有一個 `ddns.apiToken`：換了業者、token 還是原本那一家的時候設定頁不讓你存，要改填新的業者的 token（或清空），原本那一家的 token 不會被送到別家。Dynu 的 Client ID（`ddns.apiId`）只有選 Dynu 時才顯示、才會用，不會送給別家。
+4. **記錄名稱**：選 DuckDNS 時，不在 `duckdns.org` 底下的名稱不能存；選 deSEC、Dynu 時，不在 `dedyn.io`／Dynu 常見的免費網域底下的名稱只提示（這兩家也能管自己的網域）；選 Cloudflare 卻填了 `dedyn.io`／`duckdns.org`／`dynu.net` 等的名稱時提示要換業者。
+5. **憑證**（Windows 是「設定 → 憑證」，LuCI 是「網域與憑證」區塊）：「驗證用的 DNS 業者」預設「跟 DDNS 同一家」。另外選時要填那一家的 token（另外選 Dynu 時 Client ID 也要填；Windows 沒填不能存；LuCI 會多出那一家的欄位，跟 DDNS 區塊的是同一個）。DuckDNS 的網域本身與萬用字元不能放在同一張憑證。
 6. **狀態**：DDNS 區塊的「目前發布的結果」多顯示目前用哪一家、因為業者能力不足而略過的功能（例如「多出口：DuckDNS 只能放一個 IPv4，其他出口沒有發布」），以及業者限制請求頻率時要等到什麼時候。
 
 ## DDNS
 
-- 多網卡、多出口：每張網卡各自偵測 IP，同一個名稱可以發布多個 IP（DuckDNS 只能放一個）。
+- 多網卡、多出口：每張網卡各自偵測 IP，同一個名稱可以發布多個 IP（DuckDNS 只能放一個；Dynu 不接受同名多筆時也只放一個）。
 - IPv6（AAAA）預設不發布，要用再開。關掉之後會刪掉黑潮發布的 AAAA；DuckDNS 不能只清 AAAA，會先清掉兩筆、緊接著寫回 IPv4（只在上次是黑潮發布的 AAAA 時做一次）。
-- 可以順便發布 HTTPS 記錄，讓瀏覽器第一次連線就用 HTTP/3（Cloudflare、deSEC）。
+- 可以順便發布 HTTPS 記錄，讓瀏覽器第一次連線就用 HTTP/3（Cloudflare、deSEC、Dynu）。
 - 只在 IP 變了、或距上次確認超過 `ddns.forceHours` 才呼叫業者的 API。
 - WAN 變了時，`kuroshio notify wan-changed` 讓 DDNS 立即檢查。
 - **不對業者大量寫入**：

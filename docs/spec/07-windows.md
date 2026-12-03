@@ -121,14 +121,14 @@ Windows 版跟 OpenWrt 版是同一個核心程式（`kuroshio.exe`），差別�
 | 管道 | 做法 |
 |---|---|
 | Alt-Svc 標頭 | DoH 回應帶 `Alt-Svc: h3=":443"; ma=86400`（埠號依實際）。模式 A / B 由黑潮 DNS 加（只宣告真的有在聽的埠：自己的 UDP 沒綁成功就不加）；模式 B 由 HTTP.sys 提供 HTTP/3 時，登錄檔 `EnableAltSvc = 1` 表示 HTTP.sys 自己會送，黑潮 DNS 不重複加，沒開時黑潮 DNS 宣告 HTTP.sys 的埠；模式 C 寫在 `web.config` 的自訂標頭，確保 IIS 一定送出 |
-| 網域的 HTTPS 記錄 | 用 DDNS 已有的 DNS 業者 token（Cloudflare 或 deSEC；DuckDNS 不支援，3.6.0 起），自動發布 `<網域> HTTPS 1 . alpn="h3,h2"`（有改埠號時加 `port=`）。瀏覽器第一次連線就直接用 HTTP/3。選項，預設跟著 DoH3 開關 |
+| 網域的 HTTPS 記錄 | 用 DDNS 已有的 DNS 業者 token（Cloudflare、deSEC 或 Dynu；DuckDNS 不支援，3.6.0 起，Dynu 3.6.1 起），自動發布 `<網域> HTTPS 1 . alpn="h3,h2"`（有改埠號時加 `port=`）。瀏覽器第一次連線就直接用 HTTP/3。選項，預設跟著 DoH3 開關 |
 | DDR | 區網裝置查 `_dns.resolver.arpa` 時列出 `alpn=h3`（規格 01 第 2 節） |
 | 公開頁 | 列出 `h3://` 網址，給 AdGuard 這類可手動設定的 App |
 
 ## 3. 憑證
 
 - 只申請一份（內建 ACME，DNS-01，不用開 80 埠）：
-  - DNS 業者：Cloudflare、deSEC、DuckDNS（3.6.0 起，`acme.provider` 空白 = 跟 DDNS 同一家；見[規格 12](12-v3.6.0.md) 第 2～4 節）
+  - DNS 業者：Cloudflare、deSEC、DuckDNS（3.6.0 起）、Dynu（3.6.1 起，Client ID 放 `acme.apiId`／`ddns.apiId`）；`acme.provider` 空白 = 跟 DDNS 同一家；見[規格 12](12-v3.6.0.md) 第 2～4、7B 節
   - 存成 PEM：DoT、DoQ、DoH3（黑潮 DNS 自己監聽時）使用
   - 匯入 Windows「本機電腦\個人」存放區：模式 B 的 HTTP.sys 綁定、模式 C 的 IIS 站台綁定
 - 續期（3.6.0 起預設剩下的天數少於效期的 1/3：90 天的憑證是 30 天、64 天的是 21 天、45 天的是 15 天；`acme.renewDays` 有填照填）時自動重新匯入並更新綁定（HTTP.sys `sslcert`、IIS 站台綁定），舊憑證保留到新綁定生效後再移除。不再需要 2.x 的 `restart-dot.ps1`。

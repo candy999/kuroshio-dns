@@ -1069,7 +1069,8 @@ fn with_accounts(provider: Option<&str>, acme_provider: Option<&str>) -> String 
     if let Some(a) = acme_provider {
         t = t.replace("config tls 'tls'\n", &format!("config tls 'tls'\n\toption acme_provider '{a}'\n"));
     }
-    t + "\nconfig dns_account 'dns_account'\n\toption desec_token 'desec-token'\n\toption duckdns_token 'duck-token'\n"
+    t + "\nconfig dns_account 'dns_account'\n\toption desec_token 'desec-token'\n\toption duckdns_token 'duck-token'\n\
+         \toption dynu_client_id 'dynu-id'\n\toption dynu_secret 'dynu-secret'\n"
 }
 
 /// 三家各自取對的 token；沒有 `provider` 的舊設定 = Cloudflare；`acme_provider` 另外選時取那一家的 token
@@ -1082,10 +1083,13 @@ fn dns_provider_tokens() {
         (Some("cloudflare"), "cf-token"),
         (Some("desec"), "desec-token"),
         (Some("duckdns"), "duck-token"),
+        (Some("dynu"), "dynu-secret"),
     ] {
         let c = load(&with_accounts(p, None), &env());
         assert_eq!(g(&c, "ddns.provider"), &json!(p.unwrap_or("cloudflare")), "{p:?}");
         assert_eq!(g(&c, "ddns.apiToken"), &json!(token), "{p:?}");
+        // Client ID 只有 Dynu 用（3.6.1）：別家是空的，不會把 Dynu 的帶過去
+        assert_eq!(g(&c, "ddns.apiId"), &json!(if p == Some("dynu") { "dynu-id" } else { "" }), "{p:?}");
         // 跟 DDNS 同一家：不另外輸出（核心沿用 ddns 的業者與 token）
         let raw = overrides(&parse_text(&with_accounts(p, None)).unwrap(), &env());
         assert!(get(&raw, "acme").is_none(), "{p:?}");
@@ -1100,12 +1104,26 @@ fn dns_provider_tokens() {
     assert_eq!(g(&c, "acme.enabled"), &json!(false), "OpenWrt 用 acme.sh，不啟用內建 ACME");
     let c = load(&with_accounts(None, Some("desec")), &env());
     assert_eq!(g(&c, "acme.apiToken"), &json!("desec-token"));
+    assert_eq!(g(&c, "acme.apiId"), &json!(""));
+    // 3.6.1：憑證另外選 Dynu 時兩個都取 Dynu 的（Client ID、Secret）
+    let c = load(&with_accounts(Some("duckdns"), Some("dynu")), &env());
+    assert_eq!(g(&c, "acme.provider"), &json!("dynu"));
+    assert_eq!(g(&c, "acme.apiId"), &json!("dynu-id"));
+    assert_eq!(g(&c, "acme.apiToken"), &json!("dynu-secret"));
+    assert_eq!(g(&c, "ddns.apiId"), &json!(""), "DDNS 是 DuckDNS：不帶 Dynu 的 Client ID");
     // 沒有 dns_account 區段（舊設定）：deSEC 的 token 是空的，不會拿到 Cloudflare 的
     let old = default_text().replace(
         "config ddns 'ddns'\n\toption enabled '0'",
         "config ddns 'ddns'\n\toption enabled '1'\n\toption provider 'desec'",
     );
     assert_eq!(g(&load(&old, &env()), "ddns.apiToken"), &json!(""));
+    // 舊設定沒有 Dynu 的選項：選 Dynu 時兩個都是空的（核心記「沒有設定 Dynu Client ID」），不會拿到別家的
+    let old = default_text().replace(
+        "config ddns 'ddns'\n\toption enabled '0'",
+        "config ddns 'ddns'\n\toption enabled '1'\n\toption provider 'dynu'",
+    );
+    let c = load(&old, &env());
+    assert_eq!((g(&c, "ddns.apiId"), g(&c, "ddns.apiToken")), (&json!(""), &json!("")));
     // 不認識的業者：照原樣交給核心（核心記錯誤並停用 DDNS），token 不猜
     let c = load(&with_accounts(Some("dynv6"), None), &env());
     assert_eq!(g(&c, "ddns.provider"), &json!("dynv6"));
@@ -1121,9 +1139,11 @@ fn shipped_uci_config_dns_provider() {
     let v = parse_text(&shipped).unwrap();
     assert_eq!(v["values"]["dns_account"]["desec_token"], json!(""));
     assert_eq!(v["values"]["dns_account"]["duckdns_token"], json!(""));
+    assert_eq!(v["values"]["dns_account"]["dynu_client_id"], json!(""));
+    assert_eq!(v["values"]["dns_account"]["dynu_secret"], json!(""));
     assert_eq!(v["values"]["tls"]["acme_provider"], json!(""));
     let c = load(&shipped, &env());
-    for k in ["ddns.provider", "acme.provider", "acme.apiToken"] {
+    for k in ["ddns.provider", "ddns.apiId", "acme.provider", "acme.apiId", "acme.apiToken"] {
         assert_eq!(g(&c, k), g(&defaults(), k), "{k}");
     }
 }

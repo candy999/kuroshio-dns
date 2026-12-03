@@ -602,6 +602,62 @@ const XSS_TEXT = '<img src=x onerror=';
             await save();
             await want('ddns.provider', 'cloudflare', '換回 Cloudflare');
             await want('dns_account.duckdns_token', 'example-duck-token', '換回 Cloudflare（DuckDNS 的 token 保留）');
+
+            // Dynu（3.6.1 P8）：Client ID＋Secret 兩個欄位（各自存在 dns_account）、註冊步驟與官網、代理停用的原因、名稱只提示不擋
+            await w('ddns', 'provider').selectOption('dynu');
+            await page.waitForTimeout(300);
+            const yi = await info();
+            /API Credentials/.test(yi) && /DDNS Services/.test(yi) && /整組由黑潮管理/.test(yi) && /Dynu 沒有代理功能/.test(yi) && !/不支援 HTTPS 記錄/.test(yi)
+                && await page.getAttribute('#kuroshio-ddns-provider-info .kuroshio-prov-site a', 'href') === 'https://www.dynu.com/'
+                ? ok('選 Dynu：註冊步驟、官網連結、整組由黑潮管理、只有代理不能用') : bad(`選 Dynu：說明不對\n     ${yi}`);
+            const idTitle = await field('ddns', '_id_dynu').locator('.cbi-value-title').innerText().catch(() => '');
+            const secTitle = await field('ddns', '_token_dynu').locator('.cbi-value-title').innerText().catch(() => '');
+            /Dynu Client ID/.test(idTitle) && /Dynu Secret/.test(secTitle) && !(await field('ddns', '_token_cloudflare').isVisible())
+                && (await w('ddns', '_token_dynu').getAttribute('type')) === 'password' && (await w('ddns', '_id_dynu').getAttribute('type')) !== 'password'
+                ? ok('選 Dynu：兩個欄位「Dynu Client ID」「Dynu Secret」（Secret 是密碼欄）') : bad(`選 Dynu：欄位不對（${idTitle} / ${secTitle}）`);
+            /不是常見的 Dynu 免費網域/.test(await page.locator('#kuroshio-ddns-name-hints').innerText().catch(() => ''))
+                && !(await field('ddns', 'record').locator('.cbi-input-invalid').count())
+                ? ok('選 Dynu：記錄不在 Dynu 的免費網域底下只提示、不擋') : bad('選 Dynu：名稱提示不對');
+            (await page.locator('#kuroshio-ddns-multiip').innerText().catch(() => '')) === '' && !(await field('ddns', 'proxied').isVisible())
+                ? ok('選 Dynu：多出口可以用（沒有原因說明），不顯示代理') : bad('選 Dynu：多出口或代理不對');
+            await w('ddns', 'enabled').selectOption('1');
+            await w('ddns', '_id_dynu').fill('example-dynu-id');
+            await w('ddns', '_token_dynu').fill('example-dynu-secret');
+            await page.screenshot({ path: `${SHOTS}/settings-provider-dynu.png`, fullPage: true });
+            await save();
+            await want('ddns.provider', 'dynu', 'Dynu');
+            await want('dns_account.dynu_client_id', 'example-dynu-id', 'Dynu');
+            await want('dns_account.dynu_secret', 'example-dynu-secret', 'Dynu');
+            await want('dns_account.duckdns_token', 'example-duck-token', 'Dynu（DuckDNS 的 token 保留）');
+            if (MOCK) {
+                // 狀態：業者是 Dynu、同名多筆被拒時的略過說明（核心給的文字當純文字）
+                await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+                await page.waitForLoadState('networkidle');
+                await page.waitForSelector('#kuroshio-ddns', { timeout: 10000 }).catch(() => {});
+                const ysk = await page.locator('#kuroshio-ddns-skipped').innerText().catch(() => '');
+                /DNS 業者：Dynu/.test(await page.locator('#kuroshio-ddns').innerText().catch(() => '')) && /多出口：Dynu 不接受同一個名稱多筆 IPv4/.test(ysk)
+                    && ysk.includes('已略過 ' + XSS_TEXT)
+                    ? ok('DDNS 結果（Dynu）：業者、同名多筆被拒的略過說明') : bad(`DDNS 結果（Dynu）不對\n     ${ysk}`);
+                await noScript('DDNS 結果（Dynu）的略過說明');
+            }
+            // 憑證另外選 Dynu（DDNS 是別家）：兩個欄位；跟 DDNS 同一家時不顯示（用 DDNS 區塊的）
+            await w('tls', 'cert_mode').selectOption('acme');
+            await w('tls', 'acme_provider').selectOption('dynu');
+            await page.waitForTimeout(300);
+            !(await field('tls', '_acme_id_dynu').isVisible()) && !(await field('tls', '_acme_token_dynu').isVisible())
+                ? ok('憑證選 Dynu、DDNS 也是 Dynu：不另外顯示 Client ID／Secret') : bad('憑證跟 DDNS 同一家（Dynu）時不該另外顯示欄位');
+            await w('ddns', 'provider').selectOption('cloudflare');
+            await page.waitForTimeout(300);
+            (await field('tls', '_acme_id_dynu').isVisible()) && (await field('tls', '_acme_token_dynu').isVisible())
+                && /Dynu Client ID/.test(await field('tls', '_acme_id_dynu').locator('.cbi-value-title').innerText().catch(() => ''))
+                ? ok('憑證另外選 Dynu：顯示 Dynu Client ID 與 Dynu Secret') : bad('憑證另外選 Dynu：沒有顯示兩個欄位');
+            await w('tls', 'acme_provider').selectOption('');
+            await w('tls', 'cert_mode').selectOption('manual');
+            await w('ddns', 'enabled').selectOption('0');
+            await save();
+            await want('ddns.provider', 'cloudflare', '換回 Cloudflare');
+            await want('dns_account.dynu_client_id', 'example-dynu-id', '換回 Cloudflare（Dynu 的 Client ID 保留）');
+            await want('dns_account.dynu_secret', 'example-dynu-secret', '換回 Cloudflare（Dynu 的 Secret 保留）');
         } catch (e) { bad(`DNS 業者操作中斷：${e.message.split('\n')[0]}`); }
         if (errors.length) bad(`設定頁（DNS 業者）：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
     }

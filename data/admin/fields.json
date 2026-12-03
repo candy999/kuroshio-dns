@@ -421,29 +421,31 @@
     {
       "id": "ddns",
       "title": "DDNS",
-      "desc": "公網 IP 變了就自動更新 DNS 記錄。沒有自己的網域也可以用 deSEC 或 DuckDNS 的免費名稱。憑證的 DNS 驗證預設也用這裡的業者與 token。",
+      "desc": "公網 IP 變了就自動更新 DNS 記錄。沒有自己的網域也可以用 DuckDNS、Dynu 或 deSEC 的免費名稱。憑證的 DNS 驗證預設也用這裡的業者與 token。",
       "sections": [
         {
           "title": "DNS 業者",
           "widget": "dnsProvider",
           "widgetAfter": "ddns.provider",
           "fields": [
-            { "key": "ddns.provider", "type": "select", "label": "DNS 業者", "help": "DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「憑證」另外選）。沒有自己的網域：用 DuckDNS（免費，用 GitHub 或 Google 帳號登入就能拿到名稱）。deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有 deSEC 帳號的照常可以用。每家的能力不一樣，選了之後下面會列出註冊步驟與這家沒有的功能。", "options": [
+            { "key": "ddns.provider", "type": "select", "label": "DNS 業者", "help": "DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「憑證」另外選）。沒有自己的網域：用 DuckDNS（免費，用 GitHub 或 Google 帳號登入就能拿到名稱），要多出口或 HTTPS 記錄用 Dynu（免費，用 email 註冊）。deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有 deSEC 帳號的照常可以用。每家的能力不一樣，選了之後下面會列出註冊步驟與這家沒有的功能。", "options": [
               { "value": "cloudflare", "label": "Cloudflare（自己的網域）" },
               { "value": "duckdns", "label": "DuckDNS（免費 <名稱>.duckdns.org）" },
+              { "value": "dynu", "label": "Dynu（免費 <名稱>.dynu.net 等）" },
               { "value": "desec", "label": "deSEC（免費 <名稱>.dedyn.io）" }
             ] },
-            { "key": "ddns.apiToken", "type": "password", "label": "API Token", "help": "上面選的業者的 token（標題跟著業者換）。DDNS 與憑證申請共用；憑證另外選業者時，在「憑證」填那一家的 token。換業者要重新填這一家的 token。" }
+            { "key": "ddns.apiId", "type": "text", "label": "Dynu Client ID", "help": "Dynu 控制台「API Credentials」的 OAuth2 Client ID（Secret 填在下一欄）。只有 Dynu 用；換業者時不會送給別家。", "dependsOn": { "key": "ddns.provider", "values": ["dynu"] } },
+            { "key": "ddns.apiToken", "type": "password", "label": "API Token", "help": "上面選的業者的 token（標題跟著業者換；Dynu 是 Secret）。DDNS 與憑證申請共用；憑證另外選業者時，在「憑證」填那一家的 token。換業者要重新填這一家的 token。" }
           ]
         },
         {
           "title": "DDNS",
           "fields": [
             { "key": "ddns.enabled", "type": "bool", "label": "啟用", "help": "關閉 = 固定網域，不更新 DNS 記錄。" },
-            { "key": "ddns.records", "type": "list", "label": "要更新的記錄", "help": "完整網域名稱，一行一個。空白 = 用「網域與憑證」的綁定網域。記錄不存在會自動建立。deSEC 填 <名稱>.dedyn.io、DuckDNS 填 <名稱>.duckdns.org。", "placeholder": "home.example.com", "validate": "record" },
+            { "key": "ddns.records", "type": "list", "label": "要更新的記錄", "help": "完整網域名稱，一行一個。空白 = 用「網域與憑證」的綁定網域。記錄不存在會自動建立。DuckDNS 填 <名稱>.duckdns.org、Dynu 填 <名稱>.dynu.net（或 Dynu 帳號裡的其他網域）、deSEC 填 <名稱>.dedyn.io。", "placeholder": "home.example.com", "validate": "record" },
             { "key": "ddns.intervalMin", "type": "int", "label": "檢查間隔（分鐘）", "min": 1, "max": 1440 },
             { "key": "ddns.proxied", "type": "bool", "label": "經過 Cloudflare 代理（橘色雲朵）", "help": "只有 Cloudflare 有。DoT 不能經過代理，給 DoH / DoT 用的記錄請保持關閉。", "pro": true },
-            { "key": "ddns.ttl", "type": "int", "label": "TTL（秒）", "help": "1 = 業者自動（Cloudflare 自動、deSEC 用網域的最小 TTL、DuckDNS 固定）；其他值照填，但不低於業者的最小值。", "pro": true, "min": 1 },
+            { "key": "ddns.ttl", "type": "int", "label": "TTL（秒）", "help": "1 = 業者自動（Cloudflare 自動、deSEC 用網域的最小 TTL、DuckDNS 固定、Dynu 用網域的 TTL）；其他值照填，但不低於業者的最小值。", "pro": true, "min": 1 },
             { "key": "ddns.zone", "type": "host", "label": "Zone", "help": "只有 Cloudflare 用。空白 = 從記錄名稱自動判斷", "pro": true, "placeholder": "example.com", "validate": "domain", "dependsOn": { "key": "ddns.provider", "values": ["cloudflare"] } },
             { "key": "ddns.forceHours", "type": "int", "label": "強制確認間隔（小時）", "help": "IP 沒變時多久重新向業者確認一次記錄（DuckDNS 讀不到記錄，到時間就重送一次）。", "pro": true, "min": 0 },
             { "key": "ddns.httpsRecord", "type": "bool", "label": "發布 HTTPS 記錄（DoH3）", "help": "DoH3 開啟時自動在網域發布 HTTPS 記錄（alpn=\"h3,h2\"），瀏覽器第一次連線就直接用 HTTP/3。", "pro": true, "fallbackDefault": true }
@@ -474,7 +476,7 @@
     {
       "id": "acme",
       "title": "憑證",
-      "desc": "內建 ACME：用 DNS 驗證（Cloudflare、deSEC、DuckDNS）申請 Let’s Encrypt 憑證，不需要開 80 埠；到期前自動續期，DoH / DoT / DoQ 會自動換上新憑證。可以到「工具」分頁立即申請。",
+      "desc": "內建 ACME：用 DNS 驗證（Cloudflare、DuckDNS、Dynu、deSEC）申請 Let’s Encrypt 憑證，不需要開 80 埠；到期前自動續期，DoH / DoT / DoQ 會自動換上新憑證。可以到「工具」分頁立即申請。",
       "sections": [
         {
           "title": "憑證（Let’s Encrypt）",
@@ -485,16 +487,18 @@
             { "key": "acme.provider", "type": "select", "label": "驗證用的 DNS 業者", "help": "預設跟 DDNS 同一家。也可以另外選，例如 DDNS 用 DuckDNS、憑證用 Cloudflare 的自己網域；另外選時要在下面填那一家的 token。", "emptyLabel": "跟 DDNS 同一家", "options": [
               { "value": "cloudflare", "label": "Cloudflare（自己的網域）" },
               { "value": "duckdns", "label": "DuckDNS（<名稱>.duckdns.org）" },
+              { "value": "dynu", "label": "Dynu（<名稱>.dynu.net 等）" },
               { "value": "desec", "label": "deSEC（<名稱>.dedyn.io）" }
             ] },
-            { "key": "acme.apiToken", "type": "password", "label": "API Token", "help": "跟 DDNS 同一家時空白 = 用 DDNS 的 token；另外選業者時一定要填那一家的 token（標題跟著業者換）。" },
+            { "key": "acme.apiId", "type": "text", "label": "Dynu Client ID", "help": "驗證用的業者選 Dynu 時才用。跟 DDNS 同一家時空白 = 用 DDNS 的 Client ID；另外選時一定要填。", "dependsOn": { "key": "acme.provider", "values": ["dynu"] } },
+            { "key": "acme.apiToken", "type": "password", "label": "API Token", "help": "跟 DDNS 同一家時空白 = 用 DDNS 的 token；另外選業者時一定要填那一家的 token（標題跟著業者換；Dynu 是 Secret）。" },
             { "key": "acme.server", "type": "select", "label": "憑證機構", "pro": true, "options": [
               { "value": "letsencrypt", "label": "Let's Encrypt" },
               { "value": "letsencrypt-staging", "label": "Let's Encrypt 測試環境（不受頻率限制，憑證不被信任）" }
             ] },
             { "key": "acme.renewDays", "type": "int", "label": "到期前幾天續期", "help": "0 = 自動：剩下的天數少於這張憑證效期的 1/3 就續期（90 天的憑證剩 30 天、64 天剩 21 天、45 天剩 15 天）。填數字就照填。", "pro": true, "min": 0, "zeroLabel": "自動（效期的 1/3）" },
             { "key": "acme.zone", "type": "host", "label": "Zone", "help": "只有 Cloudflare 用。空白 = 跟 DDNS 相同，或從網域自動判斷", "pro": true, "placeholder": "example.com" },
-            { "key": "acme.propagationSec", "type": "int", "label": "加 TXT 記錄後等幾秒再驗證", "help": "0 = 業者預設：Cloudflare 15 秒、deSEC 與 DuckDNS 60 秒。", "pro": true, "min": 0, "zeroLabel": "業者預設" },
+            { "key": "acme.propagationSec", "type": "int", "label": "加 TXT 記錄後等幾秒再驗證", "help": "0 = 業者預設：Cloudflare 15 秒，deSEC、DuckDNS 與 Dynu 60 秒。", "pro": true, "min": 0, "zeroLabel": "業者預設" },
             { "key": "acme.certFile", "type": "path", "label": "憑證存放位置", "help": "空白 = 用「網域與憑證」填的憑證檔位置，再不然是設定資料夾的 cert.pem。實際位置看「網域與憑證 → 存放位置」。", "pro": true },
             { "key": "acme.keyFile", "type": "path", "label": "私鑰存放位置", "pro": true }
           ]

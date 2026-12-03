@@ -562,6 +562,7 @@
   "ddns": {
     "enabled": false,
     "provider": "cloudflare",
+    "apiId": "",
     "apiToken": "",
     "records": [],
     "zone": "",
@@ -585,6 +586,7 @@
     "domains": [],
     "keyType": "ec-256",
     "renewDays": 0,
+    "apiId": "",
     "apiToken": "",
     "zone": "",
     "propagationSec": 0,

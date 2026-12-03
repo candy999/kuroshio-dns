@@ -1242,10 +1242,12 @@
 			var b = nameHints(k).filter(function (h) { return h.block; })[0];
 			if (b) out[k] = b.text;
 		});
-		var tok = userOf('acme.apiToken');
-		if (effOf({ key: 'acme.enabled' }) === true && acmeOwnProvider() && (tok === undefined || tok === '')) {
+		var tok = userOf('acme.apiToken'), aid = userOf('acme.apiId');
+		if (effOf({ key: 'acme.enabled' }) === true && acmeOwnProvider()) {
 			var ai = provInfo(acmeProviderId());
-			out['acme.apiToken'] = '驗證用的業者跟 DDNS 不同，要填 ' + (ai ? ai.tokenLabel : 'token');
+			if (tok === undefined || tok === '') out['acme.apiToken'] = '驗證用的業者跟 DDNS 不同，要填 ' + (ai ? ai.tokenLabel : 'token');
+			// Dynu（3.6.1）：Secret 之外還要 Client ID
+			if (ai && ai.idLabel && (aid === undefined || String(aid).trim() === '')) out['acme.apiId'] = '驗證用的業者跟 DDNS 不同，要填 ' + ai.idLabel;
 		}
 		// 換了業者、token 還是原本那一家的：不能存（不然會把原本那一家的 token 送給別家）。UCI 每家分開存，設定檔只有一個欄位
 		var saved = getPath(S.orig, 'ddns.provider') || getPath(S.cfg.defaults, 'ddns.provider') || 'cloudflare';
@@ -1285,6 +1287,8 @@
 		if (!di || !ai) return;
 		setLabel('ddns.apiToken', di.tokenLabel);
 		setLabel('acme.apiToken', acmeOwnProvider() ? ai.tokenLabel : ai.tokenLabel + '（空白 = 用 DDNS 的）');
+		// Client ID（Dynu）：欄位只在選 Dynu 時顯示（fields.json 的 dependsOn），標題同 token 的規則
+		if (ai.idLabel) setLabel('acme.apiId', acmeOwnProvider() ? ai.idLabel : ai.idLabel + '（空白 = 用 DDNS 的）');
 		setNote('acme.provider', 'prov-now', effOf({ key: 'acme.provider' }) ? null : '目前用：' + ai.label + '（跟 DDNS 同一家）', 'info');
 		var acmeZone = fieldRow('acme.zone');
 		if (acmeZone) acmeZone.hidden = ai.id !== 'cloudflare';
