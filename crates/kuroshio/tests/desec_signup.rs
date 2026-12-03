@@ -130,6 +130,13 @@ async fn desec_mock(st: Arc<Mutex<Desec>>) -> SocketAddr {
                         json!({ "captcha": { "non_field_errors": ["CAPTCHA could not be validated. Please obtain a new one and try again."] } }),
                     );
                 }
+                // 2026-09-21 起 deSEC 暫停新的 dedyn.io 註冊：名稱沒人用也回這個欄位錯誤
+                if v["domain"] == "paused.dedyn.io" {
+                    return j(
+                        400,
+                        json!({ "domain": ["This domain name conflicts with an existing domain, or is disallowed by policy."] }),
+                    );
+                }
                 let email = v["email"].as_str().unwrap().to_string();
                 if email == "denied@example.com" {
                     return j(
@@ -671,8 +678,19 @@ async fn admin_api() {
     assert_eq!(code, 400, "{v}");
     assert!(v["error"].as_str().unwrap().contains("同意"));
 
+    // deSEC 暫停 dedyn.io 註冊：名稱沒人用（自己查 NS 不存在）卻被拒 → 白話說明＋原文，要換一張驗證碼
+    let body = json!({ "email": EMAIL, "name": "paused", "captchaId": id, "solution": "abc1", "agree": true });
+    let (code, _, v) = http(admin, "POST", "/api/ddns/desec/signup", &o, body.to_string().as_bytes()).await;
+    assert_eq!(code, 400, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with("deSEC 目前暫停新的 dedyn.io 註冊"), "{v}");
+    assert!(e.contains("DuckDNS") && e.contains("disallowed by policy"), "{v}");
+    assert_eq!(v["newCaptcha"], true, "{v}");
+    assert!(!d.join("state").join(su::FILE).exists(), "沒有留下狀態檔");
+    let id = st.lock().unwrap().captcha();
+
     // 送出（JSON 內容）
-    let body = json!({ "email": EMAIL, "name": "example", "captchaId": id, "solution": "abc1", "agree": true });
+    let body = json!({ "email": EMAIL, "name": "example", "captchaId": id, "solution": "abc2", "agree": true });
     let (code, _, v) = http(admin, "POST", "/api/ddns/desec/signup", &o, body.to_string().as_bytes()).await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["state"], "pending");

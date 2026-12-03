@@ -319,8 +319,16 @@ pub fn sync(cfg: &Value, site: &str, base: &Path, state_dir: &Path, force: bool)
 }
 
 /// 服務執行中：憑證換了就重新同步（只有 Windows）。設定了 `listen.doh.iisSite` 同步到 IIS 站台；
-/// 這一輪是 HTTP.sys 共用模式（`httpsys_port`）時同步 HTTP.sys 的 `hostnameport` 綁定。每 10 分鐘比對一次
-pub fn spawn_auto_sync(cfg: &Value, base: PathBuf, state_dir: PathBuf, httpsys_port: Option<u16>) {
+/// 這一輪是 HTTP.sys 共用模式（`httpsys_port`）時同步 HTTP.sys 的 `hostnameport` 綁定。每 10 分鐘比對一次；
+/// 內建 ACME 申請到憑證時（`issued`，3.6.1 起申請在背景、不擋啟動）馬上再比對一次。
+/// 啟動時還沒有憑證不影響 HTTP.sys 登記網址，綁定在憑證出現後補上
+pub fn spawn_auto_sync(
+    cfg: &Value,
+    base: PathBuf,
+    state_dir: PathBuf,
+    httpsys_port: Option<u16>,
+    issued: Option<std::sync::Arc<tokio::sync::Notify>>,
+) {
     let site = get(cfg, "listen.doh.iisSite")
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -360,7 +368,16 @@ pub fn spawn_auto_sync(cfg: &Value, base: PathBuf, state_dir: PathBuf, httpsys_p
                     Err(_) => {}
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            let wait = tokio::time::sleep(std::time::Duration::from_secs(600));
+            match &issued {
+                Some(n) => {
+                    tokio::select! {
+                        _ = wait => {}
+                        _ = n.notified() => {}
+                    }
+                }
+                None => wait.await,
+            }
         }
     });
 }

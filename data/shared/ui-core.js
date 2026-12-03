@@ -28,6 +28,7 @@
  *   dnsNameHints(p, names, kind, tr)  記錄名稱 / 憑證網域跟業者對不上時的提示（DuckDNS 要擋下來的標 block）
  *   ddnsView(st, tr, now)           /api/ddns 的 provider、skipped、throttledUntil（3.6.0）→ 狀態區塊顯示用
  *   desecForm(f, tr)                在設定頁註冊 deSEC：表單檢查（email、名稱、驗證碼、同意條款）
+ *   desecPausedNote(tr)             deSEC 註冊區塊上方的提醒（2026-09 起暫停新的 dedyn.io 註冊）
  *   desecSignupView(st, tr, now)    /api/ddns/desec/signup 的狀態 → 顯示用（等待中、完成、放棄的原因）
  *   format(template, args)          %s / %d 代換
  * 每個函式的輸入與預期輸出在 data/shared/ui-core.tests.json（CI 用 tools/ui-core-test.js 檢查）。
@@ -650,7 +651,8 @@
 	 * 第三方韌體）的業者名稱、註冊步驟、token 欄位標題、能力不足的說明都從這裡拿，業者相關的文字只放這一個地方。
 	 * caps 跟核心 dnsprov::Caps 一樣（/api/ddns 的 caps）；文字要跟核心 ddns.rs 的 skipped 說明意思一致。
 	 */
-	var DNS_IDS = ['cloudflare', 'desec', 'duckdns'];
+	// 順序：Cloudflare（自己的網域，沒寫業者的舊設定就是它），免費子網域 DuckDNS 排第一（deSEC 2026-09 起暫停新的 dedyn.io 註冊，3.6.1）
+	var DNS_IDS = ['cloudflare', 'duckdns', 'desec'];
 	var DNS_INFO = {
 		cloudflare: {
 			label: 'Cloudflare', option: 'Cloudflare（自己的網域）', tokenLabel: 'Cloudflare API Token', zone: null,
@@ -693,7 +695,7 @@
 		var d = Object.prototype.hasOwnProperty.call(DNS_INFO, key) ? DNS_INFO[key] : null;
 		if (!d) {
 			return { id: key, known: false, label: key, option: key, tokenLabel: t('API Token'), zone: null, site: null, siteText: null,
-				steps: [], notes: [format(t('不認識的 DNS 業者「%s」：DDNS 會停用。請改選 Cloudflare、deSEC 或 DuckDNS'), [key])],
+				steps: [], notes: [format(t('不認識的 DNS 業者「%s」：DDNS 會停用。請改選 Cloudflare、DuckDNS 或 deSEC'), [key])],
 				caps: { multiIp: false, httpsRecord: false, txt: false, ownerMark: false, proxied: false, readBack: false }, limits: [] };
 		}
 		var caps = {};
@@ -796,6 +798,15 @@
 	}
 
 	/**
+	 * deSEC 註冊區塊上方的提醒（3.6.1）：deSEC 自 2026-09-21 起暫停新的 dedyn.io 註冊（恢復時間未定）。
+	 * 只是提醒「可能被拒」：真的被拒時核心會把 deSEC 的錯誤翻成白話（dnsprov::desec_signup 的 PAUSED_HINT）
+	 */
+	function desecPausedNote(tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		return t('deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，送出可能被拒；已有帳號的照常貼 token');
+	}
+
+	/**
 	 * GET /api/ddns/desec/signup 的狀態 → 顯示用：{ state, domain, title, lines[], error, reasons[], checkWaitSec, terms }。
 	 * state：none（顯示註冊表單）／pending（等驗證信）／done（等「套用」）／failed（放棄了：error 與 reasons 逐條列）。
 	 * 核心給的文字（email、domain、error、reasons）原樣放進來，介面一律當純文字
@@ -854,6 +865,7 @@
 		dnsNameHints: dnsNameHints,
 		ddnsView: ddnsView,
 		desecForm: desecForm,
+		desecPausedNote: desecPausedNote,
 		desecSignupView: desecSignupView
 	};
 

@@ -86,7 +86,9 @@ const XSS_TEXT = '<img src=x onerror=';
                 let got = [];
                 for (let i = 0; i < 50 && !got.length; i++) { await page.waitForTimeout(100); got = await callsSince(n); }
                 const c = got[0];
-                c && got.length === 1 && c.path === path && c.query === query ? ok(`社群頁：${label} → ${path}${query ? '?' + query : ''}`)
+                // 3.6.1：common.action 一律帶 rpcd=1（錯誤才看得到原因），其他參數照舊
+                const rest = c ? c.query.split('&').filter(x => x !== 'rpcd=1').join('&') : null;
+                c && got.length === 1 && c.path === path && /(^|&)rpcd=1$/.test(c.query) && rest === query ? ok(`社群頁：${label} → ${path}${query ? '?' + query : ''}`)
                     : bad(`社群頁：${label} 應該送出 ${path}?${query}，實際 ${JSON.stringify(got)}`);
             } catch (e) { bad(`社群頁：${label} 操作中斷：${e.message.split('\n')[0]}`); }
             await page.waitForTimeout(300);   // 等重新讀取完成
@@ -197,6 +199,12 @@ const XSS_TEXT = '<img src=x onerror=';
             await page.waitForFunction(t => [].some.call(document.querySelectorAll('#view pre'), x => x.innerText.includes(t)), XSS_TEXT, { timeout: 5000 })
                 .then(() => ok('CDN 頁：追蹤結果的 DNS 答案當純文字'), () => bad('CDN 頁：追蹤結果沒有照原文字顯示'));
             await noScript('CDN 頁（追蹤）');
+            // 3.6.1：動作失敗時核心的原因照原文字顯示（rpcd=1：錯誤用 200 回、狀態碼放 status），不是「服務沒有回應」
+            await page.fill('input[placeholder="www.example.com"]', 'missing.example.com');
+            await page.click('button:has-text("重新驗證")');
+            await page.waitForFunction(t => [].some.call(document.querySelectorAll('.alert-message'), x => x.innerText.includes('資料庫裡沒有這個網域') && x.innerText.includes(t)), XSS_TEXT, { timeout: 5000 })
+                .then(() => ok('CDN 頁：動作失敗時顯示核心的原因（純文字）'), () => bad('CDN 頁：動作失敗時沒有顯示核心的原因'));
+            await noScript('CDN 頁（動作失敗）');
         }
         // 黑潮：共用邏輯 kuroshio/ui-core.js（data/shared/ui-core.js）用 ?v=BUILD 載入成全域的 KuroshioUiCore
         if (NAME === 'kuroshio' && p === 'status') {
@@ -636,6 +644,13 @@ const XSS_TEXT = '<img src=x onerror=';
             await page.waitForFunction(() => !document.getElementById('kuroshio-desec-solution').value, null, { timeout: 5000 }).catch(() => {});
             (await mock()).captchas === cap0 + 2 ? ok('deSEC 註冊：送出失敗後換一張新的驗證碼') : bad('deSEC 註冊：送出失敗後沒有換驗證碼');
             await noScript('deSEC 註冊的錯誤訊息');
+            // 3.6.1：註冊區塊上方提醒 deSEC 暫停新的 dedyn.io 註冊；送出失敗的訊息在自動換驗證碼之後還在，改了名稱才清掉
+            /deSEC 自 2026 年 9 月起暫停新的 dedyn\.io 註冊/.test(await page.locator('#kuroshio-desec-paused').innerText().catch(() => ''))
+                ? ok('deSEC 註冊：上方提醒暫停新的 dedyn.io 註冊') : bad('deSEC 註冊：沒有暫停註冊的提醒');
+            const shown = async () => page.evaluate(() => { const m = document.getElementById('kuroshio-desec-msg'); return !!m && m.style.display !== 'none' && /送出失敗/.test(m.innerText); });
+            await shown() ? ok('deSEC 註冊：自動換驗證碼不清掉失敗的原因') : bad('deSEC 註冊：自動換驗證碼就把失敗的原因清掉了');
+            await page.fill('#kuroshio-desec-name', 'example');
+            !(await shown()) ? ok('deSEC 註冊：換了名稱就清掉上一次的送出失敗') : bad('deSEC 註冊：換了名稱還留著上一次的送出失敗');
             await page.fill('#kuroshio-desec-solution', 'right');
             await page.click('#kuroshio-desec-submit');
             await page.waitForSelector('#kuroshio-desec[data-state=pending]', { timeout: 10000 });

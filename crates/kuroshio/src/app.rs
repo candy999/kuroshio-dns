@@ -2598,16 +2598,11 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     let warm_rate = get(cfg, "resolver.warmRate").and_then(Value::as_u64).unwrap_or(20);
     spawn_warmup(resolver.clone(), persister.clone(), warm_rate);
     spawn_hot_names(resolver.clone(), persister.clone(), warm_names);
-    // 內建 ACME：憑證不存在或快到期就先申請（最多等 3 分鐘），再啟動加密監聽
+    // 內建 ACME：憑證不存在或快到期時在背景申請，不擋啟動（3.6.1；以前最多等 3 分鐘，設定頁要等申請完才開）。
+    // 加密監聽照常先建立，憑證檔出現後 10 秒內自動換上（CertStore）；系統時間沒對時的話背景會等對時之後再處理
     let acme = crate::acme::AcmeConfig::from_cfg(cfg, &base_dir, &persist_dir(cfg)).map(crate::acme::Acme::new);
     match &acme {
-        Some(a) => {
-            // 系統時間沒對時：到期日算不準、ACME 伺服器也連不上（TLS），交給背景等對時之後再處理
-            if crate::clock::synced() && crate::acme::renewal_reason(&a.cfg.cert, &a.cfg.domains, a.cfg.renew_days).is_some() {
-                let _ = tokio::time::timeout(Duration::from_secs(180), a.ensure(false)).await;
-            }
-            a.spawn();
-        }
+        Some(a) => a.spawn(),
         // 自備憑證：只檢查、提醒，絕不申請或覆蓋
         None => warn_manual_certs(cfg, &base_dir),
     }
@@ -2669,6 +2664,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         d.spawn();
     }
     set_ddr(cfg, &resolver, &encrypted);
+    let acme_issued = acme.as_ref().map(|a| a.issued());
     let state = Arc::new(AppState {
         resolver: resolver.clone(),
         persister: persister.clone(),
@@ -2697,7 +2693,8 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     // 設定頁直接註冊 deSEC（3.6.0 P7）：等待中的註冊接著等（狀態在檔案裡，重新載入、重新啟動都一樣）
     crate::dnsprov::desec_signup::Signup::from_cfg(cfg).spawn(state.cfg.clone(), state.reload.clone());
     // 憑證續期後自動重新匯入並更新綁定（只有 Windows）：IIS 站台（設定了 listen.doh.iisSite）、HTTP.sys 共用模式
-    crate::iiscert::spawn_auto_sync(cfg, base_dir.clone(), persist_dir(cfg), encrypted.httpsys_port);
+    // 內建 ACME 在背景申請：拿到憑證時馬上同步一次，不等下一輪的 10 分鐘
+    crate::iiscert::spawn_auto_sync(cfg, base_dir.clone(), persist_dir(cfg), encrypted.httpsys_port, acme_issued);
     let mut admin = None;
     if get(cfg, "admin.enabled").and_then(Value::as_bool).unwrap_or(true) {
         let host: IpAddr = get(cfg, "admin.host")

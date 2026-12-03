@@ -745,6 +745,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.waitForFunction(() => !document.getElementById('desec-solution').value && /^data:image\/png;base64,/.test(document.getElementById('desec-captcha').getAttribute('src') || ''), null);
         check((await page.textContent('#desec-msg')).includes('驗證碼不對或過期，請換一張 ' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)) && capN === 2,
             'deSEC 註冊：送出失敗顯示原因（純文字）、自動換一張驗證碼', await page.textContent('#desec-msg'));
+        // 3.6.1：註冊區塊上方提醒 deSEC 暫停新的 dedyn.io 註冊；送出失敗的訊息改了名稱才清掉（自動換驗證碼不清）
+        check(/deSEC 自 2026 年 9 月起暫停新的 dedyn\.io 註冊，送出可能被拒；已有帳號的照常貼 token/.test(await page.textContent('#desec-paused').catch(() => '')),
+            'deSEC 註冊：上方提醒暫停新的 dedyn.io 註冊');
+        await page.fill('#desec-name', 'example');
+        check(await page.evaluate(() => document.getElementById('desec-msg').hidden), 'deSEC 註冊：換了名稱就清掉上一次的送出失敗');
         await page.fill('#desec-solution', 'right');
         await page.click('#desec-submit');
         await page.waitForSelector('#desec-signup[data-state=pending]');

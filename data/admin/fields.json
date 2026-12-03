@@ -428,10 +428,10 @@
           "widget": "dnsProvider",
           "widgetAfter": "ddns.provider",
           "fields": [
-            { "key": "ddns.provider", "type": "select", "label": "DNS 業者", "help": "DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「憑證」另外選）。每家的能力不一樣，選了之後下面會列出註冊步驟與這家沒有的功能。", "options": [
+            { "key": "ddns.provider", "type": "select", "label": "DNS 業者", "help": "DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「憑證」另外選）。沒有自己的網域：用 DuckDNS（免費，用 GitHub 或 Google 帳號登入就能拿到名稱）。deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有 deSEC 帳號的照常可以用。每家的能力不一樣，選了之後下面會列出註冊步驟與這家沒有的功能。", "options": [
               { "value": "cloudflare", "label": "Cloudflare（自己的網域）" },
-              { "value": "desec", "label": "deSEC（免費 <名稱>.dedyn.io）" },
-              { "value": "duckdns", "label": "DuckDNS（免費 <名稱>.duckdns.org）" }
+              { "value": "duckdns", "label": "DuckDNS（免費 <名稱>.duckdns.org）" },
+              { "value": "desec", "label": "deSEC（免費 <名稱>.dedyn.io）" }
             ] },
             { "key": "ddns.apiToken", "type": "password", "label": "API Token", "help": "上面選的業者的 token（標題跟著業者換）。DDNS 與憑證申請共用；憑證另外選業者時，在「憑證」填那一家的 token。換業者要重新填這一家的 token。" }
           ]
@@ -484,8 +484,8 @@
             { "key": "acme.email", "type": "text", "label": "聯絡信箱", "help": "憑證到期通知用，可留空。", "placeholder": "admin@example.com" },
             { "key": "acme.provider", "type": "select", "label": "驗證用的 DNS 業者", "help": "預設跟 DDNS 同一家。也可以另外選，例如 DDNS 用 DuckDNS、憑證用 Cloudflare 的自己網域；另外選時要在下面填那一家的 token。", "emptyLabel": "跟 DDNS 同一家", "options": [
               { "value": "cloudflare", "label": "Cloudflare（自己的網域）" },
-              { "value": "desec", "label": "deSEC（<名稱>.dedyn.io）" },
-              { "value": "duckdns", "label": "DuckDNS（<名稱>.duckdns.org）" }
+              { "value": "duckdns", "label": "DuckDNS（<名稱>.duckdns.org）" },
+              { "value": "desec", "label": "deSEC（<名稱>.dedyn.io）" }
             ] },
             { "key": "acme.apiToken", "type": "password", "label": "API Token", "help": "跟 DDNS 同一家時空白 = 用 DDNS 的 token；另外選業者時一定要填那一家的 token（標題跟著業者換）。" },
             { "key": "acme.server", "type": "select", "label": "憑證機構", "pro": true, "options": [

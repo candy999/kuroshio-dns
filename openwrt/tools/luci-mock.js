@@ -462,6 +462,9 @@ function kuroshio(method, args) {
         if (args.path === '/api/community/invite/refresh') { inviteN++; return wrap('/api/community/invite'); }
         if (args.path === '/api/community/invite/use') return { ok: true, result: INVITE_USE(args.query) };
         if (args.path === '/api/persist/flush') return DOWN ? wrap(args.path) : { ok: true, result: { ok: true, files: 7, bytes: 345678, at: Date.now(), dir: '/etc/kuroshio/state' } };
+        // 3.6.1：核心的錯誤（4xx／5xx）在 rpcd=1 時用 200 回、狀態碼放 status（不帶 rpcd=1 時 uclient-fetch 什麼都不輸出）
+        if (args.path === '/api/cdn/verify' && /(^|&)name=missing\.example\.com(&|$)/.test(args.query || ''))
+            return /(^|&)rpcd=1(&|$)/.test(args.query) ? { ok: true, result: { error: '資料庫裡沒有這個網域 ' + XSS, status: 404 } } : { ok: false, error: '服務沒有回應（可能尚未啟動）' };
         return { ok: true, result: { ok: true } };
     case 'defaults': return { result: defaults };
     case 'about': return { core: { name: '黑潮 DNS', version: '3.6.0', language: 'Rust', target: 'mock', features: ['doh', 'dot'], license: 'GPL-3.0-or-later', licenseUrl: 'https://www.gnu.org/licenses/gpl-3.0.html', source: 'https://github.com/candy999/kuroshio-dns', qrSource: QR_SOURCE }, ui: '3.6.0-r1' };

@@ -428,7 +428,7 @@ async fn conn(st: Arc<AppState>, mut s: TcpStream) -> anyhow::Result<()> {
             return Err(e);
         }
     };
-    let out = handle(&st, &req).await;
+    let out = rpcd_errors(&req, handle(&st, &req).await);
     let reason = match out.code {
         200 => "OK",
         303 => "See Other",
@@ -466,6 +466,26 @@ async fn conn(st: Arc<AppState>, mut s: TcpStream) -> anyhow::Result<()> {
     })
     .await??;
     Ok(())
+}
+
+/// LuCI 經 rpcd 呼叫（網址參數帶 `rpcd=1`）：rpcd 用 uclient-fetch 呼叫管理 API，碰到 4xx／5xx 不輸出內容，
+/// 錯誤原因會變成「服務沒有回應」。這時 `/api/` 的錯誤一律用 200 回，原本的狀態碼放在 `status`、原因在 `error`
+/// （3.6.0 只有 deSEC 註冊這樣做，3.6.1 起所有 API 共用這一段）。沒帶 `rpcd=1`（直接打 HTTP、瀏覽器）的照舊
+fn rpcd_errors(req: &Req, out: Out) -> Out {
+    if out.code < 400 || !req.path.starts_with("/api/") || !flag(&parse_query(&req.query), "rpcd") {
+        return out;
+    }
+    let mut v = serde_json::from_slice::<Value>(&out.body)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if !v["error"].as_str().is_some_and(|e| !e.is_empty()) {
+        v["error"] = json!(format!("HTTP {}", out.code));
+    }
+    v["status"] = json!(out.code);
+    let mut o = Out::json(200, &v);
+    o.headers = out.headers;
+    o
 }
 
 async fn handle(st: &Arc<AppState>, req: &Req) -> Out {
@@ -672,13 +692,7 @@ async fn desec_signup(st: &Arc<AppState>, m: &str, p: &str, req: &Req) -> Out {
     };
     match r {
         Ok(v) => Out::json(200, &v),
-        // LuCI 經 rpcd 呼叫（`rpcd=1`）：uclient-fetch 碰到 4xx／5xx 不輸出內容，錯誤原因會不見；
-        // 這時一律回 200，原本的狀態碼放在 `status`
-        Err(e) if flag(&q, "rpcd") => {
-            let mut v = e.json();
-            v["status"] = json!(e.code);
-            Out::json(200, &v)
-        }
+        // LuCI 經 rpcd 呼叫（`rpcd=1`）時改成 200 ＋ `status`：見 rpcd_errors（所有 API 共用）
         Err(e) => {
             let mut out = Out::json(e.code, &e.json());
             if let Some(secs) = e.retry_after {

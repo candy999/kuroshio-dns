@@ -6,6 +6,7 @@
 #    api           查看類 API（追蹤、規則檢查、上游、節點池、儀表板統計…）
 #    action        會改變狀態的 API（清快取、更新清單、執行工作、驗證、恢復預設自訂規則、
 #                  立即儲存學習資料…）                                    ← ACL 寫入權限
+#                  LuCI 一律帶 rpcd=1：核心把錯誤用 200 回、原本的狀態碼放 status（uclient-fetch 碰到 4xx／5xx 不輸出內容）
 #    defaults      內建預設值（kuroshio defaults --json，LuCI 顯示成提示文字）
 #    acme_status   憑證資訊與申請紀錄
 #    acme_issue    背景申請憑證                                          ← ACL 寫入權限

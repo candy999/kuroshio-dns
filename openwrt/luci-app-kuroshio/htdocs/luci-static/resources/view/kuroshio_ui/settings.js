@@ -83,8 +83,9 @@ var PROVIDER_EXTRA = {};
 
 /*
  * 在設定頁註冊 deSEC（3.6.0 P7，規格 12 第 7A.4 節）：表單檢查與顯示文字在 ui-core.js 的 desecForm、desecSignupView
- * （Windows 設定頁同一份）。經 rpcd 呼叫，參數放 query（帶 rpcd=1：uclient-fetch 碰到 4xx／5xx 不輸出內容，
- * 核心這時把錯誤用 200 回、狀態碼放 status）。從 deSEC、核心來的文字一律當純文字；驗證碼圖片只放 data:image/png;base64。
+ * （Windows 設定頁同一份）。經 rpcd 呼叫，參數放 query（common.action 一律帶 rpcd=1：uclient-fetch 碰到 4xx／5xx
+ * 不輸出內容，核心這時把錯誤用 200 回、狀態碼放 status，common.action 換回 ok: false）。從 deSEC、核心來的文字一律當純文字；
+ * 驗證碼圖片只放 data:image/png;base64。
  * 打開「還沒有帳號？」才跟 deSEC 拿驗證碼。「套用」由 render() 設定的 desecApply 把結果填進表單、儲存並套用
  */
 var DESEC = '/api/ddns/desec/';
@@ -92,12 +93,10 @@ var B64 = /^[A-Za-z0-9+/=]+$/;
 var desecApply = null, desecNode = null;
 
 function desecCall(path, params) {
-	return common.action(DESEC + path, Object.assign({ rpcd: 1 }, params || {})).then(function(r) {
-		if (!r || r.ok === false) return { ok: false, error: (r && r.error) || _('服務沒有回應') };
-		var x = r.result || {};
-		// 錯誤（rpcd=1）：有 status（原本的狀態碼）。等待中的狀態也有 error（上一次檢查的狀況），不是錯誤
-		if (typeof x.status === 'number' && x.status >= 400) return { ok: false, error: String(x.error || ('HTTP ' + x.status)), retryAfter: x.retryAfter, status: x.status };
-		return { ok: true, data: x };
+	return common.action(DESEC + path, params).then(function(r) {
+		// 錯誤：common.action 已經把 status（原本的狀態碼）換成 ok: false。等待中的狀態也有 error（上一次檢查的狀況），不是錯誤
+		if (!r || r.ok === false) return { ok: false, error: (r && r.error) || _('服務沒有回應'), retryAfter: r && r.retryAfter, status: r && r.status };
+		return { ok: true, data: r.result || {} };
 	}, function(e) { return { ok: false, error: String((e && e.message) || e) }; });
 }
 
@@ -155,6 +154,9 @@ function desecBlock() {
 		if (v.state === 'pending') return drawPending(v);
 		if (v.state === 'done') return drawDone(v);
 		var nodes = [];
+		// 註冊區塊上方的提醒（3.6.1）：deSEC 暫停新的 dedyn.io 註冊期間送出可能被拒
+		if (typeof core.desecPausedNote === 'function')
+			nodes.push(T('p', { 'class': 'alert-message warning', 'id': 'kuroshio-desec-paused', 'style': 'margin:.4em 0' }, core.desecPausedNote(function(s) { return _(s); })));
 		if (v.state === 'failed') {
 			nodes.push(E('div', { 'class': 'alert-message error', 'id': 'kuroshio-desec-failed' }, [T('strong', {}, v.title),
 				v.error ? T('p', {}, v.error) : '',
@@ -213,8 +215,15 @@ function desecBlock() {
 		var capMsg = T('span', { 'id': 'kuroshio-desec-captcha-msg', 'style': 'opacity:.75' }, '');
 		var agree = E('input', { 'type': 'checkbox', 'id': 'kuroshio-desec-agree' });
 		var msg = msgNode('kuroshio-desec-msg');
-		var captchaId = null, capTimer = null, loaded = false;
+		var captchaId = null, capTimer = null, loaded = false, failed = false;
 		var submit = T('button', { 'type': 'button', 'id': 'kuroshio-desec-submit', 'class': 'btn cbi-button cbi-button-apply', 'disabled': '' }, _('送出註冊'));
+		// 上一次「送出失敗」的訊息：換了名稱、按了「換一張」、收起再打開表單時清掉（送出失敗後自動換驗證碼不清，原因要留著給人看）
+		var clearFail = function() {
+			if (!failed) return;
+			failed = false;
+			msg.style.display = 'none';
+			while (msg.firstChild) msg.removeChild(msg.firstChild);
+		};
 		// 驗證碼：10 秒內最多一張（核心限制）；被擋時照 retryAfter 自動再拿一次
 		var captcha = function() {
 			window.clearTimeout(capTimer);
@@ -235,7 +244,12 @@ function desecBlock() {
 				if (r.retryAfter && alive()) capTimer = window.setTimeout(function() { if (alive()) captcha(); }, r.retryAfter * 1000 + 200);
 			});
 		};
-		det.addEventListener('toggle', function() { if (det.open && !loaded) { loaded = true; captcha(); } });
+		det.addEventListener('toggle', function() {
+			if (!det.open) return;
+			clearFail();
+			if (!loaded) { loaded = true; captcha(); }
+		});
+		name.addEventListener('input', clearFail);
 		agree.addEventListener('change', function() { submit.disabled = !agree.checked; });
 		submit.addEventListener('click', function(ev) {
 			ev.preventDefault();
@@ -250,12 +264,13 @@ function desecBlock() {
 				if (r.ok) return draw(r.data);
 				submit.disabled = !agree.checked;
 				say(msg, [_('送出失敗：') + r.error].concat(r.retryAfter ? [_('請 %d 秒後再試。').format(r.retryAfter)] : []), 'error');
+				failed = true;
 				// 驗證碼用過一次就失效：送出失敗一律換新的
 				captcha();
 			});
 		});
 		var newCaptcha = T('button', { 'type': 'button', 'id': 'kuroshio-desec-captcha-new', 'class': 'btn cbi-button' }, _('換一張'));
-		newCaptcha.addEventListener('click', function(ev) { ev.preventDefault(); captcha(); });
+		newCaptcha.addEventListener('click', function(ev) { ev.preventDefault(); clearFail(); captcha(); });
 		var row = function(label, field) {
 			return E('div', { 'class': 'kuroshio-row', 'style': 'margin:.4em 0' }, [T('span', { 'style': 'min-width:7em' }, label), field]);
 		};
@@ -721,7 +736,7 @@ return view.extend({
 
 		// ---------------- DDNS（DNS 業者在最上面；3.6.0）----------------
 		s = m.section(form.NamedSection, 'ddns', 'ddns', _('DDNS（網域的 IP 由誰更新）'),
-			_('固定網域：IP 不會變，或已經由其他服務在更新，只要在上面填綁定網域。自動更新：公網 IP 變了就更新 DNS 業者的記錄。沒有自己的網域也可以用 deSEC 或 DuckDNS 的免費名稱。憑證的 DNS 驗證預設也用這裡的業者與 token。'));
+			_('固定網域：IP 不會變，或已經由其他服務在更新，只要在上面填綁定網域。自動更新：公網 IP 變了就更新 DNS 業者的記錄。沒有自己的網域可以用 DuckDNS 的免費名稱（deSEC 自 2026 年 9 月起暫停新的 dedyn.io 註冊，已經有帳號的照常可以用）。憑證的 DNS 驗證預設也用這裡的業者與 token。'));
 		o = s.option(form.ListValue, 'provider', _('DNS 業者'), _('DDNS 與憑證的 DNS 驗證用哪一家（憑證可以在「網域與憑證」另外選）。每家的 token 分開存，換業者不會蓋掉另一家的。'));
 		providers.forEach(function(p) { o.value(p.id, p.option); });
 		o.default = 'cloudflare';

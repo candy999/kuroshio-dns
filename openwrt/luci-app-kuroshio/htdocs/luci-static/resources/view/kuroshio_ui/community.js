@@ -219,6 +219,11 @@ return view.extend({
 
 	drawInvite: function(r) {
 		var self = this, box = this.inviteBox, res = r && r.result;
+		// 核心回了錯誤（common.action 帶 rpcd=1：有 status）：照核心的原因寫（純文字）
+		if (r && r.ok === false && r.status) {
+			box.replaceChildren(T('em', {}, r.error || _('無法產生邀請碼')));
+			return;
+		}
 		if (!r || r.ok === false || !res || (res.ok === undefined && !res.code)) {
 			box.replaceChildren(E('em', {}, _('服務沒有在執行，或社群模式沒有啟用：啟用並「儲存並套用」後才有邀請碼。')));
 			return;
