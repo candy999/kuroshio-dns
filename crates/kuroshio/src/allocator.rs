@@ -1,7 +1,11 @@
-//! 配置器（3.6.0 F3，規格 09 第 15 節）：`--features mimalloc` 的實驗版改用 mimalloc，這裡放它的設定與整理。
-//! 正式版（musl／glibc／Windows 內建的配置器）這裡全部是空的：[`ACTIVE`] 是 false，[`configure`] 什麼都不做，
-//! [`collect`] 不呼叫任何東西，行為與效能都不變。
+//! 配置器（規格 09 第 15 節）。3.6.1 起 Windows 以外（Linux、OpenWrt、Padavan、Docker）預設用 mimalloc
+//! （`cfg(kuroshio_mimalloc)`，由 build.rs 依目標平台與 `sysalloc` 決定）；Windows 與 `--features sysalloc`
+//! 用系統內建的配置器，這裡全部是空的：[`ACTIVE`] 是 false，[`configure`] 什麼都不做，[`collect`] 不呼叫任何東西。
 //!
+//! - **不用透明大頁**（[`configure`]）：mimalloc 一次向系統保留一大塊位址（64 位元 1 GiB、32 位元 128 MiB），
+//!   核心開著透明大頁時，碰到一點就給 2 MB 的大頁：x86_64 實測一開機就多 16 MB。編譯時用 libmimalloc-sys 的 `no_thp`
+//!   （不要求大頁），啟動時再用 `prctl(PR_SET_THP_DISABLE)` 關掉這個行程的大頁（核心設成 `always` 時也不給）。
+//!   使用者自己設了環境變數 `MIMALLOC_ALLOW_THP` 時照他的（不呼叫 `prctl`）。MIPS 沒有透明大頁，不受影響。
 //! - **較快歸還空頁**（[`configure`]，啟動時、還沒有其他執行緒之前呼叫）：mimalloc 把整頁空出來的記憶體排進
 //!   「延遲歸還」，預設 1 秒後、而且要等之後某個執行緒再配置／釋放整頁時才真的還給系統；閒置的時候就一直留著
 //!   （3.5.1 壓測：閒置時不還）。實體記憶體 ≤ 256 MB 的機器縮短成 10 ms（幾乎立刻歸還；設成 0 時每次整頁空出來都要呼叫一次系統，
@@ -12,8 +16,13 @@
 //! - **留著多少**：mimalloc 沒有便宜又不必停下其他執行緒的「已配置、正在用」的總量（正式建置不維護 `malloc` 的統計），
 //!   所以「配置器留著、沒在用的」由記憶體控制用整理前後的量測估計（見 `memgov::allocator_retained`）。
 
-/// 這個執行檔用的是不是 mimalloc（`--features mimalloc`）
-pub const ACTIVE: bool = cfg!(feature = "mimalloc");
+/// 這個執行檔用的是不是 mimalloc（3.6.1 起 Windows 以外預設是；`--features sysalloc` 不是）
+pub const ACTIVE: bool = cfg!(kuroshio_mimalloc);
+
+// `--features sysalloc` 時用不到 mimalloc，但相依還在（feature 不能依目標平台決定預設值，見 Cargo.toml）：
+// 明確標成不用，免得 Cargo 警告「unused dependency」。沒有呼叫任何東西，C 程式不會連結進來
+#[cfg(all(not(windows), not(kuroshio_mimalloc)))]
+use {libmimalloc_sys as _, mimalloc as _};
 
 /// 配置器的名稱（`/api/status.memory.allocator.name`）
 pub const NAME: &str = if ACTIVE { "mimalloc" } else { "system" };
@@ -38,59 +47,61 @@ pub fn purge_delay_for(total: Option<u64>) -> i64 {
 /// [`configure`] 寫下的說明（啟動日誌用）
 static DESCRIPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// 啟動時設定配置器（只有 mimalloc 版做事；第二次呼叫不再改）。`mi_option_set` 不是執行緒安全的：
+/// 啟動時設定配置器（只有 mimalloc 做事；第二次呼叫不再改）。`mi_option_set` 不是執行緒安全的：
 /// 要在建立其他執行緒之前呼叫（`main` 的第一行）。說明留給啟動日誌（[`description`]）
 pub fn configure() {
-    #[cfg(feature = "mimalloc")]
+    if DESCRIPTION.get().is_some() {
+        return;
+    }
+    #[cfg(kuroshio_mimalloc)]
     {
-        if DESCRIPTION.get().is_some() {
-            return;
-        }
-        let line = if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
-            format!(
-                "配置器：mimalloc（實驗版），空頁延遲歸還 {} ms（照環境變數 MIMALLOC_PURGE_DELAY）",
-                mi::purge_delay()
-            )
+        let thp = mi::disable_thp();
+        let delay = if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            format!("空頁延遲歸還 {} ms（照環境變數 MIMALLOC_PURGE_DELAY）", mi::purge_delay())
         } else {
             let total = crate::sysinfo::mem_bytes().0;
             let delay = purge_delay_for(total);
             mi::set_purge_delay(delay);
-            let why = match total.map(|t| t.saturating_add(1 << 19) >> 20) {
+            match total.map(|t| t.saturating_add(1 << 19) >> 20) {
                 Some(m) if delay == SMALL_PURGE_DELAY_MS => format!("實體記憶體 {m} MB ≤ 256 MB，空頁 {delay} ms 後就還給系統"),
                 Some(m) => format!("實體記憶體 {m} MB，空頁 {delay} ms 後還給系統"),
                 None => format!("量不到實體記憶體，空頁 {delay} ms 後還給系統"),
-            };
-            format!("配置器：mimalloc（實驗版），{why}")
+            }
         };
-        let _ = DESCRIPTION.set(line);
+        let _ = DESCRIPTION.set(format!("配置器：mimalloc，{delay}{thp}"));
+    }
+    // 自己用 `--features sysalloc` 編的對照版（Windows 本來就是系統的，不多寫）
+    #[cfg(all(not(kuroshio_mimalloc), not(windows)))]
+    {
+        let _ = DESCRIPTION.set("配置器：系統內建（--features sysalloc 編的對照版）".to_string());
     }
 }
 
-/// 啟動日誌的一行說明（[`configure`] 之後；正式版是 None）
+/// 啟動日誌的一行說明（[`configure`] 之後；Windows 是 None）
 pub fn description() -> Option<&'static str> {
     DESCRIPTION.get().map(String::as_str)
 }
 
-/// 整理一次：把空出來的記憶體還給系統（mimalloc 版：`mi_collect(true)`；正式版什麼都不做）。
+/// 整理一次：把空出來的記憶體還給系統（mimalloc：`mi_collect(true)`；系統的配置器什麼都不做）。
 /// 只在背景工作裡呼叫（記憶體控制讓出之後、`kuroshio notify trim`），不在查詢路徑上
 pub fn collect() {
-    #[cfg(feature = "mimalloc")]
+    #[cfg(kuroshio_mimalloc)]
     mi::collect();
 }
 
-/// 目前的延遲歸還時間（毫秒；正式版是 None）
+/// 目前的延遲歸還時間（毫秒；系統的配置器是 None）
 pub fn purge_delay_ms() -> Option<i64> {
-    #[cfg(feature = "mimalloc")]
+    #[cfg(kuroshio_mimalloc)]
     {
         Some(mi::purge_delay())
     }
-    #[cfg(not(feature = "mimalloc"))]
+    #[cfg(not(kuroshio_mimalloc))]
     {
         None
     }
 }
 
-#[cfg(feature = "mimalloc")]
+#[cfg(kuroshio_mimalloc)]
 mod mi {
     use libmimalloc_sys as sys;
 
@@ -112,6 +123,29 @@ mod mi {
         // SAFETY: mi_collect 只整理 mimalloc 自己的空頁與排隊中的歸還，任何執行緒都可以呼叫
         unsafe { sys::mi_collect(true) }
     }
+
+    /// 關掉這個行程的透明大頁（Linux）。回傳給啟動日誌接在後面的說明（沒做什麼時是空字串）。
+    /// 核心沒有透明大頁（MIPS 等 32 位元的路由器、Padavan 的 3.4 核心）或設成 `never` 時不呼叫。
+    /// 設定會繼承給子程序（每日評測的子程序也是黑潮自己），`execve`（原地重新啟動）之後照樣有效
+    pub fn disable_thp() -> &'static str {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
+            return "；透明大頁照環境變數 MIMALLOC_ALLOW_THP";
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            match std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") {
+                Err(_) => return "",
+                Ok(s) if s.contains("[never]") => return "",
+                Ok(_) => {}
+            }
+            // SAFETY: PR_SET_THP_DISABLE 只設定這個行程的旗標，不碰任何記憶體；失敗（很舊的核心）時照舊執行
+            let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+            if r != 0 {
+                return "；關不掉透明大頁（prctl 失敗），可能多用幾 MB";
+            }
+        }
+        ""
+    }
 }
 
 #[cfg(test)]
@@ -131,21 +165,34 @@ mod tests {
     }
 
     #[test]
-    fn plain_build_does_nothing() {
-        if ACTIVE {
-            assert_eq!(NAME, "mimalloc");
-            return;
-        }
-        assert_eq!(NAME, "system");
+    fn default_allocator_by_platform() {
+        // 3.6.1：Windows 以外預設 mimalloc，`--features sysalloc` 與 Windows 是系統的
+        let want = !cfg!(windows) && !cfg!(feature = "sysalloc");
+        assert_eq!(ACTIVE, want);
+        assert_eq!(NAME, if want { "mimalloc" } else { "system" });
+    }
+
+    #[cfg(not(kuroshio_mimalloc))]
+    #[test]
+    fn system_allocator_does_nothing() {
         configure();
-        assert!(description().is_none());
+        if cfg!(windows) {
+            assert!(description().is_none(), "Windows 照 3.6.0，不多寫一行");
+        } else {
+            assert!(description().unwrap().contains("sysalloc"), "{:?}", description());
+        }
         assert!(purge_delay_ms().is_none());
         collect();
     }
 
-    #[cfg(feature = "mimalloc")]
+    /// 同一個測試裡做：configure 也會改 purge_delay，分成兩個測試會互相干擾
+    #[cfg(kuroshio_mimalloc)]
     #[test]
-    fn purge_delay_option_round_trips() {
+    fn configure_and_purge_delay_option_round_trips() {
+        configure();
+        let d = description().unwrap();
+        assert!(d.starts_with("配置器：mimalloc，"), "{d}");
+        assert!(!d.contains("實驗"), "3.6.1 起是預設，不再寫實驗版：{d}");
         let old = mi::purge_delay();
         mi::set_purge_delay(0);
         assert_eq!(purge_delay_ms(), Some(0));

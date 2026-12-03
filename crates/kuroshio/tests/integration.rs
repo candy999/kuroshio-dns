@@ -445,6 +445,14 @@ fn run_signals_and_init_config() {
     assert!(conf.is_file(), "從 KUROSHIO_INIT_CONFIG 複製");
     assert_eq!(std::fs::read(&conf).unwrap(), std::fs::read(&init).unwrap());
     assert!(log.lock().unwrap().contains("KUROSHIO_INIT_CONFIG"));
+    // 3.6.1：Windows 以外預設用 mimalloc（`--features sysalloc` 是系統的），啟動日誌寫出是哪一個，不再寫「實驗版」
+    let want = if cfg!(kuroshio_mimalloc) {
+        "配置器：mimalloc，"
+    } else {
+        "配置器：系統內建"
+    };
+    wait_for(&|l| l.contains(want), "配置器的啟動日誌");
+    assert!(!log.lock().unwrap().contains("實驗版"), "{}", log.lock().unwrap());
     let pid = child.id() as i32;
     let kill = |sig: i32| assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
     kill(libc::SIGUSR1);
