@@ -216,6 +216,28 @@ pub fn challenge_name(domain: &str) -> String {
     format!("_acme-challenge.{}", domain.trim_start_matches("*."))
 }
 
+/// 存下來的 ACME 帳號（`acme-account.json`）是不是這個 ACME 伺服器的。
+/// 換了伺服器（例如測試環境換成正式環境）還沿用舊帳號，會一直跟原本的伺服器申請；不是同一個就要重新建立帳號。
+/// 新格式比 `directory`；舊格式（`urls`）比網址的開頭；都沒有的當成同一個
+pub fn account_matches(saved: &Value, directory: &str) -> bool {
+    let dir = directory.trim_end_matches('/');
+    if let Some(d) = saved.get("directory").and_then(Value::as_str) {
+        return d.trim_end_matches('/') == dir;
+    }
+    if let Some(urls) = saved.get("urls").and_then(Value::as_object) {
+        // 伺服器本身：https://<主機>/
+        let origin = match dir.find("://").map(|i| i + 3) {
+            Some(i) => match dir[i..].find('/') {
+                Some(j) => &dir[..i + j + 1],
+                None => dir,
+            },
+            None => dir,
+        };
+        return urls.values().filter_map(Value::as_str).all(|u| u.starts_with(origin));
+    }
+    true
+}
+
 pub struct Acme {
     pub cfg: AcmeConfig,
     /// DNS 業者（不認識的業者：錯誤訊息，申請前就失敗）
@@ -327,11 +349,18 @@ impl Acme {
             Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
         };
         let c = &self.cfg;
-        // 帳號：第一次建立並存下金鑰，之後沿用
-        let account = match std::fs::read(&c.account)
+        // 帳號：第一次建立並存下金鑰，之後沿用；存下來的是別的 ACME 伺服器的（換了 acme.server）就重新建立
+        let saved = std::fs::read(&c.account)
             .ok()
-            .and_then(|b| serde_json::from_slice::<AccountCredentials>(&b).ok())
-        {
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(|v| {
+                let same = account_matches(v, &c.directory);
+                if !same {
+                    info!("ACME 伺服器換成 {}：存下來的帳號是別的伺服器的，建立新帳號", c.directory);
+                }
+                same
+            });
+        let account = match saved.and_then(|v| serde_json::from_value::<AccountCredentials>(v).ok()) {
             Some(cred) => Account::builder()?.from_credentials(cred).await.context("讀取 ACME 帳號")?,
             None => {
                 let contact = (!c.email.is_empty()).then(|| format!("mailto:{}", c.email));
@@ -406,6 +435,26 @@ impl Acme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_follows_server() {
+        // 測試環境建立的帳號：換成正式環境不能沿用（沿用的話一直拿到測試環境的憑證）
+        let staging = json!({ "id": "x", "key_pkcs8": "k", "directory": LETSENCRYPT_STAGING });
+        assert!(account_matches(&staging, LETSENCRYPT_STAGING));
+        assert!(!account_matches(&staging, LETSENCRYPT));
+        let prod = json!({ "id": "x", "key_pkcs8": "k", "directory": format!("{LETSENCRYPT}/") });
+        assert!(account_matches(&prod, LETSENCRYPT), "結尾的 / 不算不同");
+        assert!(!account_matches(&prod, LETSENCRYPT_STAGING));
+        // 舊格式（urls）
+        let old = json!({ "id": "x", "key_pkcs8": "k", "urls": {
+            "newNonce": "https://acme-staging-v02.api.letsencrypt.org/acme/new-nonce",
+            "newAccount": "https://acme-staging-v02.api.letsencrypt.org/acme/new-acct",
+            "newOrder": "https://acme-staging-v02.api.letsencrypt.org/acme/new-order" } });
+        assert!(account_matches(&old, LETSENCRYPT_STAGING));
+        assert!(!account_matches(&old, LETSENCRYPT));
+        // 看不出來是哪一個伺服器的：照舊沿用
+        assert!(account_matches(&json!({ "id": "x", "key_pkcs8": "k" }), LETSENCRYPT));
+    }
 
     #[test]
     fn config_fallbacks() {
