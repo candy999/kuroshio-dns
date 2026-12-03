@@ -40,6 +40,17 @@ function transient(e) {
 	return /abort|timed? ?out|XHR|NetworkError|Failed to fetch|Load failed/i.test(String((e && e.message) || e));
 }
 
+/*
+ * 動作（rpcd.sh 的 action）一律帶 rpcd=1（3.6.1）：rpcd 用 uclient-fetch 呼叫管理 API，碰到 4xx／5xx 不輸出內容，
+ * 錯誤原因會變成「服務沒有回應」；核心看到 rpcd=1 就把錯誤用 200 回，原本的狀態碼放在 status、原因在 error。
+ * 這裡把它換回 { ok: false, error, status, retryAfter, result }，各頁照舊用 r.ok === false 判斷、用 T() 顯示 r.error
+ */
+function actionResult(r) {
+	var x = r && r.result;
+	if (!r || r.ok === false || !x || typeof x !== 'object' || typeof x.status !== 'number' || x.status < 400) return r;
+	return { ok: false, error: String(x.error || ('HTTP ' + x.status)), status: x.status, retryAfter: x.retryAfter, result: x };
+}
+
 function rpcCall(fn, path, query, retries) {
 	return limited(function() { return fn(path, query); }).catch(function(e) {
 		if (retries > 0 && transient(e))
@@ -352,7 +363,7 @@ return baseclass.extend({
 	dnsProviders: function() {
 		var x = core(), self = this;
 		if (x && typeof x.dnsProviders === 'function') return x.dnsProviders(function(s) { return _(s); });
-		return ['cloudflare', 'desec', 'duckdns'].map(function(id) { return self.dnsProvider(id); });
+		return ['cloudflare', 'duckdns', 'desec'].map(function(id) { return self.dnsProvider(id); });
 	},
 	/** 記錄名稱 / 憑證網域跟業者對不上時的提示：[{ name, block, text }]（block = 一定做不到，要擋下來） */
 	dnsNameHints: function(provider, names, kind) {
@@ -521,7 +532,9 @@ return baseclass.extend({
 
 	api: function(path, params) { return rpcCall(callApi, path, this.query(params), 2); },
 	// 動作（加好友、同步…）不自動重試：可能已經送到、只是回應被斷掉，重送會重複執行
-	action: function(path, params) { return rpcCall(callAction, path, this.query(params), 0); },
+	action: function(path, params) {
+		return rpcCall(callAction, path, this.query(Object.assign({}, params || {}, { rpcd: 1 })), 0).then(actionResult);
+	},
 
 	/**
 	 * 立即更新過濾清單。核心 API 2 起是背景執行：開始後每 2 秒看一次狀態，等到這一次（runId）結束，

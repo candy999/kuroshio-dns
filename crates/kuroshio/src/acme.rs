@@ -3,8 +3,11 @@
 //! - 不用開 80 埠：在 `_acme-challenge.<網域>` 加 TXT 記錄驗證，完成後刪掉
 //! - DNS 業者：`acme.provider`（空白 = 跟著 `ddns.provider`）：Cloudflare、deSEC、DuckDNS
 //! - 憑證存成 PEM（DoT / DoQ / DoH / DoH3 用），CertStore 10 秒內自動換上，不用重啟
-//! - 開機時憑證不存在或快到期就先申請，之後每天檢查一次。`acme.renewDays = 0`（預設）= 剩下的天數少於
+//! - 開機或重新載入後在背景檢查：憑證不存在或快到期就申請，之後每天檢查一次。申請不擋啟動（3.6.1）：管理介面、
+//!   DNS 先起來，DoT / DoH 等憑證的監聽在憑證檔出現後 10 秒內自動換上。`acme.renewDays = 0`（預設）= 剩下的天數少於
 //!   這張憑證效期的 1/3 就續期（90 天的是 30 天、64 天的是 21 天、45 天的是 15 天）
+//! - `acme.server` 是正式環境、手上的憑證卻是 Let's Encrypt 測試環境發的（發行者名稱有 `(STAGING)`、`Fake LE`）：
+//!   當成要重新申請（3.6.1）
 //! - token 預設跟 DDNS 共用（同一家業者時；Cloudflare 的權限：Zone → DNS → Edit、Zone → Zone → Read）
 //! - OpenWrt 用 acme.sh（`/usr/libexec/kuroshio/acme.sh`）；ACME 用戶端只編進 `acme` 功能（Windows 版）
 
@@ -14,7 +17,7 @@ use kuroshio_config::get;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 pub const LETSENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -174,8 +177,24 @@ pub fn renew_threshold(renew_days: i64, lifetime_days: Option<i64>) -> i64 {
     }
 }
 
-/// 同 [`renewal_reason`]，對已經讀出來的憑證資訊（[`crate::certinfo::read`] 的結果）判斷
-pub fn renewal_reason_info(info: &Value, domains: &[String], renew_days: i64) -> Option<String> {
+/// ACME 伺服器是不是測試環境：Let's Encrypt 的測試環境，或網址看得出是測試用的（含 `staging`）。
+/// 看不出來的一律當正式環境
+pub fn is_staging_directory(directory: &str) -> bool {
+    let d = directory.trim().trim_end_matches('/').to_ascii_lowercase();
+    d == LETSENCRYPT_STAGING || d.contains("staging")
+}
+
+/// 憑證（[`crate::certinfo::read`] 的結果）是不是 Let's Encrypt 測試環境發的：
+/// 測試環境的中繼憑證名稱都帶 `(STAGING)`（例如 `(STAGING) Counterfeit Cashew R10`），更早的叫 `Fake LE Intermediate X1`。
+/// 只看發行者，主體與網域不算
+pub fn staging_issued(info: &Value) -> bool {
+    let i = info["issuer"].as_str().unwrap_or("").to_ascii_lowercase();
+    i.contains("(staging)") || i.contains("fake le ")
+}
+
+/// 同 [`renewal_reason`]，對已經讀出來的憑證資訊（[`crate::certinfo::read`] 的結果）判斷。
+/// `production`：設定的 ACME 伺服器是正式環境（見 [`is_staging_directory`]）
+pub fn renewal_reason_info(info: &Value, domains: &[String], renew_days: i64, production: bool) -> Option<String> {
     let left = info["daysLeft"].as_i64().unwrap_or(-1);
     let threshold = renew_threshold(renew_days, info["lifetimeDays"].as_i64());
     if left < threshold {
@@ -184,14 +203,20 @@ pub fn renewal_reason_info(info: &Value, domains: &[String], renew_days: i64) ->
     if let Some(d) = domains.iter().find(|d| !crate::certinfo::covers(info, d)) {
         return Some(format!("憑證沒有涵蓋 {d}"));
     }
+    // 測試環境換成正式環境（3.6.1）：測試憑證裝置不信任，不等續期時間，直接重新申請。
+    // 申請失敗照一般的 1 小時後再試；拿到正式環境的憑證之後就不再符合，不會一直重來
+    if production && staging_issued(info) {
+        return Some("憑證是測試環境發的".into());
+    }
     None
 }
 
-/// 要不要申請：檔案不存在、讀不出來、快到期（見 [`renew_threshold`]）、或網域沒涵蓋全部 → 要
-pub fn renewal_reason(cert: &Path, domains: &[String], renew_days: i64) -> Option<String> {
+/// 要不要申請：檔案不存在、讀不出來、快到期（見 [`renew_threshold`]）、網域沒涵蓋全部、
+/// 或設定是正式環境而憑證是測試環境發的 → 要
+pub fn renewal_reason(cert: &Path, domains: &[String], renew_days: i64, production: bool) -> Option<String> {
     match crate::certinfo::read(cert) {
         Err(e) => Some(e),
-        Ok(info) => renewal_reason_info(&info, domains, renew_days),
+        Ok(info) => renewal_reason_info(&info, domains, renew_days, production),
     }
 }
 
@@ -238,6 +263,23 @@ pub fn account_matches(saved: &Value, directory: &str) -> bool {
     true
 }
 
+/// 同一個行程裡最近一次開始申請的時間，以及有沒有做完（成功或失敗都算做完）。
+/// 重新載入設定時整個執行環境一起關掉，申請到一半的會被打斷；新的一輪要等到離上一次開始滿 [`RESTART_GAP`]
+/// 才再申請，連續重新載入也不會變成一直對 ACME 伺服器與 DNS 業者重送（原則 2、5）
+static LAST_START: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+/// 上一次申請被打斷（還沒做完）時，下一次至少隔多久（一次申請大約 70 秒）
+pub const RESTART_GAP: Duration = Duration::from_secs(180);
+
+/// 上一次申請被打斷時還要等多久才能再申請（`None` = 不用等）
+fn restart_wait(last: Option<(Instant, bool)>, now: Instant) -> Option<Duration> {
+    let (at, finished) = last?;
+    if finished {
+        return None;
+    }
+    Some(RESTART_GAP.saturating_sub(now.saturating_duration_since(at))).filter(|d| !d.is_zero())
+}
+
 pub struct Acme {
     pub cfg: AcmeConfig,
     /// DNS 業者（不認識的業者：錯誤訊息，申請前就失敗）
@@ -245,6 +287,8 @@ pub struct Acme {
     prov: std::result::Result<Provider, String>,
     status: Mutex<Value>,
     busy: tokio::sync::Mutex<()>,
+    /// 申請成功時通知（Windows 的 IIS / HTTP.sys 綁定馬上同步，不等下一輪的 10 分鐘）
+    issued: Arc<tokio::sync::Notify>,
 }
 
 impl Acme {
@@ -255,7 +299,18 @@ impl Acme {
             cfg,
             prov,
             busy: tokio::sync::Mutex::new(()),
+            issued: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// 申請成功時會收到通知（沒人在等時留一次，下次等的時候馬上醒來）
+    pub fn issued(&self) -> Arc<tokio::sync::Notify> {
+        self.issued.clone()
+    }
+
+    /// 設定的 ACME 伺服器是正式環境
+    pub fn production(&self) -> bool {
+        !is_staging_directory(&self.cfg.directory)
     }
 
     pub fn status(&self) -> Value {
@@ -280,18 +335,23 @@ impl Acme {
         let reason = if force {
             Some("手動要求".to_string())
         } else {
-            renewal_reason(&self.cfg.cert, &self.cfg.domains, self.cfg.renew_days)
+            renewal_reason(&self.cfg.cert, &self.cfg.domains, self.cfg.renew_days, self.production())
         };
         let Some(reason) = reason else { return Ok(false) };
         info!("申請憑證 {}（{reason}）", self.cfg.domains.join(", "));
+        *LAST_START.lock().unwrap() = Some((Instant::now(), false));
         self.set("running", json!(true));
         let r = self.issue().await;
+        if let Some(last) = LAST_START.lock().unwrap().as_mut() {
+            last.1 = true;
+        }
         self.set("running", json!(false));
         self.set("lastRun", json!(kuroshio_net::fetch::now_ms()));
         match &r {
             Ok(()) => {
                 info!("憑證已更新：{}", self.cfg.cert.display());
                 self.set("error", Value::Null);
+                self.issued.notify_one();
             }
             Err(e) => {
                 warn!("申請憑證失敗：{e:#}");
@@ -301,10 +361,18 @@ impl Acme {
         r.map(|_| true)
     }
 
-    /// 開機後每天檢查一次（失敗時 1 小時後再試）
+    /// 背景工作：開機或重新載入後馬上檢查一次（要申請就申請，不擋啟動），之後每天檢查一次（失敗時 1 小時後再試）
     pub fn spawn(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move {
+            // 上一輪的申請被重新載入打斷：離它開始滿 RESTART_GAP 才再申請
+            let last = *LAST_START.lock().unwrap();
+            if let Some(w) = restart_wait(last, Instant::now()) {
+                if renewal_reason(&me.cfg.cert, &me.cfg.domains, me.cfg.renew_days, me.production()).is_some() {
+                    info!("上一次申請憑證還沒做完就重新載入了，{} 秒後再申請", w.as_secs());
+                }
+                tokio::time::sleep(w).await;
+            }
             loop {
                 // 系統時間沒對時：到期日算不準、ACME 伺服器的 TLS 也驗不過，等對時之後再檢查（不記成失敗）
                 crate::clock::wait_synced().await;
@@ -529,11 +597,11 @@ mod tests {
         let d = ["a.example.net".to_string()];
         for (life, keep, renew) in [(90, 31, 29), (64, 22, 20), (45, 16, 14)] {
             assert!(
-                renewal_reason_info(&info(keep, life), &d, 0).is_none(),
+                renewal_reason_info(&info(keep, life), &d, 0, true).is_none(),
                 "{life} 天的憑證剩 {keep} 天：不續"
             );
             assert_eq!(
-                renewal_reason_info(&info(renew, life), &d, 0),
+                renewal_reason_info(&info(renew, life), &d, 0, true),
                 Some(format!("剩 {renew} 天到期")),
                 "{life} 天的憑證剩 {renew} 天：續"
             );
@@ -544,12 +612,12 @@ mod tests {
         assert_eq!(renew_threshold(0, Some(2)), 1, "至少 1 天");
         assert_eq!(renew_threshold(0, None), 30, "讀不到效期：30 天");
         // 有填照填
-        assert!(renewal_reason_info(&info(29, 90), &d, 20).is_none());
-        assert!(renewal_reason_info(&info(19, 90), &d, 20).is_some());
-        assert!(renewal_reason_info(&info(40, 45), &d, 50).is_some());
+        assert!(renewal_reason_info(&info(29, 90), &d, 20, true).is_none());
+        assert!(renewal_reason_info(&info(19, 90), &d, 20, true).is_some());
+        assert!(renewal_reason_info(&info(40, 45), &d, 50, true).is_some());
         // 網域沒涵蓋
         assert_eq!(
-            renewal_reason_info(&info(60, 90), &["b.example.net".into()], 0),
+            renewal_reason_info(&info(60, 90), &["b.example.net".into()], 0, true),
             Some("憑證沒有涵蓋 b.example.net".into())
         );
         // 預設是 0（自動）
@@ -585,10 +653,10 @@ mod tests {
         let c = make("64.pem", 20, 64);
         let info = crate::certinfo::read(&c).unwrap();
         assert_eq!((info["daysLeft"].as_i64(), info["lifetimeDays"].as_i64()), (Some(20), Some(64)));
-        assert!(renewal_reason(&c, &d, 0).is_some(), "64 天的憑證剩 20 天：續");
+        assert!(renewal_reason(&c, &d, 0, true).is_some(), "64 天的憑證剩 20 天：續");
         assert!(unusable_reason(&c, &d).is_none(), "還沒過期：DDR / IIS 照樣能用");
         let c = make("90.pem", 31, 90);
-        assert!(renewal_reason(&c, &d, 0).is_none(), "90 天的憑證剩 31 天：不續");
+        assert!(renewal_reason(&c, &d, 0, true).is_none(), "90 天的憑證剩 31 天：不續");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -649,7 +717,99 @@ mod tests {
 
     #[test]
     fn missing_cert_needs_issue() {
-        let r = renewal_reason(Path::new("/nonexistent/cert.pem"), &["a.example.net".into()], 30);
+        let r = renewal_reason(Path::new("/nonexistent/cert.pem"), &["a.example.net".into()], 30, true);
         assert!(r.is_some());
+    }
+
+    /// 3.6.1：設定是正式環境、手上的憑證是測試環境發的 → 不等續期時間，重新申請；設定還是測試環境的照舊
+    #[test]
+    fn staging_cert_replaced_in_production() {
+        let d = ["a.example.net".to_string()];
+        let info = |issuer: &str| json!({ "daysLeft": 80, "lifetimeDays": 90, "san": "DNS:a.example.net", "issuer": issuer });
+        for issuer in [
+            "C=US, O=(STAGING) Let's Encrypt, CN=(STAGING) Counterfeit Cashew R10",
+            "C=US, O=(STAGING) Let's Encrypt, CN=(STAGING) Ersatz Edamame E1",
+            "CN=Fake LE Intermediate X1",
+        ] {
+            assert!(staging_issued(&info(issuer)), "{issuer}");
+            assert_eq!(
+                renewal_reason_info(&info(issuer), &d, 0, true),
+                Some("憑證是測試環境發的".into()),
+                "{issuer}"
+            );
+            assert_eq!(renewal_reason_info(&info(issuer), &d, 0, false), None, "還在測試環境：照舊");
+        }
+        for issuer in [
+            "C=US, O=Let's Encrypt, CN=R10",
+            "C=US, O=Let's Encrypt, CN=E5",
+            "C=US, O=Example Staging Corp, CN=Example CA",
+            "",
+        ] {
+            assert!(!staging_issued(&info(issuer)), "{issuer}");
+            assert_eq!(renewal_reason_info(&info(issuer), &d, 0, true), None, "{issuer}");
+        }
+        // 快到期、沒涵蓋的原因優先
+        let mut near = info("CN=(STAGING) Counterfeit Cashew R10");
+        near["daysLeft"] = json!(3);
+        assert_eq!(renewal_reason_info(&near, &d, 0, true), Some("剩 3 天到期".into()));
+        // 哪些 ACME 伺服器算測試環境
+        assert!(is_staging_directory(LETSENCRYPT_STAGING));
+        assert!(is_staging_directory(&format!("{LETSENCRYPT_STAGING}/")));
+        assert!(is_staging_directory("https://acme.example.com/staging/directory"));
+        assert!(!is_staging_directory(LETSENCRYPT));
+        assert!(!is_staging_directory("https://acme.example.com/directory"));
+        let base = Path::new("/etc/kuroshio");
+        let state = Path::new("/etc/kuroshio/state");
+        let a = |server: &str| {
+            let cfg = kuroshio_config::with_overrides(
+                &json!({ "domain": "a.example.net", "acme": { "enabled": true, "server": server, "apiToken": "t" } }),
+            );
+            Acme::new(AcmeConfig::from_cfg(&cfg, base, state).unwrap())
+        };
+        assert!(a("").production());
+        assert!(a("letsencrypt").production());
+        assert!(!a("staging").production());
+        assert!(!a("letsencrypt-staging").production());
+    }
+
+    /// 真的憑證：發行者名稱從憑證讀得出來（`certinfo` 的 `issuer`），測試環境的中繼憑證名稱判斷得出來
+    #[test]
+    fn staging_issuer_from_real_cert() {
+        let dir = std::env::temp_dir().join(format!("kuroshio-acme-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(rcgen::DnType::OrganizationName, "(STAGING) Let's Encrypt");
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "(STAGING) Counterfeit Cashew R10");
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["a.example.net".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .unwrap();
+        let path = dir.join("cert.pem");
+        std::fs::write(&path, leaf.pem() + &ca_cert.pem()).unwrap();
+        let info = crate::certinfo::read(&path).unwrap();
+        assert!(info["issuer"].as_str().unwrap().contains("(STAGING)"), "{info}");
+        // rcgen 預設的效期很長：不會因為快到期而續
+        let d = ["a.example.net".to_string()];
+        assert_eq!(renewal_reason(&path, &d, 0, true), Some("憑證是測試環境發的".into()), "{info}");
+        assert_eq!(renewal_reason(&path, &d, 0, false), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重新載入打斷了申請：離上一次開始滿 RESTART_GAP 才再申請；做完了（成功或失敗）不用等
+    #[test]
+    fn interrupted_issue_waits_before_retry() {
+        let t0 = Instant::now();
+        assert_eq!(restart_wait(None, t0), None);
+        assert_eq!(restart_wait(Some((t0, true)), t0), None, "做完了");
+        assert_eq!(restart_wait(Some((t0, false)), t0), Some(RESTART_GAP));
+        let later = t0 + Duration::from_secs(60);
+        assert_eq!(restart_wait(Some((t0, false)), later), Some(RESTART_GAP - Duration::from_secs(60)));
+        assert_eq!(restart_wait(Some((t0, false)), t0 + RESTART_GAP), None);
     }
 }

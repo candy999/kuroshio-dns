@@ -433,7 +433,7 @@ impl Signup {
                 info!("deSEC 註冊已送出：{domain}，等使用者點驗證信裡的連結（最多等 13 小時）");
                 Ok(self.status())
             }
-            Ok((400, j)) => fail(Refusal::new(400, signup_error(&j, &[&pw])).captcha()),
+            Ok((400, j)) => fail(Refusal::new(400, signup_error(&j, taken, &[&pw])).captcha()),
             Ok((code, j)) => fail(
                 Refusal::new(
                     502,
@@ -653,8 +653,16 @@ impl Signup {
 
 const SLOW_EVERY_MS_DUR: Duration = Duration::from_millis(SLOW_EVERY_MS);
 
-/// 註冊被拒（400）時給使用者的訊息
-fn signup_error(j: &Value, secrets: &[&str]) -> String {
+/// deSEC 對名稱的這個欄位錯誤：名稱跟既有的網域衝突，或被政策擋下。
+/// 2026-09-21 起 deSEC 暫停新的 dedyn.io 註冊，任何名稱都回這一句
+const NAME_POLICY: &str = "conflicts with an existing domain, or is disallowed by policy";
+
+/// 名稱格式正確、自己的解析也查不到 NS（`taken == Some(false)`）卻被 deSEC 用 [`NAME_POLICY`] 拒絕時給的白話說明。
+/// 只在真的收到這個錯誤時才這樣寫：deSEC 恢復註冊之後自然不會出現
+pub const PAUSED_HINT: &str = "deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS（免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。";
+
+/// 註冊被拒（400）時給使用者的訊息。`taken`：送出前用自己的解析查 `<名稱>.dedyn.io` 的 NS 的結果
+fn signup_error(j: &Value, taken: Option<bool>, secrets: &[&str]) -> String {
     if j["code"] == "registration_denied" {
         return "deSEC 拒絕這次註冊（防濫用），請稍後再試或到 desec.io 註冊".into();
     }
@@ -662,7 +670,12 @@ fn signup_error(j: &Value, secrets: &[&str]) -> String {
         return "驗證碼不對或已經過期，請換一張驗證碼重新輸入".into();
     }
     if j.get("domain").is_some() {
-        return scrub_all(format!("deSEC 不接受這個名稱：{}", desec::detail(400, &j["domain"])), secrets);
+        let why = desec::detail(400, &j["domain"]);
+        // 名稱沒人用（NS 查不到）還說衝突：是 deSEC 暫停註冊，不是名稱的問題；查到 NS 的在送出前就擋下了
+        if taken == Some(false) && why.to_ascii_lowercase().contains(NAME_POLICY) {
+            return scrub_all(format!("{PAUSED_HINT}（deSEC 原文：{why}）"), secrets);
+        }
+        return scrub_all(format!("deSEC 不接受這個名稱：{why}"), secrets);
     }
     if j.get("email").is_some() {
         return scrub_all(format!("deSEC 不接受這個 email：{}", desec::detail(400, &j["email"])), secrets);
@@ -824,18 +837,42 @@ mod tests {
         // deSEC 的欄位錯誤是字串陣列：原因要顯示出來，不能只剩「HTTP 400」
         let why = "This domain name is unavailable.";
         assert_eq!(
-            signup_error(&json!({ "domain": [why] }), &[]),
+            signup_error(&json!({ "domain": [why] }), Some(false), &[]),
             format!("deSEC 不接受這個名稱：{why}")
         );
         assert_eq!(
-            signup_error(&json!({ "email": ["Enter a valid email address."] }), &[]),
+            signup_error(&json!({ "email": ["Enter a valid email address."] }), None, &[]),
             "deSEC 不接受這個 email：Enter a valid email address."
         );
         assert_eq!(desec::detail(400, &json!(["a", "b"])), "a; b");
         assert_eq!(desec::detail(400, &json!([])), "HTTP 400");
         // 原因裡出現密碼要遮掉
-        let e = signup_error(&json!({ "domain": ["bad pw-123456"] }), &["pw-123456"]);
+        let e = signup_error(&json!({ "domain": ["bad pw-123456"] }), None, &["pw-123456"]);
         assert!(!e.contains("pw-123456"), "{e}");
+    }
+
+    /// 2026-09-21 起 deSEC 暫停新的 dedyn.io 註冊：名稱沒人用（自己查 NS 不存在）卻回「衝突或被政策擋下」→ 寫成白話，附原文；
+    /// 查 NS 沒有結果（None）、或是別的名稱錯誤時照舊寫 deSEC 的原文
+    #[test]
+    fn paused_registration_explained() {
+        let why = "This domain name conflicts with an existing domain, or is disallowed by policy.";
+        let e = signup_error(&json!({ "domain": [why] }), Some(false), &[]);
+        assert!(e.starts_with(PAUSED_HINT), "{e}");
+        assert!(e.contains("DuckDNS"), "{e}");
+        assert!(e.ends_with(&format!("（deSEC 原文：{why}）")), "{e}");
+        assert_eq!(
+            signup_error(&json!({ "domain": [why] }), None, &[]),
+            format!("deSEC 不接受這個名稱：{why}"),
+            "不確定名稱有沒有人用：不猜"
+        );
+        assert_eq!(
+            signup_error(&json!({ "domain": [why] }), Some(true), &[]),
+            format!("deSEC 不接受這個名稱：{why}")
+        );
+        assert_eq!(
+            signup_error(&json!({ "domain": ["Invalid value."] }), Some(false), &[]),
+            "deSEC 不接受這個名稱：Invalid value."
+        );
     }
 
     #[test]

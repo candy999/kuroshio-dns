@@ -138,6 +138,71 @@ async fn state_changing_routes_need_post_and_same_origin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// LuCI 經 rpcd 呼叫（`rpcd=1`，3.6.1 起所有 API）：uclient-fetch 碰到 4xx／5xx 不輸出內容，錯誤一律用 200 回、
+/// 原本的狀態碼放在 `status`、原因在 `error`；成功的回應不變、沒帶 `rpcd=1` 的照舊回原本的狀態碼
+#[tokio::test]
+async fn rpcd_errors_come_back_as_200() {
+    let dir = tmp("rpcd");
+    let started = kuroshio::app::start(&config(&dir, false)).await.unwrap();
+    let admin = started.admin.unwrap();
+
+    // 一般的 HTTP 呼叫：照舊
+    let (code, _, b) = http(admin, "POST", "/api/jobs/run", &[], b"").await;
+    assert_eq!((code, js(&b)["error"].clone()), (400, json!("需要 name")));
+    assert!(js(&b).get("status").is_none());
+    let (code, _, _) = http(admin, "POST", "/api/jobs/run?rpcd=0", &[], b"").await;
+    assert_eq!(code, 400);
+    // rpcd=1：200，status 是原本的狀態碼，error 是原因（純文字，LuCI 用 T() 顯示）
+    let (code, _, b) = http(admin, "POST", "/api/jobs/run?rpcd=1", &[], b"_").await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        (js(&b)["status"].clone(), js(&b)["error"].clone()),
+        (json!(400), json!("需要 name"))
+    );
+    // 成功的回應不變（沒有 status）
+    let (code, _, b) = http(admin, "POST", "/api/cache/flush?rpcd=1", &[], b"_").await;
+    assert_eq!(code, 200);
+    assert!(js(&b).get("status").is_none(), "{}", String::from_utf8_lossy(&b));
+    // 方法不對、路徑不存在、跨站：一樣改成 200 ＋ status，而且沒有執行
+    let (code, head, b) = http(admin, "GET", "/api/cache/flush?rpcd=1", &[], b"").await;
+    assert_eq!((code, js(&b)["status"].clone()), (200, json!(405)));
+    assert!(head.contains("allow: post"));
+    let (code, _, b) = http(admin, "POST", "/api/no-such-thing?rpcd=1", &[], b"_").await;
+    assert_eq!((code, js(&b)["status"].clone()), (200, json!(404)));
+    assert!(js(&b)["error"].as_str().is_some_and(|e| !e.is_empty()));
+    let (code, _, b) = http(admin, "POST", "/api/cache/flush?rpcd=1", &[("Origin", "http://evil.example")], b"_").await;
+    assert_eq!((code, js(&b)["status"].clone()), (200, json!(403)));
+
+    // LuCI 動作白名單（rpcd.sh 的 action）裡的每一個：不帶參數呼叫，不管成功或失敗都是 200；
+    // 失敗的有 status（≥ 400）與看得懂的 error。deSEC 註冊另外測（會連 deSEC）
+    let sh = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../openwrt/kuroshio/files/rpcd.sh")).unwrap();
+    let start = sh.find("\taction)\n").unwrap();
+    let body = &sh[start..];
+    let body = &body[..body.find("*) echo").unwrap()];
+    let paths: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.trim().strip_suffix(") ;;"))
+        .flat_map(|l| l.split('|'))
+        .filter(|p| p.starts_with("/api/") && !p.starts_with("/api/ddns/desec/"))
+        .collect();
+    assert!(paths.len() > 20, "{paths:?}");
+    let mut failed = 0;
+    for p in &paths {
+        let (code, _, b) = http(admin, "POST", &format!("{p}?rpcd=1"), &[], b"rpcd=1").await;
+        assert_eq!(code, 200, "{p}：{}", String::from_utf8_lossy(&b));
+        let v = js(&b);
+        if let Some(s) = v.get("status").and_then(Value::as_u64) {
+            assert!(s >= 400, "{p}：{v}");
+            assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{p}：{v}");
+            failed += 1;
+        }
+    }
+    assert!(failed > 0, "不帶參數總有幾個會失敗");
+
+    started.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn login_secrets_and_upload_limits() {
     let dir = tmp("auth");

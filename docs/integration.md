@@ -998,7 +998,30 @@ token 不會出現在任何狀態、錯誤訊息與日誌裡（DuckDNS 的 token
 - 狀態在狀態目錄的 `desec-signup.json`（Linux 0600）：等待中有密碼，完成後只有 token。重新載入、重新啟動照樣接著等。不進備份、不進分享檔。
 - 還沒套用時，`ddns.provider`（或 `acme.provider`）是 `desec`、token 是空的、而且 `ddns.records`、`acme.domains` 或綁定網域裡有這個名稱（或底下的名稱）時，DDNS 與內建 ACME 先用註冊拿到的 token；背景拿到 token 時如果目前的設定正等著它，核心自己重新載入一次。設定裡的 token 跟它一樣之後，核心刪掉這個檔。
 - OpenWrt 的 `rpcd.sh`：`api` 開放 `/api/ddns/desec/signup`（看狀態），`action` 開放 `/api/ddns/desec/captcha`、`/api/ddns/desec/signup`、`/api/ddns/desec/signup/check`、`/api/ddns/desec/signup/apply`、`/api/ddns/desec/signup/cancel`。參數照 `query` 傳（email 的 `@` 寫成 `%40`；`+` 寫成 `%2B`）。
-- **`rpcd=1`**：rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的內容，錯誤原因會不見。這幾個 API 的參數多帶 `rpcd=1` 時，錯誤一律回 `200`，內容是 `{ "error": "…", "status": 原本的狀態碼, "retryAfter"?, "newCaptcha"? }`（等待中的狀態本來就有 `error` 欄位，要用 `status` 分辨是不是錯誤）。LuCI 一律帶；直接呼叫 HTTP 的不用帶。
+- **`rpcd=1`**：rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的內容，錯誤原因會不見。這幾個 API 的參數多帶 `rpcd=1` 時，錯誤一律回 `200`，內容是 `{ "error": "…", "status": 原本的狀態碼, "retryAfter"?, "newCaptcha"? }`（等待中的狀態本來就有 `error` 欄位，要用 `status` 分辨是不是錯誤）。LuCI 一律帶；直接呼叫 HTTP 的不用帶。3.6.1 起所有管理 API 都這樣（見下面「[`rpcd=1`：錯誤用 200 回](#rpcd1錯誤用-200-回361-起)」）。
+- 3.6.1 起，名稱格式正確、核心自己查 `<名稱>.dedyn.io` 的 NS 確定沒人用，`POST /api/ddns/desec/signup` 卻被 deSEC 用 `domain` 欄位的「This domain name conflicts with an existing domain, or is disallowed by policy.」拒絕時（deSEC 2026-09-21 起暫停新的 `dedyn.io` 註冊），`error` 改成白話：「deSEC 目前暫停新的 dedyn.io 註冊（因為大量濫用註冊，恢復時間未定）。請改用 DuckDNS（免費），或已經有 deSEC 帳號、自己的網域放在 deSEC 的，到 desec.io 建 token 貼上。（deSEC 原文：…）」。狀態碼照舊是 400、`newCaptcha: true`。NS 查不到結果（逾時）、或是其他名稱錯誤時照舊寫「deSEC 不接受這個名稱：<原文>」。
+
+## 3.6.1 的修正
+
+### `rpcd=1`：錯誤用 200 回（3.6.1 起）
+
+rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的內容，LuCI 只看得到「服務沒有回應」。3.6.0 只有 deSEC 註冊的 API 處理 `rpcd=1`；3.6.1 起改在管理 API 共用的回應處理：
+
+- 任何 `/api/` 請求的網址參數帶 `rpcd=1`（或 `rpcd=true`）時，錯誤（4xx／5xx）一律回 HTTP `200`，內容是原本的錯誤物件再加 `status`（原本的狀態碼），例如 `{ "error": "需要 name", "status": 400 }`。原本沒有 `error` 的寫成 `HTTP <狀態碼>`；`retryAfter`、`newCaptcha` 這類欄位照舊保留，`Allow`、`Retry-After` 標頭也照舊。
+- 成功的回應不變（沒有 `status` 欄位；有些成功的回應本來就有字串的 `status`，例如社群的 `"pending"`，要看 `status` 是不是 ≥ 400 的數字）。
+- 不帶 `rpcd=1`（直接打 HTTP、瀏覽器、指令列）的照舊回原本的狀態碼。
+- 只改狀態碼與內容，不放寬任何檢查：方法不對（405）、跨站（403）、沒登入（401）一樣擋下、一樣沒有執行，只是改用 200 回原因。
+- LuCI 的 `common.action`（`kuroshio/ui.js`，`rpcd.sh` 的 `action`）一律帶 `rpcd=1`，看到數字的 `status` ≥ 400 就當失敗，`error` 當純文字顯示。唯讀的 `api` 沒有帶（失敗時照舊是「服務沒有回應」）。
+- 自己做 rpcd 白名單的韌體（例如 padavan 的 `kuroshio.sh api`）：會改東西的呼叫建議也帶 `rpcd=1`，用 `status` 判斷失敗。舊版核心不認得 `rpcd=1`，會照舊回 4xx（內容一樣是空的）。
+
+### 內建 ACME：申請不擋啟動（3.6.1 起）
+
+- 以前開了內建 ACME、還沒有憑證（或要續期）時，啟動（開機、重新載入設定）會先等申請完（最多 3 分鐘，DNS 驗證大約 70 秒），這段期間管理介面、設定頁都還沒開。3.6.1 起改成背景申請：管理介面、DNS 照常先起來。
+- DoT／DoQ／DoH／DoH3 照常先監聽（還沒有憑證時 TLS 握手會失敗），憑證檔出現後 10 秒內自動換上（同自備憑證的「檔案出現後自動啟用」），不用重新啟動。`/api/status` 的監聽清單照舊列出這些位址。
+- Windows 的 HTTP.sys 共用模式：網址照常先登記，不需要先有憑證；IIS／HTTP.sys 的憑證匯入與綁定以前每 10 分鐘檢查一次，現在內建 ACME 申請成功時馬上再做一次。
+- 申請中 `/api/acme` 的 `running` 是 `true`，完成後有 `lastRun`、失敗時有 `error`；失敗照舊 1 小時後再試。
+- 申請到一半就重新載入設定：這一輪的申請跟著執行環境一起結束。新的一輪等到離上一次開始滿 3 分鐘才再申請（日誌「上一次申請憑證還沒做完就重新載入了，N 秒後再申請」），連續存設定不會變成一直對 ACME 伺服器與 DNS 業者重送。做完了（成功或失敗）的不用等。
+- `acme.server` 是正式環境（不是 `staging`／`letsencrypt-staging`，網址裡也沒有 `staging`），而手上的憑證是 Let's Encrypt 測試環境發的（發行者名稱含 `(STAGING)`，更早的是 `Fake LE`）時，不等續期時間就重新申請，原因寫「憑證是測試環境發的」。3.6.0 只會在換伺服器時重建 ACME 帳號。OpenWrt 的 acme.sh 不受影響（沒有這個判斷）。
 
 ## 重新載入不斷線（3.4.0 起）
 

@@ -1048,6 +1048,8 @@
 			if (v.state === 'pending') drawPending(v);
 			else if (v.state === 'done') drawDone(v);
 			else {
+				// 註冊區塊上方的提醒（3.6.1）：deSEC 暫停新的 dedyn.io 註冊期間送出可能被拒
+				if (typeof core.desecPausedNote === 'function') box.appendChild(el('p', { class: 'msg warn', id: 'desec-paused', text: core.desecPausedNote() }));
 				if (v.state === 'failed') {
 					box.appendChild(el('div', { class: 'msg err', id: 'desec-failed' }, [el('strong', { text: v.title }),
 						v.error ? el('p', { text: v.error }) : null,
@@ -1112,8 +1114,15 @@
 			var agree = el('input', { type: 'checkbox', id: 'desec-agree' });
 			var msg = el('div', { class: 'msg', id: 'desec-msg', hidden: true });
 			var submit = el('button', { type: 'button', class: 'btn primary', id: 'desec-submit', text: '送出註冊', disabled: true });
-			var captchaId = null, capTimer = null, loaded = false;
+			var captchaId = null, capTimer = null, loaded = false, failed = false;
 			var say = function (lines, kind) { clear(msg); [].concat(lines).forEach(function (t) { msg.appendChild(el('div', { text: t })); }); msg.className = 'msg ' + kind; msg.hidden = false; };
+			// 上一次「送出失敗」的訊息：換了名稱、按了「換一張」、收起再打開表單時清掉（送出失敗後自動換驗證碼不清，原因要留著給人看）
+			var clearFail = function () {
+				if (!failed) return;
+				failed = false;
+				clear(msg);
+				msg.hidden = true;
+			};
 			// 驗證碼：10 秒內最多一張（核心限制）；被擋時照 retryAfter 自動再拿一次
 			var captcha = function () {
 				clearTimeout(capTimer);
@@ -1134,7 +1143,12 @@
 					if (r.status === 429 && d.retryAfter && alive()) capTimer = setTimeout(function () { if (alive()) captcha(); }, d.retryAfter * 1000 + 200);
 				});
 			};
-			det.addEventListener('toggle', function () { if (det.open && !loaded) { loaded = true; captcha(); } });
+			det.addEventListener('toggle', function () {
+				if (!det.open) return;
+				clearFail();
+				if (!loaded) { loaded = true; captcha(); }
+			});
+			name.addEventListener('input', clearFail);
 			agree.addEventListener('change', function () { submit.disabled = !agree.checked; });
 			submit.addEventListener('click', function () {
 				if (submit.disabled) return;
@@ -1148,6 +1162,7 @@
 					if (r.ok) { draw(r.data); return; }
 					submit.disabled = !agree.checked;
 					say(['送出失敗：' + errText(r)].concat(r.data && r.data.retryAfter ? ['請 ' + r.data.retryAfter + ' 秒後再試。'] : []), 'err');
+					failed = true;
 					// 驗證碼用過一次就失效：送出失敗一律換新的
 					captcha();
 				});
@@ -1157,7 +1172,7 @@
 				el('div', { class: 'desec-row' }, [el('label', { for: 'desec-email', text: 'email' }), email]),
 				el('div', { class: 'desec-row' }, [el('label', { for: 'desec-name', text: '想要的名稱' }), el('span', { class: 'desec-name' }, [name, el('span', { class: 'mono', text: '.dedyn.io' })])]),
 				el('div', { class: 'desec-row' }, [el('span', { class: 'lab', text: '驗證碼圖片' }), el('span', { class: 'desec-captcha' }, [img,
-					actBtn('換一張', 'small', captcha), capMsg])]),
+					actBtn('換一張', 'small', function () { clearFail(); return captcha(); }), capMsg])]),
 				el('div', { class: 'desec-row' }, [el('label', { for: 'desec-solution', text: '驗證碼' }), sol]),
 				el('label', { class: 'chk' }, [agree, el('span', {}, ['我同意 deSEC 的', el('a', { href: v.terms, target: '_blank', rel: 'noopener noreferrer', text: '使用條款' })])]),
 				el('div', { class: 'tbl-actions' }, [submit]), msg]);
