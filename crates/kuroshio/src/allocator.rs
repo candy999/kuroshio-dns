@@ -13,6 +13,8 @@
 //!   使用者自己設了環境變數 `MIMALLOC_PURGE_DELAY` 時照他的。
 //! - **整理**（[`collect`]）：`mi_collect(true)`，把這個執行緒手上的空頁與所有排隊中的延遲歸還一次做完。
 //!   只在記憶體控制（背景工作）裡呼叫，不在查詢路徑上。
+//! - **大工作做完的執行緒自己整理**（[`collect_thread`]，3.6.1）：`mi_collect` 只整理呼叫它的那一條，
+//!   建過濾清單、讀快照這類工作放掉的頁留在做那件事的執行緒手上，所以在那條執行緒上、工作結束時呼叫一次。
 //! - **留著多少**：mimalloc 沒有便宜又不必停下其他執行緒的「已配置、正在用」的總量（正式建置不維護 `malloc` 的統計），
 //!   所以「配置器留著、沒在用的」由記憶體控制用整理前後的量測估計（見 `memgov::allocator_retained`）。
 
@@ -89,6 +91,83 @@ pub fn collect() {
     mi::collect();
 }
 
+/// 整理目前這條執行緒放掉的記憶體還給系統（3.6.1 D3；mimalloc：`mi_collect(true)`，系統的配置器什麼都不做）。
+///
+/// mimalloc 每條執行緒有自己的頁，`mi_collect` 只整理呼叫它的那一條（[`collect`] 在記憶體控制的執行緒上）：
+/// 下載、解壓、建置過濾清單、讀快照與 CDN 網域資料庫這類「一次配置很多、做完就放掉」的工作，
+/// 放掉的頁留在做那件事的執行緒手上。所以在**工作結束的同一條執行緒上**呼叫一次（`what` 是日誌用的工作名稱）。
+/// 不在查詢路徑上、不在迴圈裡每筆呼叫。前後各讀一次 RSS（`/proc/self/statm`）量效果：
+/// 還了 1 MB 以上記一行 info；量到的累計在 [`thread_released_bytes`]（`memory.allocator.threadReleasedTotalBytes`）
+pub fn collect_thread(what: &str) {
+    #[cfg(kuroshio_mimalloc)]
+    {
+        // tokio 的工作執行緒（下載、轉交在那裡做）下次閒下來時也各自整理一次（[`on_worker_park`]）
+        IDLE_COLLECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let before = crate::sysinfo::rss_bytes();
+        mi::collect();
+        let after = crate::sysinfo::rss_bytes();
+        if let (Some(b), Some(a)) = (before, after) {
+            let freed = b.saturating_sub(a);
+            note_thread_released(freed);
+            if freed >= THREAD_LOG_BYTES {
+                tracing::info!("配置器：{what}做完，這條執行緒整理後還給系統約 {} KB", freed / 1024);
+            } else {
+                tracing::debug!("配置器：{what}做完，這條執行緒整理後還給系統約 {} KB", freed / 1024);
+            }
+        }
+    }
+    #[cfg(not(kuroshio_mimalloc))]
+    let _ = what;
+}
+
+/// 要求工作執行緒閒下來時整理的次數（[`collect_thread`] 每次加一；32 位元，繞回也沒關係：只比「跟上次看到的一不一樣」）
+#[cfg(kuroshio_mimalloc)]
+static IDLE_COLLECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(kuroshio_mimalloc)]
+std::thread_local! {
+    /// 這條工作執行緒上一次整理時看到的 [`IDLE_COLLECT`]
+    static IDLE_SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// tokio 工作執行緒要睡的時候（`on_thread_park`，沒有工作可做時；3.6.1）：上一次之後有大工作做完（[`collect_thread`]），
+/// 就整理這條執行緒一次。下載過濾清單這類非同步的工作在工作執行緒上配置、做完放掉，`collect_thread` 只整理得到
+/// 剛好跑在上面的那一條。平常只多一次原子讀取與一次執行緒區域變數的比較（不配置、不拿鎖、不呼叫系統）；
+/// 每次要求每條工作執行緒最多整理一次。系統的配置器什麼都不做
+pub fn on_worker_park() {
+    #[cfg(kuroshio_mimalloc)]
+    {
+        let want = IDLE_COLLECT.load(std::sync::atomic::Ordering::Relaxed);
+        IDLE_SEEN.with(|seen| {
+            if seen.get() != want {
+                seen.set(want);
+                mi::collect();
+            }
+        });
+    }
+}
+
+/// [`collect_thread`] 還了這麼多以上才記 info（其他記 debug，不洗版）
+pub const THREAD_LOG_BYTES: u64 = 1 << 20;
+
+/// [`collect_thread`] 量到還給系統的累計（KB；32 位元 MIPS 沒有 64 位元原子操作，KB 的 u32 最多約 4 TB）
+static THREAD_RELEASED_KB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg_attr(not(kuroshio_mimalloc), allow(dead_code))]
+fn note_thread_released(bytes: u64) {
+    use std::sync::atomic::Ordering;
+    let kb = (bytes / 1024).min(u32::MAX as u64) as u32;
+    if kb > 0 {
+        // 不會到上限；到了就停在上限（不繞回 0）
+        let _ = THREAD_RELEASED_KB.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(kb)));
+    }
+}
+
+/// 執行緒自己整理（[`collect_thread`]）量到還給系統的累計（bytes）
+pub fn thread_released_bytes() -> u64 {
+    u64::from(THREAD_RELEASED_KB.load(std::sync::atomic::Ordering::Relaxed)) * 1024
+}
+
 /// 目前的延遲歸還時間（毫秒；系統的配置器是 None）
 pub fn purge_delay_ms() -> Option<i64> {
     #[cfg(kuroshio_mimalloc)]
@@ -162,6 +241,19 @@ mod tests {
         // 量不到（或是 0）照一般機器：不在不知道的時候換成最耗 CPU 的設定
         assert_eq!(purge_delay_for(None), PURGE_DELAY_MS);
         assert_eq!(purge_delay_for(Some(0)), PURGE_DELAY_MS);
+    }
+
+    /// 3.6.1：執行緒自己整理的累計（KB 的 u32，不用 64 位元原子操作）；整理、工作執行緒閒下來的整理呼叫幾次都不會出錯
+    #[test]
+    fn thread_collect_is_counted_and_harmless() {
+        let before = thread_released_bytes();
+        note_thread_released(3 << 20);
+        note_thread_released(512);
+        assert!(thread_released_bytes() >= before + (3 << 20), "未滿 1 KB 的不算，其他照加");
+        collect_thread("測試");
+        on_worker_park();
+        on_worker_park();
+        assert!(thread_released_bytes() >= before + (3 << 20));
     }
 
     #[test]

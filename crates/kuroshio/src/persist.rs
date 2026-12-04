@@ -753,14 +753,39 @@ impl Persister {
         }
     }
 
-    /// 可用空間比「保留 + 遲滯」少多少（bytes；在線以上、量不到是 0）。定時登記快照之前問一次，
-    /// 不夠時先請 CDN 網域資料讓位（`Cdn::yield_space`，3.6.1），過濾清單的本機副本排在後面
+    /// 可用空間比「保留 + 遲滯」＋「最大一份可重建檔要的空間」少多少（bytes；夠的時候、量不到是 0）。
+    /// 寫快照之前問一次（定時寫、停止、重新載入、手動儲存、匯出備份、移出 CDN 冷資料；`app::yield_cdn_for_write`），
+    /// 不夠時先請 CDN 網域資料讓位（`Cdn::yield_space`，3.6.1），過濾清單的本機副本排在後面。
+    ///
+    /// 可重建檔（統計、常用網域……）寫的時候要「寫完還在保留 + 遲滯以上」（[`Persister::room_for`]）：
+    /// 只看「保留 + 遲滯」的話，可用空間在線上一點點時不會讓位，寫統計時就先刪了清單副本（3.5.3 D3 停止時）。
+    /// 每份的大小用待寫的內容，沒有待寫的用上次寫的大小（之後很可能再寫一份差不多大的）
     pub fn space_shortfall(&mut self) -> u64 {
         if let Some(t) = space::total_bytes(&self.dir) {
             self.fs_total = Some(t);
         }
         let line = self.reserve().keep_line();
-        (self.free_probe)(&self.dir).map_or(0, |free| line.saturating_sub(free))
+        let largest = self
+            .entries
+            .iter()
+            .filter(|(k, _)| self.tier_of_name(k) == Tier::Rebuildable)
+            .map(|(_, e)| Self::size_of(e))
+            .max()
+            .unwrap_or(0);
+        // 同 room_for：暫存檔寫好才改名，寫的期間新舊兩份並存
+        let write = if largest > 0 { largest.max(4096) + 64 * 1024 } else { 0 };
+        (self.free_probe)(&self.dir).map_or(0, |free| (line + write).saturating_sub(free))
+    }
+
+    /// 這一份快照屬於哪一級（看磁碟上的名稱，[`space::tier_of`]）
+    fn tier_of_name(&self, name: &str) -> Tier {
+        let stored = self.stored(name);
+        let rel = stored
+            .strip_prefix(&self.dir)
+            .unwrap_or(&stored)
+            .to_string_lossy()
+            .replace('\\', "/");
+        space::tier_of(&rel)
     }
 
     /// 這一輪 CDN 網域資料有沒有為了空間讓位（忘掉了一些網域，變小的分片跟著這一輪寫出）。
@@ -845,12 +870,7 @@ impl Persister {
     fn room_for(&mut self, name: &str, size: u64) -> bool {
         let Some(free) = (self.free_probe)(&self.dir) else { return true };
         let stored = self.stored(name);
-        let rel = stored
-            .strip_prefix(&self.dir)
-            .unwrap_or(&stored)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let tier = space::tier_of(&rel);
+        let tier = self.tier_of_name(name);
         // 暫存檔寫好才改名：寫的期間新舊兩份並存
         let need = size.max(4096) + 64 * 1024;
         let line = self.reserve().keep_line();

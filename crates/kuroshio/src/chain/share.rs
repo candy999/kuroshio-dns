@@ -277,6 +277,8 @@ impl ShareCache {
         let f = move || {
             me.rebuild_now(now);
             me.building.store(false, Ordering::SeqCst);
+            // 3.6.1：壓縮評測結果與 CDN 資料的暫存在這條執行緒上放掉，做完整理一次
+            crate::allocator::collect_thread("建置給下游的共用資料");
         };
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {

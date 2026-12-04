@@ -999,7 +999,8 @@ pub const ALLOC_REFRESH_SECS: u64 = 600;
 pub const ALLOC_PRESSED_SECS: u64 = 60;
 /// 記憶體控制啟動後這麼久之內的整理不定基準（秒；3.6.1）。開機工作（讀狀態檔、建過濾清單、載入 CDN 網域資料庫、
 /// 開機預熱：2,000 個名稱每秒 5～20 筆最多約 7 分鐘）還在進行時，「其他」只有程式本身，之後長出來的真正資料都會被算成
-/// 配置器留著的（D3 實機：開機時顯示 33 MB、20 分鐘後 0.3 MB，RSS 沒變）。之後第一次整理（寬裕時 10 分鐘一次）才定
+/// 配置器留著的（D3 實機：開機時顯示 33 MB、20 分鐘後 0.3 MB，RSS 沒變）。滿這麼久的那一輪就整理一次、定基準
+/// （[`Governor::allocator_due`]；3.6.1 測試版要等下一次定時整理）
 pub const ALLOC_BASE_AFTER_SECS: u64 = 600;
 
 /// 配置器留著、沒在用的估計（bytes）。mimalloc 沒有便宜又不必停下其他執行緒的「正在用」的總量
@@ -1221,7 +1222,8 @@ impl Governor {
     }
 
     /// 該不該順便整理配置器（這一輪沒有讓出時）：寬裕時每 [`ALLOC_REFRESH_SECS`] 秒、不寬裕時每 [`ALLOC_PRESSED_SECS`] 秒；
-    /// 還沒整理過就整理（第一次量基準）
+    /// 還沒整理過就整理（第一次量基準）。開機滿 [`ALLOC_BASE_AFTER_SECS`] 秒、還沒定過基準時那一輪就整理一次並定基準
+    /// （3.6.1：以前要等下一次定時整理才定）
     fn allocator_due(&self, now: u64) -> bool {
         if !self.has_allocator() {
             return false;
@@ -1232,7 +1234,8 @@ impl Governor {
         } else {
             ALLOC_PRESSED_SECS
         };
-        i.alloc.at == 0 || now.saturating_sub(i.alloc.at) >= every
+        let base_due = i.alloc.base_at == 0 && now >= self.started.saturating_add(ALLOC_BASE_AFTER_SECS);
+        i.alloc.at == 0 || base_due || now.saturating_sub(i.alloc.at) >= every
     }
 
     /// 不寬裕的時候也可以先恢復的一步（3.5.1 N1）：只在「真的不足」時才做的步驟（[`Step::min_state`] 是不足：
@@ -1946,10 +1949,12 @@ impl Governor {
                 "name": crate::allocator::NAME,
                 "purgeDelayMs": crate::allocator::purge_delay_ms(),
                 "lastCollectAt": (i.alloc.at > 0).then(|| steady_to_wall_ms(i.alloc.at)),
-                // 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的（開機 10 分鐘後第一次整理；之後每次整理重定）；null = 還沒有
+                // 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的（開機滿 10 分鐘的那一輪整理時；之後每次整理重定）；null = 還沒有
                 "baseAt": (i.alloc.base_at > 0).then(|| steady_to_wall_ms(i.alloc.base_at)),
                 "lastReleasedBytes": i.alloc.released,
                 "releasedTotalBytes": i.alloc.released_total,
+                // 3.6.1：大工作做完的執行緒自己整理（`allocator::collect_thread`）量到還給系統的累計
+                "threadReleasedTotalBytes": crate::allocator::thread_released_bytes(),
             });
         }
         out
@@ -2163,10 +2168,16 @@ async fn evict_cdn(
         let _low = crate::app::LowPriority::enter();
         // 先寫出：移出的只會是已經在磁碟上、之後沒變過的分片（登記與移出期間不會有新的登記）
         let _g = crate::app::STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 3.6.1：寫出時空間不夠，先請 CDN 讓位，再刪過濾清單的本機副本
+        crate::app::yield_cdn_for_write_locked(&p, Some(&cdn), None);
         crate::app::stage_sources_locked(&p, &sources);
         let mut pg = p.lock().unwrap();
         pg.flush_all(crate::persist::now_secs())?;
-        Ok(cdn.evict_coldest(target, protect_ms, &|rel| !pg.is_pending(rel)))
+        let r = cdn.evict_coldest(target, protect_ms, &|rel| !pg.is_pending(rel));
+        drop(pg);
+        // 3.6.1：寫分片（序列化、壓縮）與移出的暫存在這條執行緒上放掉，做完整理一次
+        crate::allocator::collect_thread("移出 CDN 冷資料");
+        Ok(r)
     })
     .await?
 }
@@ -2289,7 +2300,13 @@ impl Step for CdnStep {
         Box::pin(async move {
             let cdn = self.cdn.clone();
             let max = (room as u128 * 10 / 13).min(usize::MAX as u128) as usize;
-            let r = tokio::task::spawn_blocking(move || cdn.restore_cold_upto(max)).await?;
+            let r = tokio::task::spawn_blocking(move || {
+                let r = cdn.restore_cold_upto(max);
+                // 3.6.1：讀回分片（解壓縮、解析）的暫存在這條執行緒上放掉，做完整理一次
+                crate::allocator::collect_thread("讀回 CDN 冷資料");
+                r
+            })
+            .await?;
             let left = self.cdn.evicted_count();
             {
                 let mut b = self.bytes.lock().unwrap();
@@ -4191,6 +4208,7 @@ mod tests {
         assert_eq!(st["allocator"]["lastReleasedBytes"], 2 * MB);
         assert_eq!(st["allocator"]["releasedTotalBytes"], 2 * MB);
         assert_eq!(st["allocator"]["name"], crate::allocator::NAME);
+        assert!(st["allocator"]["threadReleasedTotalBytes"].is_u64());
         // 之後 RSS 長到 89 MB、分項長了 3 MB：配置器留著（估計）6 MB，「其他」扣掉它
         *size.lock().unwrap() = 33 * MB;
         *m.lock().unwrap() = mem(89, 900);
@@ -4458,13 +4476,20 @@ mod tests {
         assert!(st["sizes"]["allocatorRetainedBytes"].is_null(), "還沒有基準：{}", st["sizes"]);
         assert_eq!(st["sizes"]["otherBytes"], 40 * MB, "沒有基準時全部算在「其他」");
         assert!(st["allocator"]["baseAt"].is_null());
-        // 10 分鐘後（寬裕時的定時整理）：定基準
-        g.tick(mem(53, 900), 1000 + ALLOC_BASE_AFTER_SECS + 1).await;
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // 開機 5 分鐘：不整理（寬裕時 10 分鐘一次），還是沒有基準
+        g.tick(mem(53, 900), 1000 + 300).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // 3.6.1：滿 10 分鐘的那一輪馬上整理並定基準。上一次整理在開機後 1 秒，離定時整理還差 1 秒：
+        // 以前要等下一次定時整理（D3 開機 20 分鐘還是 null）
+        g.tick(mem(53, 900), 1000 + ALLOC_BASE_AFTER_SECS).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "滿 10 分鐘就整理");
         g.inner.lock().unwrap().last = mem(53, 900);
         let st = g.status_json();
         assert_eq!(st["sizes"]["allocatorRetainedBytes"], 0);
         assert!(st["allocator"]["baseAt"].is_u64());
+        // 定過基準之後照定時整理（不會每一輪都整理）
+        g.tick(mem(53, 900), 1000 + ALLOC_BASE_AFTER_SECS + 30).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         // 之後多出來的才算
         g.inner.lock().unwrap().last = mem(57, 900);
         assert_eq!(g.status_json()["sizes"]["allocatorRetainedBytes"], 4 * MB);
