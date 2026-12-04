@@ -825,6 +825,8 @@ ip-api 查不到（離線、被限速）時只靠 `tw-ip.json` 與延遲，功�
 - 埠是 0 的（測試）不進表。
 - 範圍：一般 DNS（UDP／TCP 53）、DoT 與 DoH 的 TCP 監聽、管理介面。QUIC（DoQ／DoH3）：socket 一樣可以留著，新的 quinn `Endpoint` 建在複製的 socket 上；進行中的 QUIC 連線照舊會斷（跟現在一樣），這一點不是這次的目標。HTTP.sys 模式不適用。
 - 啟動失敗改回上一份設定時 socket 還在表裡，不受影響。
+- Windows（3.6.2）：監聽是獨佔綁定（`SO_EXCLUSIVEADDRUSE`，規格 07 第 4 節）。複製品是同一個核心 socket，重新載入不重新綁定；
+  設定頁（管理介面）在 Windows 上也進表。上一輪留著、這一輪沒人要、跟新位址重疊的項目在綁定之前先關掉（Unix 照舊：綁不上才關）。
 
 ### 7.3 交接的順序（3.5.1）
 

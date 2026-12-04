@@ -730,7 +730,8 @@ mipsel（QEMU user-mode，客體 RSS，各一次）：
 
 - 使用者自己設了環境變數 `MIMALLOC_PURGE_DELAY` 時照他的（對照實驗用）。其他 `MIMALLOC_*` 環境變數 mimalloc 自己會讀。
 - 啟動日誌一行，例如「配置器：mimalloc，實體記憶體 128 MB ≤ 256 MB，空頁 10 ms 後就還給系統」（3.6.0 的實驗版寫「mimalloc（實驗版）」）。
-  核心有透明大頁、但 `prctl` 失敗時後面多一句「；關不掉透明大頁（prctl 失敗），可能多用幾 MB」。核心沒有透明大頁（`/sys/kernel/mm/transparent_hugepage/enabled`
+  核心有透明大頁、但 `prctl` 失敗時後面多一句「；關不掉透明大頁（prctl 失敗），可能多用幾 MB」；3.6.2 起失敗原因是 `EINVAL`／`ENOSYS`
+  （這個核心或環境不支援，例如 QEMU user-mode：讀到的是主機的設定檔，但 QEMU 不支援這個 `prctl`）時改寫「；這個核心或環境不支援關掉透明大頁，略過」。核心沒有透明大頁（`/sys/kernel/mm/transparent_hugepage/enabled`
   不存在，例如 MIPS、Padavan 的 3.4 核心）或設成 `never` 時不呼叫 `prctl`，也不多寫。
 
 ### 15.4 記憶體控制整理配置器

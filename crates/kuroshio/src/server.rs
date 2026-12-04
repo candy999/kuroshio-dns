@@ -6,7 +6,7 @@ use crate::acl::Acl;
 use crate::ipfilter::Kind;
 use crate::resolver::{Ctx, Resolver};
 use anyhow::{Context, Result};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Protocol, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -199,15 +199,15 @@ impl Serving {
     }
 }
 
-fn bind_socket(addr: SocketAddr, ty: Type, proto: Protocol) -> std::io::Result<Socket> {
-    let s = Socket::new(Domain::for_address(addr), ty, Some(proto))?;
-    if addr.is_ipv6() {
-        s.set_only_v6(true)?; // 0.0.0.0 與 :: 可以同時綁同一個埠
-    }
-    s.set_reuse_address(true)?;
-    s.set_nonblocking(true)?;
-    s.bind(&addr.into())?;
-    Ok(s)
+/// 一般 DNS 的監聽 socket：Unix 設 SO_REUSEADDR（同以前），Windows 獨佔綁定（3.6.2，`listensock`）。
+/// `retry`：固定的埠在 Windows 上綁不上時重試、退回一般綁定（埠 0 的配對不重試：換一個埠）
+fn bind_socket(addr: SocketAddr, ty: Type, proto: Protocol, backlog: Option<i32>, retry: bool) -> std::io::Result<Socket> {
+    let o = crate::listensock::Opts {
+        unix_reuse: true,
+        backlog,
+        retry,
+    };
+    crate::listensock::bind(addr, ty, proto, o)
 }
 
 impl Server {
@@ -231,12 +231,13 @@ impl Server {
     /// 固定的埠：UDP 與 TCP 各自經過 `listenbank`（重新載入時沿用上一輪的核心 socket，不拒絕連線）
     fn bind_banked(addr: SocketAddr) -> Result<(std::net::UdpSocket, std::net::TcpListener)> {
         use crate::listenbank;
-        let udp = listenbank::udp("plain", addr, || Ok(bind_socket(addr, Type::DGRAM, Protocol::UDP)?.into()))
-            .with_context(|| format!("UDP 綁定 {addr} 失敗"))?;
+        let udp = listenbank::udp("plain", addr, || {
+            Ok(bind_socket(addr, Type::DGRAM, Protocol::UDP, None, true)?.into())
+        })
+        .with_context(|| format!("{addr}（UDP）綁不上"))?;
+        // 放進表之前就要 listen：空窗期間的連線才進得了 accept 佇列
         let tcp = listenbank::tcp("plain", addr, || {
-            let ts = bind_socket(addr, Type::STREAM, Protocol::TCP)?;
-            ts.listen(256)?; // 放進表之前就要 listen：空窗期間的連線才進得了 accept 佇列
-            Ok(ts.into())
+            Ok(bind_socket(addr, Type::STREAM, Protocol::TCP, Some(256), true)?.into())
         });
         match tcp {
             Ok(tcp) => Ok((udp, tcp)),
@@ -244,7 +245,7 @@ impl Server {
                 // TCP 綁不起來：這個位址整個略過（同以前）。UDP 不能留著沒人讀，交給 sweep 關掉
                 drop(udp);
                 listenbank::unuse("plain", listenbank::Proto::Udp, addr);
-                Err(anyhow::Error::from(e).context(format!("TCP 綁定 {addr} 失敗")))
+                Err(anyhow::Error::from(e).context(format!("{addr}（TCP）綁不上")))
             }
         }
     }
@@ -258,19 +259,19 @@ impl Server {
         let mut udp_first = true;
         let (udp, ts) = loop {
             let attempt = if udp_first {
-                let us = bind_socket(addr, Type::DGRAM, Protocol::UDP).with_context(|| format!("UDP 綁定 {addr} 失敗"))?;
+                let us = bind_socket(addr, Type::DGRAM, Protocol::UDP, None, false).with_context(|| format!("{addr}（UDP）綁不上"))?;
                 let port = us.local_addr()?.as_socket().map(|a| a.port()).unwrap_or(0);
                 let tcp_addr = SocketAddr::new(addr.ip(), port);
-                bind_socket(tcp_addr, Type::STREAM, Protocol::TCP)
+                bind_socket(tcp_addr, Type::STREAM, Protocol::TCP, None, false)
                     .map(|ts| (us, ts))
-                    .with_context(|| format!("TCP 綁定 {tcp_addr} 失敗"))
+                    .with_context(|| format!("{tcp_addr}（TCP）綁不上"))
             } else {
-                let ts = bind_socket(addr, Type::STREAM, Protocol::TCP).with_context(|| format!("TCP 綁定 {addr} 失敗"))?;
+                let ts = bind_socket(addr, Type::STREAM, Protocol::TCP, None, false).with_context(|| format!("{addr}（TCP）綁不上"))?;
                 let port = ts.local_addr()?.as_socket().map(|a| a.port()).unwrap_or(0);
                 let udp_addr = SocketAddr::new(addr.ip(), port);
-                bind_socket(udp_addr, Type::DGRAM, Protocol::UDP)
+                bind_socket(udp_addr, Type::DGRAM, Protocol::UDP, None, false)
                     .map(|us| (us, ts))
-                    .with_context(|| format!("UDP 綁定 {udp_addr} 失敗"))
+                    .with_context(|| format!("{udp_addr}（UDP）綁不上"))
             };
             match attempt {
                 Ok(pair) => break pair,

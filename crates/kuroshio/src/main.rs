@@ -252,7 +252,7 @@ enum Cmd {
         /// 記錄類型：A、AAAA、HTTPS…或數字
         #[arg(short = 't', long, default_value = "A")]
         qtype: String,
-        /// 伺服器，寫法同上游：127.0.0.1:5336、udp://…、tcp://…
+        /// 伺服器，寫法同上游：127.0.0.1:5336、udp://…、tcp://…；也可以寫主機名稱（例如 localhost:5353、[::1]:53）
         #[arg(short, long, default_value = "127.0.0.1:53")]
         server: String,
         /// 逾時（毫秒）
@@ -1464,20 +1464,90 @@ fn qtype_num(t: &str) -> Option<u16> {
     })
 }
 
+/// `kuroshio query -s` 的伺服器（3.6.2）。IP（可以帶埠）與網址照舊（寫法同上游）；一般 DNS（沒寫協定、`udp://`、`tcp://`）
+/// 寫主機名稱時（例如 `localhost:5353`、`tcp://dns.example.net`）用系統的解析查一次。
+/// 回傳（要試的伺服器, 解析的主機名稱）：解析到的第一個位址，另一族（IPv4／IPv6）也有位址時再加上那一族的第一個
+async fn query_targets(server: &str) -> Result<(Vec<kuroshio::upstream::Upstream>, Option<String>)> {
+    use kuroshio::upstream::Upstream;
+    let s = server.trim();
+    let parsed = Upstream::parse(s);
+    if let Ok(up) = &parsed {
+        if up.supported() || !matches!(up.kind, kuroshio::upstream::Kind::Udp | kuroshio::upstream::Kind::Tcp) {
+            return Ok((vec![up.clone()], None));
+        }
+    }
+    let (scheme, authority) = match s.split_once("://") {
+        Some((sc, rest)) if parsed.is_ok() => (sc.to_ascii_lowercase(), rest.split('/').next().unwrap_or("")),
+        Some(_) => return Err(parsed.err().unwrap_or_else(|| anyhow::anyhow!("伺服器格式錯誤：{s}"))),
+        None => ("udp".to_string(), s),
+    };
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (h, tail) = rest.split_once(']').with_context(|| format!("伺服器格式錯誤（缺少 ]）：{s}"))?;
+            (h, tail.strip_prefix(':'))
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            _ => (authority, None),
+        },
+    };
+    let port: u16 = match port {
+        Some(p) => p.parse().with_context(|| format!("埠號格式錯誤：{p}"))?,
+        None => 53,
+    };
+    if host.is_empty() {
+        anyhow::bail!("伺服器缺少主機：{s}");
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("名稱解析失敗：{host}"))?
+        .collect();
+    Ok((pick_targets(&scheme, host, &addrs)?, Some(host.to_string())))
+}
+
+/// 解析到的位址裡挑要試的：第一個，再加上另一族的第一個（最多兩個）
+fn pick_targets(scheme: &str, host: &str, addrs: &[std::net::SocketAddr]) -> Result<Vec<kuroshio::upstream::Upstream>> {
+    let first = *addrs.first().with_context(|| format!("名稱解析失敗：{host} 沒有任何位址"))?;
+    let mut picked = vec![first];
+    if let Some(other) = addrs.iter().find(|a| a.is_ipv4() != first.is_ipv4()) {
+        picked.push(*other);
+    }
+    picked
+        .iter()
+        .map(|a| kuroshio::upstream::Upstream::parse(&format!("{scheme}://{a}")))
+        .collect()
+}
+
 /// 回傳結束碼：0 = 有答案，1 = 沒有答案或錯誤
 async fn query(name: &str, qtype: &str, server: &str, timeout_ms: u64) -> Result<i32> {
     let t = qtype_num(qtype).with_context(|| format!("不認識的記錄類型 {qtype}"))?;
-    let up = kuroshio::upstream::Upstream::parse(server)?;
+    let (targets, host) = query_targets(server).await?;
     let q = kuroshio_proto::build_query(0x5a5a, name, t);
-    let started = std::time::Instant::now();
-    let r = up.exchange(&q, std::time::Duration::from_millis(timeout_ms)).await?;
+    let mut started = std::time::Instant::now();
+    let mut answer = None;
+    for (i, up) in targets.iter().enumerate() {
+        started = std::time::Instant::now();
+        match up.exchange(&q, std::time::Duration::from_millis(timeout_ms)).await {
+            Ok(r) => {
+                answer = Some((up, r));
+                break;
+            }
+            // 主機名稱解析出 IPv4 與 IPv6：第一個沒回應就試另一族
+            Err(e) if i + 1 < targets.len() => eprintln!("{} 沒有回應（{e:#}），改試 {}", up.id, targets[i + 1].id),
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((up, r)) = answer else {
+        anyhow::bail!("沒有可以查詢的伺服器：{server}");
+    };
     let h = kuroshio_proto::header(&r)?;
     let ans = kuroshio_proto::answers(&r)?;
     println!(
-        "{} {} @{}：rcode {}，{} 筆答案，{} ms",
+        "{} {} @{}{}：rcode {}，{} 筆答案，{} ms",
         name,
         qtype.to_uppercase(),
         up.id,
+        host.map(|h| format!("（{h}）")).unwrap_or_default(),
         h.rcode,
         ans.len(),
         started.elapsed().as_millis()
@@ -2556,5 +2626,78 @@ mod tests {
         let d = super::default_log_directives("info");
         assert_eq!(d, "info,quinn_proto=error,quinn=warn,quinn_udp=error");
         assert!(tracing_subscriber::EnvFilter::try_new(&d).is_ok());
+    }
+
+    /// 3.6.2：`query -s` 可以寫主機名稱（系統解析；測試用 localhost）。IP 與網址照舊
+    #[tokio::test]
+    async fn query_server_accepts_host_names() {
+        let ids = |v: &[kuroshio::upstream::Upstream]| v.iter().map(|u| u.id.clone()).collect::<Vec<_>>();
+        // IP、網址照舊，不解析
+        let (v, host) = super::query_targets("192.0.2.1").await.unwrap();
+        assert_eq!((ids(&v), host), (vec!["udp://192.0.2.1:53".to_string()], None));
+        let (v, _) = super::query_targets("[2001:db8::1]:5353").await.unwrap();
+        assert_eq!(ids(&v), ["udp://[2001:db8::1]:5353"]);
+        let (v, _) = super::query_targets("tls://dns.example.net").await.unwrap();
+        assert_eq!(ids(&v), ["tls://dns.example.net:853"], "加密上游的主機名稱照舊由上游自己解析");
+        // 主機名稱：解析成位址，埠號照寫的
+        for (spec, scheme, port) in [
+            ("localhost", "udp", 53),
+            ("localhost:5353", "udp", 5353),
+            ("udp://localhost:5354", "udp", 5354),
+            ("tcp://localhost", "tcp", 53),
+        ] {
+            let (v, host) = super::query_targets(spec).await.unwrap_or_else(|e| panic!("{spec}：{e:#}"));
+            assert_eq!(host.as_deref(), Some("localhost"));
+            assert!(!v.is_empty() && v.len() <= 2, "{spec}：{:?}", ids(&v));
+            for u in &v {
+                assert!(u.supported(), "{spec}：解析成 IP 了：{}", u.id);
+                assert!(u.id.starts_with(&format!("{scheme}://")), "{}", u.id);
+                assert!(u.id.ends_with(&format!(":{port}")), "{}", u.id);
+                let ip: std::net::IpAddr = u.host.parse().unwrap();
+                assert!(ip.is_loopback(), "{}", u.id);
+            }
+        }
+        assert!(super::query_targets("localhost:abc").await.is_err());
+        assert!(super::query_targets("ftp://localhost").await.is_err());
+    }
+
+    /// 解析到的位址：第一個、再加另一族的第一個；沒有位址時講清楚是名稱解析失敗
+    #[test]
+    fn query_server_picks_both_families() {
+        let a = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let v = super::pick_targets(
+            "udp",
+            "dns.example.net",
+            &[a("[2001:db8::1]:53"), a("[2001:db8::2]:53"), a("192.0.2.1:53")],
+        )
+        .unwrap();
+        let ids: Vec<_> = v.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(ids, ["udp://[2001:db8::1]:53", "udp://192.0.2.1:53"]);
+        let v = super::pick_targets("tcp", "dns.example.net", &[a("192.0.2.1:53"), a("192.0.2.2:53")]).unwrap();
+        assert_eq!(v.len(), 1);
+        let e = super::pick_targets("udp", "dns.example.net", &[]).unwrap_err();
+        assert!(format!("{e:#}").contains("名稱解析失敗"), "{e:#}");
+    }
+
+    /// 用主機名稱實際查一次：假的一般 DNS 只聽 127.0.0.1，localhost 先解析成 ::1 的話第一個沒回應、改試 IPv4
+    #[tokio::test]
+    async fn query_by_host_name_reaches_server() {
+        use kuroshio_proto::message::{Message, Record};
+        let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = u.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((len, from)) = u.recv_from(&mut buf) {
+                let Ok(m) = Message::parse(&buf[..len]) else { continue };
+                let Some(q) = m.questions.first().cloned() else { continue };
+                let mut r = Message::response_to(&m, 0);
+                r.answers.push(Record::a(&q.name, 60, "192.0.2.10".parse().unwrap()));
+                let _ = u.send_to(&r.encode(), from);
+            }
+        });
+        let code = super::query("www.example.com", "A", &format!("localhost:{port}"), 1000)
+            .await
+            .unwrap();
+        assert_eq!(code, 0, "有答案");
     }
 }

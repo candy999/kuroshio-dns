@@ -180,6 +180,16 @@ pub fn purge_delay_ms() -> Option<i64> {
     }
 }
 
+/// `prctl(PR_SET_THP_DISABLE)` 失敗時接在啟動日誌後面的說明（3.6.2）。EINVAL／ENOSYS 是這個核心或環境不支援
+/// （例如 CI 用的 QEMU user-mode：讀到的透明大頁設定是主機的檔案，但 QEMU 不支援這個 prctl），不是出錯
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(kuroshio_mimalloc, test)))]
+fn thp_fail_note(errno: Option<i32>) -> &'static str {
+    match errno {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => "；這個核心或環境不支援關掉透明大頁，略過",
+        _ => "；關不掉透明大頁（prctl 失敗），可能多用幾 MB",
+    }
+}
+
 #[cfg(kuroshio_mimalloc)]
 mod mi {
     use libmimalloc_sys as sys;
@@ -220,7 +230,7 @@ mod mi {
             // SAFETY: PR_SET_THP_DISABLE 只設定這個行程的旗標，不碰任何記憶體；失敗（很舊的核心）時照舊執行
             let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
             if r != 0 {
-                return "；關不掉透明大頁（prctl 失敗），可能多用幾 MB";
+                return super::thp_fail_note(std::io::Error::last_os_error().raw_os_error());
             }
         }
         ""
@@ -241,6 +251,18 @@ mod tests {
         // 量不到（或是 0）照一般機器：不在不知道的時候換成最耗 CPU 的設定
         assert_eq!(purge_delay_for(None), PURGE_DELAY_MS);
         assert_eq!(purge_delay_for(Some(0)), PURGE_DELAY_MS);
+    }
+
+    /// 3.6.2：QEMU user-mode（CI 的 aarch64、mipsel）不支援 PR_SET_THP_DISABLE，回 EINVAL：說不支援、略過，不說失敗
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn thp_unsupported_is_not_a_failure() {
+        for errno in [libc::EINVAL, libc::ENOSYS] {
+            let note = thp_fail_note(Some(errno));
+            assert!(note.contains("不支援") && !note.contains("失敗"), "{note}");
+        }
+        assert!(thp_fail_note(Some(libc::EPERM)).contains("prctl 失敗"));
+        assert!(thp_fail_note(None).contains("prctl 失敗"));
     }
 
     /// 3.6.1：執行緒自己整理的累計（KB 的 u32，不用 64 位元原子操作）；整理、工作執行緒閒下來的整理呼叫幾次都不會出錯
