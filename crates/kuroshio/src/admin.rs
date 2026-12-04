@@ -790,7 +790,15 @@ async fn backup_import(st: &Arc<AppState>, req: &Req) -> Response {
     }
     // 解壓縮檢查與寫檔是同步的工作：放到 blocking 執行緒，不卡住其他請求
     let (loc, body) = (st.backup.clone(), req.body.clone());
-    let preview = match tokio::task::spawn_blocking(move || crate::backup::stage_pending(&loc, &body, mode)).await {
+    let preview = match tokio::task::spawn_blocking(move || {
+        let r = crate::backup::stage_pending(&loc, &body, mode);
+        drop(body);
+        // 3.6.1：解壓縮檢查的暫存在這條執行緒上放掉，做完整理一次
+        crate::allocator::collect_thread("檢查匯入的備份");
+        r
+    })
+    .await
+    {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => return bad(&format!("{e:#}"), 400),
         Err(e) => return bad(&format!("{e}"), 500),

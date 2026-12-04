@@ -1420,6 +1420,8 @@ pub fn file_name(kind: Kind) -> String {
 
 /// 服務執行中：先把記憶體裡的狀態寫出（使用者自己按的，寫一次 Flash 沒關係），再從磁碟組出備份
 pub fn export_running(st: &crate::app::AppState, kind: Kind) -> Vec<u8> {
+    // 3.6.1：空間不夠時先請 CDN 讓位，再刪清單副本
+    crate::app::yield_cdn_for_write(&st.persister, st.resolver.cdn().as_deref(), Some(crate::app::WRITE_YIELD_MAX));
     crate::app::stage_hot_names(&st.resolver, &st.persister, st.warm_names);
     crate::app::stage_sources(&st.persister, &st.snap_sources);
     if let Err(e) = st.persister.lock().unwrap().flush_all(crate::persist::now_secs()) {

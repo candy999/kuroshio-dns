@@ -1584,9 +1584,16 @@ impl Cdn {
     /// 要忘幾筆照實際量到的每筆大小換算 `short`。分批拿鎖。驗證成功過的、問過 2 次以上的、手動策略的不動。
     /// 回傳（忘掉幾筆，改了幾片）
     pub fn yield_space(&self, short: u64) -> (usize, usize) {
+        self.yield_space_within(short, None)
+    }
+
+    /// 同 [`Cdn::yield_space`]，最多做到 `deadline`（3.6.1：停止、重新載入時最多 1 秒，不讓關機變慢）。
+    /// 到了就停在那一批（拿鎖的單位）：已經忘掉的照算，剩下的不做
+    pub fn yield_space_within(&self, short: u64, deadline: Option<std::time::Instant>) -> (usize, usize) {
         if short == 0 {
             return (0, 0);
         }
+        let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         let (n, total) = {
             let st = self.state();
             (st.db.shards, st.db.total_entries())
@@ -1609,22 +1616,22 @@ impl Cdn {
                     *j = st.db.space_junk_in(i);
                 }
             }
-            true
+            !late()
         });
         let pick = self.state().db.space_yield_pick(&junk);
-        if pick.is_empty() {
+        if pick.is_empty() || late() {
             return (0, 0);
         }
         let mut forgot = 0;
         let mut touched = 0;
         self.in_batches(|st, r| {
             if !pick.iter().any(|i| r.contains(i)) {
-                return true;
+                return !late();
             }
             let (f, k) = st.db.space_yield_in(&pick, r, &mut left);
             forgot += f;
             touched += k;
-            left > 0
+            left > 0 && !late()
         });
         if forgot > 0 {
             let total = self

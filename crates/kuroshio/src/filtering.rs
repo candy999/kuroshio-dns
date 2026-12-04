@@ -341,7 +341,10 @@ impl BgBuild {
         let (tx, rx) = tokio::sync::mpsc::channel(BUILD_QUEUE);
         let done = tokio::task::spawn_blocking(move || {
             let _low = crate::app::LowPriority::enter();
-            bg_main(opts, reserve, rx)
+            let f = bg_main(opts, reserve, rx);
+            // 3.6.1：解析、解壓縮、排序的暫存都在這條執行緒上放掉，做完整理一次（mimalloc 只整理呼叫的那一條）
+            crate::allocator::collect_thread("建置過濾清單");
+            f
         });
         BgBuild {
             tx,
@@ -2234,12 +2237,18 @@ impl FilterService {
         drop(tokio::task::spawn_blocking(move || {
             let _low = crate::app::LowPriority::enter();
             drop(old);
+            crate::allocator::collect_thread("換下舊的過濾清單");
         }));
         *self.validators.lock().unwrap() = validators;
         *self.missing.lock().unwrap() = no_copy;
-        let mut status = self.status.lock().unwrap();
-        status["updatedAt"] = json!(crate::persist::now_secs() * 1000);
-        status["errors"] = json!(errors);
+        {
+            let mut status = self.status.lock().unwrap();
+            status["updatedAt"] = json!(crate::persist::now_secs() * 1000);
+            status["errors"] = json!(errors);
+        }
+        // 3.6.1：下載（HTTP、解壓縮的緩衝、湊成一段段交給建置執行緒的內容）是在這條工作執行緒上配置的，
+        // 建好之後整理一次（建置執行緒那邊自己整理，[`BgBuild::start`]）
+        crate::allocator::collect_thread("更新過濾清單");
         Ok((before, after))
     }
 

@@ -1304,10 +1304,14 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
         Some(h) => (Some(h.db), h.files),
         None => (None, Vec::new()),
     };
-    let cdn =
-        tokio::task::spawn_blocking(move || kuroshio_cdn::Cdn::load_adopting(&c2, paths, net, &|rel| p2.lock().unwrap().load(rel), db))
-            .await
-            .ok()?;
+    let cdn = tokio::task::spawn_blocking(move || {
+        let c = kuroshio_cdn::Cdn::load_adopting(&c2, paths, net, &|rel| p2.lock().unwrap().load(rel), db);
+        // 3.6.1：解壓縮、解析分片的暫存在這條執行緒上放掉，做完整理一次
+        crate::allocator::collect_thread("載入 CDN 網域資料庫");
+        c
+    })
+    .await
+    .ok()?;
     if cdn.adopted_db() {
         persister.lock().unwrap().adopt_written(files);
     }
@@ -1381,7 +1385,11 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
     periodic(Duration::from_secs(120), Duration::from_secs(3600), |c| {
         Box::pin(async move {
             // 3.5.1：分批走過全部網域、批與批之間會停一下：放在 blocking 執行緒上
-            let _ = tokio::task::spawn_blocking(move || c.recheck()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                c.recheck();
+                crate::allocator::collect_thread("CDN 定時複驗");
+            })
+            .await;
         })
     });
     spawn_wan_subnet(resolver.clone(), 5, false);
@@ -1576,7 +1584,11 @@ fn spawn_maintenance(r: Arc<Resolver>, legacy: bool) {
                 if critical && !was_critical {
                     if let Some(c) = r.cdn() {
                         // 3.5.1：分批淘汰、批與批之間會停一下讓查詢拿鎖：放在 blocking 執行緒上，不佔查詢的工作執行緒
-                        let _ = tokio::task::spawn_blocking(move || c.shrink(0.7)).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            c.shrink(0.7);
+                            crate::allocator::collect_thread("CDN 網域資料庫淘汰");
+                        })
+                        .await;
                     }
                 }
                 was_critical = critical;
@@ -1729,6 +1741,8 @@ impl AppState {
 
     /// 同 [`AppState::flush_now`]，另外回傳寫入的 bytes（管理 API 的 `POST /api/persist/flush`）
     pub fn flush_counted(&self) -> std::io::Result<(usize, u64)> {
+        // 3.6.1：空間不夠時先請 CDN 讓位，再刪清單副本（最多 1 秒）
+        yield_cdn_for_write(&self.persister, self.resolver.cdn().as_deref(), Some(WRITE_YIELD_MAX));
         stage_hot_names(&self.resolver, &self.persister, self.warm_names);
         stage_sources(&self.persister, &self.snap_sources);
         self.persister.lock().unwrap().flush_all_counted(crate::persist::now_secs())
@@ -1923,6 +1937,13 @@ impl Started {
         }
         // 記下寫了幾份、多少、花多久：整合方可以依這個決定停止服務時要等多久
         let t0 = Instant::now();
+        // 3.6.1：空間不夠時先請 CDN 讓位（忘掉只問過一次、沒有驗證成功的網域，變小的分片跟著這次寫出），
+        // 再刪過濾清單的本機副本。最多 1 秒（算在寫快照的時限裡），到了就照原本的順序（3.5.3 D3 停止時先刪了清單副本）
+        yield_cdn_for_write(
+            &self.state.persister,
+            self.state.resolver.cdn().as_deref(),
+            Some(WRITE_YIELD_MAX.min(budget)),
+        );
         stage_hot_names(&self.state.resolver, &self.state.persister, self.state.warm_names);
         stage_sources(&self.state.persister, &self.state.snap_sources);
         // 準備快照內容（序列化）花掉的時間也算在上限裡
@@ -2242,6 +2263,31 @@ fn cdn_source(c: Arc<kuroshio_cdn::Cdn>) -> SnapSource {
 /// （登記會把分片的變動取走，取走之後到寫出之前，記憶體裡的才是最新的）
 pub static STAGE_LOCK: Mutex<()> = Mutex::new(());
 
+/// 停止、重新載入、手動儲存、匯出備份時 CDN 讓位最多花多久（3.6.1）：到了就停，照原本的順序刪
+/// （日誌 → 過濾清單的本機副本 → 可重建），不讓關機變慢
+pub const WRITE_YIELD_MAX: Duration = Duration::from_secs(1);
+
+/// 寫快照之前：空間不夠（[`Persister::space_shortfall`]）時先請 CDN 網域資料讓位（`Cdn::yield_space`：只忘掉只問過一次、
+/// 沒有驗證成功的網域，有上限、分批拿鎖；3.6.1，規格 05 第 5.6 節）。這一輪有讓位、可用空間還在保留量以上時，
+/// 寫的時候不刪過濾清單的本機副本與可重建的檔（[`Persister::set_cdn_yielding`]）；CDN 讓不出來、時間到了就照原本的順序。
+/// 定時寫、停止、重新載入、手動儲存、匯出備份、記憶體控制移出 CDN 冷資料都先做這個。
+/// 呼叫端拿著 [`STAGE_LOCK`]、在登記快照之前（變小的分片跟著這一次寫出）。回傳有沒有讓位
+pub fn yield_cdn_for_write_locked(p: &Mutex<Persister>, cdn: Option<&kuroshio_cdn::Cdn>, limit: Option<Duration>) -> bool {
+    let short = p.lock().unwrap().space_shortfall();
+    let yielding = match cdn {
+        Some(c) if short > 0 => c.yield_space_within(short, limit.map(|d| Instant::now() + d)).0 > 0,
+        _ => false,
+    };
+    p.lock().unwrap().set_cdn_yielding(yielding);
+    yielding
+}
+
+/// 同 [`yield_cdn_for_write_locked`]，自己拿 [`STAGE_LOCK`]
+pub fn yield_cdn_for_write(p: &Mutex<Persister>, cdn: Option<&kuroshio_cdn::Cdn>, limit: Option<Duration>) -> bool {
+    let _g = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    yield_cdn_for_write_locked(p, cdn, limit)
+}
+
 pub fn stage_sources(p: &Mutex<Persister>, sources: &[SnapSource]) {
     let _g = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     stage_sources_locked(p, sources);
@@ -2306,7 +2352,9 @@ fn start_governor(
     if let Some(f) = filter {
         steps.push(Box::new(memgov::ProtectedStep { filter: f.clone() }));
     }
-    let g = Arc::new(Governor::new(reserve.clone(), steps, crate::persist::now_secs()));
+    // 記憶體控制的時間都是 `steady_secs`（`tick` 也是）。3.6.1 測試版這裡給的是牆上時間（Unix 秒，比 steady_secs 大得多）：
+    // 「開機 10 分鐘後才定配置器的基準」永遠不成立，D3 的 `allocatorRetainedBytes` 一直是 null
+    let g = Arc::new(Governor::new(reserve.clone(), steps, crate::memgov::steady_secs()));
     g.restart.store(restart, std::sync::atomic::Ordering::Relaxed);
     // 用 mimalloc 時（3.6.1 起 Windows 以外的預設，3.6.0 F3）：讓出之前先整理配置器、定時重算配置器留著多少；系統的配置器不設定
     if crate::allocator::ACTIVE {
@@ -2369,21 +2417,29 @@ fn spawn_persist_loop(
                 // 只在這裡做（關機、手動儲存都不淘汰）；跟記憶體控制移出冷資料用同一把鎖，不會交錯
                 // 3.6.1：狀態目錄的空間掉到「保留 + 遲滯」以下時，CDN 網域資料先讓位（忘掉只問過一次、沒有驗證成功的網域，
                 // 變小的分片跟著這一輪寫出），過濾清單的本機副本排在後面（規格 05 第 5.6 節）
-                let short = p.lock().unwrap().space_shortfall();
-                let mut yielding = false;
-                if let Some(c) = &cdn {
+                {
                     let _g = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    c.budget_round();
-                    yielding = c.yield_space(short).0 > 0;
+                    if let Some(c) = &cdn {
+                        c.budget_round();
+                    }
+                    yield_cdn_for_write_locked(&p, cdn.as_deref(), None);
                 }
                 stage_sources(&p, &sources);
                 let mut p = p.lock().unwrap();
                 // 記憶體越多、留在記憶體越久；記憶體吃緊時提早寫出、放掉待寫內容
                 p.set_mem(mem_now(&reserve));
-                p.set_cdn_yielding(yielding);
                 p.check_space();
-                if let Err(e) = p.flush(crate::persist::now_secs()) {
-                    warn!("寫入快照失敗：{e}");
+                let wrote = match p.flush(crate::persist::now_secs()) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        warn!("寫入快照失敗：{e}");
+                        0
+                    }
+                };
+                drop(p);
+                // 3.6.1：序列化、壓縮的暫存在這條執行緒上放掉：有寫出東西的那一輪整理一次（每 5 分鐘最多一次）
+                if wrote > 0 {
+                    crate::allocator::collect_thread("寫快照");
                 }
             })
             .await;
@@ -2719,6 +2775,9 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     // 全部監聽都建立了：上一輪留著、這一輪沒用到的（設定換了位址或埠、關掉了某個協定）才關掉。
     // 啟動失敗時不會走到這裡：改回上一份設定的下一輪還用得到
     crate::listenbank::sweep();
+    // 3.6.1：讀狀態檔、快照、設定、合併匯入的備份都在這條執行緒上（`block_on` 的那一條，之後只等停止）：
+    // 放掉的暫存留在它手上的 mimalloc 頁，整理一次（系統的配置器什麼都不做）
+    crate::allocator::collect_thread("啟動（讀狀態檔與快照）");
     Ok(Started {
         encrypted,
         server,
@@ -2732,6 +2791,66 @@ pub async fn start(cfg: &Value) -> Result<Started> {
 
 #[cfg(test)]
 mod tests {
+    /// 3.6.1 D3：停止時寫快照空間不夠（3.5.3 沒有洪水也先刪了 777 KB 的清單副本）。CDN 有一次性網域可以讓時先讓位，
+    /// 清單副本不刪（可重建的統計這次先不寫，留在記憶體）；沒有 CDN（或讓不出來）照原本的順序：刪清單副本、寫統計
+    #[test]
+    fn stop_with_low_space_yields_cdn_before_list_copies() {
+        use crate::persist::{Opts, Persister, Policy, Snapshot};
+        use std::sync::Mutex;
+        // 回傳（清單副本還在、統計寫了沒）。`above`：可用空間在「保留 + 遲滯」之上多少（負的是之下）
+        let run = |tag: &str, above: i64, cdn: Option<&kuroshio_cdn::Cdn>| -> (bool, bool) {
+            let dir = std::env::temp_dir().join(format!("kuroshio-stop-yield-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("filter-lists")).unwrap();
+            let copy = dir.join("filter-lists/0a1b2c3d.txt.zst");
+            std::fs::write(&copy, vec![0; 600_000]).unwrap();
+            let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096).with_storage_reserve(0, 0, 1024));
+            let now = 7_000 * 86_400;
+            p.stage_with("stats.json", Snapshot::Bytes(vec![1; 20_000]), Opts::default(), now);
+            let r = p.reserve();
+            assert!(r.keep_line() > r.bytes + 100_000, "這個測試要「保留」與「保留 + 遲滯」之間有空間");
+            let base = (r.keep_line() as i64 + above) as u64;
+            assert!(base >= r.bytes, "都在保留量以上");
+            // 檔案系統假裝只剩 base，加上被刪掉的清單副本
+            let c2 = copy.clone();
+            p.set_free_probe(move |_| Some(base + if c2.exists() { 0 } else { 600_000 }));
+            let p = Mutex::new(p);
+            let t0 = Instant::now();
+            yield_cdn_for_write(&p, cdn, Some(WRITE_YIELD_MAX));
+            assert!(t0.elapsed() < Duration::from_secs(2), "有時間上限");
+            p.lock().unwrap().flush_for_shutdown_within(now, Duration::from_secs(10)).unwrap();
+            let out = (copy.exists(), dir.join("stats.json").exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+            out
+        };
+        let (c, _net) = crate::cdntest::cdn("stop-yield", json!({}));
+        let flood = |c: &kuroshio_cdn::Cdn| {
+            c.with_state(|st| {
+                for i in 0..3000 {
+                    st.db.touch(&format!("flood{i}.example.net"), "cloudflare", "ip", &[], &[], None);
+                }
+            })
+        };
+        flood(&c);
+        // 線以下（保留與「保留 + 遲滯」之間）：CDN 讓位，清單副本留著、統計先不寫
+        assert_eq!(run("below", -50_000, Some(&c)), (true, false), "CDN 先讓位");
+        let forgot = c.status_lite()["yieldedForSpace"].as_u64().unwrap();
+        assert!(forgot > 0, "忘掉了一次性網域");
+        // 線上一點點、但寫統計會掉到線以下（3.5.3 D3 停止時的情況）：也先讓位
+        assert_eq!(run("edge", 10_000, Some(&c)), (true, false), "寫統計之前先讓位");
+        assert!(c.status_lite()["yieldedForSpace"].as_u64().unwrap() > forgot);
+        // 沒有 CDN：照原本的順序（同 3.6.0）
+        assert_eq!(run("nocdn", -50_000, None), (false, true), "沒有 CDN：刪清單副本、寫統計");
+        assert_eq!(run("nocdn-edge", 10_000, None), (false, true));
+        // CDN 沒有一次性網域可以讓：照原本的順序
+        let (empty, _net) = crate::cdntest::cdn("stop-yield-empty", json!({}));
+        assert_eq!(run("empty", -50_000, Some(&empty)), (false, true), "CDN 讓不出來：照原本的順序");
+        // 空間夠：什麼都不刪、統計照寫，CDN 不動
+        let before = c.status_lite()["yieldedForSpace"].clone();
+        assert_eq!(run("plenty", 1 << 20, Some(&c)), (true, true));
+        assert_eq!(c.status_lite()["yieldedForSpace"], before, "空間夠時不讓位");
+    }
+
     /// 3.5.1：預熱名單的檔案還是字串陣列，日子用 `@` 開頭的標記；3.5.0 以前的名單（沒有標記）是不知道哪一天。
     /// 舊版讀新的檔案時標記沒有 `|`，當成格式不對的一筆略過（`cap_per_site`），其他照舊預熱
     #[test]

@@ -942,6 +942,14 @@ fn yield_space_forgets_flood_first() {
     // 只差一點：只忘幾筆
     let (few, _) = c.yield_space(1024);
     assert!((1..=9).contains(&few), "{few}");
+    // 3.6.1：停止時有時間上限，時間到了就不再忘（停在拿鎖的那一批）
+    let left = c.state().db.domains.len();
+    assert_eq!(
+        c.yield_space_within(10 << 20, Some(std::time::Instant::now())),
+        (0, 0),
+        "時間到了：不做"
+    );
+    assert_eq!(c.state().db.domains.len(), left);
     // 一直不夠：一輪一輪讓，直到只剩要留的
     for _ in 0..200 {
         if c.yield_space(10 << 20).0 == 0 {

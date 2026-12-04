@@ -542,12 +542,17 @@ fn thread_count(config: &std::path::Path, uci: bool) -> usize {
 }
 
 pub fn build_runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    // 3.6.1：大工作做完之後，工作執行緒閒下來時各自整理一次配置器（mimalloc；系統的配置器什麼都不做）
     if threads <= 1 {
-        tokio::runtime::Builder::new_current_thread().enable_all().build()
+        tokio::runtime::Builder::new_current_thread()
+            .on_thread_park(kuroshio::allocator::on_worker_park)
+            .enable_all()
+            .build()
     } else {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .max_blocking_threads(threads * 2)
+            .on_thread_park(kuroshio::allocator::on_worker_park)
             .enable_all()
             .build()
     }
