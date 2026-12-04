@@ -68,7 +68,22 @@ fn answer(q: &[u8], f: Fake) -> Option<Vec<u8>> {
 
 /// 假的一般 DNS（`tcp` = 也開 TCP）
 async fn fake_dns(f: Fake, tcp: bool) -> SocketAddr {
-    let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // UDP 隨機拿到的埠，TCP 不一定綁得上（Windows 保留給 Hyper-V 等的埠範圍會回 10013 PermissionDenied）：換一個埠再試
+    let mut tries = 0;
+    let (u, tl) = loop {
+        tries += 1;
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        if !tcp {
+            break (u, None);
+        }
+        match TcpListener::bind(u.local_addr().unwrap()).await {
+            Ok(l) => break (u, Some(l)),
+            Err(e) if tries < 20 => {
+                eprintln!("TCP 綁不上 {}：{e}，換一個埠", u.local_addr().unwrap());
+            }
+            Err(e) => panic!("TCP 試了 20 個埠都綁不上：{e}"),
+        }
+    };
     let addr = u.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
@@ -79,8 +94,7 @@ async fn fake_dns(f: Fake, tcp: bool) -> SocketAddr {
             }
         }
     });
-    if tcp {
-        let l = TcpListener::bind(addr).await.unwrap();
+    if let Some(l) = tl {
         tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = l.accept().await else { break };
