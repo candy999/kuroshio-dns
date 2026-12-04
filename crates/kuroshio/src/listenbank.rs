@@ -10,6 +10,7 @@
 //!   或關掉了某個協定）才關掉。啟動失敗時不 sweep，下一輪還用得到。
 //! - 埠是 0 的（測試）不進表，直接綁定。
 //! - 不用 `SO_REUSEPORT`，也不會讓兩輪同時存在。
+//! - Windows 的監聽是獨佔綁定（3.6.2，`listensock`）：複製品是同一個核心 socket，重新載入不重新綁定，不受影響。
 
 use std::collections::HashMap;
 use std::io;
@@ -91,6 +92,11 @@ impl Bank {
                     self.map.remove(&key);
                 }
             }
+        }
+        // Windows 的監聽是獨佔綁定（3.6.2，`listensock`）：上一輪留著、這一輪還沒人要、跟它重疊的監聽一定會擋住，
+        // 而且綁定會先重試幾秒才放棄。先關掉它們（Unix 照舊：綁不上才關）
+        if cfg!(windows) {
+            self.release_conflicts(&key);
         }
         let sock = match bind() {
             // 上一輪留著、這一輪還沒人要的監聽擋住了新的位址（例如 0.0.0.0 改成 192.168.1.1、
@@ -195,8 +201,9 @@ pub fn unuse(tag: &'static str, proto: Proto, addr: SocketAddr) {
     }
 }
 
-/// 新的一輪開始：把「這一輪用過」的記號清掉
+/// 新的一輪開始：把「這一輪用過」的記號清掉；Windows 獨佔綁定的重試期限重新算（`listensock`）
 pub fn begin() {
+    crate::listensock::new_round();
     bank().begin()
 }
 

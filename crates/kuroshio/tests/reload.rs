@@ -942,6 +942,80 @@ fn reload_hands_over_cdn_db() {
     let _ = std::fs::remove_dir_all(&other);
 }
 
+// ---------------- 綁不上監聽位址（3.6.2）----------------
+
+/// 別的程式佔著 127.0.0.1 的同一個埠（UDP 與 TCP）
+fn occupied_port() -> (u16, std::net::UdpSocket, std::net::TcpListener) {
+    loop {
+        let t = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = t.local_addr().unwrap().port();
+        if let Ok(u) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            return (port, u, t);
+        }
+    }
+}
+
+/// 3.6.2：一般 DNS 的位址全部綁不上時，錯誤訊息帶出位址與原因（以前只寫「沒有任何監聽位址（listen.plain.binds）」，
+/// 原因只在前面的警告裡）。重新載入失敗時這句記進 `/api/status` 的 `reload.error` 與 `warnings`（同 main.rs 的做法）
+#[test]
+fn bind_failure_names_address_and_reason() {
+    let _g = serial();
+    let dir = tmp("bind-fail");
+    let (up, _) = counting_upstream(Duration::ZERO);
+    let (busy, _hold_udp, _hold_tcp) = occupied_port();
+    let good = free_dns_port();
+    let bad_cfg = plain_config(&dir, busy, up, json!({}));
+    let good_cfg = plain_config(&dir, good, up, json!({}));
+    let check = |msg: &str| {
+        assert!(msg.contains(&format!("127.0.0.1:{busy}")), "有位址：{msg}");
+        assert!(msg.contains("埠已被其他程式佔用"), "有白話的原因：{msg}");
+        assert!(msg.contains("沒有任何監聽位址"), "{msg}");
+    };
+    let fail = |cfg: &Value| {
+        let rt = runtime();
+        let err = rt.block_on(async {
+            match kuroshio::app::start(cfg).await {
+                Ok(_) => panic!("埠被佔著，不該啟動成功"),
+                Err(e) => format!("{e:#}"),
+            }
+        });
+        rt.shutdown_timeout(Duration::from_secs(3));
+        err
+    };
+    // 啟動：直接失敗，錯誤訊息就有位址與原因
+    check(&fail(&bad_cfg));
+
+    // 重新載入：好的設定跑一輪 → 換成被佔用的埠（失敗）→ 用上一份設定接著跑，狀態 API 看得到原因
+    let rt = runtime();
+    rt.block_on(async {
+        let s = kuroshio::app::start(&good_cfg).await.unwrap();
+        s.shutdown_reload().await;
+    });
+    rt.shutdown_timeout(Duration::from_secs(3));
+    let err = fail(&bad_cfg);
+    check(&err);
+    kuroshio::integration::set_reload_error(Some(err));
+    let rt = runtime();
+    let status = rt.block_on(async {
+        let s = kuroshio::app::start(&good_cfg).await.unwrap();
+        let admin = s.admin.expect("管理 API 有啟動");
+        let v = tokio::task::spawn_blocking(move || admin_json(admin, "/api/status")).await.unwrap();
+        s.shutdown_for(kuroshio::app::StopReason::Quit);
+        v
+    });
+    rt.shutdown_timeout(Duration::from_secs(3));
+    kuroshio::integration::set_reload_error(None);
+    let reload_error = status["reload"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("reload.error：{}", status["reload"]));
+    check(reload_error);
+    assert_eq!(status["reload"]["usingPrevious"], true);
+    let warnings = status["warnings"].as_array().unwrap();
+    let warned = warnings.iter().filter_map(Value::as_str).find(|w| w.contains("新設定無法套用"));
+    check(warned.unwrap_or_else(|| panic!("warnings：{}", status["warnings"])));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 3.6.0 F2：連續重新載入 20 次，CDN 網域資料庫的筆數不變、每一次都是接手的
 #[test]
 fn reload_20_times_keeps_cdn_db() {

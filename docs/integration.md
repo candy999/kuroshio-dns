@@ -200,7 +200,7 @@ kuroshio notify simulate-memory --avail-mb MB [--minutes 分鐘] | --off [-c 設
 | `kuroshio uci-migrate [檔案] [-o 輸出] [--dry-run]` | UCI 設定檔的升級遷移（不需要 `uci` 指令）：依 `main.lists_version` 更新沒動過的預設過濾清單、加上新版本的預設清單，使用者改過的不動。規則跟 OpenWrt 套件升級時做的一樣。沒指定檔案時用 `KUROSHIO_UCI_FILE`，再沒有就是 `/etc/config/kuroshio`。**請明確給使用者自己的設定檔路徑**：`KUROSHIO_UCI_FILE` 常常指到韌體每次開機重新產生的暫存檔，改它沒有用。已經是最新的就不改檔。`main.lists_version` 是看不懂的值時不做遷移，只印出一行說明。第三方韌體升級黑潮 DNS 時、啟動前執行一次 |
 | `kuroshio import <檔案> [--restore] [-c 設定檔] [--uci] [--json]` | 匯入（合併）備份。部分項目寫入失敗時結束碼 1（3.3.2 起；以前是 0），服務執行中合併時留下的備份檔改名成 `import-pending.kuroshio.failed`。**3.5.3 起預設只收分享檔**；還原自己的完整備份要加 `--restore`（只收完整備份），檔案種類跟入口不合時拒絕（結束碼 1）。以前開機時用 `kuroshio import` 還原完整備份的腳本要加 `--restore` |
 | `kuroshio url [-c 設定檔] [--uci] [--open]` | 設定頁、公開頁的網址。要登入時印出含**一次性登入碼**的網址（`/login?code=…`，10 分鐘內、只能用一次；3.3.2 起），不含長期的 token。服務沒在執行時拿不到登入碼，改印說明 |
-| `kuroshio query <網域> -s <伺服器>` | 診斷查詢（類似 dig） |
+| `kuroshio query <網域> [-t 類型] [-s 伺服器]` | 診斷查詢（類似 dig）。結束碼 0 = 有答案、1 = 沒有答案或錯誤。`-s` 預設 `127.0.0.1:53`，寫法同上游（`192.0.2.53`、`[2001:db8::1]:5353`、`udp://…`、`tcp://…`、`tls://…`、`https://…`）。3.6.2 起一般 DNS（沒寫協定、`udp://`、`tcp://`）也可以寫主機名稱，例如 `localhost:5353`、`tcp://dns.example.net`：用系統的解析查一次，先試第一個位址，同時有 IPv4 與 IPv6 時第一個沒回應再試另一族；解析不到時錯誤訊息是「名稱解析失敗：…」。輸出的第一行是 `<網域> <類型> @<實際查詢的伺服器>（主機名稱）：rcode …` |
 | `kuroshio check-path [-c 設定檔] [--uci] [--json]` | 路徑檢查（3.3.6 起）：立刻檢查這台機器到網際網路的路上有沒有人動手腳，印出結果。不需要服務在跑；見下面「路徑檢查」 |
 | `kuroshio chain status [-c 設定檔] [--uci] [--json]` | 串接狀態（3.4.0 起，同 `GET /api/chain`）；見下面「串接模式」 |
 | `kuroshio chain recheck [-c 設定檔] [--uci]` | 立刻重新做一次路徑檢查與串接探測（背景進行，同 `POST /api/chain/recheck`） |
@@ -219,7 +219,7 @@ kuroshio notify simulate-memory --avail-mb MB [--minutes 分鐘] | --off [-c 設
 重新載入時，上游、解析（`resolver`）、CDN 這類設定沒變的話，**DNS 快取會留給新的設定繼續用**（3.3.2 起），存檔後不必重新問上游；只改了過濾設定時，答案裡有 CNAME 的項目丟掉。
 CDN 網域資料庫（3.6.0 起）在重新載入時直接交給新的設定繼續用，不重新讀檔（CDN 的設定改了也一樣）；換了快照目錄、關掉 CDN、剛匯入備份時才從磁碟重讀。
 
-**重新載入失敗時**（新設定讀不進來、格式錯誤，或用新設定啟動失敗，例如埠號被佔用）：服務**不會結束**，繼續用上一份可以用的設定跑。用 JSON 設定檔時，設定檔也會改回上一份內容；用 `--uci` 時沒有檔案可以改，就用記在記憶體裡的上一份設定（3.3.2 起；以前會直接結束）。失敗原因記在日誌（ERROR），也會出現在 `/api/status` 的 `warnings` 與 `reload`（`{"at":時間,"count":次數,"error":原因,"usingPrevious":true}`），以及 `kuroshio status --json` 的 `warnings`。下一次重新載入成功就清掉。第一次啟動就失敗時照舊結束（結束碼非 0），交給服務管理程式處理。
+**重新載入失敗時**（新設定讀不進來、格式錯誤，或用新設定啟動失敗，例如埠號被佔用）：服務**不會結束**，繼續用上一份可以用的設定跑。用 JSON 設定檔時，設定檔也會改回上一份內容；用 `--uci` 時沒有檔案可以改，就用記在記憶體裡的上一份設定（3.3.2 起；以前會直接結束）。失敗原因記在日誌（ERROR），也會出現在 `/api/status` 的 `warnings` 與 `reload`（`{"at":時間,"count":次數,"error":原因,"usingPrevious":true}`），以及 `kuroshio status --json` 的 `warnings`。一般 DNS 的監聽位址全部綁不上時，原因帶出位址與白話的說明（3.6.2 起，最多列 4 個位址；以前只寫「沒有任何監聽位址（listen.plain.binds）」），例如 `沒有任何監聽位址（listen.plain.binds）：192.168.1.1:53（UDP）綁不上：埠已被其他程式佔用（Address already in use (os error 98)）`。白話的說明有「埠已被其他程式佔用」「沒有權限綁這個埠（…）」「這台機器沒有這個位址（…）」三種，其他錯誤照系統的原文；括號裡是系統的原始錯誤，隨作業系統不同。下一次重新載入成功就清掉。第一次啟動就失敗時照舊結束（結束碼非 0），交給服務管理程式處理。
 
 `/api/status` 的 `reload`（3.6.1 起成功時也記）：
 
@@ -227,7 +227,7 @@ CDN 網域資料庫（3.6.0 起）在重新載入時直接交給新的設定繼�
 |---|---|---|
 | `at` | number \| null | 上一次重新載入的時間（Unix 毫秒）：成功是舊的設定交接、結束的那一刻，失敗是失敗的那一刻。啟動以來還沒重新載入過是 `null`。3.6.0 以前只有失敗時才有值，成功時一直是 `null` |
 | `count` | number | 啟動以來重新載入幾次（3.6.1 起；原地重新啟動、重新開機歸零） |
-| `error` | string \| null | 上一次重新載入失敗的原因；正常時 `null` |
+| `error` | string \| null | 上一次重新載入失敗的原因；正常時 `null`。監聽綁不上時含位址與原因（3.6.2 起，見上面） |
 | `usingPrevious` | bool | 正在用上一份可以用的設定（`error` 不是 `null`） |
 
 例如重新載入成功之後是 `{"at":1764748800000,"count":3,"error":null,"usingPrevious":false}`。整合方可以用 `at`／`count` 確認存檔後真的重新載入了。

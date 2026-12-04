@@ -32,7 +32,7 @@
 
 | 指令 | 說明 |
 |---|---|
-| `kuroshio query <網域> [-t 類型] [-s 伺服器]` | 查詢（診斷用，類似 dig） |
+| `kuroshio query <網域> [-t 類型] [-s 伺服器]` | 查詢（診斷用，類似 dig）。`-s` 預設 `127.0.0.1:53`，可以寫 IP（可帶埠，IPv6 寫 `[2001:db8::1]:53`）、上游網址（`tcp://…`、`tls://…`、`https://…`），3.6.2 起也可以寫主機名稱（例如 `localhost:5353`、`tcp://dns.example.net`）：用系統的解析查一次，IPv4、IPv6 都有時第一個沒回應會再試另一個；解析不到時說「名稱解析失敗」 |
 | `kuroshio check-path [--json]` | 路徑檢查：IPv6、一般 DNS 有沒有被接走（被誰）、協定被擋、TLS 攔截、能不能串接 |
 | `kuroshio chain status [--json]` | 串接狀態：上游黑潮、指紋、共用結果、連上來的下游 |
 | `kuroshio chain recheck` | 立刻重新做一次路徑檢查與串接探測（背景進行） |

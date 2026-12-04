@@ -533,30 +533,15 @@ pub fn shared_tcp(tag: &'static str, addr: std::net::SocketAddr) -> std::io::Res
 }
 
 fn std_tcp(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    if addr.is_ipv6() {
-        s.set_only_v6(true)?;
-    }
-    // Windows 的 SO_REUSEADDR 會讓兩個程式搶同一個埠，只在 Unix 設
-    #[cfg(unix)]
-    s.set_reuse_address(true)?;
-    s.set_nonblocking(true)?;
-    s.bind(&addr.into())?;
-    s.listen(1024)?;
-    Ok(s.into())
+    use socket2::{Protocol, Type};
+    // Unix 設 SO_REUSEADDR；Windows 改用獨佔綁定（SO_EXCLUSIVEADDRUSE，3.6.2；見 `listensock`）
+    Ok(crate::listensock::bind(addr, Type::STREAM, Protocol::TCP, crate::listensock::Opts::tcp(1024))?.into())
 }
 
-/// UDP（QUIC）監聽：同樣對 IPv6 設 `IPV6_V6ONLY`
+/// UDP（QUIC）監聽：同樣對 IPv6 設 `IPV6_V6ONLY`（Unix 不設 SO_REUSEADDR，同以前；Windows 獨佔綁定）
 pub fn bind_udp(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-    if addr.is_ipv6() {
-        s.set_only_v6(true)?;
-    }
-    s.set_nonblocking(true)?;
-    s.bind(&addr.into())?;
-    Ok(s.into())
+    use socket2::{Protocol, Type};
+    Ok(crate::listensock::bind(addr, Type::DGRAM, Protocol::UDP, crate::listensock::Opts::udp(false))?.into())
 }
 
 /// 同 `bind_udp`，但經過 `listenbank`（`tag` 是用途，例如 "doq"）

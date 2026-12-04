@@ -33,6 +33,33 @@ pub fn state_path(cfg: &Value, rel: &str) -> PathBuf {
 }
 
 /// 錯誤是不是「位址不可用」（系統沒有這個位址，例如關掉 IPv6 時的 ::1）
+/// 綁定錯誤的一行說明：「127.0.0.1:53（UDP）綁不上：埠已被其他程式佔用（原始錯誤）」（各層用全形冒號接起來）
+pub fn bind_error_text(e: &anyhow::Error) -> String {
+    e.chain().map(|c| c.to_string()).collect::<Vec<_>>().join("：")
+}
+
+/// 一般 DNS 一個位址都沒綁上時的錯誤訊息：帶出綁不上的位址與原因（最多 [`NO_LISTENER_MAX`] 個，3.6.2）。
+/// 以前只寫「沒有任何監聽位址」，真正的原因只在前面的警告裡，重新載入失敗時 `/api/status` 看不到
+pub fn no_listener_message(plain_on: bool, failed: &[String]) -> String {
+    if !plain_on {
+        return "沒有任何監聽位址：一般 DNS 關掉了（listen.plain.enabled = false）".into();
+    }
+    if failed.is_empty() {
+        return "沒有任何監聽位址：listen.plain.binds 是空的".into();
+    }
+    let mut msg = format!(
+        "沒有任何監聽位址（listen.plain.binds）：{}",
+        failed.iter().take(NO_LISTENER_MAX).cloned().collect::<Vec<_>>().join("；")
+    );
+    if failed.len() > NO_LISTENER_MAX {
+        msg.push_str(&format!("；另外 {} 個位址也綁不上（見日誌）", failed.len() - NO_LISTENER_MAX));
+    }
+    msg
+}
+
+/// [`no_listener_message`] 最多列幾個位址
+pub const NO_LISTENER_MAX: usize = 4;
+
 fn addr_unavailable(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<std::io::Error>())
@@ -511,9 +538,11 @@ async fn start_encrypted(cfg: &Value, resolver: &Arc<Resolver>, base: &std::path
                 out.detail[i].bound = Some(b);
                 Some(b)
             }
+            // 錯誤帶位址與白話的原因（埠被佔用、沒有權限…，3.6.2）
             Err(e) => {
-                warn!("{e:#}，略過這個位址");
-                out.detail[i].error = Some(format!("{e:#}"));
+                let text = bind_error_text(&e);
+                warn!("{text}，略過這個位址");
+                out.detail[i].error = Some(text);
                 None
             }
         }
@@ -721,6 +750,9 @@ async fn start_encrypted(cfg: &Value, resolver: &Arc<Resolver>, base: &std::path
                     for (i, a) in targets(&mut out, "doh", &hosts, port, tls) {
                         let r = listen_doh(a, certs.clone(), resolver.clone(), opts.clone(), limits.clone()).await;
                         if let Some(b) = done(&mut out, i, r) {
+                            if !tls {
+                                info!("{}", plain_doh_note(b));
+                            }
                             out.doh.get_or_insert(b);
                         }
                     }
@@ -748,6 +780,15 @@ async fn start_encrypted(cfg: &Value, resolver: &Arc<Resolver>, base: &std::path
         };
     }
     out
+}
+
+/// DoH 用純 HTTP 時啟動日誌的說明（3.6.2；行為照舊，只是講清楚）。只綁本機、沒開 `listen.doh.tls` 是給本機的反向代理
+pub fn plain_doh_note(bound: SocketAddr) -> String {
+    if bound.ip().is_loopback() {
+        format!("DoH 在 {bound} 用純 HTTP（給本機的反向代理）；要 HTTPS 請設 listen.doh.tls")
+    } else {
+        format!("DoH 在 {bound} 用純 HTTP（沒有憑證，或設了 listen.doh.tls = false）；要 HTTPS 請設憑證與 listen.doh.tls")
+    }
 }
 
 fn proto_label(p: &str) -> &'static str {
@@ -2614,12 +2655,16 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     });
     let port = get(cfg, "listen.plain.port").and_then(Value::as_u64).unwrap_or(53) as u16;
     let mut bound = Vec::new();
-    if get(cfg, "listen.plain.enabled").and_then(Value::as_bool).unwrap_or(true) {
+    // 綁不上的位址與原因（全部都綁不上時寫進錯誤訊息：重新載入失敗時 `/api/status` 的 `reload.error` 看得到，3.6.2）
+    let mut failed: Vec<String> = Vec::new();
+    let plain_on = get(cfg, "listen.plain.enabled").and_then(Value::as_bool).unwrap_or(true);
+    if plain_on {
         for b in strings(get(cfg, "listen.plain.binds")) {
             let ip: IpAddr = match b.parse() {
                 Ok(ip) => ip,
                 Err(_) => {
                     warn!("監聽位址格式錯誤：{b}");
+                    failed.push(format!("「{b}」不是 IP 位址"));
                     continue;
                 }
             };
@@ -2631,14 +2676,18 @@ pub async fn start(cfg: &Value) -> Result<Started> {
                 Ok(b) => bound.extend(b),
                 // 這台沒有 IPv6（連 ::1 都沒有，padavan 關掉 IPv6 時）：正常狀況，不用警告
                 Err(e) if ip.is_ipv6() && (addr_unavailable(&e) || !kuroshio_net::path::system_has_ipv6()) => {
-                    info!("{e:#}（這台沒有 IPv6），略過這個位址")
+                    info!("{}（這台沒有 IPv6），略過這個位址", bind_error_text(&e));
+                    failed.push(format!("{}（這台沒有 IPv6）", bind_error_text(&e)));
                 }
-                Err(e) => warn!("{e:#}，略過這個位址"),
+                Err(e) => {
+                    warn!("{}，略過這個位址", bind_error_text(&e));
+                    failed.push(bind_error_text(&e));
+                }
             }
         }
     }
     if bound.is_empty() {
-        bail!("沒有任何監聽位址（listen.plain.binds）");
+        bail!("{}", no_listener_message(plain_on, &failed));
     }
     let cdn = start_cdn(cfg, &resolver, &persister).await;
     if cdn.is_none() {
@@ -3289,6 +3338,41 @@ mod tests {
             (e.doh_mode["mode"].as_str(), e.doh3_provider["provider"].as_str()),
             (Some("standalone"), Some("none"))
         );
+    }
+
+    /// 3.6.2：一般 DNS 一個位址都沒綁上時，錯誤訊息帶出位址與原因（有上限）；關掉、沒有位址時也講清楚
+    #[test]
+    fn no_listener_message_names_failures() {
+        let e = anyhow::Error::from(crate::listensock::explain(std::io::Error::from(std::io::ErrorKind::AddrInUse)))
+            .context("127.0.0.1:5399（UDP）綁不上");
+        let text = bind_error_text(&e);
+        assert!(text.starts_with("127.0.0.1:5399（UDP）綁不上：埠已被其他程式佔用（"), "{text}");
+        let m = no_listener_message(true, std::slice::from_ref(&text));
+        assert!(
+            m.starts_with("沒有任何監聽位址（listen.plain.binds）：127.0.0.1:5399（UDP）綁不上：埠已被其他程式佔用"),
+            "{m}"
+        );
+        let many: Vec<String> = (0..7).map(|i| format!("192.0.2.{i}:53（UDP）綁不上：x")).collect();
+        let m = no_listener_message(true, &many);
+        assert!(
+            m.contains("192.0.2.3:53") && !m.contains("192.0.2.4:53"),
+            "最多列 {NO_LISTENER_MAX} 個：{m}"
+        );
+        assert!(m.contains("另外 3 個位址也綁不上"), "{m}");
+        assert!(no_listener_message(false, &[]).contains("listen.plain.enabled"));
+        assert!(no_listener_message(true, &[]).contains("listen.plain.binds 是空的"));
+    }
+
+    /// 3.6.2：DoH 用純 HTTP 時啟動日誌講清楚
+    #[test]
+    fn plain_doh_note_says_how_to_get_https() {
+        let n = plain_doh_note("127.0.0.1:8053".parse().unwrap());
+        assert_eq!(
+            n,
+            "DoH 在 127.0.0.1:8053 用純 HTTP（給本機的反向代理）；要 HTTPS 請設 listen.doh.tls"
+        );
+        let n = plain_doh_note("192.168.1.1:8053".parse().unwrap());
+        assert!(n.contains("純 HTTP") && n.contains("listen.doh.tls"), "{n}");
     }
 
     /// `0.0.0.0` 與 `::` 可以同時綁同一個埠（IPv6 設了 V6ONLY）

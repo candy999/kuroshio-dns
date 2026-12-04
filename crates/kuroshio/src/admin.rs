@@ -19,7 +19,7 @@ pub async fn listen(state: Arc<AppState>, addr: SocketAddr) -> anyhow::Result<So
     if !addr.ip().is_loopback() {
         warn!("管理 API 聽在 {addr}，不是本機位址：任何連得到的人都能操作，建議改回 127.0.0.1");
     }
-    let l = TcpListener::bind(addr).await?;
+    let l = bind(addr).await?;
     let bound = l.local_addr()?;
     info!("管理 API http://{bound}/api/status");
     // 同時處理的連線有上限：慢慢送標頭的連線、同時上傳很多大檔案都不會把記憶體用光
@@ -38,6 +38,25 @@ pub async fn listen(state: Arc<AppState>, addr: SocketAddr) -> anyhow::Result<So
         }
     });
     Ok(bound)
+}
+
+/// 設定頁（管理 API）的監聽。綁不上時錯誤帶白話的原因（埠被佔用、沒有權限…，3.6.2）。
+///
+/// - Unix：跟以前一樣（tokio 的 `bind`：SO_REUSEADDR）。
+/// - Windows：獨佔綁定（SO_EXCLUSIVEADDRUSE，`listensock`），固定的埠經過 `listenbank`：重新載入時沿用上一輪的
+///   核心 socket，不重新綁定（設定頁一個請求一條連線，剛關掉的連線留在 TIME_WAIT，重新綁定時獨佔綁定會綁不上）
+async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    #[cfg(windows)]
+    {
+        if addr.port() != 0 {
+            return crate::netif::shared_tcp("admin", addr);
+        }
+        crate::netif::bind_tcp(addr)
+    }
+    #[cfg(not(windows))]
+    {
+        TcpListener::bind(addr).await.map_err(crate::listensock::explain)
+    }
 }
 
 pub struct Response {

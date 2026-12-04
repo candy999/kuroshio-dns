@@ -158,7 +158,7 @@ host 網路下沒有 IPv6 路由時，路徑檢查會自動只用 IPv4 連上游
 ### 日誌裡常見、可以忽略的警告
 
 - `無法設定 oom_score_adj = -500：Permission denied`：容器裡沒有 `CAP_SYS_RESOURCE`，不影響執行。
-- `UDP 綁定 [::]:53 失敗: Address family not supported`：這台主機（或 Docker）沒有開 IPv6，只用 IPv4。
+- `[::]:53（UDP）綁不上：Address family not supported`（3.6.1 以前是 `UDP 綁定 [::]:53 失敗: …`）：這台主機（或 Docker）沒有開 IPv6，只用 IPv4。
 
 ## 3. NAS
 
