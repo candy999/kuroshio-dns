@@ -2,6 +2,8 @@ name: Kuroshio DNS (Rust)
 
 # 推送：測試 + 所有 CPU 的執行檔 + Windows + x86_64 的 OpenWrt 套件與實機測試
 # v3.* 標籤或手動執行（full = true）：所有 CPU 的 OpenWrt 套件，標籤時建立 Release 並推送容器映像檔
+# 3.6.2 起：測試、網頁端對端測試、執行檔、Windows 同時開始（以前執行檔要等測試跑完）；
+# 發布 job 照樣要等全部通過。OpenWrt 用正式版的 SDK 容器（內含 SDK，不用每次從 OpenWrt 鏡像站下載）
 on:
   push:
     branches: [ main, rust-3.0 ]
@@ -22,6 +24,13 @@ env:
   MIPS_NIGHTLY_FALLBACK: nightly-2026-11-13
   # 容器映像檔（說明：docs/docker.md）
   IMAGE: ghcr.io/candy999/kuroshio-dns
+  # CI 不需要除錯資訊：編譯、連結比較快，快取也比較小（release 本來就沒有）
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # OpenWrt SDK 的版本（ghcr.io/openwrt/sdk 的正式版容器，內含 SDK）。分支的 SNAPSHOT 容器不含 SDK，
+  # 每個 job 都要從 OpenWrt 鏡像站下載 SDK（慢的時候一個要 15 分鐘）。出新的小版本時改這裡（docs/building.md）
+  OPENWRT_SDK_2410: '24.10.8'
+  OPENWRT_SDK_2512: '25.12.6'
 
 jobs:
   test:
@@ -69,15 +78,35 @@ jobs:
         run: |
           node tools/check-data-assets.js
           node tools/ui-core-test.js
+
+  # 設定頁、公開頁的端對端測試（debug 執行檔 + Playwright）：跟「測試」同時跑
+  web:
+    name: 網頁端對端測試
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       # Windows 本機設定頁（data/admin）：debug 執行檔 + Playwright，腳本自己用暫存設定檔啟動 kuroshio
       - name: 編譯（設定頁測試用，debug）
         run: cargo build -p kuroshio
+      # 瀏覽器本體放快取；runner 本來就有 Chromium 需要的系統函式庫，不跑 --with-deps（apt 每次要好幾分鐘）。
+      # 萬一啟動不了（runner 映像檔換了、少了函式庫）才補裝系統套件
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.48.2-chromium-${{ runner.os }}
       - name: Playwright
         run: |
           npm i --no-save playwright@1.48.2
-          # 系統套件伺服器偶爾連不到：重試三次，還是失敗就只裝瀏覽器本體（runner 本來就有 Chrome 需要的函式庫）
-          for i in 1 2 3; do timeout 300 npx playwright install --with-deps chromium && break; echo "::warning::playwright --with-deps 第 $i 次失敗"; sleep 20; done || true
           npx playwright install chromium
+          if ! node -e "require('playwright').chromium.launch().then(b => b.close())"; then
+            echo "::warning::Chromium 啟動不了，補裝系統套件"
+            for i in 1 2 3; do timeout 300 npx playwright install-deps chromium && break; echo "::warning::playwright install-deps 第 $i 次失敗"; sleep 20; done
+          fi
       - name: 設定頁端對端測試
         run: node tools/admin-e2e.js
         env:
@@ -104,7 +133,6 @@ jobs:
 
   binaries:
     name: 執行檔 ${{ matrix.target }}${{ matrix.suffix }}
-    needs: test
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -233,7 +261,6 @@ jobs:
 
   windows:
     name: Windows
-    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -513,7 +540,7 @@ jobs:
           else
             ARCHS=$(echo "$ALL" | jq -c '[.[] | select(.sdk == "x86_64")]')
           fi
-          echo "matrix=$(echo "$ARCHS" | jq -c '[.[] as $a | ("24.10","25.12") as $r | $a + {release: $r, format: (if $r == "24.10" then "ipk" else "apk" end)}]')" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(echo "$ARCHS" | jq -c --arg a "$OPENWRT_SDK_2410" --arg b "$OPENWRT_SDK_2512" '[.[] as $x | ("24.10","25.12") as $r | $x + {release: $r, sdkver: (if $r == "24.10" then $a else $b end), format: (if $r == "24.10" then "ipk" else "apk" end)}]')" >> "$GITHUB_OUTPUT"
 
   openwrt:
     name: OpenWrt ${{ matrix.release }} ${{ matrix.sdk }}
@@ -533,7 +560,7 @@ jobs:
       - name: OpenWrt SDK 打包
         uses: openwrt/gh-action-sdk@main
         env:
-          ARCH: ${{ matrix.sdk }}-openwrt-${{ matrix.release }}
+          ARCH: ${{ matrix.sdk }}-${{ matrix.sdkver }}
           FEEDNAME: kuroshio
           PACKAGES: kuroshio luci-app-kuroshio
           NO_DEFAULT_FEEDS: 1
@@ -594,12 +621,20 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # 瀏覽器本體放快取；runner 本來就有 Chromium 需要的系統函式庫，不跑 --with-deps（apt 每次要好幾分鐘）。
+      # 萬一啟動不了（runner 映像檔換了、少了函式庫）才補裝系統套件
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.48.2-chromium-${{ runner.os }}
       - name: Playwright
         run: |
           npm i --no-save playwright@1.48.2
-          # 系統套件伺服器偶爾連不到：重試三次，還是失敗就只裝瀏覽器本體（runner 本來就有 Chrome 需要的函式庫）
-          for i in 1 2 3; do timeout 300 npx playwright install --with-deps chromium && break; echo "::warning::playwright --with-deps 第 $i 次失敗"; sleep 20; done || true
           npx playwright install chromium
+          if ! node -e "require('playwright').chromium.launch().then(b => b.close())"; then
+            echo "::warning::Chromium 啟動不了，補裝系統套件"
+            for i in 1 2 3; do timeout 300 npx playwright install-deps chromium && break; echo "::warning::playwright install-deps 第 $i 次失敗"; sleep 20; done
+          fi
       - name: 打開每一頁（簡易 / 專業）、儲存
         run: node openwrt/tools/luci-e2e.js kuroshio
         env:
@@ -616,7 +651,7 @@ jobs:
   release:
     name: 發布
     if: startsWith(github.ref, 'refs/tags/v3.')
-    needs: [ smoke, luci, windows, docker ]
+    needs: [ test, web, smoke, luci, windows, docker ]
     runs-on: ubuntu-latest
     permissions:
       contents: write      # 上傳 Release

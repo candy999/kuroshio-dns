@@ -49,14 +49,17 @@ cargo run -- query example.com -s 8.8.8.8
 
 | 工作 | 目標 | 做法 |
 |---|---|---|
-| 測試 | 主機（x86_64 Linux） | `cargo fmt --check`、`cargo clippy`、`cargo test`、shellcheck、設定頁 / 公開頁的 Playwright 測試 |
+| 測試 | 主機（x86_64 Linux） | `cargo fmt --check`、`cargo clippy`、`cargo test`、shellcheck、LuCI 與網頁共用檔的檢查 |
+| 網頁端對端測試 | 主機（x86_64 Linux） | debug 執行檔＋設定頁 / 公開頁的 Playwright 測試（瀏覽器本體放快取，不每次裝系統套件） |
 | 執行檔 | `x86_64-unknown-linux-musl` | `cargo zigbuild --release -p kuroshio --target …`，直接執行測試 |
 | 執行檔 | `aarch64-unknown-linux-musl`、`armv7-unknown-linux-musleabihf` | 同上，用 QEMU user-mode 實際執行 |
 | 執行檔 | `mipsel-unknown-linux-musl`、`mips-unknown-linux-musl` | 最新的 nightly（編不過時用 `MIPS_NIGHTLY_FALLBACK`），`RUSTFLAGS="-C relocation-model=static"`（MIPS 的 static-pie 一啟動就 segfault），`-Zbuild-std=std,panic_abort`，用 QEMU 實際執行 |
 | 對照用執行檔 | `mipsel-unknown-linux-musl`（`--features sysalloc`） | 跟上一列一樣編、一樣用 QEMU 執行，但用系統內建的配置器；只放在 Actions 的 Artifacts（`bin-mipsel-unknown-linux-musl-sysalloc`），**不進 Release**，給 MT7621 實機對照記憶體與 CPU（見[配置器](#配置器361-起)） |
 | Windows | `x86_64-pc-windows-msvc` | windows-latest 上 `cargo build --release -p kuroshio --features acme`（C 執行階段靜態連結，見 `.cargo/config.toml`），測服務、防火牆、IIS / HTTP.sys |
-| OpenWrt | 各套件架構 × 24.10 / 25.12 | 把上面的靜態執行檔交給 OpenWrt SDK 打包（不在 SDK 裡編 Rust），再在 OpenWrt 容器裡安裝測試、跑 LuCI |
+| OpenWrt | 各套件架構 × 24.10 / 25.12 | 把上面的靜態執行檔交給 OpenWrt SDK 打包（不在 SDK 裡編 Rust），再在 OpenWrt 容器裡安裝測試、跑 LuCI。SDK 用 `ghcr.io/openwrt/sdk` 的正式版容器（內含 SDK），版本在 `rust.yml` 的 `OPENWRT_SDK_2410`、`OPENWRT_SDK_2512`，OpenWrt 出新的小版本時改這兩個 |
 | 容器映像檔 | amd64（每次推送）；amd64 / arm64 / armv7（標籤） | 用上面的靜態執行檔 `docker build`，[`docker/test.sh`](../docker/test.sh) 測試；見 [Docker 使用說明](docker.md) |
+
+測試、網頁端對端測試、執行檔、Windows 同時開始；發布要等全部通過。
 
 QEMU 測試會真的查詢 DoT / DoH / DoQ / DoH3 上游、啟動伺服器查自己、下載預設的訂閱清單，確認 TLS、QUIC 在每種 CPU 上都能用。
 
