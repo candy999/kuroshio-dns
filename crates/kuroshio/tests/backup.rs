@@ -35,9 +35,10 @@ async fn http(addr: std::net::SocketAddr, method: &str, target: &str, headers: &
     s.write_all(head.as_bytes()).await.unwrap();
     s.write_all(body).await.unwrap();
     let mut buf = Vec::new();
+    // 逾時時寫出是哪一個請求（3.6.2：Windows CI 出現過一次 30 秒沒有回應，重跑就過）
     tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut buf))
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("{method} {target}：30 秒沒有回應（已讀 {} bytes）", buf.len()))
         .unwrap();
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8_lossy(&buf[..end]).to_string();
