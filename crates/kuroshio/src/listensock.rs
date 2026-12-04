@@ -3,8 +3,9 @@
 //! - **Unix**：跟以前一樣。一般 DNS 與 TCP 監聽設 `SO_REUSEADDR`（剛關掉的連線還在 TIME_WAIT 時也綁得上），
 //!   QUIC 的 UDP 不設。
 //! - **Windows**：不設 `SO_REUSEADDR`（Windows 的 `SO_REUSEADDR` 讓別的程式可以搶同一個埠），改設
-//!   `SO_EXCLUSIVEADDRUSE`：黑潮綁著的時候別的程式綁不上同一個位址，別的程式用萬用位址（`0.0.0.0`）佔著同一個埠時
-//!   黑潮也不會默默綁在它旁邊（以前會：兩邊都收得到，查詢被誰拿走說不準）。
+//!   `SO_EXCLUSIVEADDRUSE`：黑潮綁著的時候別的程式綁不上同一個位址；兩邊都綁萬用位址（`0.0.0.0`）同一個埠時
+//!   黑潮綁不上（以前一般 DNS 設了 `SO_REUSEADDR` 會跟它共用：查詢被誰拿走說不準）。黑潮綁特定位址、別的程式一般綁定
+//!   佔著萬用位址時，Windows 讓特定位址優先，照樣綁得上（跟以前一樣）。
 //!   獨佔綁定在剛關掉的連線還在 TIME_WAIT、或上一個行程還沒結束時可能暫時綁不上（AddrInUse）：
 //!   固定的埠有上限地重試（同一輪啟動合計最多 [`RETRY_FOR`]），還是不行就退回一般綁定（不獨佔、不設
 //!   `SO_REUSEADDR`）並記一行警告；真的被別的程式佔著時一般綁定也會失敗，照常回報錯誤。
@@ -135,7 +136,7 @@ fn bind_inner(addr: SocketAddr, ty: Type, proto: Protocol, o: Opts) -> io::Resul
     if let Some(e) = fell_back {
         tracing::warn!(
             "{addr}（{}）獨佔綁定一直綁不上（{e}）：改用一般綁定。可能是剛關掉的連線還在 TIME_WAIT，\
-             或別的程式用萬用位址佔著同一個埠（這時兩邊都可能收到同一個埠的連線）",
+             或別的程式設了 SO_REUSEADDR 佔著同一個埠（這時兩邊都可能收到同一個埠的連線）",
             proto_name(ty)
         );
     }
@@ -372,24 +373,36 @@ mod tests {
         }
     }
 
-    /// Windows：別的程式用萬用位址（一般綁定）佔著同一個埠，獨佔綁定綁不上，期限到了退回一般綁定（以前默默綁在旁邊）
+    /// Windows：別的程式用萬用位址（一般綁定）佔著同一個埠時——
+    /// - 黑潮獨佔綁特定位址（127.0.0.1）照樣綁得上：Windows 讓特定位址優先，送到這個位址的由黑潮回答（跟以前一樣）；
+    /// - 黑潮也綁萬用位址就綁不上，退回的一般綁定也綁不上（以前一般 DNS 設了 SO_REUSEADDR，會默默跟它共用同一個埠）
     #[cfg(windows)]
     #[test]
-    fn windows_falls_back_when_wildcard_taken() {
-        let other = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = other.local_addr().unwrap().port();
-        let addr: SocketAddr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port);
-        let ex = open(addr, Type::STREAM, Protocol::TCP, Mode::Exclusive, Some(16));
-        assert_eq!(ex.err().map(|e| e.kind()), Some(io::ErrorKind::AddrInUse), "獨佔綁定綁不上");
-        let end = Instant::now() + Duration::from_millis(300);
-        let (s, fell) = exclusive_or_plain(
-            || open(addr, Type::STREAM, Protocol::TCP, Mode::Exclusive, Some(16)),
-            || open(addr, Type::STREAM, Protocol::TCP, Mode::Plain, Some(16)),
-            || Some(end),
-            std::thread::sleep,
-        )
-        .expect("退回一般綁定");
-        assert!(fell.is_some(), "走的是退回的路");
-        assert_eq!(s.local_addr().unwrap().as_socket(), Some(addr));
+    fn windows_wildcard_taken_by_other() {
+        for (ty, proto, backlog) in [(Type::STREAM, Protocol::TCP, Some(16)), (Type::DGRAM, Protocol::UDP, None)] {
+            let other = Socket::new(Domain::IPV4, ty, Some(proto)).unwrap();
+            other.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+            if let Some(b) = backlog {
+                other.listen(b).unwrap();
+            }
+            let port = other.local_addr().unwrap().as_socket().unwrap().port();
+            let specific = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port);
+            let s = open(specific, ty, proto, Mode::Exclusive, backlog).expect("特定位址：獨佔綁定綁得上");
+            assert_eq!(s.local_addr().unwrap().as_socket(), Some(specific));
+            drop(s);
+            let wild = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port);
+            let ex = open(wild, ty, proto, Mode::Exclusive, backlog);
+            assert_eq!(
+                ex.err().map(|e| e.kind()),
+                Some(io::ErrorKind::AddrInUse),
+                "{ty:?}：萬用位址的獨佔綁定綁不上"
+            );
+            let plain = open(wild, ty, proto, Mode::Plain, backlog);
+            assert_eq!(
+                plain.err().map(|e| e.kind()),
+                Some(io::ErrorKind::AddrInUse),
+                "{ty:?}：退回的一般綁定也綁不上"
+            );
+        }
     }
 }
