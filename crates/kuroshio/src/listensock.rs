@@ -7,9 +7,10 @@
 //!   黑潮綁不上（以前一般 DNS 設了 `SO_REUSEADDR` 會跟它共用：查詢被誰拿走說不準）。黑潮綁特定位址、別的程式一般綁定
 //!   佔著萬用位址時，Windows 讓特定位址優先，照樣綁得上（跟以前一樣）。
 //!   獨佔綁定在剛關掉的連線還在 TIME_WAIT、或上一個行程還沒結束時可能暫時綁不上（AddrInUse）：
-//!   固定的埠有上限地重試（同一輪啟動合計最多 [`RETRY_FOR`]），還是不行就退回一般綁定（不獨佔、不設
+//!   固定的埠有上限地重試（啟動時合計最多 [`RETRY_FOR`]），還是不行就退回一般綁定（不獨佔、不設
 //!   `SO_REUSEADDR`）並記一行警告；真的被別的程式佔著時一般綁定也會失敗，照常回報錯誤。
-//!   重新載入走 `listenbank`（同一個核心 socket 的複製品），不重新綁定，不受影響。
+//!   重新載入走 `listenbank`（同一個核心 socket 的複製品），沿用的位址不重新綁定，不受影響；新的位址綁不上時
+//!   不重試，直接退回一般綁定（[`retry_budget`]：重新載入時一般 DNS 已經停止收查詢，不能在這裡等）。
 //! - 綁不上時錯誤訊息帶白話的原因（[`explain`]）：埠被佔用、沒有權限、這台沒有這個位址。
 //!
 //! 只在啟動、重新載入時呼叫，不在查詢路徑上。
@@ -152,24 +153,46 @@ fn proto_name(ty: Type) -> &'static str {
     }
 }
 
-/// 這一輪啟動的重試期限：這一輪第一次遇到 AddrInUse 時起算 [`RETRY_FOR`]（[`new_round`] 清掉）。
-/// 好幾個位址都綁不上時合計也只等這麼久
+/// 這個行程開始過幾輪（[`new_round`]；第 2 輪起是重新載入）與這一輪的重試期限
 #[cfg(windows)]
-static ROUND_END: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-
-#[cfg(windows)]
-fn round_deadline() -> Instant {
-    *ROUND_END
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(|| Instant::now() + RETRY_FOR)
+struct Round {
+    started: u32,
+    end: Option<Instant>,
 }
 
-/// 新的一輪啟動（`listenbank::begin`）：重試期限重新算
+#[cfg(windows)]
+static ROUND: std::sync::Mutex<Round> = std::sync::Mutex::new(Round { started: 0, end: None });
+
+/// 這一輪的重試期限：這一輪第一次遇到 AddrInUse 時起算 [`retry_budget`]（[`new_round`] 清掉）。
+/// 好幾個位址都綁不上時合計也只等這麼久
+#[cfg(windows)]
+fn round_deadline() -> Instant {
+    let mut r = ROUND.lock().unwrap_or_else(|e| e.into_inner());
+    let budget = retry_budget(r.started > 1);
+    *r.end.get_or_insert_with(|| Instant::now() + budget)
+}
+
+/// 一輪合計的重試時間：啟動（行程的第一輪）[`RETRY_FOR`]；重新載入不等（0），獨佔綁定綁不上就直接退回一般綁定。
+/// 重新載入時一般 DNS 已經停止收查詢（`shutdown_reload`），在這裡等多久，原本的埠就跟著多久不回答
+/// （新設定的埠被佔著時，改回上一份設定之前會空等 3 秒；3.6.2 Windows 實測）。沿用的位址走 `listenbank`、
+/// 不重新綁定，會走到這裡的只有新的位址；同一個行程裡不會有「上一個行程還沒結束」，剛關掉的連線還在
+/// TIME_WAIT 時一般綁定綁得上
+#[cfg(any(windows, test))]
+fn retry_budget(reload: bool) -> Duration {
+    if reload {
+        Duration::ZERO
+    } else {
+        RETRY_FOR
+    }
+}
+
+/// 新的一輪啟動（`listenbank::begin`）：重試期限重新算，記下這是第幾輪
 pub fn new_round() {
     #[cfg(windows)]
     {
-        *ROUND_END.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut r = ROUND.lock().unwrap_or_else(|e| e.into_inner());
+        r.started = r.started.saturating_add(1);
+        r.end = None;
     }
 }
 
@@ -337,6 +360,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    /// 啟動時重試 [`RETRY_FOR`]；重新載入不等（一般 DNS 已經停止收查詢，等多久原本的埠就多久不回答）
+    #[test]
+    fn reload_does_not_wait() {
+        assert_eq!(retry_budget(false), RETRY_FOR);
+        assert_eq!(retry_budget(true), Duration::ZERO);
+    }
+
+    /// 重新載入（期限就是現在）：獨佔綁定綁不上就直接退回一般綁定，不睡、不再試獨佔綁定
+    #[test]
+    fn reload_falls_back_without_sleeping() {
+        let n = Cell::new(0);
+        let (v, fell) = exclusive_or_plain(
+            || {
+                n.set(n.get() + 1);
+                Err::<&str, _>(in_use())
+            },
+            || Ok("plain"),
+            || Some(Instant::now() + retry_budget(true)),
+            |_| panic!("重新載入不等"),
+        )
+        .unwrap();
+        assert_eq!((v, n.get()), ("plain", 1));
+        assert_eq!(fell.unwrap().kind(), io::ErrorKind::AddrInUse);
     }
 
     /// 不重試的（埠 0 的配對）與 AddrInUse 以外的錯誤：直接回報，不退回一般綁定

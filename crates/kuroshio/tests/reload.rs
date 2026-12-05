@@ -971,19 +971,22 @@ fn bind_failure_names_address_and_reason() {
         assert!(msg.contains("埠已被其他程式佔用"), "有白話的原因：{msg}");
         assert!(msg.contains("沒有任何監聽位址"), "{msg}");
     };
+    // 回傳（錯誤訊息, 啟動花了多久——不含關掉執行環境）
     let fail = |cfg: &Value| {
         let rt = runtime();
+        let t0 = Instant::now();
         let err = rt.block_on(async {
             match kuroshio::app::start(cfg).await {
                 Ok(_) => panic!("埠被佔著，不該啟動成功"),
                 Err(e) => format!("{e:#}"),
             }
         });
+        let took = t0.elapsed();
         rt.shutdown_timeout(Duration::from_secs(3));
-        err
+        (err, took)
     };
     // 啟動：直接失敗，錯誤訊息就有位址與原因
-    check(&fail(&bad_cfg));
+    check(&fail(&bad_cfg).0);
 
     // 重新載入：好的設定跑一輪 → 換成被佔用的埠（失敗）→ 用上一份設定接著跑，狀態 API 看得到原因
     let rt = runtime();
@@ -992,8 +995,11 @@ fn bind_failure_names_address_and_reason() {
         s.shutdown_reload().await;
     });
     rt.shutdown_timeout(Duration::from_secs(3));
-    let err = fail(&bad_cfg);
+    let (err, took) = fail(&bad_cfg);
     check(&err);
+    // 重新載入不等獨佔綁定（Windows）：以前新設定的埠被佔著時先重試 3 秒才失敗，這段時間一般 DNS 已經停止收查詢，
+    // 原本的埠跟著不回答（3.6.2 Windows 實測）。Unix 本來就不重試
+    assert!(took < Duration::from_secs(2), "重新載入綁不上時不該等：{took:?}");
     kuroshio::integration::set_reload_error(Some(err));
     let rt = runtime();
     let status = rt.block_on(async {
