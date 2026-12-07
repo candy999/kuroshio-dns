@@ -7,7 +7,7 @@
 ```sh
 cargo test
 cargo run -- run -c config.json
-cargo run -- query example.com -s 8.8.8.8
+cargo run -- query example.com -s 192.168.1.1
 ```
 
 推之前要過：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo clippy -p kuroshio --all-targets --features acme -- -D warnings`、`cargo test --workspace`。改了配置器（`allocator.rs`、`memgov.rs` 的配置器整理）的，另外跑 `cargo clippy -p kuroshio --all-targets --features sysalloc -- -D warnings`、`cargo test --workspace --features kuroshio/sysalloc`（見下面的[配置器](#配置器361-起)）。改了設定頁、公開頁或儀表板的，另外跑 `node tools/check-data-assets.js`、`node tools/site-e2e.js`、`node tools/admin-e2e.js`；改了文件的，跑 `node tools/check-doc-links.js` 檢查連結與錨點。
@@ -115,7 +115,7 @@ RUSTFLAGS="-C relocation-model=static" \
 ```sh
 sudo apt-get install qemu-user-static     # 新版 Ubuntu 沒有的話改裝 qemu-user
 qemu-aarch64-static target/aarch64-unknown-linux-musl/release/kuroshio --version
-qemu-mipsel-static  target/mipsel-unknown-linux-musl/release/kuroshio query example.com -s 8.8.8.8
+qemu-mipsel-static  target/mipsel-unknown-linux-musl/release/kuroshio query example.com -s 192.168.1.1
 qemu-mips-static    target/mips-unknown-linux-musl/release/kuroshio run -c /tmp/k.json
 ```
 
@@ -129,7 +129,7 @@ qemu-mips-static    target/mips-unknown-linux-musl/release/kuroshio run -c /tmp/
    rustup toolchain install nightly-YYYY-MM-DD --component rust-src
    RUSTFLAGS="-C relocation-model=static" \
      cargo +nightly-YYYY-MM-DD zigbuild --release -p kuroshio --target mips-unknown-linux-musl -Zbuild-std=std,panic_abort
-   qemu-mips-static target/mips-unknown-linux-musl/release/kuroshio query example.com -s 8.8.8.8
+   qemu-mips-static target/mips-unknown-linux-musl/release/kuroshio query example.com -s 192.168.1.1
    ```
 
 2. 改 `.github/workflows/rust.yml` 開頭的 `MIPS_NIGHTLY_FALLBACK`（只有這一個地方），連同註解裡的 rustc 版本，推送。平常不用動它；最新的 nightly 編不過（日誌出現「改用 nightly-…」的警告）而且備用日期太舊時再更新。

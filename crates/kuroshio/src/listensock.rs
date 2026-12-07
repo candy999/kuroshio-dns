@@ -128,6 +128,7 @@ fn bind_inner(addr: SocketAddr, ty: Type, proto: Protocol, o: Opts) -> io::Resul
 #[cfg(windows)]
 fn bind_inner(addr: SocketAddr, ty: Type, proto: Protocol, o: Opts) -> io::Result<Socket> {
     let retry = o.retry && addr.port() != 0;
+    let t0 = Instant::now();
     let (s, fell_back) = exclusive_or_plain(
         || open(addr, ty, proto, Mode::Exclusive, o.backlog),
         || open(addr, ty, proto, Mode::Plain, o.backlog),
@@ -136,12 +137,23 @@ fn bind_inner(addr: SocketAddr, ty: Type, proto: Protocol, o: Opts) -> io::Resul
     )?;
     if let Some(e) = fell_back {
         tracing::warn!(
-            "{addr}（{}）獨佔綁定一直綁不上（{e}）：改用一般綁定。可能是剛關掉的連線還在 TIME_WAIT，\
+            "{addr}（{}）獨佔綁定{}（{e}）：改用一般綁定。可能是剛關掉的連線還在 TIME_WAIT，\
              或別的程式設了 SO_REUSEADDR 佔著同一個埠（這時兩邊都可能收到同一個埠的連線）",
-            proto_name(ty)
+            proto_name(ty),
+            tried_text(t0.elapsed())
         );
     }
     Ok(s)
+}
+
+/// 退回一般綁定的警告裡「試了多久」：重新載入只試一次（[`retry_budget`]），啟動時最多重試 [`RETRY_FOR`]
+#[cfg(any(windows, test))]
+fn tried_text(waited: Duration) -> String {
+    if waited < Duration::from_millis(100) {
+        "綁不上".into()
+    } else {
+        format!("重試 {:.1} 秒還是綁不上", waited.as_secs_f32())
+    }
 }
 
 #[cfg(windows)]
@@ -263,6 +275,13 @@ mod tests {
 
     fn in_use() -> io::Error {
         io::Error::new(io::ErrorKind::AddrInUse, "in use")
+    }
+
+    /// 重新載入只試一次，警告不寫「一直」；啟動時重試過才寫試了多久
+    #[test]
+    fn fallback_warning_says_how_long() {
+        assert_eq!(tried_text(Duration::ZERO), "綁不上");
+        assert_eq!(tried_text(Duration::from_millis(3020)), "重試 3.0 秒還是綁不上");
     }
 
     #[test]

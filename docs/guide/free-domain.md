@@ -29,7 +29,7 @@ DigitalPlat 申請網域時就要填名稱伺服器，所以先到 Cloudflare �
    - 申請同一個名稱，名稱伺服器填 Cloudflare 給的那兩個。
    - 能申請幾個、要不要付費照面板上的說明（目前是用額度「slot」計算）。
 3. **等 Cloudflare 生效**：幾分鐘到幾小時後，Cloudflare 會顯示網域「有效（Active）」。
-   - 可以這樣確認：`nslookup -type=NS <名稱>.dpdns.org 1.1.1.1`，回的是 Cloudflare 的名稱伺服器就好了。
+   - 可以這樣確認：`nslookup -type=NS <名稱>.dpdns.org <公共 DNS 的位址>`（最後填一台公共 DNS，不經過自己黑潮的快取），回的是 Cloudflare 的名稱伺服器就好了。
 4. **建立 API Token**：Cloudflare「我的設定檔 → API Token → 建立 Token」，用「編輯區域 DNS」（Edit zone DNS）範本：
    - 權限：區域 → DNS → 編輯；區域 → 區域 → 讀取；
    - 區域資源：只選這個網域。
