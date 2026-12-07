@@ -1590,6 +1590,17 @@ impl Cdn {
     /// 同 [`Cdn::yield_space`]，最多做到 `deadline`（3.6.1：停止、重新載入時最多 1 秒，不讓關機變慢）。
     /// 到了就停在那一批（拿鎖的單位）：已經忘掉的照算，剩下的不做
     pub fn yield_space_within(&self, short: u64, deadline: Option<std::time::Instant>) -> (usize, usize) {
+        self.yield_space_writing(short, deadline, &[])
+    }
+
+    /// 網域資料庫現在有幾片（[`Cdn::yield_space_writing`] 的 `writing` 照這個長度、[`db::shard_file`] 的名稱）
+    pub fn shard_count(&self) -> usize {
+        self.state().db.shards
+    }
+
+    /// 同 [`Cdn::yield_space_within`]，`writing[i]` = 第 i 片已經登記、這一輪會寫（3.6.3：寫快照的路登記之後再讓位一次時，
+    /// 先挑這些，不多寫檔）
+    pub fn yield_space_writing(&self, short: u64, deadline: Option<std::time::Instant>, writing: &[bool]) -> (usize, usize) {
         if short == 0 {
             return (0, 0);
         }
@@ -1618,7 +1629,7 @@ impl Cdn {
             }
             !late()
         });
-        let pick = self.state().db.space_yield_pick(&junk);
+        let pick = self.state().db.space_yield_pick_with(&junk, writing);
         if pick.is_empty() || late() {
             return (0, 0);
         }

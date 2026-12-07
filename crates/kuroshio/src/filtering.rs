@@ -957,6 +957,12 @@ static LISTS_HANDOFF: Mutex<Option<ListsHandoff>> = Mutex::new(None);
 const LISTS_HANDOFF_TTL: Duration = Duration::from_secs(60);
 
 /// 新的一輪沒有開過濾（或沒有走到接手）：上一輪交出的清單層直接丟掉，不留在記憶體裡
+/// 新的一輪全部啟動完（3.6.3）：上一輪交出的清單層與清單內容已經接手，交接的那一份不再留著
+/// （[`FilterService::adopt_lists`] 先不拿走，啟動失敗時改回上一份設定的那一輪還接得到）
+pub fn commit_lists_handoff() {
+    drop_lists_handoff();
+}
+
 pub fn drop_lists_handoff() {
     LISTS_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
@@ -1221,29 +1227,34 @@ impl FilterService {
     ///
     /// 過期、別的快照目錄就全部丟掉
     pub fn adopt_lists(&self, dir: &Path) -> bool {
-        let Some(h) = LISTS_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return false;
-        };
+        // 3.6.3：先不拿走（複製的是 `Arc`，不多佔記憶體），這一輪全部啟動完才清掉（[`commit_lists_handoff`]）。
+        // 新設定啟動失敗（例如埠被佔用）時，改回上一份設定的那一輪還接得到；以前失敗的那一輪已經拿走了，
+        // 改回來的那一輪只好用磁碟上的副本重建（3.6.2 D3：副本比記憶體裡的舊，正在用的清單退回更新前的內容）
+        let mut g = LISTS_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(h) = g.as_mut() else { return false };
         if h.at.elapsed() > LISTS_HANDOFF_TTL || h.dir != dir {
+            *g = None;
             return false;
         }
-        match h.layer {
+        match &h.layer {
             Some(l) if l.key == self.layer_key() => {
                 let rules = l.lists.stats().lists;
-                *self.lists.write().unwrap() = l.lists;
-                *self.validators.lock().unwrap() = l.validators;
-                *self.sizes.lock().unwrap() = l.sizes;
-                *self.status.lock().unwrap() = l.status;
-                *self.missing.lock().unwrap() = l.missing;
-                *self.held.lock().unwrap() = h.held;
+                *self.lists.write().unwrap() = l.lists.clone();
+                *self.validators.lock().unwrap() = l.validators.clone();
+                *self.sizes.lock().unwrap() = l.sizes.clone();
+                *self.status.lock().unwrap() = l.status.clone();
+                *self.missing.lock().unwrap() = l.missing.clone();
+                *self.held.lock().unwrap() = h.held.clone();
                 self.adopted.store(true, Ordering::Relaxed);
                 info!("重新載入：過濾清單沒有變，沿用上一輪建好的清單（{rules} 條，不重新解析）");
                 true
             }
-            layer => {
-                // 舊的清單層先放掉，再接手清單內容
-                drop(layer);
-                self.adopt_held(h.held);
+            _ => {
+                // 清單有變：舊的清單層先放掉（再照舊重建，尖峰不會變成兩份），再接手清單內容
+                h.layer = None;
+                let held = h.held.clone();
+                drop(g);
+                self.adopt_held(held);
                 false
             }
         }

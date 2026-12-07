@@ -1955,6 +1955,10 @@ impl Governor {
                 "releasedTotalBytes": i.alloc.released_total,
                 // 3.6.1：大工作做完的執行緒自己整理（`allocator::collect_thread`）量到還給系統的累計
                 "threadReleasedTotalBytes": crate::allocator::thread_released_bytes(),
+                // 3.6.3 診斷：大工作做完自己整理了幾次；mimalloc 向系統要了多少（現在、最高），跟 RSS 對照
+                "threadCollects": crate::allocator::thread_collects(),
+                "committedBytes": crate::allocator::committed().map(|c| c.0),
+                "peakCommittedBytes": crate::allocator::committed().map(|c| c.1),
             });
         }
         out
@@ -2171,6 +2175,7 @@ async fn evict_cdn(
         // 3.6.1：寫出時空間不夠，先請 CDN 讓位，再刪過濾清單的本機副本
         crate::app::yield_cdn_for_write_locked(&p, Some(&cdn), None);
         crate::app::stage_sources_locked(&p, &sources);
+        crate::app::yield_cdn_for_pending_locked(&p, Some(&cdn), &sources, None, false);
         let mut pg = p.lock().unwrap();
         pg.flush_all(crate::persist::now_secs())?;
         let r = cdn.evict_coldest(target, protect_ms, &|rel| !pg.is_pending(rel));
@@ -4209,6 +4214,12 @@ mod tests {
         assert_eq!(st["allocator"]["releasedTotalBytes"], 2 * MB);
         assert_eq!(st["allocator"]["name"], crate::allocator::NAME);
         assert!(st["allocator"]["threadReleasedTotalBytes"].is_u64());
+        assert!(st["allocator"]["threadCollects"].is_u64());
+        assert_eq!(st["allocator"]["committedBytes"].is_u64(), crate::allocator::committed().is_some());
+        assert_eq!(
+            st["allocator"]["peakCommittedBytes"].is_u64(),
+            crate::allocator::committed().is_some()
+        );
         // 之後 RSS 長到 89 MB、分項長了 3 MB：配置器留著（估計）6 MB，「其他」扣掉它
         *size.lock().unwrap() = 33 * MB;
         *m.lock().unwrap() = mem(89, 900);

@@ -265,6 +265,49 @@ fn reload_keeps_list_layer_when_lists_unchanged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 3.6.3（3.6.2 D3）：新設定啟動失敗（一般 DNS 的埠被別的程式佔著）時，改回上一份設定的那一輪照樣沿用上一輪建好的
+/// 清單層（同一份、不重建、不再問清單伺服器）。以前失敗的那一輪已經拿走交出的清單層，改回來的那一輪只好用磁碟上的副本重建，
+/// 副本比記憶體裡的舊時（更新之後副本存不下），正在用的清單就退回更新前的內容
+#[test]
+fn failed_reload_leaves_list_layer_for_previous_config() {
+    let _g = serial();
+    let dir = tmp("failed");
+    let (addr, hits) = list_server(2000);
+    let base = json!({ "filter": { "lists": lists(addr, &["a", "b"]) }, "cdn": { "enabled": false } });
+    let cfg1 = config(&dir, base.clone());
+    let layer = generation_with(&cfg1, 4000, |s| Arc::downgrade(&s.state.filter.as_ref().unwrap().lists_layer()));
+    assert!(kuroshio::filtering::lists_handoff_pending(), "清單層交給下一輪");
+    let asked = hits.load(Ordering::SeqCst);
+
+    // 新設定：一般 DNS 改到別的程式佔著的埠（UDP、TCP 都佔）
+    let busy_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let busy = busy_udp.local_addr().unwrap().port();
+    let _busy_tcp = std::net::TcpListener::bind(("127.0.0.1", busy)).ok();
+    let mut over = base.clone();
+    over["listen"]["plain"] = json!({ "binds": ["127.0.0.1"], "port": busy });
+    let rt = runtime();
+    let err = rt
+        .block_on(kuroshio::app::start(&config(&dir, over)))
+        .err()
+        .expect("埠被佔著：啟動失敗");
+    rt.shutdown_timeout(Duration::from_secs(3));
+    assert!(err.to_string().contains("沒有任何監聽位址"), "{err:#}");
+    assert!(kuroshio::filtering::lists_handoff_pending(), "失敗的那一輪沒有拿走交出的清單層");
+
+    // 改回上一份設定：同一份清單層、沒有重建、沒有再問清單伺服器
+    let (same, rebuilds) = generation_with(&cfg1, 4000, |s| {
+        let f = s.state.filter.as_ref().unwrap();
+        (
+            layer.upgrade().is_some_and(|old| Arc::ptr_eq(&old, &f.lists_layer())),
+            f.rebuild_count(),
+        )
+    });
+    assert!(same, "改回上一份設定：沿用上一輪的同一份清單層");
+    assert_eq!(rebuilds, 0, "沒有重建");
+    assert_eq!(hits.load(Ordering::SeqCst), asked, "沒有再去問清單伺服器");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 3.5.1 D3：存不了本機副本（儲存空間不夠）的清單留在記憶體。改了清單設定（停用一份）重新載入時，
 /// 還在設定裡、沒有副本的清單內容交給下一輪：新的一輪第一次建好時就是完整的規則，不再問清單伺服器
 /// （以前清單有變就丟掉，約 20 秒後重新下載才換上，這段時間那份清單的規則不生效）；停用的那份不交

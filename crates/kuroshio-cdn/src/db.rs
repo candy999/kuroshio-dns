@@ -2401,6 +2401,12 @@ impl Db {
     /// 先看本來就有重要變動、反正要寫的（最多「分片數 ÷ 8」片，不多寫任何檔），再加上一次性網域最多的其他分片
     /// （最多「分片數 ÷ 16」片，為了讓位重寫）。一片都沒有是空的
     pub fn space_yield_pick(&self, junk: &[usize]) -> Vec<usize> {
+        self.space_yield_pick_with(junk, &[])
+    }
+
+    /// 同 [`Db::space_yield_pick`]，`writing[i]` = 第 i 片已經登記、這一輪會寫（3.6.3：登記之後再讓位一次，
+    /// 分片內容要寫的那一刻才產生，忘掉的跟著這一次寫出、不多寫檔），也算「反正要寫的」
+    pub fn space_yield_pick_with(&self, junk: &[usize], writing: &[bool]) -> Vec<usize> {
         let n = self.shards.min(junk.len());
         let (cap, extra_cap) = ((self.shards / 8).max(1), (self.shards / 16).max(1));
         let mut out: Vec<usize> = Vec::new();
@@ -2409,7 +2415,8 @@ impl Db {
             if j == 0 {
                 continue;
             }
-            if (self.dirty || self.marks[i] == Mark::Important) && out.len() < cap {
+            let anyway = self.dirty || self.marks[i] == Mark::Important || writing.get(i).copied().unwrap_or(false);
+            if anyway && out.len() < cap {
                 out.push(i);
             } else {
                 rest.push((j, i));
@@ -3468,6 +3475,16 @@ mod tests {
         let pick = db.space_yield_pick(&junk);
         assert_eq!(pick.len(), important.len() + 2, "本來就要寫的＋最多 2 片：{pick:?}");
         assert!(important.iter().all(|i| pick.contains(i)), "本來就要寫的先看");
+        // 3.6.3：已經登記、這一輪會寫的分片（登記時標記已經取走）也算本來就要寫的
+        let other = (0..32).find(|i| junk[*i] > 0 && !important.contains(i)).unwrap();
+        let mut writing = vec![false; 32];
+        writing[other] = true;
+        let with = db.space_yield_pick_with(&junk, &writing);
+        assert_eq!(with.len(), important.len() + 1 + 2, "{with:?}");
+        assert!(
+            with[..important.len() + 1].contains(&other),
+            "會寫的那片跟本來就要寫的一起先看：{with:?}"
+        );
         // 最多忘掉 `left` 筆
         let mut left = 10;
         assert_eq!(db.space_yield_in(&pick, 0..32, &mut left).0, 10);

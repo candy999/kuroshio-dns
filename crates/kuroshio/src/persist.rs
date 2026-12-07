@@ -30,7 +30,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Flash 上「最久未存」的上限（小時）
 pub const MAX_AGE_HOURS_CAP: u64 = 24;
@@ -336,6 +336,9 @@ pub struct Persister {
     /// 先等 CDN 變小的分片寫出，不刪過濾清單的本機副本與可重建的檔（日誌照刪）
     cdn_yielding: bool,
 }
+
+/// 批次寫入（停止、重新載入）一輪最多先改名幾次（3.6.3，`Persister::flush_inner`）
+const EARLY_COMMIT_MAX: u32 = 4;
 
 /// 沒寫的可省略檔最多留多少給擁有者收回（合計；超過就丟最舊的）
 pub const DROPPED_OPTIONAL_MAX: u64 = 8 << 20;
@@ -777,6 +780,37 @@ impl Persister {
         (self.free_probe)(&self.dir).map_or(0, |free| (line + write).saturating_sub(free))
     }
 
+    /// 登記完、寫之前再問一次還差多少（3.6.3）：[`Persister::space_shortfall`] 在登記之前問，只看得到最大一份可重建檔；
+    /// 這裡看得到這一輪真的要寫的。可省略的檔（清單副本）不算（放不下就不寫，本來就不為它讓位）。
+    ///
+    /// - `batch`（停止、重新載入）：新的暫存檔跟舊檔並存到最後才改名，用全部待寫的大小估（上限；
+    ///   寫的時候空間不夠會先把已經寫好的改名，見 `flush_inner`）。3.6.2 D3：停止時寫 262 份、1.5 MB，
+    ///   登記前估「不缺」沒讓位，寫到一半空間不夠就刪了 4 份清單副本。
+    /// - 一份一份寫（手動儲存、定時、匯出備份）：變大的部分＋最大一份的暫存檔。
+    ///
+    /// 串流的內容（CDN 分片）寫之前不知道新的大小，用上次寫的大小估。都要加「保留 + 遲滯」與 64 KB（同 [`Persister::room_for`]）
+    pub fn pending_shortfall(&mut self, batch: bool) -> u64 {
+        if let Some(t) = space::total_bytes(&self.dir) {
+            self.fs_total = Some(t);
+        }
+        let (mut sum, mut grow, mut largest) = (0u64, 0u64, 0u64);
+        for (k, e) in &self.entries {
+            if e.pending.is_none() || space::tier_of(k) == Tier::Optional {
+                continue;
+            }
+            let size = self.size_estimate(k, e).max(4096);
+            sum = sum.saturating_add(size);
+            grow = grow.saturating_add(size.saturating_sub(e.written_size));
+            largest = largest.max(size);
+        }
+        if sum == 0 {
+            return 0;
+        }
+        let need = if batch { sum } else { grow.saturating_add(largest) } + 64 * 1024;
+        let line = self.reserve().keep_line();
+        (self.free_probe)(&self.dir).map_or(0, |free| (line + need).saturating_sub(free))
+    }
+
     /// 這一份快照屬於哪一級（看磁碟上的名稱，[`space::tier_of`]）
     fn tier_of_name(&self, name: &str) -> Tier {
         let stored = self.stored(name);
@@ -865,16 +899,32 @@ impl Persister {
         freed
     }
 
+    /// 寫這一份要多少可用空間：（級別，bytes）。核心資料只要放得下（暫存檔寫好才改名，寫的期間新舊兩份並存，加 64 KB），
+    /// 其他的寫完還要在「保留 + 遲滯」以上
+    fn required(&self, name: &str, size: u64) -> (Tier, u64) {
+        let tier = self.tier_of_name(name);
+        let need = size.max(4096) + 64 * 1024;
+        (
+            tier,
+            if tier == Tier::Core {
+                need
+            } else {
+                need + self.reserve().keep_line()
+            },
+        )
+    }
+
+    /// 現在放不放得下這一份（不刪任何檔；量不到可用空間當放得下）
+    fn fits(&self, name: &str, size: u64) -> bool {
+        (self.free_probe)(&self.dir).is_none_or(|free| free >= self.required(name, size).1)
+    }
+
     /// 寫這一份之前確認空間：核心資料只要放得下（可以用掉保留空間），其他的寫完還要在「保留 + 遲滯」以上。
     /// 不夠就先刪日誌、可重建的檔；還是不夠就不寫（留在記憶體，下次再試），不會寫到一半才失敗
     fn room_for(&mut self, name: &str, size: u64) -> bool {
         let Some(free) = (self.free_probe)(&self.dir) else { return true };
         let stored = self.stored(name);
-        let tier = self.tier_of_name(name);
-        // 暫存檔寫好才改名：寫的期間新舊兩份並存
-        let need = size.max(4096) + 64 * 1024;
-        let line = self.reserve().keep_line();
-        let required = if tier == Tier::Core { need } else { need + line };
+        let (tier, required) = self.required(name, size);
         if free >= required {
             self.stats.free_bytes = Some(free);
             return true;
@@ -950,6 +1000,8 @@ impl Persister {
         names.sort();
         // 批次模式（關機）：先寫暫存檔，最後一起落地、改名
         let mut staged: Vec<Staged> = Vec::new();
+        // 空間不夠時先改名的次數（3.6.3）
+        let mut early = 0u32;
         let t0 = std::time::Instant::now();
         // 關機時來不及寫的：（重要變動，只有計數變動）；以及這兩種各有幾份待寫
         let (mut late_important, mut late_lazy) = (0usize, 0usize);
@@ -1010,6 +1062,14 @@ impl Persister {
                 (why, size, age)
             };
             let Some(why) = why else { continue };
+            // 3.6.3：批次寫入的暫存檔跟舊檔並存到最後才改名，空間被暫時多佔一份（3.6.2 D3 停止時寫 1.5 MB，
+            // 寫到一半掉到線以下就刪了清單副本）。放不下的時候先把已經寫好的落地、改名（舊檔跟著放掉），再照平常檢查
+            // 每次都要多落地一次（sync），一輪最多 [`EARLY_COMMIT_MAX`] 次：磁碟真的滿了時不會每一份都落地一次
+            if batch && early < EARLY_COMMIT_MAX && !staged.is_empty() && !self.fits(&name, size) {
+                early += 1;
+                debug!("批次寫入：空間不夠寫 {name}，先把已經寫好的 {} 份改名", staged.len());
+                self.commit_staged(std::mem::take(&mut staged), &mut first_err);
+            }
             if !self.room_for(&name, size) {
                 continue;
             }
@@ -1108,35 +1168,42 @@ impl Persister {
                 lazy_late: late_lazy,
             });
         }
-        if !staged.is_empty() {
-            // 內容先落地，再依寫的順序改名（分片清單在分片之後），每個資料夾 fsync 一次
-            sync_filesystem(&self.dir);
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            for s in staged {
-                if let Err(e) = commit(&s.tmp, &s.path) {
-                    warn!("改名 {} 失敗：{e}", s.path.display());
-                    first_err.get_or_insert(e);
-                    continue;
-                }
-                if s.other.exists() {
-                    let _ = std::fs::remove_file(&s.other);
-                }
-                for r in &s.retire {
-                    statefile::remove(r);
-                }
-                if let Some(d) = s.path.parent() {
-                    if !dirs.iter().any(|x| x == d) {
-                        dirs.push(d.to_path_buf());
-                    }
-                }
-            }
-            for d in dirs {
-                sync_dir(&d.join("x"));
-            }
-        }
+        self.commit_staged(staged, &mut first_err);
         match first_err {
             Some(e) => Err(e),
             None => Ok((n, bytes)),
+        }
+    }
+
+    /// 批次寫入寫好的暫存檔：內容先落地，再依寫的順序改名（分片清單在分片之後），每個資料夾 fsync 一次。
+    /// 改名之後不再算「寫好、還沒改名」（空間不夠時可以照常刪）
+    fn commit_staged(&mut self, staged: Vec<Staged>, first_err: &mut Option<std::io::Error>) {
+        if staged.is_empty() {
+            return;
+        }
+        sync_filesystem(&self.dir);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for s in staged {
+            self.staged_tmp.retain(|t| t != &s.tmp);
+            if let Err(e) = commit(&s.tmp, &s.path) {
+                warn!("改名 {} 失敗：{e}", s.path.display());
+                first_err.get_or_insert(e);
+                continue;
+            }
+            if s.other.exists() {
+                let _ = std::fs::remove_file(&s.other);
+            }
+            for r in &s.retire {
+                statefile::remove(r);
+            }
+            if let Some(d) = s.path.parent() {
+                if !dirs.iter().any(|x| x == d) {
+                    dirs.push(d.to_path_buf());
+                }
+            }
+        }
+        for d in dirs {
+            sync_dir(&d.join("x"));
         }
     }
 
@@ -1840,6 +1907,42 @@ mod tests {
             }
         }
         out
+    }
+
+    /// 3.6.3（3.6.2 D3 停止時刪了 4 份清單副本）：批次寫入的暫存檔跟舊檔並存到最後才改名，寫到一半可用空間掉到線以下。
+    /// 放不下的時候先把寫好的改名（舊檔放掉），不刪清單副本；登記之後問得到這一輪要寫多少
+    #[test]
+    fn shutdown_batch_commits_before_deleting_list_copies() {
+        let dir = tmpdir("batch-room");
+        std::fs::create_dir_all(dir.join("filter-lists")).unwrap();
+        let copy = dir.join("filter-lists/0a1b2c3d.txt.zst");
+        std::fs::write(&copy, vec![0; 600_000]).unwrap();
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096).with_storage_reserve(0, 0, 1024));
+        let now = 7_000 * 86_400;
+        let shards: Vec<String> = (0..50).map(|i| format!("cdn/domains/64-{i:03}.json")).collect();
+        for s in &shards {
+            p.stage_with(s, Snapshot::Bytes(vec![1; 8_000]), Opts::default(), now);
+        }
+        p.flush_all(now).unwrap();
+        // 檔案系統：容量固定，可用 = 容量 − 目錄裡所有的檔（含還沒改名的暫存檔）
+        let used = |d: &Path| walk(d).iter().map(|f| f.metadata().map_or(0, |m| m.len())).sum::<u64>();
+        for s in &shards {
+            p.stage_with(s, Snapshot::Bytes(vec![2; 8_000]), Opts::default(), now);
+        }
+        p.stage_with("stats.json", Snapshot::Bytes(vec![3; 20_000]), Opts::default(), now);
+        let line = p.reserve().keep_line();
+        let cap = used(&dir) + line + 150_000;
+        let d2 = dir.clone();
+        p.set_free_probe(move |_| Some(cap.saturating_sub(used(&d2))));
+        assert_eq!(p.space_shortfall(), 0, "只看最大一份可重建檔：估「不缺」（同 3.6.2 D3 停止前）");
+        assert!(p.pending_shortfall(true) > 0, "登記之後看得到批次要寫 420 KB");
+        assert_eq!(p.pending_shortfall(false), 0, "一份一份寫只多最大一份暫存檔：夠");
+        p.flush_for_shutdown_within(now, std::time::Duration::from_secs(10)).unwrap();
+        let files = walk(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(files.contains(&copy), "先把寫好的改名，不刪清單副本");
+        assert!(files.iter().any(|f| f.ends_with("stats.json")), "改名之後放得下，統計照寫");
+        assert!(!files.iter().any(|f| f.to_string_lossy().ends_with(".tmp")), "暫存檔都改名了");
     }
 
     #[test]
