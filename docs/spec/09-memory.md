@@ -801,11 +801,20 @@ mipsel（QEMU user-mode，客體 RSS，各一次）：
   `lastReleasedBytes`（上一次整理量到還給系統的）、`releasedTotalBytes`（啟動以來合計）、`baseAt`（上面的基準）、
   `threadReleasedTotalBytes`（3.6.1：大工作做完的執行緒自己整理量到還給系統的合計，第 15.2.2 節；RSS 前後相減，同時有別的執行緒在配置時偏低或偏高）。
   實機對照時看「讓出後回不回得來」用。
-- 3.6.3 診斷（同樣只有 mimalloc）：`threadCollects`（`collect_thread` 呼叫了幾次；32 位元計數，繞回也沒關係）、
-  `committedBytes`／`peakCommittedBytes`（mimalloc 自己記的向系統要了、還沒還的量，現在與最高；`mi_process_info`，只在讀狀態時算）。
+- 3.6.3 診斷（同樣只有 mimalloc）：`threadCollects`（`collect_thread` 呼叫了幾次；32 位元計數，繞回也沒關係）。
   3.6.2 D3 長時間測試：42 小時裡 `releasedTotalBytes`、`threadReleasedTotalBytes` 一直是 0，日誌也沒有「這條執行緒整理後還給系統」
-  （還不到 1 MB 只記 debug），分不出是沒有呼叫還是每次都還不了。`threadCollects` 看得出有沒有呼叫；`committedBytes` 跟 RSS 對照：
-  整理之後提交量還是一樣多，留著的是還在用的資料或零碎（整頁空不出來），不是配置器可以還的空頁。
+  （還不到 1 MB 只記 debug），分不出是沒有呼叫還是每次都還不了。3.6.3 D3 快速測試：`threadCollects` 每次大工作都加 1（有呼叫），
+  量到的還是 0。
+- **為什麼整理量到的幾乎都是 0**（3.6.3，本機在 x86_64、i686 musl、QEMU mipsel 上用同版 mimalloc 量過）：
+  - mimalloc（libmimalloc-sys 0.1.49 內附的 v3.3.2）整頁（32 位元 32 KiB、64 位元 64 KiB）空出來就用 `MADV_DONTNEED` 還給系統，
+    RSS 立刻降；32 位元、arena 一次預留 128 MB（`/proc/<pid>/maps` 那一段）都不影響。
+  - 延遲歸還 100 ms：工作做完到呼叫整理之間，其他執行緒的配置路徑就已經把到期的空頁還掉了，所以整理前後量 RSS 幾乎沒差。
+    「整理後還給系統」量的只是整理那一刻還沒還的，不是這個工作放掉了多少。
+  - 放掉的資料在每一頁都還留著幾筆還在用的（零碎），整頁空不出來，整理也還不了。
+  - mimalloc 的選項（`arena_eager_commit`、`arena_reserve`、`arena_purge_mult`）都改變不了；`purge_decommits=0` 在 4.5 以上的核心
+    反而讓 RSS 不降，不能用。所以 3.6.3 不改配置器的選項。
+- 3.6.3 測試版有過 `committedBytes`／`peakCommittedBytes`（`mi_process_info` 的提交量），發布前拿掉：Linux 上 mimalloc 還頁
+  （`MADV_DONTNEED`）時不扣這個數字，它是「碰過的頁的最高量」，一直等於最高、只增不減，看不出還了多少，留著只會誤導。
 
 **上限與恢復**：整理一次只是把 mimalloc 手上的空頁還回去，不丟資料、不改任何結構的大小；讓出的那一輪（最快 5 秒一輪）先一次、
 每一步之後各一次，沒有讓出時 1 分鐘或 10 分鐘一次。整理後很快又要用的頁，mimalloc 照常再向系統要（多幾次缺頁），不會形成迴圈。
@@ -820,10 +829,12 @@ mipsel（QEMU user-mode，客體 RSS，各一次）：
 - D3 的「第一次啟動多 21 MB、第二次多 8 MB」（第 15.2.2 節）：本機只重現出約 4 MB（x86_64）。3.6.2 D3 實機重量：第一次多約 13.9 MB、
   第二次多約 7.4 MB，但同一個執行檔換韌體前那一次就高了 7～8 MB，改善有多少是真的分不出來；整理的日誌一行都沒有、
   `threadReleasedTotalBytes` 一直是 0（D3 上 100 ms 的延遲歸還可能已經在工作進行中就還掉了，整理時沒剩；還沒驗證）。
-  3.6.3 加了 `threadCollects`、`committedBytes` 再量。
+  3.6.3 加了 `threadCollects`：D3 上有呼叫，整理前後的差一樣是 0（延遲歸還已經先還了，見上面）。
 - 3.6.2 D3 長時間（42 小時，512 MB）：RSS 最後 18 小時持平在約 66 MB，但 12/6 03:10 一次多了 13 MB、之後沒有還，那 10 分鐘裡只有
   `cdn-ranges` 更新了範圍並重新讀取（同一晚 `cdn-scan` 也重新讀取，只多 0.36 MB）。3.6.3 在重新讀取之後整理一次；
-  要確認是留著的空頁還是真的資料，在 D3 上觸發幾次有更新的 `cdn-ranges`，每次前後量 RSS、`committedBytes` 與 `/proc/<pid>/smaps`。
+  3.6.3 D3 快速測試觸發了 3 次有更新的 `cdn-ranges`：乾淨的那一次 RSS 多 5 MB、之後沒有降，第二次沒有再多（重用了前一次留下的）。
+  比較像新的一份建好之前舊的一份還在用（高水位）加上零碎，不是配置器不還。D3 的核心沒有 `/proc/<pid>/smaps`
+  （`CONFIG_PROC_PAGE_MONITOR` 沒開），分不出那 128 MB 預留區裡實際用了多少。要再追，先改成舊的一份放掉之後再建新的，或在獨立的 heap 裡建。
 - `purge_delay` 0 在 MT7621 上的 CPU 代價（`madvise` 次數）：3.6.1 沒有用 0，只在環境變數 `MIMALLOC_PURGE_DELAY=0` 對照時才需要。
 
 ## 16. 恢復時不來回切換（3.6.1）

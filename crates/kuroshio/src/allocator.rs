@@ -173,20 +173,6 @@ pub fn thread_collects() -> u32 {
     THREAD_COLLECTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// mimalloc 向系統要了、還沒還的記憶體（bytes）：（現在, 最高）。用 mimalloc 時才有（`memory.allocator.committedBytes`、
-/// `peakCommittedBytes`；3.6.3 診斷）。跟 RSS 對照：整理之後還是一樣多，留著的是還在用的資料（或零碎、整頁空不出來），
-/// 不是配置器可以還的空頁
-pub fn committed() -> Option<(u64, u64)> {
-    #[cfg(kuroshio_mimalloc)]
-    {
-        Some(mi::committed())
-    }
-    #[cfg(not(kuroshio_mimalloc))]
-    {
-        None
-    }
-}
-
 /// 執行緒自己整理（[`collect_thread`]）量到還給系統的累計（bytes）
 pub fn thread_released_bytes() -> u64 {
     u64::from(THREAD_RELEASED_KB.load(std::sync::atomic::Ordering::Relaxed)) * 1024
@@ -230,26 +216,6 @@ mod mi {
     pub fn purge_delay() -> i64 {
         // SAFETY: 只讀選項的值（mimalloc 自己在每個執行緒的配置路徑上也這樣讀）
         unsafe { sys::mi_option_get(OPTION_PURGE_DELAY) as i64 }
-    }
-
-    /// `mi_process_info` 的（現在, 最高）提交量
-    pub fn committed() -> (u64, u64) {
-        let (mut elapsed, mut user, mut sys_ms, mut rss, mut peak_rss, mut commit, mut peak_commit, mut faults) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        // SAFETY: 每個參數都指向這個函式裡有效、可寫的 usize；mimalloc 只寫入這些位置
-        unsafe {
-            sys::mi_process_info(
-                &mut elapsed,
-                &mut user,
-                &mut sys_ms,
-                &mut rss,
-                &mut peak_rss,
-                &mut commit,
-                &mut peak_commit,
-                &mut faults,
-            )
-        };
-        (commit as u64, peak_commit as u64)
     }
 
     pub fn collect() {
@@ -323,18 +289,6 @@ mod tests {
         assert!(thread_released_bytes() >= before + (3 << 20));
         // 3.6.3 診斷：呼叫次數（只有 mimalloc 會算）
         assert_eq!(thread_collects() > calls, ACTIVE, "mimalloc 時算一次，系統的配置器不算");
-    }
-
-    /// 3.6.3 診斷：mimalloc 向系統要了多少（現在 ≤ 最高）；系統的配置器沒有
-    #[test]
-    fn committed_only_with_mimalloc() {
-        let keep = vec![7u8; 1 << 20];
-        let c = committed();
-        assert_eq!(c.is_some(), ACTIVE, "只有 mimalloc 有");
-        if let Some((now, peak)) = c {
-            assert!(now > 0 && now <= peak, "{now} / {peak}");
-        }
-        assert_eq!(keep[keep.len() - 1], 7);
     }
 
     #[test]

@@ -1955,10 +1955,8 @@ impl Governor {
                 "releasedTotalBytes": i.alloc.released_total,
                 // 3.6.1：大工作做完的執行緒自己整理（`allocator::collect_thread`）量到還給系統的累計
                 "threadReleasedTotalBytes": crate::allocator::thread_released_bytes(),
-                // 3.6.3 診斷：大工作做完自己整理了幾次；mimalloc 向系統要了多少（現在、最高），跟 RSS 對照
+                // 3.6.3 診斷：大工作做完自己整理了幾次
                 "threadCollects": crate::allocator::thread_collects(),
-                "committedBytes": crate::allocator::committed().map(|c| c.0),
-                "peakCommittedBytes": crate::allocator::committed().map(|c| c.1),
             });
         }
         out
@@ -4215,11 +4213,6 @@ mod tests {
         assert_eq!(st["allocator"]["name"], crate::allocator::NAME);
         assert!(st["allocator"]["threadReleasedTotalBytes"].is_u64());
         assert!(st["allocator"]["threadCollects"].is_u64());
-        assert_eq!(st["allocator"]["committedBytes"].is_u64(), crate::allocator::committed().is_some());
-        assert_eq!(
-            st["allocator"]["peakCommittedBytes"].is_u64(),
-            crate::allocator::committed().is_some()
-        );
         // 之後 RSS 長到 89 MB、分項長了 3 MB：配置器留著（估計）6 MB，「其他」扣掉它
         *size.lock().unwrap() = 33 * MB;
         *m.lock().unwrap() = mem(89, 900);
