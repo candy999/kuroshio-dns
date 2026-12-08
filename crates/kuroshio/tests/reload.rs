@@ -308,6 +308,64 @@ fn failed_reload_leaves_list_layer_for_previous_config() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 3.6.3 D3：新設定啟動失敗（一般 DNS 的埠被佔用）之後，改回上一份設定的那一輪照樣接手上一輪的 DNS 快取。
+/// 以前失敗的那一輪在綁監聽之前就把快取拿走、失敗之後不還（43,787 筆只剩 101 筆）；
+/// 新設定連上游、解析的設定也改了（不接手）時，交出的快取也要留給下一輪
+#[test]
+fn failed_reload_gives_dns_cache_back() {
+    let _g = serial();
+    let dir = tmp("cacheback");
+    let (up, asked) = counting_upstream(Duration::ZERO);
+    let port = free_dns_port();
+    let cfg = plain_config(&dir, port, up, json!({}));
+    let busy_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let busy = busy_udp.local_addr().unwrap().port();
+    let _busy_tcp = std::net::TcpListener::bind(("127.0.0.1", busy)).ok();
+    // 一輪：查 a.example.com（第二次以後應該從快取回答），然後交出快取（重新載入）
+    let round = |cfg: &Value| {
+        let rt = runtime();
+        let out = rt.block_on(async {
+            let s = kuroshio::app::start(cfg).await.unwrap();
+            let adopted = s.resolver.cache_adopted.load(Ordering::SeqCst);
+            let r = tokio::task::spawn_blocking(move || {
+                let c = udp_client(port, Duration::from_secs(3));
+                c.send(&kuroshio_proto::build_query(7, "a.example.com", 1)).unwrap();
+                recv_answer(&c)
+            })
+            .await
+            .unwrap();
+            s.shutdown_reload().await;
+            (adopted, r)
+        });
+        rt.shutdown_timeout(Duration::from_secs(3));
+        out
+    };
+    let failing = |over: Value| {
+        let mut c = cfg.clone();
+        c["listen"]["plain"]["port"] = json!(busy);
+        kuroshio_config::merge(&mut c, &over);
+        let rt = runtime();
+        let err = rt.block_on(kuroshio::app::start(&c)).err().expect("埠被佔著：啟動失敗");
+        rt.shutdown_timeout(Duration::from_secs(3));
+        assert!(err.to_string().contains("沒有任何監聽位址"), "{err:#}");
+    };
+    assert_eq!(round(&cfg), (false, Some((7, 0, vec![answer_ip()]))));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // 只改了埠：失敗的那一輪接手了快取，失敗之後交回去
+    failing(json!({}));
+    // 連解析的設定也改了：不接手，留給下一輪
+    failing(json!({ "resolver": { "timeoutMs": 1400 } }));
+    // 改回上一份設定：接手同一份快取，a.example.com 不用再問上游
+    assert_eq!(
+        round(&cfg),
+        (true, Some((7, 0, vec![answer_ip()]))),
+        "改回上一份設定的那一輪接手快取"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "快取還在：沒有再問上游");
+    drop(busy_udp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 3.5.1 D3：存不了本機副本（儲存空間不夠）的清單留在記憶體。改了清單設定（停用一份）重新載入時，
 /// 還在設定裡、沒有副本的清單內容交給下一輪：新的一輪第一次建好時就是完整的規則，不再問清單伺服器
 /// （以前清單有變就丟掉，約 20 秒後重新下載才換上，這段時間那份清單的規則不生效）；停用的那份不交

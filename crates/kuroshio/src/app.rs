@@ -259,21 +259,63 @@ fn hand_over_cache(cfg: &Value, r: &Resolver) {
 }
 
 /// 新的一輪：上一輪留下的快取設定相符就接手（不用重新問上游）。
-/// 上游、解析、CDN 這類設定變了就不接；只改了過濾設定時丟掉有 CNAME 的項目
+/// 上游、解析、CDN 這類設定變了就不接；只改了過濾設定時丟掉有 CNAME 的項目。
+///
+/// 3.6.3（D3）：新設定啟動失敗時，改回上一份設定的那一輪要接得到同一份快取（以前 43,787 筆只剩 101 筆）：
+/// - 設定不符時不拿走，留給下一輪（這一輪綁好一般 DNS 的監聽才放掉；60 秒沒人接手照樣過期）；
+/// - 接手了就記下原本的交接資料（[`CACHE_ADOPTED_FROM`]），啟動失敗時 [`CacheBack`] 把快取原樣交回去
 fn adopt_cache(cfg: &Value, r: &Resolver) {
-    let Some((fp, ffp, at, c)) = CACHE_HANDOFF.lock().unwrap().take() else {
-        return;
+    *CACHE_ADOPTED_FROM.lock().unwrap() = None;
+    let (fp, ffp, at, c) = {
+        let mut g = CACHE_HANDOFF.lock().unwrap();
+        let Some((fp, _, at, _)) = g.as_ref() else {
+            return;
+        };
+        if at.elapsed() > Duration::from_secs(60) {
+            *g = None;
+            return;
+        }
+        if *fp != answer_fingerprint(cfg) {
+            info!("重新載入：上游、解析或 CDN 的設定有變，DNS 快取重新開始");
+            return;
+        }
+        let Some(h) = g.take() else { return };
+        h
     };
-    if at.elapsed() > Duration::from_secs(60) {
-        return;
-    }
-    if fp != answer_fingerprint(cfg) {
-        info!("重新載入：上游、解析或 CDN 的設定有變，DNS 快取重新開始");
-        return;
-    }
     let n = r.cache.lock().unwrap().adopt(c, ffp != filter_fingerprint(cfg), Instant::now());
     r.cache_adopted.store(true, Ordering::Relaxed);
+    *CACHE_ADOPTED_FROM.lock().unwrap() = Some((fp, ffp, at));
     info!("重新載入：沿用上一輪的 DNS 快取（{n} 筆）");
+}
+
+/// 這一輪接手的快取原本的交接資料（答案設定的指紋, 過濾設定的指紋, 交出的時間；3.6.3）：啟動失敗時照原樣交回去
+static CACHE_ADOPTED_FROM: Mutex<Option<(String, String, Instant)>> = Mutex::new(None);
+
+/// 啟動到一半失敗（新設定綁不上監聽）時，把這一輪接手的 DNS 快取交回去（3.6.3）：
+/// 交出的時間照舊（60 秒的期限不延長）。監聽綁好就 [`CacheBack::keep`]，什麼都不做
+struct CacheBack(Option<Arc<Resolver>>);
+
+impl CacheBack {
+    fn keep(mut self) {
+        self.0 = None;
+        CACHE_ADOPTED_FROM.lock().unwrap().take();
+    }
+}
+
+impl Drop for CacheBack {
+    fn drop(&mut self) {
+        let Some(r) = self.0.take() else { return };
+        let Some((fp, ffp, at)) = CACHE_ADOPTED_FROM.lock().unwrap().take() else {
+            return;
+        };
+        let c = r.cache.lock().unwrap().take();
+        let n = c.len();
+        let mut g = CACHE_HANDOFF.lock().unwrap();
+        if n > 0 && g.is_none() {
+            *g = Some((fp, ffp, at, c));
+            info!("新設定沒有啟動：DNS 快取（{n} 筆）交回去，改回上一份設定的那一輪照樣接手");
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2662,6 +2704,8 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         let _ = kuroshio_jobs::apply_initial_upstreams(&crate::benchjob::bench_paths(cfg, &state_dir, &base), cfg);
     }
     let resolver = build_resolver(cfg)?;
+    // 3.6.3：下面綁不上監聽而失敗時，接手的 DNS 快取交回去
+    let cache_back = CacheBack(Some(resolver.clone()));
     // 來源 IP 存取控制（規格 08）：在任何監聽啟動之前
     let access = {
         let saved = persister.lock().unwrap().load(crate::ipfilter::STATE_FILE);
@@ -2757,6 +2801,10 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     if bound.is_empty() {
         bail!("{}", no_listener_message(plain_on, &failed));
     }
+    // 監聽綁好了，這一輪不會再失敗（3.6.3）：接手的 DNS 快取留下；沒接手（設定不符）的這時就放掉，
+    // 不跟這一輪後面的載入（CDN 網域資料庫等）疊在一起
+    cache_back.keep();
+    CACHE_HANDOFF.lock().unwrap().take();
     let cdn = start_cdn(cfg, &resolver, &persister).await;
     if cdn.is_none() {
         spawn_wan_subnet(resolver.clone(), 5, false);
@@ -2892,7 +2940,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     // 全部監聽都建立了：上一輪留著、這一輪沒用到的（設定換了位址或埠、關掉了某個協定）才關掉。
     // 啟動失敗時不會走到這裡：改回上一份設定的下一輪還用得到
     crate::listenbank::sweep();
-    // 3.6.3：同上，上一輪交出的上游狀態與過濾清單到這裡才清掉
+    // 3.6.3：同上，上一輪交出的上游狀態與過濾清單到這裡才清掉（DNS 快取在綁好一般 DNS 時就處理了）
     commit_handoffs();
     // 3.6.1：讀狀態檔、快照、設定、合併匯入的備份都在這條執行緒上（`block_on` 的那一條，之後只等停止）：
     // 放掉的暫存留在它手上的 mimalloc 頁，整理一次（系統的配置器什麼都不做）
