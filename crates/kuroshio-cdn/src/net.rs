@@ -204,13 +204,105 @@ impl Net for RealNet {
 
     fn fetch_text<'a>(&'a self, url: &'a str, max: u64, timeout: Duration) -> BoxFut<'a, Result<String>> {
         Box::pin(async move {
-            let mut buf = Vec::new();
-            kuroshio_net::fetch::get(url, &Default::default(), max, timeout, |c| {
-                buf.extend_from_slice(c);
-                Ok(())
-            })
-            .await?;
-            Ok(String::from_utf8_lossy(&buf).into_owned())
+            let mut sink = TextSink { buf: Vec::new(), max };
+            kuroshio_net::fetch::get_into(url, &Default::default(), max, timeout, &mut sink).await?;
+            Ok(into_text(sink.buf))
         })
+    }
+}
+
+/// [`RealNet::fetch_text`] 收內容的一端（3.6.4 D3：以前 `Vec::new()` 一路加倍長大，Azure 的 4.6 MB 長到 8 MB 的容量，
+/// 之後轉成文字又整份複製一次，尖峰約 12.6 MB）。有 `Content-Length` 時照它預留一次
+struct TextSink {
+    buf: Vec<u8>,
+    max: u64,
+}
+
+impl kuroshio_net::fetch::Sink for TextSink {
+    fn expect(&mut self, len: u64) {
+        reserve_for(&mut self.buf, len, self.max);
+    }
+    fn chunk(&mut self, d: &[u8]) -> Result<()> {
+        self.buf.extend_from_slice(d);
+        Ok(())
+    }
+}
+
+/// 照對方說的總長度預留，但不超過 `max`（`fetch` 已經只在不超過時才說，這裡再擋一次：不能讓對方一句標頭就叫我們配置一大塊）。
+/// 收的時候照常 `extend`：說的比實際長時 `fetch` 收不滿就當成下載不完整（整塊放掉），不會留下沒用到的容量
+pub(crate) fn reserve_for(buf: &mut Vec<u8>, len: u64, max: u64) {
+    if len > max {
+        return;
+    }
+    if let Ok(n) = usize::try_from(len) {
+        buf.reserve_exact(n.saturating_sub(buf.len()));
+    }
+}
+
+/// 下載或讀進來的內容轉成文字：是合法的 UTF-8 就直接接手（不複製）；不是的話才換掉不合法的位元組，結果跟以前
+/// `String::from_utf8_lossy(&b).into_owned()` 一樣
+pub(crate) fn into_text(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kuroshio_net::fetch::Sink;
+
+    /// 合法的 UTF-8 直接接手同一塊記憶體（不複製）
+    #[test]
+    fn valid_utf8_is_taken_over_without_copy() {
+        let b = "192.0.2.0/24\n198.51.100.0/24\n2001:db8::/32\n".as_bytes().to_vec();
+        let p = b.as_ptr();
+        let t = into_text(b);
+        assert_eq!(t, "192.0.2.0/24\n198.51.100.0/24\n2001:db8::/32\n");
+        assert_eq!(t.as_ptr(), p, "應該接手原本那一塊，不是複製一份");
+    }
+
+    /// 不是合法的 UTF-8（含 BOM、截斷的多位元組字元、單獨的 0xff）：結果跟以前的 `from_utf8_lossy(..).into_owned()` 一樣
+    #[test]
+    fn invalid_utf8_matches_old_lossy_result() {
+        for b in [
+            b"192.0.2.0/24\n\xff\n198.51.100.0/24\n".to_vec(),
+            b"\xef\xbb\xbf{\"a\":1}\xe4\xb8".to_vec(),
+            vec![0xc0, 0x80, b'x'],
+            Vec::new(),
+        ] {
+            assert_eq!(into_text(b.clone()), String::from_utf8_lossy(&b).into_owned(), "{b:?}");
+        }
+    }
+
+    /// 說的長度不超過上限才預留；超過的不預先配置
+    #[test]
+    fn reserve_only_within_max() {
+        let mut b = Vec::new();
+        reserve_for(&mut b, 4_000_000_000, 32 << 20);
+        assert_eq!(b.capacity(), 0, "比上限大的 Content-Length 不能預先配置");
+        reserve_for(&mut b, (32 << 20) + 1, 32 << 20);
+        assert_eq!(b.capacity(), 0);
+        reserve_for(&mut b, 1000, 32 << 20);
+        assert!(b.capacity() >= 1000);
+    }
+
+    fn sink(max: u64) -> TextSink {
+        TextSink { buf: Vec::new(), max }
+    }
+
+    #[test]
+    fn reserve_within_max_once() {
+        let mut s = sink(1 << 20);
+        s.expect(4096);
+        assert!(s.buf.capacity() >= 4096);
+        let cap = s.buf.capacity();
+        for _ in 0..4 {
+            s.chunk(&[b'x'; 1024]).unwrap();
+        }
+        assert_eq!(s.buf.len(), 4096);
+        assert_eq!(s.buf.capacity(), cap, "照說的長度收完，不必再長大");
+        // 比上限大：不預留
+        let mut s = sink(1024);
+        s.expect(4096);
+        assert_eq!(s.buf.capacity(), 0);
     }
 }

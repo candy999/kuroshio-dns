@@ -52,9 +52,7 @@ impl Paths {
     }
 
     pub fn read_cdn_text(&self, rel: &str) -> Option<String> {
-        self.cdn_file(rel)
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        self.cdn_file(rel).and_then(|p| std::fs::read(p).ok()).map(crate::net::into_text)
     }
 }
 

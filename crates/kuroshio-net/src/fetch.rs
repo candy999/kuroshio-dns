@@ -122,6 +122,9 @@ pub struct Request<'a> {
 /// 收下載內容的一端（[`get_into`]）：每收到一段交給 [`chunk`](Sink::chunk)，交完等 [`ready`](Sink::ready)
 /// 再讀下一段。`ready` 是背壓：收的那一端處理不完（例如交給背景執行緒解析）時讓下載先停，內容不會在記憶體裡堆積
 pub trait Sink {
+    /// 回應有 `Content-Length`、而且不超過 `max` 時，交第一段之前先說總長度（3.6.4：整份收進記憶體的一端照這個預留，
+    /// 不必邊收邊加倍）。超過 `max` 的不說（照舊收到上限就失敗），不能讓對方一句標頭就叫我們配置一大塊。預設什麼都不做
+    fn expect(&mut self, _len: u64) {}
     fn chunk(&mut self, d: &[u8]) -> Result<()>;
     /// 預設不等
     fn ready(&mut self) -> impl std::future::Future<Output = ()> + Send {
@@ -413,6 +416,9 @@ async fn stream(
             }
         } else {
             let len = header("content-length").and_then(|v| v.parse::<u64>().ok());
+            if let Some(l) = len.filter(|&l| l <= max) {
+                sink.expect(l);
+            }
             if !rest.is_empty() {
                 emit(sink, &rest, &mut total, max).await?;
             }
@@ -481,5 +487,78 @@ mod tests {
         assert_eq!(bracket("2001:db8::1"), "[2001:db8::1]");
         assert_eq!(bracket("example.com"), "example.com");
         assert_eq!(bracket("192.0.2.1"), "192.0.2.1");
+    }
+
+    /// 記下 `expect` 說的長度與收到的內容
+    #[derive(Default)]
+    struct Rec {
+        expect: Vec<u64>,
+        body: Vec<u8>,
+    }
+
+    impl Sink for Rec {
+        fn expect(&mut self, len: u64) {
+            self.expect.push(len);
+        }
+        fn chunk(&mut self, d: &[u8]) -> Result<()> {
+            self.body.extend_from_slice(d);
+            Ok(())
+        }
+    }
+
+    /// 本機假伺服器：回一次 `head`（狀態列與標頭，不含空行）加 `body`
+    async fn serve_once(head: String, body: Vec<u8>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = vec![0u8; 4096];
+            let _ = s.read(&mut req).await;
+            let _ = s.write_all(format!("{head}\r\n\r\n").as_bytes()).await;
+            let _ = s.write_all(&body).await;
+            let _ = s.shutdown().await;
+        });
+        format!("http://127.0.0.1:{port}/list.txt")
+    }
+
+    /// 下載到 `rec`（上限 `max`）
+    async fn fetch(url: &str, max: u64, rec: &mut Rec) -> Result<Outcome> {
+        let t = Duration::from_secs(5);
+        get_into(url, &Validators::default(), max, t, rec).await
+    }
+
+    /// 3.6.4：有 `Content-Length`、不超過上限時，交內容之前先跟收的那一端說總長度（整份收進記憶體的照它預留一次）
+    #[tokio::test]
+    async fn content_length_is_announced_before_the_body() {
+        let body = b"192.0.2.0/24\n198.51.100.0/24\n".to_vec();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len());
+        let url = serve_once(head, body.clone()).await;
+        let mut rec = Rec::default();
+        fetch(&url, 1 << 20, &mut rec).await.unwrap();
+        assert_eq!(rec.expect, vec![body.len() as u64]);
+        assert_eq!(rec.body, body);
+    }
+
+    /// 說的長度超過上限：不說（收的那一端不會預先配置），照舊收到上限就失敗
+    #[tokio::test]
+    async fn content_length_over_max_is_not_announced() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 4000000000";
+        let url = serve_once(head.into(), vec![b'x'; 2048]).await;
+        let mut rec = Rec::default();
+        let r = fetch(&url, 1024, &mut rec).await;
+        assert!(r.unwrap_err().to_string().contains("超過上限"));
+        assert!(rec.expect.is_empty(), "不能說：{:?}", rec.expect);
+    }
+
+    /// 分段傳送（沒有 `Content-Length`）：不說長度，內容照舊
+    #[tokio::test]
+    async fn chunked_does_not_announce() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
+        let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec();
+        let url = serve_once(head.into(), body).await;
+        let mut rec = Rec::default();
+        fetch(&url, 1 << 20, &mut rec).await.unwrap();
+        assert!(rec.expect.is_empty());
+        assert_eq!(rec.body, b"hello world");
     }
 }
