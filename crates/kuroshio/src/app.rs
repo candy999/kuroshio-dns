@@ -1109,12 +1109,15 @@ fn register_cdn_jobs(sched: &Arc<kuroshio_jobs::Scheduler>, cdn: &Arc<kuroshio_c
                 info!("cdn-ranges：由上游黑潮提供，略過");
                 return Ok(());
             }
-            let r = ranges::run(&cdn_job_ctx(ctx, c)).await?;
+            let r = ranges::run(&cdn_job_ctx(ctx, c)).await;
             // 3.6.3：範圍有更新時重新讀了範圍與網段分類（3.6.2 D3：那 10 分鐘 RSS 一次多 13 MB、之後沒有還）。
-            // 讀檔、建表的暫存放掉之後整理一次（工作執行緒閒下來時也各自整理）
-            if r.changed {
-                crate::allocator::collect_thread("重新載入 CDN 範圍");
-            }
+            // 3.6.4：沒有更新、甚至失敗也一樣下載過了（Azure 約 4.6 MB、AWS 約 2.7 MB 的原文），所以每次都整理一次。
+            // 下載跨過 `.await` 會換工作執行緒，做配置的那幾條由 `collect_thread` 要求它們閒下來時各自整理（`on_worker_park`）
+            crate::allocator::collect_thread(match &r {
+                Ok(r) if r.changed => "重新載入 CDN 範圍",
+                _ => "下載 CDN 範圍",
+            });
+            let r = r?;
             crate::chain::note_own_run("cdn-ranges");
             info!(
                 "CDN 官方範圍：{} 家，{}",
