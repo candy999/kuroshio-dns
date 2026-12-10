@@ -621,9 +621,10 @@ impl ListCopies {
         }
     }
 
-    /// 現在要不要留副本（空間在保留 + 遲滯以上、記憶體還能長大）；`estimate` = 估計的壓縮後大小
-    pub fn wanted(&self, estimate: u64) -> bool {
-        crate::memgov::growth_allowed() && self.persister.lock().unwrap().has_room_for_optional(estimate)
+    /// 現在要不要留 `url` 的副本（空間在保留 + 遲滯以上、記憶體還能長大）；`estimate` = 估計的壓縮後大小。
+    /// 換掉這份清單原本的副本時只算淨增加的量（3.6.4）
+    pub fn wanted(&self, url: &str, estimate: u64) -> bool {
+        crate::memgov::growth_allowed() && self.persister.lock().unwrap().has_room_for_optional(&url_id(url), estimate)
     }
 
     pub fn meta(&self, url: &str) -> Option<CopyMeta> {
@@ -690,7 +691,7 @@ impl ListCopies {
             let Some(size) = compressed.as_ref().map(|z| z.len() as u64) else {
                 return false;
             };
-            if !self.persister.lock().unwrap().has_room_for_optional(size) {
+            if !self.persister.lock().unwrap().has_room_for_optional(&url_id(url), size) {
                 return false;
             }
             let Some(z) = compressed.take() else { return false };
@@ -1497,6 +1498,11 @@ impl FilterService {
     /// 吃緊時下載、留在記憶體的 10 份清單，恢復、能長大之後一直沒有寫出，重新啟動時又整份下載 12 MB）。
     /// 只在本機登記寫出，不連網路；空間不夠（`offer` 不收）的照舊留在記憶體。回傳存成副本的份數
     pub fn persist_held(&self) -> usize {
+        self.persist_held_because("記憶體恢復")
+    }
+
+    /// 同 [`persist_held`](Self::persist_held)，日誌寫 `why`（3.6.4：寫快照的迴圈每小時也試一次，原因是「儲存空間夠了」）
+    pub fn persist_held_because(&self, why: &str) -> usize {
         let Some(c) = self.copies.get() else { return 0 };
         if !crate::memgov::growth_allowed() {
             return 0;
@@ -1507,7 +1513,7 @@ impl FilterService {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, h)| c.wanted(h.z.len() as u64))
+            .filter(|(u, h)| c.wanted(u, h.z.len() as u64))
             .map(|(u, h)| (u.clone(), h.clone()))
             .collect();
         if items.is_empty() {
@@ -1532,7 +1538,7 @@ impl FilterService {
             }
         }
         if n > 0 {
-            info!("記憶體恢復：{n} 份留在記憶體的清單存成本機副本");
+            info!("{why}：{n} 份留在記憶體的清單存成本機副本");
         }
         n
     }
@@ -2110,7 +2116,7 @@ impl FilterService {
             // 存不了副本（記憶體還不能長大）時，下載到的內容先留在記憶體（合計最多 HELD_MAX）：
             // 記憶體恢復時是一份一份清單重建，每次重建都會把「沒有副本」的清單整份再下載一次
             // （3.4.2 Windows 壓力測試：恢復 7 份清單、每 30 秒一次，10 分鐘從網路收了 44.4 MB）
-            let persist = copies.is_some_and(|c| c.wanted(estimate));
+            let persist = copies.is_some_and(|c| c.wanted(&s.url, estimate));
             let hold = copies.is_some() && !persist && self.held_room(&s.url, estimate);
             // 惡意網站探測（3.5.1）：存不了副本的可以抽樣清單，下載時順便抽（7 天一次，不另外下載）
             let sample = self.probe_snap_due(s, persist).then(crate::probesample::seed_now);
@@ -2941,7 +2947,7 @@ mod copy_tests {
         assert_eq!(back, body2);
         // 儲存空間不夠（低於保留量 + 遲滯）時不留副本（記憶體能不能長大由記憶體控制決定，見 memgov 的測試）
         p.lock().unwrap().set_free_probe(|_| Some(1 << 20));
-        assert!(!c.wanted(1000));
+        assert!(!c.wanted("https://example.net/other.txt", 1000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

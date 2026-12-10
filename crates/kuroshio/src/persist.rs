@@ -707,12 +707,11 @@ impl Persister {
         storage_reserve(p.class, self.fs_total, p.reserve_mb, p.reserve_pct, p.min_free_kb, largest)
     }
 
-    /// 可省略 / 可重建的資料現在能不能多寫 `size` bytes（寫完還在保留 + 遲滯以上）。
-    /// 例如過濾清單的本機副本：空間大方時才留
-    /// 可省略的檔（清單副本）現在放得下嗎：不刪別的檔，寫完還要在保留 + 遲滯以上
-    pub fn has_room_for_optional(&self, size: u64) -> bool {
+    /// 可省略的檔（過濾清單的本機副本）`name` 現在放得下 `size` bytes 嗎：不刪別的檔，寫完還要在保留 + 遲滯以上。
+    /// 換掉同名的舊副本時只算淨增加的量（3.6.4，[`Persister::required`]）
+    pub fn has_room_for_optional(&self, name: &str, size: u64) -> bool {
         match (self.free_probe)(&self.dir) {
-            Some(free) => free >= size + 64 * 1024 + self.reserve().keep_line(),
+            Some(free) => free >= self.replace_need(name, size + 64 * 1024),
             None => true,
         }
     }
@@ -900,18 +899,26 @@ impl Persister {
     }
 
     /// 寫這一份要多少可用空間：（級別，bytes）。核心資料只要放得下（暫存檔寫好才改名，寫的期間新舊兩份並存，加 64 KB），
-    /// 其他的寫完還要在「保留 + 遲滯」以上
+    /// 其他的寫完還要在「保留 + 遲滯」以上。
+    ///
+    /// 換掉磁碟上同名的舊檔時（3.6.4）：改名之後舊檔就放掉了，寫完之後要在線上的是**淨增加**的量（新的減舊的）；
+    /// 寫的期間新舊並存，那時候至少不能吃到保留量。以前一律當成多一整份：D3（狀態目錄剩約 2.5 MB）更新過的 4 份
+    /// 過濾清單換不掉舊副本，每次重新啟動都回到更新前的內容，要等下次檢查更新才換上
     fn required(&self, name: &str, size: u64) -> (Tier, u64) {
         let tier = self.tier_of_name(name);
         let need = size.max(4096) + 64 * 1024;
-        (
-            tier,
-            if tier == Tier::Core {
-                need
-            } else {
-                need + self.reserve().keep_line()
-            },
-        )
+        if tier == Tier::Core {
+            return (tier, need);
+        }
+        (tier, self.replace_need(name, need))
+    }
+
+    /// 可省略 / 可重建的一份（`need` = 大小加 64 KB）寫完還在「保留 + 遲滯」以上、寫的期間不吃到保留量，
+    /// 要多少可用空間（同名的舊檔改名之後會放掉，算回來）
+    fn replace_need(&self, name: &str, need: u64) -> u64 {
+        let r = self.reserve();
+        let old = std::fs::metadata(self.stored(name)).map_or(0, |m| m.len());
+        (need + r.bytes).max((need + r.keep_line()).saturating_sub(old))
     }
 
     /// 現在放不放得下這一份（不刪任何檔；量不到可用空間當放得下）
@@ -1945,6 +1952,63 @@ mod tests {
         assert!(!files.iter().any(|f| f.to_string_lossy().ends_with(".tmp")), "暫存檔都改名了");
     }
 
+    /// 3.6.4（3.6.3 D3：狀態目錄剩約 2.5 MB，更新過的 4 份過濾清單一直換不掉舊副本，每次重新啟動都回到更新前的內容）：
+    /// 換掉同名的舊檔只算淨增加的量；寫的期間新舊並存，那時候不吃到保留量。新的一份（沒有舊檔）照舊要整份的空間
+    #[test]
+    fn replacing_a_copy_counts_only_the_growth() {
+        let dir = tmpdir("replace-room");
+        std::fs::create_dir_all(dir.join("filter-lists")).unwrap();
+        let copy = dir.join("filter-lists/0a1b2c3d.txt.zst");
+        std::fs::write(&copy, vec![0; 700_000]).unwrap();
+        std::fs::write(dir.join("stats.json"), vec![0; 300_000]).unwrap();
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096).with_storage_reserve(1, 0, 0));
+        let now = 7_000 * 86_400;
+        let used = |d: &Path| walk(d).iter().map(|f| f.metadata().map_or(0, |m| m.len())).sum::<u64>();
+        let line = p.reserve().keep_line();
+        assert!(line > 1 << 20);
+        // 可用 = 容量 − 目錄裡所有的檔：現在比「保留 + 遲滯」多 200 KB
+        let cap = used(&dir) + line + 200_000;
+        let d2 = dir.clone();
+        p.set_free_probe(move |_| Some(cap.saturating_sub(used(&d2))));
+        assert!(
+            p.has_room_for_optional("filter-lists/0a1b2c3d.txt.zst", 720_000),
+            "換掉舊副本：只多 20 KB"
+        );
+        assert!(
+            !p.has_room_for_optional("filter-lists/0e0f1011.txt.zst", 720_000),
+            "新的一份：要整份的空間"
+        );
+
+        // 更新過的清單換掉舊副本（以前：需要「保留 + 遲滯」再加 784 KB，放不下，交回記憶體）
+        p.stage_with(
+            "filter-lists/0a1b2c3d.txt.zst",
+            Snapshot::Bytes(vec![1; 720_000]),
+            Opts::default(),
+            now,
+        );
+        // 可重建的檔也一樣：統計從 300 KB 長到 310 KB
+        p.stage_with("stats.json", Snapshot::Bytes(vec![2; 310_000]), Opts::default(), now);
+        // 新的一份副本：沒有舊檔可以換，放不下
+        p.stage_with(
+            "filter-lists/0e0f1011.txt.zst",
+            Snapshot::Bytes(vec![3; 720_000]),
+            Opts::default(),
+            now,
+        );
+        p.flush_all(now).unwrap();
+        let dropped: Vec<String> = p.take_dropped_optional().into_iter().map(|d| d.0).collect();
+        let copy_len = std::fs::metadata(&copy).map_or(0, |m| m.len());
+        let stats_len = std::fs::metadata(dir.join("stats.json")).map_or(0, |m| m.len());
+        let new_exists = dir.join("filter-lists/0e0f1011.txt.zst").exists();
+        let free_after = cap.saturating_sub(used(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(copy_len, 720_000, "舊副本換成更新後的內容");
+        assert_eq!(stats_len, 310_000, "統計照寫");
+        assert!(!new_exists, "新的一份照舊放不下");
+        assert_eq!(dropped, vec!["filter-lists/0e0f1011.txt.zst".to_string()], "放不下的交回記憶體");
+        assert!(free_after >= line, "寫完還在「保留 + 遲滯」以上（{free_after} / {line}）");
+    }
+
     #[test]
     fn ordered_writes_and_retire() {
         // 分片清單要等分片都寫好才寫；寫好之後刪掉舊檔
@@ -2226,7 +2290,7 @@ mod tests {
         });
         let t = 9_000 * 86400;
         // 空間大方：可省略的副本照寫
-        assert!(p.has_room_for_optional(500_000));
+        assert!(p.has_room_for_optional("filter-lists/a.txt.zst", 500_000));
         p.stage_with("filter-lists/a.txt.zst", Snapshot::Bytes(vec![1; 500_000]), Opts::default(), t);
         p.stage_with("stats.json", Snapshot::Bytes(vec![2; 500_000]), Opts::default(), t);
         p.stage_with("cdn/pools.json", Snapshot::Bytes(vec![3; 500_000]), Opts::default(), t);
@@ -2238,7 +2302,10 @@ mod tests {
         assert_eq!(st["keepingOptional"], true);
         // 別的程式用掉空間：掉到線（3 MB）以下 → 先刪可省略的（副本），還不夠再刪可重建的；核心不刪
         free.store(2_800_000, Ordering::SeqCst);
-        assert!(!p.has_room_for_optional(100_000), "接近保留量：不再留副本");
+        assert!(
+            !p.has_room_for_optional("filter-lists/b.txt.zst", 100_000),
+            "接近保留量：不再留副本"
+        );
         p.check_space();
         assert!(!dir.join("filter-lists/a.txt.zst").exists(), "可省略的最先刪");
         assert!(dir.join("stats.json").exists(), "刪副本就回到線上：可重建的留著");

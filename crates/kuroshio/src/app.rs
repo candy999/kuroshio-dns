@@ -2554,8 +2554,10 @@ fn spawn_persist_loop(
     filter: Option<std::sync::Weak<crate::filtering::FilterService>>,
 ) {
     tokio::spawn(async move {
+        let mut round = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
+            round = round.wrapping_add(1);
             let (p, sources, reserve, cdn) = (p.clone(), sources.clone(), reserve.clone(), cdn.clone());
             // 3.5.1 K10：整段（預算整理、登記、序列化、zstd 壓縮、寫 Flash、fsync）在 blocking 執行緒上做，而且這段期間
             // 降低這條執行緒的優先權。以前直接在 tokio 的工作執行緒上跑：MT7621 只有兩個核心，等於一個查詢工作執行緒
@@ -2600,6 +2602,12 @@ fn spawn_persist_loop(
             // 寫的時候空間不夠、沒寫成的清單副本收回記憶體（重建、重新載入時不必重新下載）
             if let Some(f) = filter.as_ref().and_then(std::sync::Weak::upgrade) {
                 f.reclaim_dropped();
+                // 3.6.4：因為儲存空間不夠留在記憶體的清單，每小時看一次現在存不存得下（存得下才複製、登記；
+                // 下一輪寫快照時寫出）。以前只有記憶體恢復時才試：空間後來夠了（CDN 讓位、別的檔變小），
+                // 還是要等下次檢查更新、重新下載才有副本
+                if round.is_multiple_of(12) {
+                    f.persist_held_because("儲存空間夠了");
+                }
             }
         }
     });
