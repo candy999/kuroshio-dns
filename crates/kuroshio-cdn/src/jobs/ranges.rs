@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -46,6 +47,27 @@ fn strs(v: &Value, k: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// JSON 字串：沒有跳脫字元時直接借用原文（serde 內建的 `Cow<str>` 一律複製一份；3.6.4，欄位名稱不用每個都配置）
+struct Str<'a>(Cow<'a, str>);
+impl<'de> Deserialize<'de> for Str<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Str<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("string")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Str<'de>, E> {
+                Ok(Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Str<'de>, E> {
+                Ok(Str(Cow::Owned(v.to_owned())))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
 /// Azure ServiceTags：只留 AzureFrontDoor.Frontend 與 AzureCDN 的網段（其他項目略過不展開，省記憶體）
 struct AzureTags(Vec<String>);
 
@@ -59,7 +81,7 @@ impl<'de> Deserialize<'de> for AzureTags {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<AzureTags, A::Error> {
                 let mut out = Vec::new();
-                while let Some(k) = m.next_key::<String>()? {
+                while let Some(Str(k)) = m.next_key()? {
                     if k == "values" {
                         out = m.next_value::<Values>()?.0;
                     } else {
@@ -99,11 +121,11 @@ impl<'de> Deserialize<'de> for AzureTags {
                         f.write_str("tag")
                     }
                     fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Tag, A::Error> {
-                        let mut name: Option<String> = None;
+                        let mut name: Option<Cow<'de, str>> = None;
                         let mut prefixes: Option<Vec<String>> = None;
-                        while let Some(k) = m.next_key::<String>()? {
-                            match k.as_str() {
-                                "name" => name = Some(m.next_value()?),
+                        while let Some(Str(k)) = m.next_key()? {
+                            match k.as_ref() {
+                                "name" => name = Some(m.next_value::<Str<'de>>()?.0),
                                 // 名稱已知而且不需要：不展開
                                 "properties" if name.as_deref().map(wanted).unwrap_or(true) => {
                                     prefixes = Some(m.next_value::<Props>()?.0);
@@ -139,6 +161,98 @@ impl<'de> Deserialize<'de> for AzureTags {
         }
         d.deserialize_map(Root)
     }
+}
+
+/// AWS `ip-ranges.json`：只留 `service` 是 `CLOUDFRONT` 的網段，邊讀邊挑（3.6.4）。
+///
+/// 以前整份解析成 JSON 樹（2.7 MB、約 1.8 萬個物件，每個物件 4 個欄位）：上萬個小配置跟查詢的配置混在同一條工作執行緒上，
+/// 放掉之後整頁空不出來（3.6.3 D3：重新讀取範圍那一次 RSS 多約 5 MB，之後沒有回來）。現在欄位名稱與不要的值都不配置
+/// （沒有跳脫字元時直接借用原文），只為挑中的網段（約 250 筆）配置
+struct AwsRanges {
+    v4: Vec<String>,
+    v6: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for AwsRanges {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::DeserializeSeed;
+        struct Root;
+        impl<'de> Visitor<'de> for Root {
+            type Value = AwsRanges;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("ip-ranges")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<AwsRanges, A::Error> {
+                let mut out = AwsRanges { v4: vec![], v6: vec![] };
+                while let Some(Str(k)) = m.next_key()? {
+                    match k.as_ref() {
+                        "prefixes" => out.v4 = m.next_value_seed(List("ip_prefix"))?,
+                        "ipv6_prefixes" => out.v6 = m.next_value_seed(List("ipv6_prefix"))?,
+                        _ => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        /// 一個陣列：挑出 CloudFront 的那幾筆的 `.0` 欄位
+        struct List(&'static str);
+        impl<'de> DeserializeSeed<'de> for List {
+            type Value = Vec<String>;
+            fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Vec<String>, D::Error> {
+                d.deserialize_seq(self)
+            }
+        }
+        impl<'de> Visitor<'de> for List {
+            type Value = Vec<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("prefixes")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Vec<String>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(p) = s.next_element_seed(Entry(self.0))? {
+                    out.extend(p);
+                }
+                Ok(out)
+            }
+        }
+        /// 一筆：`service` 是 CLOUDFRONT 才回傳網段
+        struct Entry(&'static str);
+        impl<'de> DeserializeSeed<'de> for Entry {
+            type Value = Option<String>;
+            fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Option<String>, D::Error> {
+                d.deserialize_map(self)
+            }
+        }
+        impl<'de> Visitor<'de> for Entry {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("prefix")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Option<String>, A::Error> {
+                let (mut prefix, mut cloudfront) = (None::<Cow<'de, str>>, false);
+                while let Some(Str(k)) = m.next_key()? {
+                    if k == "service" {
+                        cloudfront = m.next_value::<Str<'de>>()?.0 == "CLOUDFRONT";
+                    } else if k == self.0 {
+                        prefix = Some(m.next_value::<Str<'de>>()?.0);
+                    } else {
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(prefix.filter(|_| cloudfront).map(Cow::into_owned))
+            }
+        }
+        d.deserialize_map(Root)
+    }
+}
+
+/// 解析 AWS `ip-ranges.json`，回（CloudFront 的 IPv4 網段, IPv6 網段）
+pub fn parse_aws(b: &[u8]) -> Result<(Vec<String>, Vec<String>)> {
+    let b = b.strip_prefix("\u{feff}".as_bytes()).unwrap_or(b);
+    let r: AwsRanges = serde_json::from_slice(b).context("JSON 格式錯誤")?;
+    Ok((r.v4, r.v6))
 }
 
 /// 解析 Azure ServiceTags JSON
@@ -183,19 +297,8 @@ async fn fetch(ctx: &JobCtx, name: &str) -> Result<(Vec<String>, Vec<String>)> {
             ))
         }
         "cloudfront" => {
-            let j = json(ctx, "https://ip-ranges.amazonaws.com/ip-ranges.json").await?;
-            let pick = |arr: &str, k: &str| -> Vec<String> {
-                j.get(arr)
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter(|p| p.get("service").and_then(Value::as_str) == Some("CLOUDFRONT"))
-                            .filter_map(|p| p.get(k).and_then(Value::as_str).map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            Ok((pick("prefixes", "ip_prefix"), pick("ipv6_prefixes", "ipv6_prefix")))
+            let body = text(ctx, "https://ip-ranges.amazonaws.com/ip-ranges.json").await?;
+            parse_aws(body.as_bytes())
         }
         "fastly" => {
             let j = json(ctx, "https://api.fastly.com/public-ip-list").await?;
@@ -292,6 +395,40 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.6.4：邊讀邊挑的結果跟以前整份解析成 JSON 樹再挑的一樣（欄位順序不同、有跳脫字元、不是 CLOUDFRONT 的都對）
+    #[test]
+    fn aws_cloudfront_prefixes() {
+        let j = br#"{"syncToken":"1","createDate":"2026-12-01-00-00-00","prefixes":[
+            {"ip_prefix":"192.0.2.0/24","region":"GLOBAL","service":"AMAZON","network_border_group":"GLOBAL"},
+            {"ip_prefix":"198.51.100.0/24","region":"GLOBAL","service":"CLOUDFRONT","network_border_group":"GLOBAL"},
+            {"service":"CLOUDFRONT","region":"x","ip_prefix":"203.0.113.0\/24"},
+            {"region":"x","service":"CLOUDFRONT"}
+        ],"ipv6_prefixes":[
+            {"ipv6_prefix":"2001:db8::/32","region":"GLOBAL","service":"CLOUDFRONT","network_border_group":"GLOBAL"},
+            {"ipv6_prefix":"2001:db8:1::/48","region":"GLOBAL","service":"EC2","network_border_group":"GLOBAL"}
+        ]}"#;
+        let (v4, v6) = parse_aws(j).unwrap();
+        assert_eq!(v4, vec!["198.51.100.0/24", "203.0.113.0/24"]);
+        assert_eq!(v6, vec!["2001:db8::/32"]);
+        // 跟以前的做法比（JSON 樹）
+        let t: Value = serde_json::from_slice(j).unwrap();
+        let old = |arr: &str, k: &str| -> Vec<String> {
+            t[arr]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["service"] == "CLOUDFRONT")
+                .filter_map(|p| p[k].as_str().map(String::from))
+                .collect()
+        };
+        assert_eq!((v4, v6), (old("prefixes", "ip_prefix"), old("ipv6_prefixes", "ipv6_prefix")));
+        // 開頭有 BOM、缺陣列都可以；格式錯誤要報錯
+        let mut bom = "\u{feff}".as_bytes().to_vec();
+        bom.extend_from_slice(br#"{"prefixes":[]}"#);
+        assert_eq!(parse_aws(&bom).unwrap(), (vec![], vec![]));
+        assert!(parse_aws(b"{\"prefixes\":[{]}").is_err());
+    }
 
     #[test]
     fn azure_tags_and_url() {
