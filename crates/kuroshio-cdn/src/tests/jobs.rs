@@ -72,6 +72,29 @@ async fn ranges_job_writes_only_when_changed() {
     assert!(ranges::run(&ctx).await.is_err());
 }
 
+/// 3.6.4 D3：同一份清單只是順序不同、或同一筆出現兩次，算沒有變動（不寫檔、不重新載入）；真的多一筆才算更新
+#[tokio::test]
+async fn ranges_job_ignores_order_and_duplicates() {
+    let (ctx, net, paths) = ctx_for(json!({ "gcore": {"enabled": true} }), json!({}));
+    let url = "https://api.gcore.com/cdn/public-ip-list";
+    let set = |body: &str| {
+        net.fetch.lock().unwrap().insert(url.into(), body.into());
+    };
+    set(r#"{"addresses":["192.0.2.0/25","198.51.100.0/24","192.0.2.128/32"],"addresses_v6":["2001:db8::/48"]}"#);
+    assert!(ranges::run(&ctx).await.unwrap().changed);
+    let first = read(&paths, "ranges/gcore-ipv4.txt");
+    assert_eq!(first, "192.0.2.0/25\n198.51.100.0/24\n192.0.2.128/32\n", "照下載的原樣寫");
+    // 順序不同、同一筆重複：沒有變動，檔案不動
+    set(r#"{"addresses":["192.0.2.128/32","198.51.100.0/24","192.0.2.0/25","192.0.2.128/32"],"addresses_v6":["2001:db8::/48"]}"#);
+    let r = ranges::run(&ctx).await.unwrap();
+    assert!(!r.changed, "只是順序與重複不同");
+    assert_eq!(read(&paths, "ranges/gcore-ipv4.txt"), first);
+    // 真的多一筆：更新
+    set(r#"{"addresses":["192.0.2.0/25","198.51.100.0/24","192.0.2.128/32","192.0.2.64/26"],"addresses_v6":["2001:db8::/48"]}"#);
+    assert!(ranges::run(&ctx).await.unwrap().changed);
+    assert!(read(&paths, "ranges/gcore-ipv4.txt").contains("192.0.2.64/26"));
+}
+
 #[tokio::test]
 async fn scan_job_classifies_and_checks_safety() {
     let (ctx, net, paths) = ctx_for(

@@ -342,6 +342,26 @@ async fn fetch(ctx: &JobCtx, name: &str) -> Result<(Vec<String>, Vec<String>)> {
 }
 
 /// 執行：回傳每家的結果；全部失敗回錯誤
+/// 寫一家的範圍檔；回有沒有更新。
+///
+/// 只看「有哪些網段」：順序不同、同一筆重複出現都算沒有變動，不寫檔、不重新載入
+/// （3.6.4 D3：Gcore 的清單內容沒變，兩次下載的位元組卻不一樣，每次都被當成「已更新」重新讀取範圍與網段分類）。
+/// 真的有變時照下載的原樣寫（跟以前的檔案格式一樣）
+fn save(path: &std::path::Path, list: &[String]) -> std::io::Result<bool> {
+    fn set<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut v: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+    if let Ok(old) = std::fs::read_to_string(path) {
+        if set(old.lines()) == set(list.iter().map(String::as_str)) {
+            return Ok(false);
+        }
+    }
+    write_if_changed(path, format!("{}\n", list.join("\n")).as_bytes())
+}
+
 pub async fn run(ctx: &JobCtx) -> Result<Report> {
     let out = ctx.cdn.paths.state_dir.join("cdn").join("ranges");
     let mut report = Report::default();
@@ -358,8 +378,8 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
             if v4.is_empty() {
                 bail!("v4 範圍為空");
             }
-            let c4 = write_if_changed(&out.join(format!("{name}-ipv4.txt")), format!("{}\n", v4.join("\n")).as_bytes())?;
-            let c6 = write_if_changed(&out.join(format!("{name}-ipv6.txt")), format!("{}\n", v6.join("\n")).as_bytes())?;
+            let c4 = save(&out.join(format!("{name}-ipv4.txt")), &v4)?;
+            let c6 = save(&out.join(format!("{name}-ipv6.txt")), &v6)?;
             Ok((v4.len(), v6.len(), c4 || c6))
         }
         .await;
