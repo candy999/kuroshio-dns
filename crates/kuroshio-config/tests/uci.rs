@@ -299,15 +299,26 @@ fn existing_text() -> String {
         .replace("config dot 'dot'\n\toption enabled '0'", "config dot 'dot'\n\toption enabled '1'")
 }
 
-/// 沒用到新選項的既有設定：轉換結果跟加新功能之前完全一樣（快照是用舊版程式產生的）
+/// 3.6.5：同時處理 IPv6（預設開）時加密 DNS 多了 `binds = [0.0.0.0, ::]`。拿掉（並確認是這個值）之後跟快照比
+fn strip_v6_binds(v: &mut Value) {
+    for k in ["doh", "dot", "doq"] {
+        let l = v["listen"][k].as_object_mut().unwrap();
+        assert_eq!(l.remove("binds"), Some(json!(["0.0.0.0", "::"])), "listen.{k}");
+    }
+}
+
+/// 沒用到新選項的既有設定：轉換結果跟加新功能之前完全一樣（快照是用舊版程式產生的）；
+/// 只有 3.6.5 起加密 DNS 預設也聽 IPv6（[`strip_v6_binds`]）
 #[test]
 fn existing_configs_convert_identically() {
     let snap = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
-    let d = overrides(&parse_text(&default_text()).unwrap(), &env());
+    let mut d = overrides(&parse_text(&default_text()).unwrap(), &env());
+    strip_v6_binds(&mut d);
     assert_eq!(d, snap(include_str!("fixtures/default.overrides.json")), "預設設定：輸出一字不差");
 
     // 有網域、自備憑證、DDNS 的設定：只多了 `domain` 與 `tls`，其他一字不差
     let mut e = overrides(&parse_text(&existing_text()).unwrap(), &env());
+    strip_v6_binds(&mut e);
     let m = e.as_object_mut().unwrap();
     assert_eq!(m.remove("domain"), Some(json!("dns.example.com")));
     assert_eq!(
@@ -326,7 +337,7 @@ fn existing_configs_convert_identically() {
         &json!("auto"),
         "有明確的憑證、不是 127.0.0.1：照舊是 HTTPS"
     );
-    assert_eq!(g(&c, "listen.doh.binds"), &json!([]));
+    assert_eq!(g(&c, "listen.doh.binds"), &json!(["0.0.0.0", "::"]), "3.6.5：也聽 IPv6");
     assert_eq!(g(&c, "site.hostname"), &json!("dns.example.com"));
     assert_eq!(g(&c, "community.domain"), &json!("dns.example.com"));
     assert_eq!(g(&c, "ddns.records"), &json!(["dns.example.com"]));
@@ -334,6 +345,23 @@ fn existing_configs_convert_identically() {
     assert_eq!(g(&c, "ddns.interfaces"), &json!([]));
     assert_eq!(g(&c, "ddns.ipv6"), &json!(false));
     assert_eq!(g(&c, "acme.enabled"), &json!(false), "OpenWrt 用 acme.sh，不啟用內建 ACME");
+}
+
+/// 3.6.5：加密 DNS 預設也聽 IPv6；關掉「同時處理 IPv6」、自己寫了 host 或 binds 時照寫的
+#[test]
+fn encrypted_listeners_follow_listen_ipv6() {
+    let binds = |text: String| {
+        let c = load(&text, &env());
+        ["doh", "dot", "doq"].map(|k| g(&c, &format!("listen.{k}.binds")).clone())
+    };
+    let both = json!(["0.0.0.0", "::"]);
+    assert_eq!(binds(default_text()), [both.clone(), both.clone(), both.clone()]);
+    let off = default_text().replace("option listen_ipv6 '1'", "option listen_ipv6 '0'");
+    assert_eq!(binds(off), [json!([]), json!([]), json!([])], "只處理 IPv4：照舊只聽 0.0.0.0");
+    let own = default_text()
+        .replace("config doh 'doh'\n", "config doh 'doh'\n\toption host '192.168.1.1'\n")
+        .replace("config dot 'dot'\n", "config dot 'dot'\n\tlist binds '192.168.1.1'\n");
+    assert_eq!(binds(own), [json!([]), json!(["192.168.1.1"]), both], "自己寫的照寫的");
 }
 
 #[test]

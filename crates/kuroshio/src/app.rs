@@ -424,6 +424,32 @@ fn listen_hosts(cfg: &Value, sec: &str) -> Vec<String> {
     vec![host.to_string()]
 }
 
+/// DDNS 發布 AAAA（`ddns.ipv6`），開著的加密 DNS 卻都只聽 IPv4：提醒一句（3.6.5；狀態頁的提醒）。
+/// UCI 的「同時處理 IPv6」已經預設讓加密 DNS 也聽 `::`，這條主要給手寫 JSON 設定的人
+pub fn ddns_v6_listen_warning(cfg: &Value) -> Option<String> {
+    let b = |k: &str| get(cfg, k).and_then(Value::as_bool).unwrap_or(false);
+    if !b("ddns.enabled") || !b("ddns.ipv6") {
+        return None;
+    }
+    let names = [("doh", "DoH"), ("dot", "DoT"), ("doq", "DoQ")];
+    // 開著、而且不是只聽本機（127.0.0.1 之類只給這台自己用的不算）
+    let v4_only: Vec<&str> = names
+        .into_iter()
+        .filter(|(k, _)| b(&format!("listen.{k}.enabled")))
+        .filter(|(k, _)| {
+            let ips: Vec<IpAddr> = listen_hosts(cfg, k).iter().filter_map(|h| parse_host(h)).collect();
+            ips.iter().any(|ip| !ip.is_loopback()) && !ips.iter().any(IpAddr::is_ipv6)
+        })
+        .map(|(_, n)| n)
+        .collect();
+    (!v4_only.is_empty()).then(|| {
+        format!(
+            "DDNS 有發布 IPv6（AAAA），但 {} 只聽 IPv4：從 IPv6 連進來會被拒絕。要讓外面用 IPv6 連，請在 listen.<協定>.binds 加上 \"::\"",
+            v4_only.join("、")
+        )
+    })
+}
+
 fn parse_host(h: &str) -> Option<IpAddr> {
     h.trim_start_matches('[').trim_end_matches(']').parse().ok()
 }
@@ -3386,6 +3412,25 @@ mod tests {
         let env = kuroshio_config::uci::Env::default();
         let cfg = kuroshio_config::build(&kuroshio_config::uci::overrides(&uci, &env));
         assert_eq!((listen_port(&cfg, "doh", 8443), public_doh_port(&cfg, true)), (8443, 8443));
+    }
+
+    /// 3.6.5：DDNS 發布 AAAA、開著的加密 DNS 只聽 IPv4 時提醒；有聽 IPv6、只聽本機、沒開 IPv6 發布時不提醒
+    #[test]
+    fn ddns_v6_without_v6_listener_warns() {
+        let w =
+            |ddns6: bool, listen: Value| ddns_v6_listen_warning(&json!({ "ddns": { "enabled": true, "ipv6": ddns6 }, "listen": listen }));
+        let dot4 = json!({ "dot": { "enabled": true, "host": "0.0.0.0" }, "doh": { "enabled": true, "binds": ["0.0.0.0", "::"] } });
+        let msg = w(true, dot4.clone()).expect("DoT 只聽 IPv4");
+        assert!(msg.contains("DoT") && !msg.contains("DoH"), "{msg}");
+        assert_eq!(w(false, dot4), None, "沒有發布 IPv6");
+        assert_eq!(w(true, json!({ "dot": { "enabled": true, "binds": ["0.0.0.0", "::"] } })), None);
+        assert_eq!(
+            w(true, json!({ "dot": { "enabled": true, "host": "127.0.0.1" } })),
+            None,
+            "只給本機用"
+        );
+        assert_eq!(w(true, json!({ "dot": { "enabled": false, "host": "0.0.0.0" } })), None, "沒開");
+        assert!(w(true, json!({ "doh": { "enabled": true } })).is_some(), "沒寫 host = 0.0.0.0");
     }
 
     #[test]

@@ -364,6 +364,15 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
             listen[uci_sec][key] = json!(b);
         }
     }
+    // 3.6.5：同時處理 IPv6（`main.listen_ipv6`，預設開）時，加密 DNS 沒寫 host、也沒寫 binds 的也聽 IPv6
+    // （以前只聽 0.0.0.0：DDNS 發布了 AAAA，從 IPv6 連進來卻被拒絕）。這台沒有 IPv6 時 `::` 綁不上只記一行、照常聽 IPv4
+    if flag("main", "listen_ipv6", true) {
+        for k in ["doh", "dot", "doq"] {
+            if s(k, "host").is_empty() && listen[k].get("binds").is_none() {
+                listen[k]["binds"] = json!(["0.0.0.0", "::"]);
+            }
+        }
+    }
     // DoH 開放外網、而且外網埠跟本機埠不同（防火牆把 WAN 的 443 轉到本機 8443）：
     // 公開頁、描述檔、Alt-Svc、HTTPS 記錄要用外面看到的埠號
     if flag("doh", "open_wan", false) {
