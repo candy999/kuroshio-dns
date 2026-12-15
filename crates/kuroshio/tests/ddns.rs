@@ -466,6 +466,98 @@ async fn ipv6_is_opt_in_and_removed_when_switched_off() {
     assert_eq!(s.contents("A", NAME), vec!["203.0.113.5"]);
 }
 
+/// 3.6.5：網卡在、只是確定沒有公網 IPv6，連續 `gone_runs` 次才刪掉自己發布的 AAAA（別人的不動、A 不動、只清一次）；
+/// 位址回來時重新建立（同一個 IP 也一樣，不會被「跟上次一樣」略過）
+#[tokio::test]
+async fn ipv6_gone_removes_own_aaaa_after_runs() {
+    let st = state("");
+    let addr = mock(st.clone()).await;
+    let with_v6 = vec![iface(
+        "wan",
+        true,
+        &[
+            ("192.0.2.5", Scope::Public),
+            ("2001:db8::5", Scope::Public),
+            ("fe80::1", Scope::LinkLocal),
+        ],
+    )];
+    let nics: Nics = Arc::new(Mutex::new(with_v6.clone()));
+    let mut c = cfg(addr, None);
+    c.ip_source = "interface".into();
+    c.interfaces = vec![IfaceSel::both("wan")];
+    c.ipv6 = true;
+    let d = ddns_with(c, &nics);
+    d.update(false).await;
+    st.lock().unwrap().add("AAAA", NAME, "2001:db8::aaaa", None);
+    assert_eq!(st.lock().unwrap().contents("AAAA", NAME), vec!["2001:db8::5", "2001:db8::aaaa"]);
+
+    // IPv6 沒了（只剩連結本地位址）：前兩次不動
+    nics.lock().unwrap()[0].addrs.retain(|a| a.ip.is_ipv4() || a.scope != Scope::Public);
+    for _ in 0..2 {
+        let before = st.lock().unwrap().mutations();
+        let r = d.update(false).await;
+        assert_eq!(actions(&r, "AAAA"), vec![pair("", "skip")], "{r}");
+        assert_eq!(st.lock().unwrap().mutations(), before);
+    }
+    // 第三次：刪掉自己的 AAAA，別人的、A 都不動
+    let r = d.update(false).await;
+    assert_eq!(actions(&r, "AAAA"), vec![pair("2001:db8::5", "deleted")], "{r}");
+    assert!(r["error"].as_str().unwrap().contains("沒有公網 IPv6"), "{r}");
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.contents("AAAA", NAME), vec!["2001:db8::aaaa"]);
+        assert_eq!(s.contents("A", NAME), vec!["192.0.2.5"]);
+    }
+    // 之後不再重複清（連讀都不讀）
+    let before = st.lock().unwrap().calls.len();
+    let r = d.update(false).await;
+    assert_eq!(actions(&r, "AAAA"), vec![pair("", "none")], "{r}");
+    assert_eq!(st.lock().unwrap().calls.len(), before);
+
+    // 位址回來（同一個 IP）：重新建立（別人的那一筆先拿掉：沒有自己的記錄時接手別人那一筆是原本的規則，這裡不測）
+    st.lock().unwrap().records.retain(|x| x["type"] != "AAAA");
+    *nics.lock().unwrap() = with_v6;
+    let r = d.update(false).await;
+    assert_eq!(actions(&r, "AAAA"), vec![pair("2001:db8::5", "created")], "{r}");
+    assert_eq!(st.lock().unwrap().contents("AAAA", NAME), vec!["2001:db8::5"]);
+}
+
+/// 3.6.5：web 偵測問不到 IPv6 時，整台機器都沒有公網 IPv6 才算「確定沒有」；還有公網 IPv6、或列不出網卡時照舊只是問不到（保留）
+#[tokio::test]
+async fn web_ipv6_failure_counts_as_gone_only_without_public_v6() {
+    for (nics, gone) in [
+        (
+            vec![iface("wan", true, &[("192.0.2.5", Scope::Public), ("fe80::1", Scope::LinkLocal)])],
+            true,
+        ),
+        (
+            vec![iface("wan", true, &[("192.0.2.5", Scope::Public), ("2001:db8::5", Scope::Public)])],
+            false,
+        ),
+        (vec![iface("wan", false, &[("2001:db8::5", Scope::Public)])], true),
+        (vec![], false),
+    ] {
+        // /trace 只回 IPv4：問 IPv6 一定問不到
+        let st = state("192.0.2.5");
+        let addr = mock(st.clone()).await;
+        st.lock().unwrap().add("AAAA", NAME, "2001:db8::5", Some(MARK));
+        let mut c = cfg(addr, None);
+        c.ipv6 = true;
+        let nics: Nics = Arc::new(Mutex::new(nics));
+        let d = ddns_with(c, &nics);
+        for _ in 0..4 {
+            d.update(false).await;
+        }
+        let left = st.lock().unwrap().contents("AAAA", NAME);
+        if gone {
+            assert!(left.is_empty(), "{left:?}");
+        } else {
+            assert_eq!(left, vec!["2001:db8::5"], "問不到不刪");
+        }
+        assert_eq!(st.lock().unwrap().contents("A", NAME), vec!["192.0.2.5"]);
+    }
+}
+
 /// 問不到公網 IP（整族失敗）：完全不動，保留上次的記錄
 #[tokio::test]
 async fn detection_failure_keeps_records() {

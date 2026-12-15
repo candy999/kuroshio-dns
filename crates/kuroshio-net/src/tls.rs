@@ -104,6 +104,11 @@ pub async fn resolve_host(host: &str) -> Result<Vec<IpAddr>> {
     resolve_host_all(host).await.map(crate::path::filter_addrs)
 }
 
+/// 同 [`resolve_host`]，但不拿掉 IPv6（要知道名稱上「有沒有」AAAA，不是要連線時用；3.6.5 DDNS）
+pub async fn resolve_host_unfiltered(host: &str) -> Result<Vec<IpAddr>> {
+    resolve_host_all(host).await
+}
+
 async fn resolve_host_all(host: &str) -> Result<Vec<IpAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);

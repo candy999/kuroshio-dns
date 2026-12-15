@@ -539,6 +539,53 @@ async fn duckdns_ipv6_off_clears_and_rewrites() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 3.6.5：關掉 IPv6、這台不記得發布過 AAAA，但公共 DNS 查得到（例如以前留下的）：清掉、寫回 IPv4，只做一次；
+/// 查不到就不呼叫 clear
+#[tokio::test]
+async fn duckdns_ipv6_off_clears_stale_aaaa_seen_in_dns() {
+    for (seen, cleared) in [(vec!["192.0.2.5", "2001:db8::9"], true), (vec!["192.0.2.5"], false)] {
+        let st = Arc::new(Mutex::new(Duck::default()));
+        let addr = duck_mock(st.clone()).await;
+        let nics: Nics = Arc::new(Mutex::new(vec![iface("wan", &["192.0.2.5"])]));
+        let mut c = duck_cfg(addr, &["wan"]);
+        c.check_stale = true;
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (a, n) = (asked.clone(), nics.clone());
+        let seen: Vec<std::net::IpAddr> = seen.iter().map(|x| x.parse().unwrap()).collect();
+        let lookup: kuroshio::ddns::LookupFn = Arc::new(move |h: String| {
+            a.lock().unwrap().push(h);
+            let r = seen.clone();
+            Box::pin(async move { r })
+        });
+        let d = Ddns::with_parts(c, Arc::new(move || n.lock().unwrap().clone()), lookup);
+        let r = d.update(false).await;
+        no_token(&r);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["example.duckdns.org"]);
+        let calls = st.lock().unwrap().calls.clone();
+        if cleared {
+            assert_eq!(
+                calls,
+                [
+                    "domains=example&token=*&ip=192.0.2.5&verbose=true",
+                    "domains=example&token=*&clear=true&verbose=true",
+                    "domains=example&token=*&ip=192.0.2.5&verbose=true",
+                ]
+            );
+            let aaaa: Vec<&Value> = r["records"].as_array().unwrap().iter().filter(|x| x["type"] == "AAAA").collect();
+            assert_eq!(aaaa[0]["action"], "deleted");
+            assert_eq!(aaaa[0]["content"], "2001:db8::9");
+        } else {
+            assert_eq!(calls, ["domains=example&token=*&ip=192.0.2.5&verbose=true"]);
+        }
+        assert_eq!(st.lock().unwrap().names["example"].0, "192.0.2.5", "IPv4 還在");
+        // 同一份設定之後不再查、不再清
+        let before = st.lock().unwrap().calls.len();
+        d.update(false).await;
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(st.lock().unwrap().calls.len(), before);
+    }
+}
+
 /// ACME 的 TXT：新增、刪除；連不上時錯誤訊息只寫 /update
 #[tokio::test]
 async fn duckdns_txt_and_errors() {

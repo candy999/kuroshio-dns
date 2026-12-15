@@ -158,16 +158,39 @@ impl DuckDns {
             _ => (p.v4, p.v6.map(|v| ("ipv6", v))),
         };
         let Some(old) = old else { return Ok(None) };
-        self.update(&sub, &[("clear", "true"), ("verbose", "true")]).await?;
-        self.set_published(&sub, |p| *p = Published::default());
+        self.clear_and_restore(&sub, other).await?;
+        Ok(Some(old))
+    }
+
+    /// 這一族關掉了，DuckDNS 上卻還有這一族的記錄、黑潮又不記得發布過（例如狀態檔不見了、以前手動或別的程式寫的；
+    /// 3.6.5 D3）：DuckDNS 的子網域整個屬於持有 token 的人，一樣清掉兩筆、緊接著寫回另一族。
+    /// 只有記得另一族發布了什麼（寫得回去）時才清，回 true；不知道另一族要寫回什麼就不動，回 false
+    pub async fn clear_stale(&self, name: &str, rtype: RType) -> Result<bool> {
+        let sub = sub_name(name)?;
+        let p = self.published(&sub);
+        let other = match rtype {
+            RType::Aaaa => p.v4.map(|v| ("ip", v)),
+            _ => p.v6.map(|v| ("ipv6", v)),
+        };
+        if other.is_none() {
+            return Ok(false);
+        }
+        self.clear_and_restore(&sub, other).await?;
+        Ok(true)
+    }
+
+    /// `clear=true` 清掉兩筆，有另一族就緊接著寫回
+    async fn clear_and_restore(&self, sub: &str, other: Option<(&str, String)>) -> Result<()> {
+        self.update(sub, &[("clear", "true"), ("verbose", "true")]).await?;
+        self.set_published(sub, |p| *p = Published::default());
         if let Some((k, v)) = other {
-            self.update(&sub, &[(k, &v), ("verbose", "true")]).await?;
-            self.set_published(&sub, |p| match k {
+            self.update(sub, &[(k, &v), ("verbose", "true")]).await?;
+            self.set_published(sub, |p| match k {
                 "ip" => p.v4 = Some(v),
                 _ => p.v6 = Some(v),
             });
         }
-        Ok(Some(old))
+        Ok(())
     }
 }
 

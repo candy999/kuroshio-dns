@@ -11,6 +11,8 @@
 //! - 記錄以「一組 IP」對帳：先算計畫（[`dnsprov::plan`]，純函式），再交給業者執行。**正確優先**：
 //!   - 偵測失敗（問不到）不代表出口不見了：保留上次的記錄，整族都問不到時完全不動
 //!   - 只有在同一族還有其他出口偵測成功、而且這個 IP 連續 `GONE_RUNS` 次都確定不在了，才刪除
+//!   - 整族都「確定沒有」（網卡在、只是沒有公網位址；IPv6 另外看整台機器有沒有公網 IPv6）連續 `GONE_RUNS` 次：
+//!     刪掉自己發布的那一族（3.6.5；問不到照舊保留）。位址回來時照常重新建立
 //!   - 只刪除黑潮 DNS 自己建立 / 接手的記錄（Cloudflare：記錄的 comment 有 `kuroshio-ddns`；
 //!     deSEC、Dynu：`ddns.records` 裡的名稱的 A / AAAA 整組由黑潮管理）；其他類型、其他名稱、別人手動加的記錄一律不動
 //!   - 關掉某一族（例如 `ddns.ipv6 = false`）：下次執行時刪掉自己發布的那一族記錄並記到日誌
@@ -83,6 +85,9 @@ pub struct Config {
     pub gone_runs: u32,
     /// 狀態目錄（DuckDNS 讀不到目前的記錄，發布過什麼記在這裡）；None = 只記在記憶體
     pub state_dir: Option<PathBuf>,
+    /// 關掉的那一族在 DuckDNS 上還有黑潮不記得發布過的記錄時，查一次公共 DNS 確認、清掉（3.6.5；
+    /// 設定檔來的一律打開，單元測試預設關掉，免得測試去查真的網路）
+    pub check_stale: bool,
 }
 
 impl Default for Config {
@@ -108,6 +113,7 @@ impl Default for Config {
             https_ports: (443, 443),
             gone_runs: GONE_RUNS,
             state_dir: None,
+            check_stale: false,
         }
     }
 }
@@ -229,6 +235,7 @@ impl Config {
             },
             gone_runs: GONE_RUNS,
             state_dir: Some(crate::app::persist_dir(cfg)),
+            check_stale: true,
             provider,
         })
     }
@@ -236,6 +243,24 @@ impl Config {
     /// 這個業者用的 TTL 設定值（`1` = 業者自動）
     fn ttl32(&self) -> u32 {
         self.ttl.min(u32::MAX as u64) as u32
+    }
+}
+
+/// IPv6 問不到（`Failed`）時再看一次整台機器：列得出網卡、卻沒有任何一張連線中的網卡有公網 IPv6，
+/// 就是「確定沒有」（`Gone`），不是問不到（3.6.5 D3：線路沒有 IPv6 了，網域還一直指向失效的 IPv6）。
+/// IPv4 不這樣判斷：NAT 後面的機器本來就沒有公網 IPv4，問不到只能當成問不到。列不出網卡時照舊
+fn settle_v6(srcs: &mut [Source], ifs: &[Iface]) {
+    if ifs.is_empty() || ifs.iter().any(|i| i.up && !i.public_addrs(true).is_empty()) {
+        return;
+    }
+    for s in srcs.iter_mut().filter(|s| s.state == State::Failed) {
+        s.state = State::Gone;
+        let e = s.error.take().unwrap_or_default();
+        s.error = Some(if e.is_empty() {
+            "這台機器沒有公網 IPv6 位址".into()
+        } else {
+            format!("{e}；這台機器沒有公網 IPv6 位址")
+        });
     }
 }
 
@@ -329,6 +354,8 @@ pub async fn trace(url: &str, from: Option<&LocalBind>) -> Result<(Option<IpAddr
 }
 
 type NetifFn = Arc<dyn Fn() -> Vec<Iface> + Send + Sync>;
+/// 查名稱上的位址（不拿掉 IPv6）：正式是 [`kuroshio_net::tls::resolve_host_unfiltered`]，測試換成假的
+pub type LookupFn = Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<IpAddr>> + Send>> + Send + Sync>;
 
 /// 連續失敗幾次之後開始拉長間隔
 pub const BACKOFF_FROM: u32 = 3;
@@ -346,6 +373,10 @@ struct Memory {
     last_src: HashMap<(String, bool), Vec<IpAddr>>,
     /// 已經清過的「關掉的那一族」：`類型|名稱`
     off_done: HashSet<String>,
+    /// 整族都確定沒有位址的連續次數（[IPv4, IPv6]）
+    gone_streak: [u32; 2],
+    /// 已經因為「確定沒有位址」清過的：`類型|名稱`（位址回來時清空）
+    gone_done: HashSet<String>,
     /// 已經提醒過的「不是黑潮 DNS 建立的記錄」
     foreign_warned: HashSet<String>,
     /// 連續失敗的次數（業者 API 錯誤；被限制請求頻率不算）
@@ -364,6 +395,7 @@ pub struct Ddns {
     mem: Mutex<Memory>,
     status: Mutex<Value>,
     netif: NetifFn,
+    lookup: LookupFn,
 }
 
 fn fam_of(rtype: &str) -> u8 {
@@ -471,6 +503,13 @@ impl Ddns {
 
     /// 測試用：自訂「本機有哪些網卡」
     pub fn with_netif(cfg: Config, netif: NetifFn) -> Arc<Ddns> {
+        let lookup: LookupFn =
+            Arc::new(|h: String| Box::pin(async move { kuroshio_net::tls::resolve_host_unfiltered(&h).await.unwrap_or_default() }));
+        Ddns::with_parts(cfg, netif, lookup)
+    }
+
+    /// 測試用：再自訂「查名稱上的位址」（[`Config::check_stale`] 打開時才會用到）
+    pub fn with_parts(cfg: Config, netif: NetifFn, lookup: LookupFn) -> Arc<Ddns> {
         let state = cfg
             .state_dir
             .as_ref()
@@ -488,6 +527,7 @@ impl Ddns {
             mem: Mutex::new(Memory::default()),
             status: Mutex::new(st),
             netif,
+            lookup,
         })
     }
 
@@ -648,23 +688,46 @@ impl Ddns {
         Ok((results, plan.pending))
     }
 
-    /// 關掉的那一族：刪掉自己發布過的記錄（每次啟動、每個名稱檢查一次；force 時再檢查一次）
-    async fn cleanup_off(&self, prov: &Provider, v6: bool, force: bool) -> Vec<Value> {
+    /// 刪掉這一族自己發布過的記錄。
+    ///
+    /// - `Why::Off`：這一族關掉了（每次啟動、每個名稱檢查一次；force 時再檢查一次）
+    /// - `Why::Gone(n)`：整族連續 n 次確定沒有位址（3.6.5；每個名稱清一次，位址回來之後才會再清）
+    async fn clear_own(&self, prov: &Provider, v6: bool, force: bool, why: Why) -> Vec<Value> {
         let rt = RType::of(v6);
         let rtype = rt.as_str();
         let fam = if v6 { 6 } else { 4 };
+        let off = why == Why::Off;
+        let reason = match why {
+            Why::Off => format!("IPv{fam} 已關閉（ddns.ipv{fam} = false）"),
+            Why::Gone(n) => format!("連續 {n} 次確定沒有公網 IPv{fam}"),
+        };
         let mut results = Vec::new();
         for name in &self.cfg.records {
             let key = format!("{rtype}|{name}");
-            if !force && self.mem.lock().unwrap().off_done.contains(&key) {
-                continue;
+            {
+                let m = self.mem.lock().unwrap();
+                let done = if off { &m.off_done } else { &m.gone_done };
+                if (!force || !off) && done.contains(&key) {
+                    continue;
+                }
             }
             let r: Result<bool> = async {
                 if let Provider::Duckdns(d) = prov {
                     // DuckDNS 不能只清一族：上次是黑潮發布的才清（清掉兩筆，緊接著寫回另一族）
                     if let Some(ip) = d.clear_family(name, rt).await? {
-                        info!("DDNS：IPv{fam} 已關閉（ddns.ipv{fam} = false），清掉 DuckDNS 上 {name} 的 {rtype} 記錄 {ip}（DuckDNS 只能兩筆一起清，另一族已經寫回）");
+                        info!("DDNS：{reason}，清掉 DuckDNS 上 {name} 的 {rtype} 記錄 {ip}（DuckDNS 只能兩筆一起清，另一族已經寫回）");
                         results.push(json!({ "name": name, "type": rtype, "content": ip, "ip": ip, "ok": true, "action": "deleted" }));
+                    } else if off && self.cfg.check_stale {
+                        // 黑潮不記得發布過：查一次公共 DNS，名稱上還有這一族的位址就清（3.6.5）
+                        let found = (self.lookup)(name.clone()).await.into_iter().find(|i| i.is_ipv6() == v6);
+                        if let Some(ip) = found {
+                            if d.clear_stale(name, rt).await? {
+                                info!("DDNS：{reason}，DuckDNS 上 {name} 還有 {rtype} 記錄 {ip}（不是這台記得發布過的），清掉（DuckDNS 只能兩筆一起清，另一族已經寫回）");
+                                results.push(json!({ "name": name, "type": rtype, "content": ip, "ip": ip, "ok": true, "action": "deleted" }));
+                            } else if self.mem.lock().unwrap().foreign_warned.insert(format!("{key}|stale")) {
+                                warn!("DDNS：{reason}，但 DuckDNS 上 {name} 還有 {rtype} 記錄 {ip}；這台還沒發布過另一族，清掉會連另一族一起清，沒有更動（不需要的話請到 DuckDNS 手動清除）");
+                            }
+                        }
                     }
                     return Ok(true);
                 }
@@ -676,6 +739,13 @@ impl Ddns {
                         proxied: None,
                     },
                 );
+                if let Why::Gone(n) = why {
+                    for op in plan.ops.iter_mut() {
+                        if let Op::Delete { why, .. } = op {
+                            *why = Why::Gone(n);
+                        }
+                    }
+                }
                 plan.limit(prov.write_limit(0));
                 let r = prov.apply(name, rt, &plan).await;
                 let done = match &r {
@@ -700,9 +770,9 @@ impl Ddns {
                         _ => None,
                     })
                     .collect();
-                if !others.is_empty() && self.mem.lock().unwrap().foreign_warned.insert(format!("{key}|off")) {
+                if !others.is_empty() && self.mem.lock().unwrap().foreign_warned.insert(format!("{key}|{off}")) {
                     warn!(
-                        "DDNS：IPv{fam} 已關閉，但 {name} 還有 {} 筆不是黑潮 DNS 建立的 {rtype} 記錄（{}），沒有更動；不需要的話請到 {} 手動刪除",
+                        "DDNS：{reason}，但 {name} 還有 {} 筆不是黑潮 DNS 建立的 {rtype} 記錄（{}），沒有更動；不需要的話請到 {} 手動刪除",
                         others.len(),
                         others.join(", "),
                         prov.label()
@@ -713,10 +783,17 @@ impl Ddns {
             .await;
             match r {
                 Ok(true) => {
-                    self.mem.lock().unwrap().off_done.insert(key);
+                    let mut m = self.mem.lock().unwrap();
+                    // 清掉了：位址回來時不能當成「跟上次一樣」略過，要重新建立
+                    m.last.remove(&key);
+                    if off {
+                        m.off_done.insert(key);
+                    } else {
+                        m.gone_done.insert(key);
+                    }
                 }
                 Ok(false) => {}
-                Err(e) => warn!("DDNS {name} {rtype}（清除已關閉的 IPv{fam} 記錄）：{e:#}"),
+                Err(e) => warn!("DDNS {name} {rtype}（{reason}，清除自己發布的記錄）：{e:#}"),
             }
         }
         results
@@ -767,7 +844,8 @@ impl Ddns {
             let mut results = Vec::new();
             let mut sources = Vec::new();
             // 有指定網卡、或直接讀網卡時才列舉本機網卡
-            let ifs = if c.interfaces.is_empty() && c.ip_source != "interface" {
+            // IPv6 也要列舉（3.6.5）：問不到時看整台機器還有沒有公網 IPv6（[`settle_v6`]）
+            let ifs = if c.interfaces.is_empty() && c.ip_source != "interface" && !c.ipv6 {
                 Vec::new()
             } else {
                 (self.netif)()
@@ -777,10 +855,13 @@ impl Ddns {
                 let rtype = rt.as_str();
                 let fam = if v6 { 6 } else { 4 };
                 if (!v6 && !c.ipv4) || (v6 && !c.ipv6) {
-                    results.extend(self.cleanup_off(prov, v6, force).await);
+                    results.extend(self.clear_own(prov, v6, force, Why::Off).await);
                     continue;
                 }
-                let srcs = self.detect(v6, &ifs).await;
+                let mut srcs = self.detect(v6, &ifs).await;
+                if v6 {
+                    settle_v6(&mut srcs, &ifs);
+                }
                 sources.extend(srcs.iter().map(Source::json));
                 let mut ok: BTreeSet<IpAddr> = srcs.iter().filter(|s| s.state == State::Ok).filter_map(|s| s.ip).collect();
                 // 只能放一個 IP 的業者：預設路由的那個出口（有指定網卡時是清單裡第一個偵測成功的）。
@@ -805,8 +886,39 @@ impl Ddns {
                 }
                 st[if v6 { "ip6" } else { "ip4" }] = json!(ok.iter().next().map(|i| i.to_string()));
                 st[if v6 { "ips6" } else { "ips4" }] = json!(ok.iter().map(|i| i.to_string()).collect::<Vec<_>>());
+                // 整族都確定沒有位址（不是問不到）連續幾次（3.6.5）
+                let all_gone = !srcs.is_empty() && srcs.iter().all(|s| s.state == State::Gone);
+                let streak = {
+                    let mut m = self.mem.lock().unwrap();
+                    let i = usize::from(v6);
+                    m.gone_streak[i] = if all_gone { m.gone_streak[i].saturating_add(1) } else { 0 };
+                    if !ok.is_empty() {
+                        // 位址回來了：下次再整族消失時可以再清
+                        let p = format!("{rtype}|");
+                        m.gone_done.retain(|k| !k.starts_with(&p));
+                    }
+                    m.gone_streak[i]
+                };
+                if ok.is_empty() && all_gone && streak >= c.gone_runs {
+                    // 確定沒有了：刪掉自己發布的這一族（每個名稱清一次；位址回來時照常重新建立）
+                    let why = srcs
+                        .iter()
+                        .find_map(|s| s.error.clone())
+                        .unwrap_or_else(|| format!("沒有公網 IPv{fam}"));
+                    if st["error"].is_null() {
+                        st["error"] = json!(why);
+                    }
+                    let cleared = self.clear_own(prov, v6, force, Why::Gone(streak)).await;
+                    if cleared.is_empty() {
+                        for name in &c.records {
+                            results.push(json!({ "name": name, "type": rtype, "ok": true, "action": "none", "note": format!("沒有公網 IPv{fam}，沒有發布") }));
+                        }
+                    }
+                    results.extend(cleared);
+                    continue;
+                }
                 if ok.is_empty() {
-                    // 整族都問不到：完全不動（保留上次的記錄）
+                    // 整族都問不到（或確定沒有、還沒連續到 gone_runs 次）：完全不動（保留上次的記錄）
                     let why = srcs
                         .iter()
                         .find_map(|s| s.error.clone())
