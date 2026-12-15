@@ -201,6 +201,8 @@ WantedBy=multi-user.target
 3.6.0 起 DDNS 與憑證的 DNS 驗證除了 Cloudflare（自己的網域），還能用 deSEC（免費 `<名稱>.dedyn.io`）與 DuckDNS（免費 `<名稱>.duckdns.org`）；3.6.1 起再加 Dynu（免費 `<名稱>.freeddns.org` 等）。規格見 [12-v3.6.0.md](docs/spec/12-v3.6.0.md) 第 5、6、7B 節，使用說明見[網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md)。
 
 - **韌體要多打包** acme.sh 的 `dnsapi/dns_desec.sh`、`dnsapi/dns_duckdns.sh`、`dnsapi/dns_dynu.sh`（3.6.1；各幾 KB；`dns_cf.sh` 照舊）。
+- **busybox 沒有 `readlink`** 時，acme.sh 找不到自己的 `dnsapi/` 腳本，四家的憑證都會申請失敗（「Cannot find DNS API hook」）：呼叫 acme.sh 時設環境變數 `_SCRIPT_HOME=<acme.sh 所在的目錄>`（padavan-tw 2026-12 實測）。
+- **IPv6**：DDNS 打開「發布 IPv6」時，防火牆的 IPv6 也要放行 DoT／DoQ／DoH（含 443 轉 8443 的轉埠），加密 DNS 也要聽 `::`。用 UCI 文字檔的話，`main.listen_ipv6` 開著、`doh`／`dot`／`doq` 沒寫 `host`／`binds` 時黑潮自己會聽 `0.0.0.0` 與 `::`（3.6.5）。確定沒有公網 IPv6 時黑潮會自己刪掉發布的 AAAA（3.6.5），韌體不必另外處理。
 - **DDNS**：UCI 文字檔照 OpenWrt 的鍵寫，黑潮就會自己做 DDNS（多出口的多個 IP、HTTPS 記錄；DuckDNS 只能放一個 IP、沒有 HTTPS 記錄）。每家的 token 分開存，換業者時不會蓋掉另一家的：
 
   ```
