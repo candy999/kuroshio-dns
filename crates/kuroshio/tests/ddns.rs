@@ -4,7 +4,7 @@
 //! - 多出口：一個名稱多筆 A 記錄、增加 / 移除出口、其中一個出口換 IP
 //! - IPv6 開 / 關、偵測失敗時保留記錄、分頁、別人的記錄不動
 
-use kuroshio::ddns::{Config, Ddns, IfaceSel, MARK};
+use kuroshio::ddns::{Config, Ddns, IfaceSel, LookupFn, MARK};
 use kuroshio::netif::{Addr, Iface, Scope};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -536,6 +536,11 @@ async fn web_ipv6_failure_counts_as_gone_only_without_public_v6() {
         ),
         (vec![iface("wan", false, &[("2001:db8::5", Scope::Public)])], true),
         (vec![], false),
+        // 3.6.6：容器、Docker 橋接、NAT66 後面只有 ULA 但連得出去（假網卡上的 ULA 當成有 IPv6 的對外路由）：不刪
+        (
+            vec![iface("eth0", true, &[("192.0.2.5", Scope::Public), ("fd00::5", Scope::Ula)])],
+            false,
+        ),
     ] {
         // /trace 只回 IPv4：問 IPv6 一定問不到
         let st = state("192.0.2.5");
@@ -893,4 +898,33 @@ async fn unknown_provider_is_an_error() {
     let r = d.update(true).await;
     assert!(r["error"].as_str().unwrap().contains("不認識的 DNS 業者"));
     assert!(st.lock().unwrap().calls.is_empty());
+}
+
+/// 3.6.6：區網有 ULA（OpenWrt 預設的 `ula_prefix`）、WAN 沒有 IPv6、系統也沒有 IPv6 的對外路由：照樣是「確定沒有」；
+/// 有對外路由（NAT66、容器）時只是問不到，保留
+#[tokio::test]
+async fn ula_counts_as_gone_only_without_v6_route() {
+    for (route, gone) in [(None, true), (Some("fd00::5"), false)] {
+        let st = state("192.0.2.5");
+        let addr = mock(st.clone()).await;
+        st.lock().unwrap().add("AAAA", NAME, "2001:db8::5", Some(MARK));
+        let mut c = cfg(addr, None);
+        c.ipv6 = true;
+        let nics = vec![
+            iface("wan", true, &[("192.0.2.5", Scope::Public)]),
+            iface("br-lan", true, &[("192.168.1.1", Scope::Private), ("fd00::1", Scope::Ula)]),
+        ];
+        let lookup: LookupFn = Arc::new(|_| Box::pin(async { Vec::new() }));
+        let route: Option<IpAddr> = route.map(|r| r.parse().unwrap());
+        let d = Ddns::with_all(c, Arc::new(move || nics.clone()), lookup, Arc::new(move || route));
+        for _ in 0..4 {
+            d.update(false).await;
+        }
+        let left = st.lock().unwrap().contents("AAAA", NAME);
+        if gone {
+            assert!(left.is_empty(), "{left:?}");
+        } else {
+            assert_eq!(left, vec!["2001:db8::5"], "有 IPv6 的對外路由：問不到不刪");
+        }
+    }
 }

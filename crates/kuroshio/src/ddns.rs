@@ -249,17 +249,24 @@ impl Config {
 /// IPv6 問不到（`Failed`）時再看一次整台機器：列得出網卡、卻沒有任何一張連線中的網卡有公網 IPv6，
 /// 就是「確定沒有」（`Gone`），不是問不到（3.6.5 D3：線路沒有 IPv6 了，網域還一直指向失效的 IPv6）。
 /// IPv4 不這樣判斷：NAT 後面的機器本來就沒有公網 IPv4，問不到只能當成問不到。列不出網卡時照舊
-fn settle_v6(srcs: &mut [Source], ifs: &[Iface]) {
-    if ifs.is_empty() || ifs.iter().any(|i| i.up && !i.public_addrs(true).is_empty()) {
+///
+/// 3.6.6：還要系統沒有 IPv6 的對外路由（`route6` = 往網際網路的 IPv6 來源位址，[`netif::default_source`]）。
+/// 容器、Docker 的橋接網路、NAT66 後面只有 ULA（`fd00::/8`）卻連得出去：查 IP 的網站一時問不到不能當成沒有。
+/// 只在區網有 ULA（OpenWrt 預設的 `ula_prefix`）、WAN 沒有 IPv6 時沒有預設路由，照樣是確定沒有。
+fn settle_v6(srcs: &mut [Source], ifs: &[Iface], route6: impl FnOnce() -> Option<IpAddr>) {
+    if ifs.is_empty() || ifs.iter().any(|i| i.up && !i.public_addrs(true).is_empty()) || !srcs.iter().any(|s| s.state == State::Failed) {
+        return;
+    }
+    if route6().is_some() {
         return;
     }
     for s in srcs.iter_mut().filter(|s| s.state == State::Failed) {
         s.state = State::Gone;
         let e = s.error.take().unwrap_or_default();
         s.error = Some(if e.is_empty() {
-            "這台機器沒有公網 IPv6 位址".into()
+            "這台機器沒有公網 IPv6 位址，也沒有 IPv6 的對外路由".into()
         } else {
-            format!("{e}；這台機器沒有公網 IPv6 位址")
+            format!("{e}；這台機器沒有公網 IPv6 位址，也沒有 IPv6 的對外路由")
         });
     }
 }
@@ -354,6 +361,8 @@ pub async fn trace(url: &str, from: Option<&LocalBind>) -> Result<(Option<IpAddr
 }
 
 type NetifFn = Arc<dyn Fn() -> Vec<Iface> + Send + Sync>;
+/// 往網際網路的 IPv6 來源位址（沒有 IPv6 的對外路由是 None）：正式是 [`netif::default_source`]，測試換成假的
+pub type Route6Fn = Arc<dyn Fn() -> Option<IpAddr> + Send + Sync>;
 /// 查名稱上的位址（不拿掉 IPv6）：正式是 [`kuroshio_net::tls::resolve_host_unfiltered`]，測試換成假的
 pub type LookupFn = Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<IpAddr>> + Send>> + Send + Sync>;
 
@@ -396,6 +405,7 @@ pub struct Ddns {
     status: Mutex<Value>,
     netif: NetifFn,
     lookup: LookupFn,
+    route6: Route6Fn,
 }
 
 fn fam_of(rtype: &str) -> u8 {
@@ -496,20 +506,35 @@ fn log_op(name: &str, rtype: &str, op: &Op, action: Option<&'static str>) {
     }
 }
 
+fn real_lookup() -> LookupFn {
+    Arc::new(|h: String| Box::pin(async move { kuroshio_net::tls::resolve_host_unfiltered(&h).await.unwrap_or_default() }))
+}
+
 impl Ddns {
     pub fn new(cfg: Config) -> Arc<Ddns> {
-        Ddns::with_netif(cfg, Arc::new(netif::list))
+        Ddns::with_all(cfg, Arc::new(netif::list), real_lookup(), Arc::new(|| netif::default_source(true)))
     }
 
-    /// 測試用：自訂「本機有哪些網卡」
+    /// 測試用：自訂「本機有哪些網卡」。IPv6 的對外路由也看這些假網卡：連線中的網卡有 IPv6 公網位址或 ULA 才當成有
     pub fn with_netif(cfg: Config, netif: NetifFn) -> Arc<Ddns> {
-        let lookup: LookupFn =
-            Arc::new(|h: String| Box::pin(async move { kuroshio_net::tls::resolve_host_unfiltered(&h).await.unwrap_or_default() }));
-        Ddns::with_parts(cfg, netif, lookup)
+        Ddns::with_parts(cfg, netif, real_lookup())
     }
 
     /// 測試用：再自訂「查名稱上的位址」（[`Config::check_stale`] 打開時才會用到）
     pub fn with_parts(cfg: Config, netif: NetifFn, lookup: LookupFn) -> Arc<Ddns> {
+        let n = netif.clone();
+        let route6: Route6Fn = Arc::new(move || {
+            n().iter()
+                .filter(|i| i.up)
+                .flat_map(|i| i.addrs.iter())
+                .find(|a| a.ip.is_ipv6() && matches!(a.scope, netif::Scope::Public | netif::Scope::Ula))
+                .map(|a| a.ip)
+        });
+        Ddns::with_all(cfg, netif, lookup, route6)
+    }
+
+    /// 測試用：全部自訂（IPv6 的對外路由也是假的）
+    pub fn with_all(cfg: Config, netif: NetifFn, lookup: LookupFn, route6: Route6Fn) -> Arc<Ddns> {
         let state = cfg
             .state_dir
             .as_ref()
@@ -528,6 +553,7 @@ impl Ddns {
             status: Mutex::new(st),
             netif,
             lookup,
+            route6,
         })
     }
 
@@ -860,7 +886,7 @@ impl Ddns {
                 }
                 let mut srcs = self.detect(v6, &ifs).await;
                 if v6 {
-                    settle_v6(&mut srcs, &ifs);
+                    settle_v6(&mut srcs, &ifs, || (self.route6)());
                 }
                 sources.extend(srcs.iter().map(Source::json));
                 let mut ok: BTreeSet<IpAddr> = srcs.iter().filter(|s| s.state == State::Ok).filter_map(|s| s.ip).collect();
