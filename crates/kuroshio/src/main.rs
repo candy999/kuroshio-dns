@@ -26,6 +26,10 @@ enum Cmd {
         /// 從 OpenWrt 的 /etc/config/kuroshio（UCI）讀設定，不讀 JSON
         #[arg(long)]
         uci: bool,
+        /// 日誌除了顯示在視窗裡，也寫進檔案（3.6.6）。不寫檔名 = 設定檔旁邊的 kuroshio.log；
+        /// 啟動時超過 5 MB 改名成 .log.old 再重新開始（跟 Windows 服務一樣）
+        #[arg(long, value_name = "檔案", num_args = 0..=1)]
+        log_file: Option<Option<PathBuf>>,
     },
     /// Windows 服務：install / uninstall / start / stop / status（需要系統管理員）
     Service {
@@ -485,7 +489,32 @@ fn install_panic_hook() {
     }));
 }
 
-fn init_log_to(cfg: Option<&serde_json::Value>, file: Option<&std::path::Path>) {
+/// `kuroshio run --log-file [檔案]`：沒寫檔名 = 設定檔旁邊的 kuroshio.log（跟 Windows 服務同一個位置）
+fn run_log_file(config: &std::path::Path, arg: Option<Option<PathBuf>>) -> Option<PathBuf> {
+    arg.map(|p| p.unwrap_or_else(|| config.parent().unwrap_or(std::path::Path::new(".")).join("kuroshio.log")))
+}
+
+/// 打開日誌檔（追加）：啟動時超過 5 MB 先改名成 .log.old；儲存空間不足時日誌最先刪（規格 05 第 5.6 節）
+fn open_log_file(path: &std::path::Path) -> Option<std::fs::File> {
+    kuroshio::space::register(path.with_extension("log.old"), kuroshio::space::Tier::Log);
+    kuroshio::space::register(path.to_path_buf(), kuroshio::space::Tier::Log);
+    if std::fs::metadata(path).map(|m| m.len() > 5 << 20).unwrap_or(false) {
+        let _ = std::fs::rename(path, path.with_extension("log.old"));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("無法寫入日誌檔 {}：{e}（只顯示在視窗裡）", path.display());
+            None
+        }
+    }
+}
+
+/// `console`：日誌也顯示在視窗（cmd 執行）；Windows 服務只寫檔
+fn init_log_to(cfg: Option<&serde_json::Value>, file: Option<&std::path::Path>, console: bool) {
     install_panic_hook();
     use tracing_subscriber::fmt::writer::MakeWriterExt;
     use tracing_subscriber::prelude::*;
@@ -498,17 +527,9 @@ fn init_log_to(cfg: Option<&serde_json::Value>, file: Option<&std::path::Path>) 
     // 路由器的 syslog 很小，會把其他日誌洗掉：預設只記它的錯誤。KUROSHIO_LOG 可以整個覆寫
     let filter = tracing_subscriber::EnvFilter::try_from_env("KUROSHIO_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_directives(&level)));
-    if let Some(path) = file {
-        // 儲存空間不足時日誌最先刪（規格 05 第 5.6 節）
-        kuroshio::space::register(path.with_extension("log.old"), kuroshio::space::Tier::Log);
-        kuroshio::space::register(path.to_path_buf(), kuroshio::space::Tier::Log);
-        if std::fs::metadata(path).map(|m| m.len() > 5 << 20).unwrap_or(false) {
-            let _ = std::fs::rename(path, path.with_extension("log.old"));
-        }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let file = file.and_then(open_log_file);
+    if !console {
+        if let Some(f) = file {
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .with_ansi(false)
@@ -519,10 +540,18 @@ fn init_log_to(cfg: Option<&serde_json::Value>, file: Option<&std::path::Path>) 
         }
     }
     let ansi = std::env::var_os("NO_COLOR").is_none() && kuroshio::console::enable_ansi();
+    // 3.6.6：cmd 執行加 --log-file 時，視窗照常顯示，檔案另外寫一份不含色碼的
+    let file_layer = file.map(|f| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(std::sync::Mutex::new(f))
+    });
     // 設定頁的「日誌」分頁另外存一份不含色碼的
     tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer().with_ansi(ansi).with_target(false))
+        .with(file_layer)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -568,16 +597,20 @@ pub async fn serve(
     uci: bool,
     threads: usize,
     log_file: Option<PathBuf>,
+    service: bool,
     stop: impl std::future::Future<Output = StopReason>,
 ) -> Result<()> {
     let (cfg, ..) = effective(&config, uci)?;
-    init_log_to(Some(&cfg), log_file.as_deref());
+    init_log_to(Some(&cfg), log_file.as_deref(), !service);
+    if let Some(p) = &log_file {
+        kuroshio::app::set_log_file(p.clone());
+    }
     let src = if uci {
         format!("{}（UCI）", kuroshio_config::uci::file_path())
     } else {
         config.display().to_string()
     };
-    let mode = if log_file.is_some() { "service" } else { "cmd" };
+    let mode = if service { "service" } else { "cmd" };
     info!(
         "黑潮 DNS {} 啟動（設定：{src}{}）",
         env!("CARGO_PKG_VERSION"),
@@ -980,7 +1013,7 @@ fn main() {
     kuroshio::allocator::configure();
     let cli = Cli::parse();
     // 容器：設定檔不存在時從 KUROSHIO_INIT_CONFIG 複製映像附的預設設定（之後使用者可以自己改）
-    if let Cmd::Run { config, uci: false } = &cli.cmd {
+    if let Cmd::Run { config, uci: false, .. } = &cli.cmd {
         let init = std::env::var("KUROSHIO_INIT_CONFIG").ok();
         match kuroshio::integration::apply_init_config(config, init.as_deref()) {
             Ok(Some(src)) => eprintln!(
@@ -1014,7 +1047,7 @@ fn main() {
     }
     // 執行緒數依硬體決定：單核心用單執行緒 runtime（規格 05 第 3.2 節）
     let threads = match &cli.cmd {
-        Cmd::Run { config, uci } => thread_count(config, *uci),
+        Cmd::Run { config, uci, .. } => thread_count(config, *uci),
         // Windows 服務：服務管理員另外呼叫，執行環境在服務執行緒裡建立
         Cmd::ServiceRun { config } => {
             if let Err(e) = winsvc::dispatch(config.clone()) {
@@ -1304,8 +1337,9 @@ async fn real_main(cli: Cli, threads: usize) -> Result<()> {
                 }
             }
         }
-        Cmd::Run { config, uci } => {
-            serve(config, uci, threads, None, shutdown_signal()).await?;
+        Cmd::Run { config, uci, log_file } => {
+            let log_file = run_log_file(&config, log_file);
+            serve(config, uci, threads, log_file, false, shutdown_signal()).await?;
             // 3.5.1 N1：記憶體控制要求的原地重新啟動：快照已經照正常停止寫完，用同一個 PID 重新執行
             #[cfg(target_os = "linux")]
             if kuroshio::memgov::restart_pending() {
@@ -2620,6 +2654,32 @@ async fn shutdown_signal() -> StopReason {
 
 #[cfg(test)]
 mod tests {
+    /// 3.6.6：`run --log-file`：不寫檔名 = 設定檔旁邊的 kuroshio.log；寫了照寫的；沒加 = 不寫檔
+    #[test]
+    fn run_log_file_flag() {
+        use clap::Parser;
+        use std::path::PathBuf;
+        let parse = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().cmd {
+            super::Cmd::Run { config, log_file, .. } => super::run_log_file(&config, log_file),
+            _ => unreachable!(),
+        };
+        let dir = PathBuf::from("srv").join("dns");
+        let conf = dir.join("config.json");
+        let c = conf.to_str().unwrap();
+        assert_eq!(parse(&["kuroshio", "run", "-c", c]), None);
+        assert_eq!(parse(&["kuroshio", "run", "-c", c, "--log-file"]), Some(dir.join("kuroshio.log")));
+        assert_eq!(
+            parse(&["kuroshio", "run", "--log-file", "-c", c]),
+            Some(dir.join("kuroshio.log")),
+            "後面接別的參數"
+        );
+        let other = PathBuf::from("logs").join("k.log");
+        assert_eq!(
+            parse(&["kuroshio", "run", "-c", c, "--log-file", other.to_str().unwrap()]),
+            Some(other)
+        );
+    }
+
     /// QUIC 函式庫的日誌預設只記錯誤（3.5.1 K3 加上 `quinn_udp`：Windows 的 `sendmsg error` 不洗版）
     #[test]
     fn default_log_quiets_quic_libraries() {

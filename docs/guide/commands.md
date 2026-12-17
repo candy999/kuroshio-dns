@@ -9,6 +9,7 @@
 | 指令 | 說明 |
 |---|---|
 | `kuroshio run [-c 設定檔]` | 執行（設定檔只寫跟預設值不同的欄位） |
+| `kuroshio run --log-file [檔案]` | 執行，日誌照樣顯示在視窗裡，同時寫進檔案（3.6.6）。不寫檔名 = 設定檔旁邊的 `kuroshio.log`（跟 Windows 服務同一個位置）；啟動時超過 5 MB 改名成 `kuroshio.log.old` 再重新開始 |
 | `kuroshio health [--json] [--timeout 毫秒]` | 健康檢查：本機 DNS 有沒有在回答（結束碼 0 / 1 / 2） |
 | `kuroshio status [--json]` | 執行中服務的狀態（`--json` 是給其他程式用的固定格式） |
 | `kuroshio notify wan-changed` | 通知服務 WAN 變了：DDNS 立即檢查、重新偵測對外 IP、重新做路徑檢查 |

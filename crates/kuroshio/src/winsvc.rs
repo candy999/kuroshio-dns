@@ -90,7 +90,7 @@ mod imp {
         let config = CONFIG.get().cloned().unwrap_or_else(|| PathBuf::from("config.json"));
         let threads = crate::thread_count(&config, false);
         let rt = crate::build_runtime(1)?;
-        let r = rt.block_on(crate::serve(config.clone(), false, threads, Some(log_path(&config)), async {
+        let r = rt.block_on(crate::serve(config.clone(), false, threads, Some(log_path(&config)), true, async {
             let _ = rx.await;
             kuroshio::app::StopReason::Service
         }));

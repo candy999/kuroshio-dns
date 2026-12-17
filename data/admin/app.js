@@ -2002,7 +2002,7 @@
 					['評測報表', p.benchmarkDir, '每日 DNS 評測的報表。'],
 					['社群金鑰', p.communityKeyDir, '好友社群的身分金鑰。', [secret()]],
 					['設定頁登入 token', p.adminToken, '登入這個設定頁用的 token 檔。', [secret()]],
-					['日誌檔', p.logFile, '以 Windows 服務執行時的日誌；用 cmd 執行時直接顯示在視窗裡。']
+					['日誌檔', p.logFile, '以 Windows 服務執行、或 run 加 --log-file 時寫的日誌；用 cmd 執行時另外直接顯示在視窗裡。']
 				];
 				var tb = el('tbody');
 				rows.forEach(function (r) {

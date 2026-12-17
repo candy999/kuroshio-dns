@@ -2153,6 +2153,14 @@ pub fn config_dir(cfg: &Value) -> PathBuf {
     state.parent().map(|p| p.to_path_buf()).unwrap_or(state)
 }
 
+/// 實際在寫的日誌檔（Windows 服務、`kuroshio run --log-file`；3.6.6）
+static LOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 記下實際在寫的日誌檔（`/api/paths` 的 `logFile`）。只記第一次（同一個行程不會換檔）
+pub fn set_log_file(p: PathBuf) {
+    let _ = LOG_FILE.set(p);
+}
+
 /// 各種檔案放在哪裡（`GET /api/paths`、`kuroshio paths`）。只有路徑與憑證的公開資訊，不含任何密鑰內容。
 ///
 /// `tls.source`：`acme`（內建 ACME 申請、會寫入）、`manual`（自備憑證，只讀）、`none`（沒有設定憑證）
@@ -2178,10 +2186,13 @@ pub fn paths_json(cfg: &Value, config_file: Option<&std::path::Path>) -> Value {
     } else {
         kuroshio_jobs::benchmark::BenchPaths::from_config(cfg, &state, &base).out_root
     };
-    // 日誌檔：Windows 服務寫在設定檔旁邊；其他平台輸出到標準輸出（OpenWrt 用 logread 看）
-    let log_file = config_file
-        .filter(|_| cfg!(windows))
-        .map(|f| f.parent().unwrap_or(std::path::Path::new(".")).join("kuroshio.log"));
+    // 日誌檔：實際在寫的（Windows 服務、`run --log-file`）；沒有時 Windows 照服務的位置寫出（服務模式會寫在那裡），
+    // 其他平台輸出到標準輸出（OpenWrt 用 logread 看）
+    let log_file = LOG_FILE.get().cloned().or_else(|| {
+        config_file
+            .filter(|_| cfg!(windows))
+            .map(|f| f.parent().unwrap_or(std::path::Path::new(".")).join("kuroshio.log"))
+    });
     json!({
         "configFile": config_file,
         "configDir": base,
