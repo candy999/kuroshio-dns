@@ -282,6 +282,9 @@ Windows 3.5.0 前後對照（以前是 max(512 MB, min(10%, 4 GB))）：
 | `restartBlockedUntil` | 3.5.1：原地重新啟動的其他條件都成立、只差「6 小時最多一次」時，最快會再做的時間（Unix 毫秒）；沒有在等是 null。這段期間每小時最多寫一行 info |
 | `restoreBackoff[]` | 3.6.1（第 16 節）：恢復之後很快又讓出的步驟：`step`、`flaps`（連續幾次）、`notBefore`（最快什麼時候再恢復，Unix 毫秒）、`costBytes`（那幾次恢復之後可用記憶體實際掉了多少，最大的一次）、`waitComfortable`（連續 3 次：等整體回到寬裕）；沒有就是空陣列 |
 | `simulated` | 測試開關（3.5.0，第 11 節）：`{ availMB, until, remainingSec }`，沒開是 null |
+| `queries` | 3.6.6（第 17 節）：`{ running, cap, max, rejected, serving }`：正在問上游的工作數、現在的上限、寬裕時的上限、到了上限直接回 SERVFAIL 的累計、讀進來還沒回的查詢數 |
+| `rssParts` | 3.6.6：`{ anonKB, fileKB, shmemKB }`：RSS 分成匿名（堆積、堆疊）、檔案（執行檔本身等，可以回收）、共享記憶體（執行檔放在 tmpfs 時在這裡）；Linux 以外沒有這個欄位 |
+| `tasks` | 3.6.6：tokio 執行中的任務數 |
 | `allocator` | 用 mimalloc 時（3.6.0，第 15 節；3.6.1 起 Linux 的預設）：`{ name, purgeDelayMs, lastCollectAt, baseAt, lastReleasedBytes, releasedTotalBytes }`（`baseAt` 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的，還沒有是 null）；系統的配置器（Windows、`sysalloc`）沒有這個欄位 |
 
 `/api/status.filter`：`unloaded[]`（`name`、`rules`、`bytes`、`reason`：`memory` / `budget`、`at`）、`notice`、`suspended`（全部暫停中）、
@@ -918,3 +921,31 @@ mipsel（QEMU user-mode，客體 RSS，各一次）：
 空間比上一次多才恢復、穩定 30 分鐘歸零）、`partial_restore_backoff_doubles_then_waits_for_comfortable`（間隔 `dwell`、× 2、× 4，連續 3 次之後空間再多也不在不足時恢復，
 回到寬裕就恢復）、`restore_backoff_is_capped_at_one_hour`、`reshed_after_restore_is_not_a_useful_shed`；
 `filtering.rs` 的 `pick_shed_and_restore_bounds`、`tests/memgov_lists.rs` 的 `restore_many_fits_room_and_rebuilds_once`、`restore_then_pressure_again_backs_off`。
+
+## 17. 同時問上游的工作數上限（3.6.6）
+
+**情境**：padavan-tw 在小米 CR6608（MT7621、256 MB）上用 3.6.6 測試版跑 60 分鐘 DNS 洪水（每秒約 180～250 個新網域）。
+記憶體控制把所有步驟都讓完（診斷緩衝、DNS 快取、CDN 冷資料、只轉送、暫停全部過濾清單），分項加總只剩 0.2 MB，
+RSS 卻停在約 108 MB，全部在 `otherBytes`，配置器也沒有空頁可還；原地重新啟動後 30 秒內又長回 96 MB。
+45 分鐘停在「不足」，系統可用多半在 12～15 MB（沒有整台耗盡）。
+
+**原因**：讓出的是「存著的資料」，佔記憶體的是「正在做的事」。每個新名稱開一個問上游的工作（合併後的那一筆，`Resolver::fetch`），
+用戶端拿到答案或逾時（1.5 秒）之後，工作還會繼續做到 12 秒（`JOB_DEADLINE`：備援一輪、IP 測速排序），同時開幾個沒有上限。
+x86_64 上量到一個處理中的查詢連同工作約 20 KB（兩個約 5.5 KB 的 future、上游的接收緩衝、socket 與小物件）；
+每秒 250 個新名稱 × 12 秒最多約 3,000 個工作，幾十 MB。另外 UDP 上游的接收緩衝以前每筆 64 KB（配置器重用時要清成 0，整塊常駐），
+上游查詢一律宣告 EDNS 1232，改成 4 KB（收滿當成這個上游失敗）。
+
+**做法**：
+
+- 寬裕時同時最多 `max(256, min(4096, 記憶體 / 128 KB))` 個工作（`job_max_for`；記憶體在 cgroup 裡是上限）：128 MB 是 1,024 個、256 MB 約 1,900 個。
+- 吃緊時 1/4、不足時 1/16，至少 32 個（`job_cap_for`）。一般家用同時在問的很少超過幾十個。
+- 到了上限：新的名稱不開工作，直接回 SERVFAIL（不寫進快取，`memory.queries.rejected` 加一、算進 SERVFAIL 統計，日誌每分鐘最多一行）。
+  已經有人在問的名稱照常一起等；快取裡有過期資料的名稱在這之前就回過期資料，不受影響。
+- 名額在工作結束時放回（含逾時、panic、被取消：`JobSlot` 的 Drop）。
+
+**看得到**：`memory.queries`（第 10 節）；`memory.rssParts` 把 RSS 分成匿名、檔案、共享記憶體——
+CR6608 的測試把執行檔放在 tmpfs，約 8 MB 在共享記憶體，原本分不出來。
+
+**測試**：`tests/resolver.rs` 的 `job_cap_rejects_new_names_when_full`（32 個名額滿了第 33 個名稱馬上 SERVFAIL、同名照常一起等、
+名額放回後照常問得到）；`resolver.rs` 的上限換算。
+
