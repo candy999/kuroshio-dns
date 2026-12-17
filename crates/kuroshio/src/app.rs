@@ -1837,8 +1837,7 @@ impl AppState {
 
     pub fn system_json(&self) -> Value {
         let (total, avail) = sysinfo::meminfo();
-        let p = self.persister.lock().unwrap();
-        let mut persist = p.status_json(crate::persist::now_secs());
+        let mut persist = persist_status(&self.persister);
         persist["dir"] = json!(self.persist_dir);
         json!({
             "memTotalMB": total.or(self.info.mem_total_mb),
@@ -1853,6 +1852,22 @@ impl AppState {
             "persist": persist,
         })
     }
+}
+
+/// `system.persist`：快照寫入器的狀態。寫入器正在用（寫快照、移出 CDN 冷資料時拿著鎖寫 Flash，記憶體吃緊、
+/// 而且那條執行緒降低了優先權時可能要幾十秒）就不等，回 `{"busy": true}`（3.6.6）。
+/// 以前會等：`/api/status` 在 tokio 的工作執行緒上跑，等的期間那條執行緒什麼都不能做；監看程式每隔幾秒問一次、
+/// 逾時了再問，很快所有工作執行緒都卡在這裡，DNS 跟著停住（CR6608 第三輪的 30～60 秒停頓）
+fn persist_status(p: &Mutex<Persister>) -> Value {
+    let g = match p.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return json!({ "busy": true }),
+    };
+    let mut v = g.status_json(crate::persist::now_secs());
+    drop(g);
+    v["busy"] = json!(false);
+    v
 }
 
 pub struct Started {
@@ -3015,6 +3030,30 @@ pub async fn start(cfg: &Value) -> Result<Started> {
 
 #[cfg(test)]
 mod tests {
+    /// 3.6.6：寫入器正在用（寫快照、移出 CDN 冷資料）時，`system.persist` 不等鎖，馬上回 `busy`；
+    /// 以前 `/api/status` 會卡住 tokio 的工作執行緒，連著卡住幾個就整個停住（CR6608 第三輪的停頓）
+    #[test]
+    fn persist_status_does_not_wait_for_the_writer() {
+        use crate::persist::{Persister, Policy};
+        use crate::sysinfo::StorageClass;
+        use std::sync::Mutex;
+        let dir = std::env::temp_dir().join(format!("kuroshio-persist-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Mutex::new(Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096)));
+        let free = super::persist_status(&p);
+        assert_eq!(free["busy"], false);
+        assert!(free.get("bytesToday").is_some(), "沒在用時照常回完整內容");
+        let held = p.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        let busy = super::persist_status(&p);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "不等鎖");
+        assert_eq!(busy, serde_json::json!({ "busy": true }));
+        drop(held);
+        assert_eq!(super::persist_status(&p)["busy"], false, "寫完就恢復");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 3.6.1 D3：停止時寫快照空間不夠（3.5.3 沒有洪水也先刪了 777 KB 的清單副本）。CDN 有一次性網域可以讓時先讓位，
     /// 清單副本不刪（可重建的統計這次先不寫，留在記憶體）；沒有 CDN（或讓不出來）照原本的順序：刪清單副本、寫統計
     #[test]

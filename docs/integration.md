@@ -116,9 +116,9 @@ kuroshio status [-c 設定檔] [--uci] [--json]
 | `filter.enabled` | bool | 廣告 / 惡意網域過濾有沒有開 |
 | `filter.rules` | number | 規則數（自訂 + 清單，去重後） |
 | `filter.lists` | number | 已載入的訂閱清單數 |
-| `storage.class` | string | 快照目錄的儲存類型：`flash` / `disk` / `ram` |
+| `storage.class` | string \| null | 快照目錄的儲存類型：`flash` / `disk` / `ram`；正在寫快照時是 `null`（3.6.6：不等寫完） |
 | `storage.dir` | string | 快照目錄（`system.persistDir`） |
-| `storage.oldestUnsavedSec` | number \| null | 還沒寫進快照目錄的變動，最久的已經多少秒；沒有是 `null` |
+| `storage.oldestUnsavedSec` | number \| null | 還沒寫進快照目錄的變動，最久的已經多少秒；沒有、或正在寫快照時是 `null` |
 | `memory.pressure` | string | `normal` / `low`（接近保留量）/ `critical`（不足） |
 | `clock.synced` | bool | 系統時間有沒有對時（見下面「系統時間還沒對時」） |
 | `data.dir` | string | 唯讀資料目錄（data/） |

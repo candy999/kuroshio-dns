@@ -164,6 +164,7 @@ Flash 的每個區塊能抹寫的次數有限：NOR 約 10 萬次，便宜的 SP
   `pendingImportant` / `pendingCountersOnly`（待寫的份數：重要變動、只有計數；3.5.0，關機前看還剩多少要寫），
   空間（`freeBytes`、`minFreeBytes`（＝保留量）、`lowSpace`、`freedBytes`、`skipped`、`space`（第 5.6 節）），以及每個檔的 `files.{名稱}.{lastWrite, pendingSince, countersOnly, size, compressed}`。
   設定頁與 LuCI 的狀態分頁顯示「最久未存」。
+  寫入器正在用（寫快照、移出 CDN 冷資料時拿著鎖寫 Flash）時不等鎖，只回 `{"busy": true}`（平常是 `busy: false` 加上面這些；3.6.6）：`/api/status` 在查詢用的工作執行緒上跑，等鎖會讓 DNS 跟著停住。
 
 ### 5.4 儲存類型判定
 
