@@ -419,6 +419,13 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
   不然黑潮自己寫檔的頁快取也算進去。v1 讀 `memory.limit_in_bytes`／`memory.usage_in_bytes`，v2 讀 `memory.max`／`memory.current`。
 - 保留量、DNS 快取上限（`resolver.cacheMax` 的 auto）、記憶體控制的狀態都跟著這兩個數字算。
 - 以前只看整台機器：D3 實測把 cgroup 上限暫時設成 150 MB 時，黑潮照 437 MB 判斷一直長，碰到上限被核心砍（韌體 2 秒內重新接管）。
+- **整台機器那一側（3.6.6）**：可用 = min(系統可用 − 多留的量, 上限 − 已用)。多留的量 = max(0, 整台機器的自動保留量 − cgroup 的保留量)；
+  整台機器的自動保留量照第 2 節（實體記憶體用 `MemTotal`，看 `min_free_kbytes`）。這樣「可用 < 保留量」在整台機器那一側就是
+  「系統可用 < 整台機器的保留量」，跟沒有 cgroup 時一樣；cgroup 那一側照舊不看 `min_free_kbytes`。
+  - 起因：小米 CR6608（MT7621、256 MB、MT7915 Wi-Fi，padavan-tw）上限設成 MemTotal × 80% = 188 MB，開機後核心與驅動已經用掉約 95 MB。
+    DNS 洪水加 Wi-Fi 下載時系統可用在 11～17 MB 停了 20 分鐘，只用 cgroup 的 16 MB 比一直只有「吃緊」，最後整台記憶體耗盡（global OOM）。
+  - 上限 > 已用 + 系統可用 + 8 MB 時（`sysinfo::cgroup_unreachable`），啟動時寫一行警告、`/api/status` 的 `warnings` 多一條「cgroup 的上限管不到」。
+    韌體設上限的建議寫在 PORTING.md 第 1 節。
 
 ## 14. 重新載入設定的記憶體（3.5.1 測試版第三版）
 

@@ -82,7 +82,7 @@ kuroshio check-config <file>                     檢查設定檔
   | `listen.doh.tls` | `'auto'` | DoH 的 TCP 要不要自己做 TLS：`auto` / `true` / `false`。auto：`listen.doh.windowsMode = 'iis-proxy'`，或只監聽 loopback 而且沒有明確寫 `listen.doh.cert` → 明文 HTTP（前面有反向代理）；其他情況找得到憑證就 TLS。UCI 轉出來的設定一律有 `listen.doh.cert`，行為不變 |
   | `listen.<dot\|doq\|doh>.binds` | `[]` | 多位址監聽，有填就取代 `host`；IPv4、IPv6 可以同時寫（IPv6 設 `IPV6_V6ONLY`）。DoH3 跟 DoH 同樣的位址（`listen.doh.http3Binds` 可另外指定）。一個位址綁定失敗只記警告，結果在 `/api/status` 的 `listenersDetail` |
   | `ddns.ipv6` | `false` | AAAA 預設不發布（不少線路會擋外面連進來的 IPv6）；關掉時會移除自己建立的 AAAA |
-  | `ddns.ipSource`、`ddns.interfaces` | `'web'`、`[]` | 多網卡 / 多出口：`interfaces` 列出要發布的網卡（舊的 `iface4` / `iface6` 併入）；`web` = 從每張網卡各自連出去查公網 IP，`interface` = 讀網卡上的公網位址。同一個名稱、同一種類型的記錄當成一組：只在這一組裡新增 / 更新 / 刪除；偵測失敗不動記錄；消失的出口連續 3 次才移除；整族都確定沒有位址（IPv6 看整台機器有沒有公網 IPv6）連續 3 次，刪掉自己發布的那一族（3.6.5） |
+  | `ddns.ipSource`、`ddns.interfaces` | `'web'`、`[]` | 多網卡 / 多出口：`interfaces` 列出要發布的網卡（舊的 `iface4` / `iface6` 併入）；`web` = 從每張網卡各自連出去查公網 IP，`interface` = 讀網卡上的公網位址。同一個名稱、同一種類型的記錄當成一組：只在這一組裡新增 / 更新 / 刪除；偵測失敗不動記錄；消失的出口連續 3 次才移除；整族都確定沒有位址（IPv6 看整台機器有沒有公網 IPv6；3.6.6 起還要沒有 IPv6 的對外路由，容器、NAT66 後面只有 ULA 的不算）連續 3 次，刪掉自己發布的那一族（3.6.5） |
 
 - **OpenWrt**：核心直接讀 UCI（`ubus call uci get '{"config":"kuroshio"}'` 或 init 先存成 `/var/run/kuroshio/uci.json`），轉換規則照 `uci-config.js` 逐條移植（`snake_case → camelCase`、依預設值型別轉換、空白 = 預設、接管模式決定綁定位址等）。`test-uci-config.js` 的案例全部變成 Rust 測試。
 - **Windows**：`%ProgramData%\kuroshio\config.json`，只存跟預設值不同的欄位；設定頁存檔時整份寫入（先寫暫存檔再改名），核心偵測變更後重新載入（同 2.x 的 UCI reload）。
