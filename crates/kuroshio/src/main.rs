@@ -619,6 +619,9 @@ pub async fn serve(
     if let Some(line) = kuroshio::allocator::description() {
         info!("{line}");
     }
+    if let Some(w) = kuroshio::allocator::return_warning() {
+        warn!("{w}");
+    }
     tokio::pin!(stop);
     // cmd 執行：可以在視窗裡輸入 help、url、site…（標準輸入是終端機時才讀）
     let console: ConsoleSlot = Default::default();

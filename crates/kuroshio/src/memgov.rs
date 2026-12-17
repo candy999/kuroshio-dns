@@ -1978,6 +1978,8 @@ impl Governor {
             out["allocator"] = json!({
                 "name": crate::allocator::NAME,
                 "purgeDelayMs": crate::allocator::purge_delay_ms(),
+                // 3.6.6：核心沒有 madvise（韌體關掉 CONFIG_ADVISE_SYSCALLS）時是 false：空出來的還不回系統
+                "canReturnMemory": crate::allocator::can_return_memory(),
                 "lastCollectAt": (i.alloc.at > 0).then(|| steady_to_wall_ms(i.alloc.at)),
                 // 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的（開機滿 10 分鐘的那一輪整理時；之後每次整理重定）；null = 還沒有
                 "baseAt": (i.alloc.base_at > 0).then(|| steady_to_wall_ms(i.alloc.base_at)),
@@ -2193,24 +2195,37 @@ async fn evict_cdn(
     sources: &[crate::app::SnapSource],
     target: usize,
     protect_ms: u64,
-) -> anyhow::Result<kuroshio_cdn::cdn::ColdReport> {
+) -> anyhow::Result<(kuroshio_cdn::cdn::ColdReport, String)> {
     let (cdn, p, sources) = (cdn.clone(), persister.clone(), sources.to_vec());
-    tokio::task::spawn_blocking(move || -> anyhow::Result<kuroshio_cdn::cdn::ColdReport> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(kuroshio_cdn::cdn::ColdReport, String)> {
         // 3.5.1：同快照寫入（K10），這段期間降低這條執行緒的優先權；寫分片、移出都是分批拿 CDN 狀態鎖
         let _low = crate::app::LowPriority::enter();
+        // 3.6.6：各階段花多久（CR6608 上一次要 20～38 秒、最後還擋住查詢；寫進「移出」那一行日誌，找出是哪一段）
+        let t0 = std::time::Instant::now();
         // 先寫出：移出的只會是已經在磁碟上、之後沒變過的分片（登記與移出期間不會有新的登記）
         let _g = crate::app::STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 3.6.1：寫出時空間不夠，先請 CDN 讓位，再刪過濾清單的本機副本
         crate::app::yield_cdn_for_write_locked(&p, Some(&cdn), None);
         crate::app::stage_sources_locked(&p, &sources);
         crate::app::yield_cdn_for_pending_locked(&p, Some(&cdn), &sources, None, false);
+        let t_stage = t0.elapsed();
         let mut pg = p.lock().unwrap();
-        pg.flush_all(crate::persist::now_secs())?;
+        let wrote = pg.flush_all(crate::persist::now_secs())?;
+        let t_write = t0.elapsed();
         let r = cdn.evict_coldest(target, protect_ms, &|rel| !pg.is_pending(rel));
         drop(pg);
+        let t_evict = t0.elapsed();
         // 3.6.1：寫分片（序列化、壓縮）與移出的暫存在這條執行緒上放掉，做完整理一次
         crate::allocator::collect_thread("移出 CDN 冷資料");
-        Ok(r)
+        let s = |d: std::time::Duration| format!("{:.1}", d.as_secs_f64());
+        let timing = format!(
+            "登記 {} 秒、寫出 {wrote} 份 {} 秒、移出 {} 秒、整理 {} 秒",
+            s(t_stage),
+            s(t_write - t_stage),
+            s(t_evict - t_write),
+            s(t0.elapsed() - t_evict)
+        );
+        Ok((r, timing))
     })
     .await?
 }
@@ -2317,12 +2332,14 @@ impl Step for CdnStep {
         Box::pin(async move {
             let target = self.target(r, short);
             let res = evict_cdn(&self.cdn, &self.persister, &self.sources, target, CDN_PROTECT_MS).await;
-            let freed = res.as_ref().map_or(0, |r| r.bytes as u64);
+            let freed = res.as_ref().map_or(0, |(r, _)| r.bytes as u64);
             let wait = if short > 0 { CDN_RESHED_FAR_SECS } else { CDN_RESHED_SECS };
             *self.last.lock().unwrap() = Some((std::time::Instant::now(), freed, wait));
-            let r = res?;
+            let (r, timing) = res?;
             *self.bytes.lock().unwrap() += r.bytes as u64;
-            Ok(cdn_evict_outcome(r.entries, r.bytes as u64))
+            let mut o = cdn_evict_outcome(r.entries, r.bytes as u64);
+            o.detail.push_str(&format!("；{timing}"));
+            Ok(o)
         })
     }
     fn restore(&self) -> BoxFut<'_, anyhow::Result<Outcome>> {
@@ -2540,9 +2557,9 @@ impl Step for FloorStep {
             if let Some((cdn, p, sources)) = &self.cdn {
                 // CDN 暫停：資料庫整個寫進磁碟、移出記憶體（寫不了也照樣暫停調整）
                 match evict_cdn(cdn, p, sources, usize::MAX, 0).await {
-                    Ok(r) => {
+                    Ok((r, timing)) => {
                         bytes += r.bytes;
-                        detail.push_str(&format!("、CDN 調整暫停（{} 筆移到磁碟）", r.entries));
+                        detail.push_str(&format!("、CDN 調整暫停（{} 筆移到磁碟；{timing}）", r.entries));
                     }
                     Err(e) => detail.push_str(&format!("、CDN 調整暫停（資料庫沒有移出：{e:#}）")),
                 }

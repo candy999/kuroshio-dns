@@ -246,6 +246,7 @@ WantedBy=multi-user.target
 - 舊的 `--features mimalloc`（3.4.1～3.6.0 的實驗開關）還接受，但不再改變什麼。
 - 啟動日誌有一行「配置器：mimalloc，…」；`/api/status` 的 `memory.allocator` 與 `memory.sizes.allocatorRetainedBytes` 只在 mimalloc 時出現。
 - 韌體用 cgroup 限制黑潮的記憶體時，cgroup 的上限當成實體記憶體（規格 09 第 13 節）：≤ 256 MB 時空頁 10 ms 就還給系統。
+- **核心要開 `CONFIG_ADVISE_SYSCALLS`**（有 `madvise` 系統呼叫）：mimalloc 只用 `madvise` 把空頁還給系統，沒有它時讓出記憶體後 RSS 不會下降。Padavan 各機型的核心設定預設把它關掉（較新的核心設定從舊版疊上來時會一起關掉）。黑潮啟動時會檢查，沒有時日誌與 `/api/status` 的 `warnings` 寫「記憶體還不回系統」，`memory.allocator.canReturnMemory` 是 false（3.6.6）。
 
 ## 授權
 

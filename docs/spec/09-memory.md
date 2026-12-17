@@ -812,6 +812,7 @@ mipsel（QEMU user-mode，客體 RSS，各一次）：
   `threadReleasedTotalBytes`（3.6.1：大工作做完的執行緒自己整理量到還給系統的合計，第 15.2.2 節；RSS 前後相減，同時有別的執行緒在配置時偏低或偏高）。
   實機對照時看「讓出後回不回得來」用。
 - 3.6.3 診斷（同樣只有 mimalloc）：`threadCollects`（`collect_thread` 呼叫了幾次；32 位元計數，繞回也沒關係）。
+- 3.6.6：`canReturnMemory`。mimalloc 歸還空頁只用 `madvise`；啟動時配一頁試一次 `MADV_DONTNEED`，回 ENOSYS（核心關掉 `CONFIG_ADVISE_SYSCALLS`，padavan 各機型的核心設定都是這樣）就是 false：啟動日誌與 `warnings` 寫「記憶體還不回系統」，`purge_delay` 設成 −1（不再每次整頁空出來都試、每次都失敗），`collect`／`collect_thread` 也不做（白花 CPU）。讓出記憶體後 RSS 不會下降，空出來的留在黑潮裡重複使用。padavan-tw 在 CR6608（5.10 核心）上查到：第四輪 A 組一開機就失敗 3,961 次，前幾輪的「讓出後 RSS 不降反升、釋放計數一直是 0」都是這個原因。
   3.6.2 D3 長時間測試：42 小時裡 `releasedTotalBytes`、`threadReleasedTotalBytes` 一直是 0，日誌也沒有「這條執行緒整理後還給系統」
   （還不到 1 MB 只記 debug），分不出是沒有呼叫還是每次都還不了。3.6.3 D3 快速測試：`threadCollects` 每次大工作都加 1（有呼叫），
   量到的還是 0。

@@ -70,6 +70,15 @@ pub fn configure() {
                 None => format!("量不到實體記憶體，空頁 {delay} ms 後還給系統"),
             }
         };
+        let can = mi::madvise_works();
+        let _ = CAN_RETURN.set(can);
+        let delay = if can {
+            delay
+        } else {
+            // 還不回去：不要每次整頁空出來都試一次（每次都失敗，白花 CPU；CR6608 一開機就失敗 3,961 次）
+            mi::set_purge_delay(-1);
+            "核心沒有 madvise，空頁不歸還".to_string()
+        };
         let _ = DESCRIPTION.set(format!("配置器：mimalloc，{delay}{thp}"));
     }
     // 自己用 `--features sysalloc` 編的對照版（Windows 本來就是系統的，不多寫）
@@ -84,11 +93,33 @@ pub fn description() -> Option<&'static str> {
     DESCRIPTION.get().map(String::as_str)
 }
 
+/// 配置器能不能把空出來的記憶體還給系統（[`configure`] 時試一次；3.6.6）。mimalloc 歸還空頁只用 `madvise`：
+/// 核心沒有這個系統呼叫（韌體關掉 `CONFIG_ADVISE_SYSCALLS`，padavan 各機型的核心設定都是這樣）時一律失敗，
+/// 讓出記憶體後 RSS 不會下降。系統的配置器、還沒試過時當成可以
+static CAN_RETURN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// 配置器能不能把空出來的記憶體還給系統（`memory.allocator.canReturnMemory`）
+pub fn can_return_memory() -> bool {
+    CAN_RETURN.get().copied().unwrap_or(true)
+}
+
+/// 還不回系統時的提醒（啟動日誌、`/api/status` 的 `warnings`）
+pub fn return_warning() -> Option<&'static str> {
+    (!can_return_memory()).then_some(RETURN_WARNING)
+}
+
+/// [`return_warning`] 的內容
+pub const RETURN_WARNING: &str = "記憶體還不回系統：這個核心沒有 madvise 系統呼叫（韌體的核心設定關掉了 CONFIG_ADVISE_SYSCALLS），\
+     配置器沒辦法把空出來的記憶體還給系統。讓出記憶體後 RSS 不會下降，空出來的只會留在黑潮裡重複使用。\
+     請韌體開啟這個核心選項（見 PORTING.md 第 1 節）";
+
 /// 整理一次：把空出來的記憶體還給系統（mimalloc：`mi_collect(true)`；系統的配置器什麼都不做）。
 /// 只在背景工作裡呼叫（記憶體控制讓出之後、`kuroshio notify trim`），不在查詢路徑上
 pub fn collect() {
     #[cfg(kuroshio_mimalloc)]
-    mi::collect();
+    if can_return_memory() {
+        mi::collect();
+    }
 }
 
 /// 整理目前這條執行緒放掉的記憶體還給系統（3.6.1 D3；mimalloc：`mi_collect(true)`，系統的配置器什麼都不做）。
@@ -100,7 +131,7 @@ pub fn collect() {
 /// 還了 1 MB 以上記一行 info；量到的累計在 [`thread_released_bytes`]（`memory.allocator.threadReleasedTotalBytes`）
 pub fn collect_thread(what: &str) {
     #[cfg(kuroshio_mimalloc)]
-    {
+    if can_return_memory() {
         // tokio 的工作執行緒（下載、轉交在那裡做）下次閒下來時也各自整理一次（[`on_worker_park`]）
         IDLE_COLLECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         THREAD_COLLECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -138,6 +169,7 @@ std::thread_local! {
 pub fn on_worker_park() {
     #[cfg(kuroshio_mimalloc)]
     {
+        // 還不回系統時 collect_thread 不會要求，IDLE_COLLECT 不會變
         let want = IDLE_COLLECT.load(std::sync::atomic::Ordering::Relaxed);
         IDLE_SEEN.with(|seen| {
             if seen.get() != want {
@@ -223,6 +255,37 @@ mod mi {
         unsafe { sys::mi_collect(true) }
     }
 
+    /// 核心有沒有 `madvise`：配一頁、`MADV_DONTNEED` 一次、放掉。只有回 ENOSYS（沒有這個系統呼叫）才算沒有；
+    /// 其他錯誤（不太可能）當成有，不誤報
+    pub fn madvise_works() -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            const LEN: usize = 4096;
+            // SAFETY: 自己 mmap 一頁私有匿名記憶體，只對這一頁 madvise，最後 munmap；不碰其他記憶體
+            unsafe {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if p == libc::MAP_FAILED {
+                    return true;
+                }
+                let r = libc::madvise(p, LEN, libc::MADV_DONTNEED);
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                libc::munmap(p, LEN);
+                !(r != 0 && errno == Some(libc::ENOSYS))
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            true
+        }
+    }
+
     /// 關掉這個行程的透明大頁（Linux）。回傳給啟動日誌接在後面的說明（沒做什麼時是空字串）。
     /// 核心沒有透明大頁（MIPS 等 32 位元的路由器、Padavan 的 3.4 核心）或設成 `never` 時不呼叫。
     /// 設定會繼承給子程序（每日評測的子程序也是黑潮自己），`execve`（原地重新啟動）之後照樣有效
@@ -250,6 +313,17 @@ mod mi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.6.6：一般的核心有 madvise，不提醒（padavan 關掉 CONFIG_ADVISE_SYSCALLS 的才會）
+    #[test]
+    fn madvise_is_available_here() {
+        configure();
+        assert!(can_return_memory());
+        assert!(return_warning().is_none());
+        #[cfg(kuroshio_mimalloc)]
+        assert!(mi::madvise_works());
+        assert!(RETURN_WARNING.contains("CONFIG_ADVISE_SYSCALLS"));
+    }
 
     #[test]
     fn small_machines_return_pages_quickly() {

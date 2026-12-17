@@ -869,6 +869,7 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             warnings.extend(crate::pathcheck::warnings());
             warnings.extend(crate::app::ddns_v6_listen_warning(&st.cfg));
             warnings.extend(crate::sysinfo::cgroup_warning());
+            warnings.extend(crate::allocator::return_warning().map(String::from));
             // 串接（3.4.0）：上游節點的金鑰換過（24 小時內）
             if let Some(w) = crate::chain::current().and_then(|c| c.key_change_warning(crate::backup::now_ms())) {
                 warnings.push(w);
