@@ -415,14 +415,39 @@ pub fn read_min_free_kb() -> Option<u64> {
 /// 依設定與這台機器決定保留量
 pub fn reserve_from_cfg(cfg: &Value) -> Reserve {
     let n = |k: &str| kuroshio_config::num_or_auto(kuroshio_config::get(cfg, k)).unwrap_or(0);
-    reserve_for(
+    let cgroup = sysinfo::in_smaller_cgroup();
+    let min_free = read_min_free_kb();
+    let mut r = reserve_for(
         sysinfo::mem_bytes().0,
         Platform::current(),
-        read_min_free_kb(),
-        sysinfo::in_smaller_cgroup(),
+        min_free,
+        cgroup,
         n("system.memoryReserveMB"),
         n("system.memoryReservePercent"),
-    )
+    );
+    #[cfg(not(windows))]
+    let host_total = sysinfo::host_meminfo().0;
+    #[cfg(windows)]
+    let host_total = None;
+    let extra = if cgroup {
+        host_side_extra(r.bytes, host_total, min_free)
+    } else {
+        0
+    };
+    sysinfo::set_host_extra(extra);
+    if extra > 0 {
+        r.how = format!("{}；整台機器那一側照整台機器算，多留 {} MB", r.how, mb_round(extra));
+    }
+    r
+}
+
+/// 3.6.6（CR6608）：在 cgroup 裡時，整台機器那一側要比 cgroup 的保留量（`cg_reserve`）多留多少：
+/// 整台機器的自動保留量（[`auto_reserve`]，看實體記憶體與 `min_free_kbytes`）超過 cgroup 保留量的部分。
+/// cgroup 那一側照舊不看 `min_free_kbytes`（3.5.1 8 號單）；整台機器那一側一定要看——上限設得比整台給得起的高時，
+/// 先不夠的是整台機器，只用 cgroup 的 16 MB 比會停在懸崖邊（[`sysinfo::apply_cgroup`]）
+pub fn host_side_extra(cg_reserve: u64, host_total: Option<u64>, min_free_kb: Option<u64>) -> u64 {
+    let Some(t) = host_total else { return 0 };
+    auto_reserve(Some(t), Platform::Linux, min_free_kb).0.saturating_sub(cg_reserve)
 }
 
 /// 保留量；`cgroup` = 實體記憶體是 cgroup 的上限（比整台機器小）。
@@ -2684,6 +2709,12 @@ mod tests {
             100 * MB
         );
         // 使用者自己填的照填
+        // 3.6.6：整台機器那一側（CR6608：MemTotal 235 MB、min_free_kbytes 12288 KB → 36 MB）比 cgroup 的 16 MB 多留 20 MB；
+        // min_free_kbytes 小的時候整台也是 16 MB，不用多留
+        assert_eq!(host_side_extra(16 * MB, Some(235 * MB), Some(12288)), 20 * MB);
+        assert_eq!(host_side_extra(16 * MB, Some(235 * MB), Some(2048)), 0);
+        assert_eq!(host_side_extra(40 * MB, Some(235 * MB), Some(12288)), 0, "使用者設的保留量比較大");
+        assert_eq!(host_side_extra(16 * MB, None, Some(12288)), 0);
         let user = reserve_for(Some(150 * MB), Platform::Linux, Some(12288), true, 40, 0);
         assert_eq!(user.bytes, 40 * MB);
         assert!(!user.auto);

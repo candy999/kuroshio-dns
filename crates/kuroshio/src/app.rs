@@ -2714,6 +2714,9 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     // 記憶用完時核心不優先停掉 DNS（規格 09）：代價是本程式自己要先讓出記憶體
     crate::memgov::apply_oom_from_cfg(cfg);
     let reserve = crate::memgov::reserve_from_cfg(cfg);
+    if let Some(w) = crate::sysinfo::cgroup_warning() {
+        warn!("{w}");
+    }
     // 設定頁 / 指令列匯入的備份：在讀取任何狀態之前合併（上一輪關機時已經把記憶體寫出）
     let backup = crate::backup::Locations::from_cfg(cfg);
     if crate::backup::apply_pending(&backup).is_some() {

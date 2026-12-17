@@ -173,27 +173,80 @@ pub fn mem_bytes() -> (Option<u64>, Option<u64>) {
     }
     #[cfg(not(windows))]
     {
-        let (total, avail) = match std::fs::read_to_string("/proc/meminfo") {
-            Ok(t) => {
-                let field = |name: &str| {
-                    t.lines()
-                        .find(|l| l.starts_with(name))
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|kb| kb.parse::<u64>().ok())
-                        .map(|kb| kb * 1024)
-                };
-                (field("MemTotal:"), field("MemAvailable:"))
-            }
-            Err(_) => (None, None),
-        };
+        let (total, avail) = host_meminfo();
         #[cfg(target_os = "linux")]
         {
-            apply_cgroup(total, avail, cgroup::read())
+            apply_cgroup(total, avail, cgroup::read(), host_extra())
         }
         #[cfg(not(target_os = "linux"))]
         {
             (total, avail)
         }
+    }
+}
+
+/// 整台機器的實體記憶體與可用記憶體（`/proc/meminfo` 的 MemTotal、MemAvailable；不看 cgroup）
+#[cfg(not(windows))]
+pub fn host_meminfo() -> (Option<u64>, Option<u64>) {
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(t) => {
+            let field = |name: &str| {
+                t.lines()
+                    .find(|l| l.starts_with(name))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+                    .map(|kb| kb * 1024)
+            };
+            (field("MemTotal:"), field("MemAvailable:"))
+        }
+        Err(_) => (None, None),
+    }
+}
+
+/// 在 cgroup 裡時，整台機器那一側要比 cgroup 的保留量多留多少（KB；0 = 不用）。記憶體控制算保留量時設定
+/// （[`crate::memgov::reserve_from_cfg`]）。32 位元平台沒有 64 位元原子操作：存 KB
+static HOST_EXTRA_KB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 設定整台機器那一側要多留的量（bytes）
+pub fn set_host_extra(bytes: u64) {
+    HOST_EXTRA_KB.store((bytes / 1024).min(u32::MAX as u64) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 整台機器那一側要多留的量（bytes）
+pub fn host_extra() -> u64 {
+    HOST_EXTRA_KB.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1024
+}
+
+/// cgroup 的上限比這台實際給得起的（已用 + 系統可用）高出這麼多以上，才提醒「上限管不到」
+const OVERCOMMIT_SLACK: u64 = 8 << 20;
+
+/// 3.6.6（CR6608）：cgroup 的上限比這台實際給得起的高（上限 > 已用 + 系統可用）→ 給得起的量（bytes）。
+/// 這時整台機器會比 cgroup 先不夠，上限等於沒有作用。上限不比實體記憶體小（[`apply_cgroup`] 不用它）時是 None
+pub fn cgroup_unreachable(total: Option<u64>, avail: Option<u64>, cg: Option<(u64, u64)>) -> Option<u64> {
+    let (limit, used) = cg?;
+    let (t, a) = (total?, avail?);
+    let reach = used.saturating_add(a);
+    (limit < t && limit > reach.saturating_add(OVERCOMMIT_SLACK)).then_some(reach)
+}
+
+/// 現在的 cgroup 上限是不是管不到（啟動時寫日誌、狀態頁的提醒）
+pub fn cgroup_warning() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (total, avail) = host_meminfo();
+        let cg = cgroup::read();
+        let reach = cgroup_unreachable(total, avail, cg)?;
+        let mb = |b: u64| b >> 20;
+        Some(format!(
+            "記憶體 cgroup 的上限 {} MB 比這台實際給得起的（黑潮已用 + 系統可用，約 {} MB）高：整台機器會比 cgroup 先不夠，上限管不到。\
+             黑潮照整台機器的標準保留記憶體；韌體設上限時請扣掉其他程式與核心要用的（見 PORTING.md 第 1 節）",
+            mb(cg.map_or(0, |c| c.0)),
+            mb(reach)
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -217,8 +270,12 @@ pub fn in_smaller_cgroup() -> bool {
 }
 
 /// 套用 cgroup 的上限（`cg` =（上限，已用）；沒有上限是 None）：上限比實體記憶體小時，實體記憶體 = 上限、
-/// 可用 = min(系統可用, 上限 − 已用)
-pub fn apply_cgroup(total: Option<u64>, avail: Option<u64>, cg: Option<(u64, u64)>) -> (Option<u64>, Option<u64>) {
+/// 可用 = min(系統可用 − `host_extra`, 上限 − 已用)。
+///
+/// `host_extra`（3.6.6，CR6608）：整台機器那一側要比 cgroup 的保留量多留的。上限設得比整台給得起的高時，
+/// 真正先不夠的是整台機器；只用 cgroup 的保留量（16 MB）比，會一直停在懸崖邊。扣掉這段，「可用 < 保留量」
+/// 就等於「系統可用 < 整台機器的保留量」，跟沒有 cgroup 時一樣
+pub fn apply_cgroup(total: Option<u64>, avail: Option<u64>, cg: Option<(u64, u64)>, host_extra: u64) -> (Option<u64>, Option<u64>) {
     let Some((limit, used)) = cg else {
         return (total, avail);
     };
@@ -226,7 +283,7 @@ pub fn apply_cgroup(total: Option<u64>, avail: Option<u64>, cg: Option<(u64, u64
         return (total, avail);
     }
     let room = limit.saturating_sub(used);
-    (Some(limit), Some(avail.map_or(room, |a| a.min(room))))
+    (Some(limit), Some(avail.map_or(room, |a| a.saturating_sub(host_extra).min(room))))
 }
 
 /// 自己所在的記憶體 cgroup（v1 `memory` 控制器、v2 統一階層）的上限與已用（3.5.1 N2）
@@ -473,21 +530,67 @@ mod cgroup_tests {
     #[test]
     fn cgroup_limit_replaces_total_when_smaller() {
         // 3.5.1 N2：韌體把黑潮放進 150 MB 的 cgroup（D3 437 MB）：實體記憶體當 150 MB、可用 = 上限 − 已用
-        let (t, a) = apply_cgroup(Some(437 * MB), Some(300 * MB), Some((150 * MB, 120 * MB)));
+        let (t, a) = apply_cgroup(Some(437 * MB), Some(300 * MB), Some((150 * MB, 120 * MB)), 0);
         assert_eq!((t, a), (Some(150 * MB), Some(30 * MB)));
         // 系統可用比 cgroup 剩的還少：取小的
         assert_eq!(
-            apply_cgroup(Some(437 * MB), Some(10 * MB), Some((150 * MB, 20 * MB))).1,
+            apply_cgroup(Some(437 * MB), Some(10 * MB), Some((150 * MB, 20 * MB)), 0).1,
             Some(10 * MB)
         );
         // 上限比實體記憶體大（80% 以上也一樣是上限，這裡 500 > 437）：照舊
         assert_eq!(
-            apply_cgroup(Some(437 * MB), Some(300 * MB), Some((500 * MB, 100 * MB))),
+            apply_cgroup(Some(437 * MB), Some(300 * MB), Some((500 * MB, 100 * MB)), 0),
             (Some(437 * MB), Some(300 * MB))
         );
-        assert_eq!(apply_cgroup(Some(437 * MB), Some(300 * MB), None), (Some(437 * MB), Some(300 * MB)));
+        assert_eq!(
+            apply_cgroup(Some(437 * MB), Some(300 * MB), None, 0),
+            (Some(437 * MB), Some(300 * MB))
+        );
         // 用完了：可用 0
-        assert_eq!(apply_cgroup(Some(437 * MB), Some(300 * MB), Some((150 * MB, 160 * MB))).1, Some(0));
+        assert_eq!(
+            apply_cgroup(Some(437 * MB), Some(300 * MB), Some((150 * MB, 160 * MB)), 0).1,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn cgroup_limit_above_what_host_can_give() {
+        // 3.6.6 CR6608：256 MB（MemTotal 235 MB）、上限 188 MB，黑潮用 122 MB 時系統可用只剩 13 MB：
+        // 整台機器那一側多留 20 MB 時，可用 = min(13 − 20, 188 − 122) = 0（不再是 13 MB）
+        assert_eq!(
+            apply_cgroup(Some(235 * MB), Some(13 * MB), Some((188 * MB, 122 * MB)), 20 * MB).1,
+            Some(0)
+        );
+        assert_eq!(
+            apply_cgroup(Some(235 * MB), Some(60 * MB), Some((188 * MB, 122 * MB)), 20 * MB).1,
+            Some(40 * MB)
+        );
+        // cgroup 那一側比較緊（D3：上限 150 MB、系統可用 300 MB）：多留的不影響
+        assert_eq!(
+            apply_cgroup(Some(437 * MB), Some(300 * MB), Some((150 * MB, 120 * MB)), 20 * MB).1,
+            Some(30 * MB)
+        );
+        // 上限管不到：188 > 已用 10 + 可用 130 + 8
+        assert_eq!(
+            cgroup_unreachable(Some(235 * MB), Some(130 * MB), Some((188 * MB, 10 * MB))),
+            Some(140 * MB)
+        );
+        assert_eq!(
+            cgroup_unreachable(Some(235 * MB), Some(175 * MB), Some((188 * MB, 10 * MB))),
+            None,
+            "差不到 8 MB 不提醒"
+        );
+        assert_eq!(
+            cgroup_unreachable(Some(437 * MB), Some(300 * MB), Some((150 * MB, 20 * MB))),
+            None,
+            "D3"
+        );
+        assert_eq!(
+            cgroup_unreachable(Some(437 * MB), Some(10 * MB), Some((500 * MB, 20 * MB))),
+            None,
+            "上限比實體大：沒有 cgroup 模式"
+        );
+        assert_eq!(cgroup_unreachable(Some(235 * MB), Some(130 * MB), None), None);
     }
 
     #[cfg(target_os = "linux")]

@@ -868,6 +868,7 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             // 路徑檢查（3.3.6）：一般 DNS 被接走、協定被擋之類的狀況（串接中不列「被接走」那一條）
             warnings.extend(crate::pathcheck::warnings());
             warnings.extend(crate::app::ddns_v6_listen_warning(&st.cfg));
+            warnings.extend(crate::sysinfo::cgroup_warning());
             // 串接（3.4.0）：上游節點的金鑰換過（24 小時內）
             if let Some(w) = crate::chain::current().and_then(|c| c.key_change_warning(crate::backup::now_ms())) {
                 warnings.push(w);
