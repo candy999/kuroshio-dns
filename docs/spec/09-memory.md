@@ -282,7 +282,7 @@ Windows 3.5.0 前後對照（以前是 max(512 MB, min(10%, 4 GB))）：
 | `restartBlockedUntil` | 3.5.1：原地重新啟動的其他條件都成立、只差「6 小時最多一次」時，最快會再做的時間（Unix 毫秒）；沒有在等是 null。這段期間每小時最多寫一行 info |
 | `restoreBackoff[]` | 3.6.1（第 16 節）：恢復之後很快又讓出的步驟：`step`、`flaps`（連續幾次）、`notBefore`（最快什麼時候再恢復，Unix 毫秒）、`costBytes`（那幾次恢復之後可用記憶體實際掉了多少，最大的一次）、`waitComfortable`（連續 3 次：等整體回到寬裕）；沒有就是空陣列 |
 | `simulated` | 測試開關（3.5.0，第 11 節）：`{ availMB, until, remainingSec }`，沒開是 null |
-| `queries` | 3.6.6（第 17 節）：`{ running, cap, max, rejected, serving }`：正在問上游的工作數、現在的上限、寬裕時的上限、到了上限直接回 SERVFAIL 的累計、讀進來還沒回的查詢數 |
+| `queries` | 3.6.6（第 17 節）：`{ running, cap, pressure, max, rejected, serving }`：正在問上游的工作數、現在的上限、上限跟的壓力訊號（`normal`／`low`／`critical`）、寬裕時的上限、到了上限直接回 SERVFAIL 的累計、讀進來還沒回的查詢數 |
 | `rssParts` | 3.6.6：`{ anonKB, fileKB, shmemKB }`：RSS 分成匿名（堆積、堆疊）、檔案（執行檔本身等，可以回收）、共享記憶體（執行檔放在 tmpfs 時在這裡）；Linux 以外沒有這個欄位 |
 | `tasks` | 3.6.6：tokio 執行中的任務數 |
 | `allocator` | 用 mimalloc 時（3.6.0，第 15 節；3.6.1 起 Linux 的預設）：`{ name, purgeDelayMs, lastCollectAt, baseAt, lastReleasedBytes, releasedTotalBytes }`（`baseAt` 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的，還沒有是 null）；系統的配置器（Windows、`sysalloc`）沒有這個欄位 |
@@ -938,7 +938,11 @@ x86_64 上量到一個處理中的查詢連同工作約 20 KB（兩個約 5.5 KB
 **做法**：
 
 - 寬裕時同時最多 `max(256, min(4096, 記憶體 / 128 KB))` 個工作（`job_max_for`；記憶體在 cgroup 裡是上限）：128 MB 是 1,024 個、256 MB 約 1,900 個。
-- 吃緊時 1/4、不足時 1/16，至少 32 個（`job_cap_for`）。一般家用同時在問的很少超過幾十個。
+- 吃緊時 1/4、不足時 1/8，至少 128 個（`job_cap_for`）。一般家用同時在問的很少超過幾十個。
+- 跟的是整個程式的壓力訊號（`app::pressure()`，跟拒絕新的加密連線同一個），不是記憶體控制的狀態（`memory.state`）：
+  壓力訊號沒有遲滯——可用 < 保留量的一半是「不足」、< 保留量 + 遲滯是「偏低」；於事無補時「不足」降成「偏低」。
+  記憶體控制的狀態有遲滯（進了「不足」要回到保留量 + 遲滯以上才離開），所以狀態是 `critical` 時上限常是「偏低」的 1/4。
+  `memory.queries.pressure` 寫出上限跟的是哪一級。
 - 到了上限：新的名稱不開工作，直接回 SERVFAIL（不寫進快取，`memory.queries.rejected` 加一、算進 SERVFAIL 統計，日誌每分鐘最多一行）。
   已經有人在問的名稱照常一起等；快取裡有過期資料的名稱在這之前就回過期資料，不受影響。
 - 名額在工作結束時放回（含逾時、panic、被取消：`JobSlot` 的 Drop）。
@@ -946,6 +950,18 @@ x86_64 上量到一個處理中的查詢連同工作約 20 KB（兩個約 5.5 KB
 **看得到**：`memory.queries`（第 10 節）；`memory.rssParts` 把 RSS 分成匿名、檔案、共享記憶體——
 CR6608 的測試把執行檔放在 tmpfs，約 8 MB 在共享記憶體，原本分不出來。
 
-**測試**：`tests/resolver.rs` 的 `job_cap_rejects_new_names_when_full`（32 個名額滿了第 33 個名稱馬上 SERVFAIL、同名照常一起等、
+**第二輪（CR6608）**：上限 189 MB 跑 60 分鐘，系統可用的中位從 14 MB 升到 27 MB、最低從 10 MB 升到 19 MB，讓完之後匿名記憶體少約 11 MB；
+`running` 最多 151，從沒超過上限。但韌體正常的上限（107 MB）下 3 分鐘就到 cgroup 那一側的「不足」，當時的 1/16 只剩 53 個，
+6 分鐘回了 3,037 個 SERVFAIL（錯誤率 0.95%，3.6.5 在 104 MB 是 0.06%）。一個工作在 MT7621 上約十幾 KB，128 個約 2 MB，
+為了這 1～2 MB 擋掉正常的新網域不划算，所以不足時改成 1/8、下限改成 128。
+
+**啟動時的「其他」（第二輪的疑問）**：CR6608 一啟動 `otherBytes` 就有約 54 MB。x86_64 上用同樣規模的 CDN 學習資料（約 18 萬個網域）量：
+堆積裡真的在用的約 88 MB，分項加總 73 MB；massif 的明細裡 CDN 網域資料庫實際約 79 MB（雜湊表 58 MB、名稱與欄位 21 MB），
+估計值 70 MB，少算約 1 成；QUIC 端點的緩衝約 3 MB；其餘是零碎的小物件。RSS 的匿名記憶體比堆積多約 20 MB，
+是配置器還沒還的空間與執行緒堆疊。CR6608 另外有約 10 MB 是放在 tmpfs 的執行檔（`rssParts.shmemKB`）。
+沒有另外長大、沒記到的大結構。x86_64 上讓到只轉送之後匿名記憶體從 111 MB 降到 27 MB（有沒有洪水都一樣），
+CR6608 上讓完卻沒降，要在 MIPS 上另外量（不加洪水只讓出的對照）。
+
+**測試**：`tests/resolver.rs` 的 `job_cap_rejects_new_names_when_full`（128 個名額滿了第 129 個名稱馬上 SERVFAIL、同名照常一起等、
 名額放回後照常問得到）；`resolver.rs` 的上限換算。
 

@@ -1778,15 +1778,16 @@ async fn retired_round_does_not_answer_servfail() {
 async fn job_cap_rejects_new_names_when_full() {
     let (up, n) = upstream(400, answer).await;
     let r = kuroshio::app::build_resolver(&cfg(&[up], json!({ "resolver": { "timeoutMs": 2000 } }))).unwrap();
-    r.set_job_max(0); // 下限 32 個
+    r.set_job_max(0); // 下限 128 個
     let mut set = tokio::task::JoinSet::new();
-    for i in 0..32u16 {
+    for i in 0..128u16 {
         let r = r.clone();
         set.spawn(async move { r.handle(&q(i, &format!("n{i}.example.test"), 1), &CTX).await.unwrap() });
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(r.jobs_json()["running"], 32);
-    // 第 33 個不同的名稱：馬上 SERVFAIL
+    assert_eq!(r.jobs_json()["running"], 128);
+    assert_eq!(r.jobs_json()["cap"], 128);
+    // 第 129 個不同的名稱：馬上 SERVFAIL
     let t0 = std::time::Instant::now();
     let m = Message::parse(&r.handle(&q(99, "extra.example.test", 1), &CTX).await.unwrap()).unwrap();
     assert_eq!(m.rcode, 2);
@@ -1803,5 +1804,5 @@ async fn job_cap_rejects_new_names_when_full() {
     // 名額回來後同一個名稱照常問得到（剛才的 SERVFAIL 沒有寫進快取）
     let m = Message::parse(&r.handle(&q(97, "extra.example.test", 1), &CTX).await.unwrap()).unwrap();
     assert_eq!(m.rcode, 0);
-    assert_eq!(n.load(Ordering::SeqCst), 33);
+    assert_eq!(n.load(Ordering::SeqCst), 129);
 }

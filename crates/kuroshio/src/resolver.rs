@@ -865,7 +865,8 @@ impl Resolver {
         }
     }
 
-    /// 現在同時最多幾個問上游的工作：寬裕時 `job_max`；記憶體吃緊時 1/4、不足時 1/16，至少 [`JOB_CAP_FLOOR`]
+    /// 現在同時最多幾個問上游的工作：寬裕時 `job_max`；記憶體吃緊時 1/4、不足時 1/8，至少 [`JOB_CAP_FLOOR`]。
+    /// 跟的是整個程式的壓力訊號（`app::pressure()`，沒有遲滯；於事無補時「不足」降成「偏低」），不是記憶體控制的狀態
     pub fn job_cap(&self) -> u32 {
         job_cap_for(self.job_max.load(Ordering::Relaxed), crate::app::pressure())
     }
@@ -875,11 +876,13 @@ impl Resolver {
         self.job_max.store(n, Ordering::Relaxed);
     }
 
-    /// `/api/status` 的 `memory.queries`：正在問上游的工作數、現在的上限、到了上限直接回 SERVFAIL 的累計
+    /// `/api/status` 的 `memory.queries`：正在問上游的工作數、現在的上限（與它跟的壓力訊號）、到了上限直接回 SERVFAIL 的累計
     pub fn jobs_json(&self) -> Value {
+        let p = crate::app::pressure();
         json!({
             "running": self.jobs_running.load(Ordering::Relaxed),
-            "cap": self.job_cap(),
+            "cap": job_cap_for(self.job_max.load(Ordering::Relaxed), p),
+            "pressure": pressure_name(p),
             "max": self.job_max.load(Ordering::Relaxed),
             "rejected": self.jobs_rejected.load(Ordering::Relaxed),
             "serving": self.serving.count(),
@@ -1634,7 +1637,7 @@ const CHAIN_EXTRA_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const JOB_DEADLINE: Duration = Duration::from_secs(12);
 
 /// 問上游的工作數上限的下限（記憶體不足時也至少這麼多：一般家用同時在問的很少超過幾十個）
-pub const JOB_CAP_FLOOR: u32 = 32;
+pub const JOB_CAP_FLOOR: u32 = 128;
 
 /// 寬裕時同時問上游的工作數上限（3.6.6）：每 128 KB 的（cgroup 裡是上限的）記憶體一個，256～4096 個。
 /// 一個工作連同它的上游連線約十幾 KB（x86_64 量到約 20 KB），128 MB 的機器 1,024 個約佔 1/8 以下
@@ -1642,14 +1645,25 @@ pub fn job_max_for(total: Option<u64>) -> u32 {
     total.map_or(1024, |t| (t / (128 * 1024)).clamp(256, 4096) as u32)
 }
 
-/// 記憶體狀態對應的上限：寬裕全部、吃緊 1/4、不足 1/16，至少 [`JOB_CAP_FLOOR`]
+/// 記憶體壓力對應的上限：寬裕全部、吃緊 1/4、不足 1/8，至少 [`JOB_CAP_FLOOR`]。
+/// 3.6.6 第二輪 CR6608：不足時 1/16（107 MB 的上限只剩 53 個）會擋到正常的新網域，改 1/8、下限 128
+/// （128 個工作在 MT7621 上約 2 MB）
 pub fn job_cap_for(max: u32, p: crate::sysinfo::Pressure) -> u32 {
     let c = match p {
         crate::sysinfo::Pressure::Normal => max,
         crate::sysinfo::Pressure::Low => max / 4,
-        crate::sysinfo::Pressure::Critical => max / 16,
+        crate::sysinfo::Pressure::Critical => max / 8,
     };
     c.max(JOB_CAP_FLOOR)
+}
+
+/// 壓力訊號在 `memory.queries.pressure` 的寫法
+pub fn pressure_name(p: crate::sysinfo::Pressure) -> &'static str {
+    match p {
+        crate::sysinfo::Pressure::Normal => "normal",
+        crate::sysinfo::Pressure::Low => "low",
+        crate::sysinfo::Pressure::Critical => "critical",
+    }
 }
 
 /// 一個問上游的工作佔的名額：工作結束（含逾時、panic、被取消）時放掉
@@ -2034,8 +2048,15 @@ mod tests {
         assert_eq!(job_max_for(None), 1024);
         assert_eq!(job_cap_for(1504, Pressure::Normal), 1504);
         assert_eq!(job_cap_for(1504, Pressure::Low), 376);
-        assert_eq!(job_cap_for(1504, Pressure::Critical), 94);
-        assert_eq!(job_cap_for(256, Pressure::Critical), JOB_CAP_FLOOR);
+        assert_eq!(job_cap_for(1504, Pressure::Critical), 188);
+        assert_eq!(job_cap_for(856, Pressure::Low), 214);
+        assert_eq!(
+            job_cap_for(856, Pressure::Critical),
+            JOB_CAP_FLOOR,
+            "107 MB 的 cgroup：不足時至少 128"
+        );
+        assert_eq!(job_cap_for(256, Pressure::Low), JOB_CAP_FLOOR);
+        assert_eq!(pressure_name(Pressure::Critical), "critical");
         for off in [json!(false), json!("0"), json!(0)] {
             let mut c = kuroshio_config::defaults();
             kuroshio_config::merge(&mut c, &json!({ "upstream": { "roundAwareFailures": off } }));
