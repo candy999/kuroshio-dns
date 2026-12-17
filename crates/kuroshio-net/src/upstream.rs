@@ -219,6 +219,9 @@ fn next_id() -> u16 {
     x as u16
 }
 
+/// UDP 上游回應的接收緩衝：比宣告的 1232 大得多，留給不守規矩、照 4096 回的伺服器
+const UDP_RECV_MAX: usize = 4096;
+
 async fn udp_exchange(addr: SocketAddr, q: &[u8]) -> Result<Vec<u8>> {
     if !crate::path::addr_usable(addr.ip()) {
         bail!("IPv6 目前不能用（{addr}）");
@@ -227,9 +230,15 @@ async fn udp_exchange(addr: SocketAddr, q: &[u8]) -> Result<Vec<u8>> {
     let sock = UdpSocket::bind(bind).await?;
     sock.connect(addr).await?;
     sock.send(q).await.inspect_err(|e| crate::path::note_conn_error(addr.ip(), e))?;
-    let mut buf = vec![0u8; 65535];
+    // 上游查詢一律宣告 EDNS 1232（`logic::upstream_query`），守規矩的伺服器不會回更大的。以前每筆配 64 KB：
+    // 配置器重用的記憶體要先清成 0，整塊都變成常駐。查詢一多（CR6608 洪水，3.6.6），光是這些緩衝就幾十 MB
+    let mut buf = vec![0u8; UDP_RECV_MAX];
     loop {
         let n = sock.recv(&mut buf).await?;
+        if n >= UDP_RECV_MAX {
+            // 收滿了：可能被截斷（不守 EDNS 大小的伺服器），當成這個上游失敗，不拿不完整的回應
+            bail!("上游的 UDP 回應超過 {UDP_RECV_MAX} bytes（{addr}）");
+        }
         if kuroshio_proto::matches(q, &buf[..n]) {
             return Ok(buf[..n].to_vec());
         }

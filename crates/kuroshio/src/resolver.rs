@@ -68,6 +68,8 @@ pub struct Params {
     pub backfill_sample: u64,
     /// 同時最多幾個補問（1～2 核心 2、其他 4；拿不到名額就不補問，不排隊）
     pub backfill_max: usize,
+    /// 同時問上游的工作（合併後的那一筆）最多幾個（記憶體寬裕時；吃緊、不足時再縮，[`Resolver::job_cap`]。3.6.6）
+    pub job_max: u32,
     /// 上游成敗的記法（3.5.0 F4，`upstream.roundAwareFailures`，預設開）：來不及回答（被取消）的上游記得到、
     /// 大家都答不出來的那一輪不算個別上游失敗。關掉＝3.4.x 的記法。規格 11 第 6.2 節骨架，乙批接上
     pub round_aware_failures: bool,
@@ -111,6 +113,7 @@ impl Params {
             backfill,
             backfill_sample,
             backfill_max: if kuroshio_config::Host::detect().cores <= 2 { 2 } else { 4 },
+            job_max: job_max_for(crate::sysinfo::mem_bytes().0),
             round_aware_failures: kuroshio_config::chain::flex_bool(kuroshio_config::get(cfg, "upstream.roundAwareFailures"), true).0,
             special_use: b("specialUse", true),
             blocked_ttl: kuroshio_config::get(cfg, "filter.blockedTtl")
@@ -266,6 +269,14 @@ pub struct Resolver {
     sample_tick: AtomicU32,
     /// 背景補問的名額（`Params::backfill_max`）
     backfills: Arc<tokio::sync::Semaphore>,
+    /// 正在問上游的工作數（3.6.6）
+    jobs_running: AtomicU32,
+    /// 寬裕時的工作數上限（`Params::job_max`；[`Resolver::set_job_max`] 可以改）
+    job_max: AtomicU32,
+    /// 因為工作數到了上限而直接回 SERVFAIL 的累計（3.6.6）
+    jobs_rejected: AtomicU32,
+    /// 上一次寫「工作數到了上限」日誌的時間（`now_ds`）
+    jobs_full_logged: AtomicU32,
     base: Instant,
     errors: Mutex<(u64, Vec<(u64, String)>)>,
 }
@@ -318,6 +329,7 @@ impl Resolver {
         local: Option<LocalForward>,
     ) -> Arc<Resolver> {
         let backfills = Arc::new(tokio::sync::Semaphore::new(params.backfill_max));
+        let job_max = params.job_max;
         perf::set_rank(&iprank);
         Arc::new(Resolver {
             params,
@@ -347,6 +359,10 @@ impl Resolver {
             picks: AtomicU32::new(0),
             sample_tick: AtomicU32::new(0),
             backfills,
+            jobs_running: AtomicU32::new(0),
+            job_max: AtomicU32::new(job_max),
+            jobs_rejected: AtomicU32::new(0),
+            jobs_full_logged: AtomicU32::new(0),
             base: Instant::now(),
             errors: Mutex::new((0, Vec::new())),
         })
@@ -814,6 +830,16 @@ impl Resolver {
                     false
                 }
                 None => {
+                    // 3.6.6：同時問上游的工作有上限。每個工作最多做 12 秒（`JOB_DEADLINE`），大量新網域湧進來時
+                    // 沒有上限就一路疊上去（CR6608 洪水：讓出所有快取之後還有約 100 MB 在「其他」）。
+                    // 到了上限：不開新工作，直接回 SERVFAIL（不寫進快取）；已經有人在問的名稱照常一起等
+                    let cap = self.job_cap();
+                    if self.jobs_running.load(Ordering::Relaxed) >= cap {
+                        drop(inflight);
+                        self.note_jobs_full(cap);
+                        return Arc::new(Entry::new(2, vec![], vec![], Class::ServFail, "忙碌".into(), 3, false, None));
+                    }
+                    self.jobs_running.fetch_add(1, Ordering::Relaxed);
                     inflight.insert(key.clone(), vec![tx]);
                     true
                 }
@@ -822,7 +848,9 @@ impl Resolver {
         if first {
             let me = self.clone();
             let k = key.clone();
+            let slot = JobSlot(self.clone());
             tokio::spawn(async move {
+                let _slot = slot;
                 // 總期限（3.5.1 H1）：任何一步沒有在期限內結束，就放棄這個工作——`InflightGuard` 把鍵拿掉，
                 // 等待的人收到「通道關閉」回 SERVFAIL，之後同一個鍵的查詢重新問。
                 // 以前沒有總期限，卡住的那一筆讓同名同類型的查詢全部跟著等，直到重新啟動
@@ -834,6 +862,50 @@ impl Resolver {
         match rx.await {
             Ok(e) => e,
             Err(_) => Arc::new(Entry::new(2, vec![], vec![], Class::ServFail, "內部錯誤".into(), 3, false, None)),
+        }
+    }
+
+    /// 現在同時最多幾個問上游的工作：寬裕時 `job_max`；記憶體吃緊時 1/4、不足時 1/16，至少 [`JOB_CAP_FLOOR`]
+    pub fn job_cap(&self) -> u32 {
+        job_cap_for(self.job_max.load(Ordering::Relaxed), crate::app::pressure())
+    }
+
+    /// 改寬裕時的工作數上限（測試用）
+    pub fn set_job_max(&self, n: u32) {
+        self.job_max.store(n, Ordering::Relaxed);
+    }
+
+    /// `/api/status` 的 `memory.queries`：正在問上游的工作數、現在的上限、到了上限直接回 SERVFAIL 的累計
+    pub fn jobs_json(&self) -> Value {
+        json!({
+            "running": self.jobs_running.load(Ordering::Relaxed),
+            "cap": self.job_cap(),
+            "max": self.job_max.load(Ordering::Relaxed),
+            "rejected": self.jobs_rejected.load(Ordering::Relaxed),
+            "serving": self.serving.count(),
+        })
+    }
+
+    /// 工作數到了上限：計數；日誌每分鐘最多一行
+    fn note_jobs_full(&self, cap: u32) {
+        // SERVFAIL 的統計由呼叫的地方算（跟其他失敗一樣）
+        self.jobs_rejected.fetch_add(1, Ordering::Relaxed);
+        let now = self.now_ds();
+        let last = self.jobs_full_logged.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 600
+            && self
+                .jobs_full_logged
+                .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            warn!(
+                "同時問上游的工作已經有 {cap} 個（上限；記憶體{}），新的名稱先回 SERVFAIL（之後一分鐘內的不再寫日誌，次數看 /api/status 的 memory.queries.rejected）",
+                match crate::app::pressure() {
+                    crate::sysinfo::Pressure::Normal => "寬裕",
+                    crate::sysinfo::Pressure::Low => "吃緊",
+                    crate::sysinfo::Pressure::Critical => "不足",
+                }
+            );
         }
     }
 
@@ -1561,6 +1633,34 @@ const CHAIN_EXTRA_TIMEOUT: Duration = Duration::from_millis(1000);
 /// 超過就放棄，等待的人回 SERVFAIL，下一筆重新問。不放棄的話同名同類型的查詢會一直跟著等
 pub const JOB_DEADLINE: Duration = Duration::from_secs(12);
 
+/// 問上游的工作數上限的下限（記憶體不足時也至少這麼多：一般家用同時在問的很少超過幾十個）
+pub const JOB_CAP_FLOOR: u32 = 32;
+
+/// 寬裕時同時問上游的工作數上限（3.6.6）：每 128 KB 的（cgroup 裡是上限的）記憶體一個，256～4096 個。
+/// 一個工作連同它的上游連線約十幾 KB（x86_64 量到約 20 KB），128 MB 的機器 1,024 個約佔 1/8 以下
+pub fn job_max_for(total: Option<u64>) -> u32 {
+    total.map_or(1024, |t| (t / (128 * 1024)).clamp(256, 4096) as u32)
+}
+
+/// 記憶體狀態對應的上限：寬裕全部、吃緊 1/4、不足 1/16，至少 [`JOB_CAP_FLOOR`]
+pub fn job_cap_for(max: u32, p: crate::sysinfo::Pressure) -> u32 {
+    let c = match p {
+        crate::sysinfo::Pressure::Normal => max,
+        crate::sysinfo::Pressure::Low => max / 4,
+        crate::sysinfo::Pressure::Critical => max / 16,
+    };
+    c.max(JOB_CAP_FLOOR)
+}
+
+/// 一個問上游的工作佔的名額：工作結束（含逾時、panic、被取消）時放掉
+struct JobSlot(Arc<Resolver>);
+
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        self.0.jobs_running.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn timeout_for(p: &Params, up: &Up) -> Duration {
     if up.role == Role::Chain {
         p.timeout * 2 + CHAIN_EXTRA_TIMEOUT
@@ -1925,6 +2025,17 @@ mod tests {
     fn round_aware_failures_from_config() {
         assert!(params(json!({})).round_aware_failures);
         assert!(Params::from_cfg(&json!({})).round_aware_failures, "沒寫 = 開");
+        // 3.6.6：同時問上游的工作數上限
+        use crate::sysinfo::Pressure;
+        const MB: u64 = 1 << 20;
+        assert_eq!(job_max_for(Some(128 * MB)), 1024);
+        assert_eq!(job_max_for(Some(16 * MB)), 256, "下限");
+        assert_eq!(job_max_for(Some(4096 * MB)), 4096, "上限");
+        assert_eq!(job_max_for(None), 1024);
+        assert_eq!(job_cap_for(1504, Pressure::Normal), 1504);
+        assert_eq!(job_cap_for(1504, Pressure::Low), 376);
+        assert_eq!(job_cap_for(1504, Pressure::Critical), 94);
+        assert_eq!(job_cap_for(256, Pressure::Critical), JOB_CAP_FLOOR);
         for off in [json!(false), json!("0"), json!(0)] {
             let mut c = kuroshio_config::defaults();
             kuroshio_config::merge(&mut c, &json!({ "upstream": { "roundAwareFailures": off } }));

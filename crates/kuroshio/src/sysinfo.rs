@@ -45,6 +45,31 @@ pub fn rss_kb() -> Option<u64> {
 }
 
 /// 自己的常駐記憶體（bytes）。Linux：/proc/self/statm 的第二欄 × 頁大小；Windows：GetProcessMemoryInfo 的 WorkingSetSize
+/// 自己的常駐記憶體分成三類（KB；Linux 的 `/proc/self/status`，其他平台是 None）：匿名（堆積、堆疊）、
+/// 檔案（執行檔本身與讀進來的檔案頁，可以回收）、共享記憶體（執行檔放在 tmpfs 時算在這裡）。3.6.6
+pub fn rss_parts_kb() -> Option<(u64, u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        rss_parts_from(&std::fs::read_to_string("/proc/self/status").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `/proc/self/status` 的 RssAnon、RssFile、RssShmem（KB）
+pub fn rss_parts_from(status: &str) -> Option<(u64, u64, u64)> {
+    let f = |k: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    Some((f("RssAnon:")?, f("RssFile:")?, f("RssShmem:")?))
+}
+
 pub fn rss_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -551,6 +576,13 @@ mod cgroup_tests {
             apply_cgroup(Some(437 * MB), Some(300 * MB), Some((150 * MB, 160 * MB)), 0).1,
             Some(0)
         );
+    }
+
+    #[test]
+    fn rss_parts_parse() {
+        let st = "VmRSS:\t  110592 kB\nRssAnon:\t   96000 kB\nRssFile:\t    6400 kB\nRssShmem:\t    8192 kB\n";
+        assert_eq!(rss_parts_from(st), Some((96000, 6400, 8192)));
+        assert_eq!(rss_parts_from("VmRSS: 1 kB\n"), None, "舊核心（2.6.x）沒有這三行");
     }
 
     #[test]

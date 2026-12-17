@@ -131,6 +131,11 @@ impl Serving {
     }
 
     /// 開始處理一筆查詢（同一個工作裡處理完）
+    /// 處理中的查詢數（讀進來到送出回應；`/api/status` 用）
+    pub fn count(&self) -> u32 {
+        self.pending.load(Ordering::Relaxed)
+    }
+
     pub fn begin(&self) -> Pending<'_> {
         self.pending.fetch_add(1, Ordering::Relaxed);
         Pending(self)

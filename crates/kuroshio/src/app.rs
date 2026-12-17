@@ -1783,6 +1783,12 @@ impl AppState {
     /// 快照目錄在 tmpfs 時多一個 `stateInRam`：那些檔案也佔記憶體（不算在本程式的 RSS 裡）
     pub fn memory_json(&self) -> Value {
         let mut v = self.memory_json_inner();
+        // 3.6.6：處理中的查詢與問上游的工作（「其他」裡最大的一塊）、常駐記憶體分三類、tokio 的任務數
+        v["queries"] = self.resolver.jobs_json();
+        if let Some((anon, file, shmem)) = crate::sysinfo::rss_parts_kb() {
+            v["rssParts"] = json!({ "anonKB": anon, "fileKB": file, "shmemKB": shmem });
+        }
+        v["tasks"] = json!(tokio::runtime::Handle::try_current().map(|h| h.metrics().num_alive_tasks()).ok());
         // 背景工作：執行中的是哪一個；每日評測另外有手上的原始答案與開著的連線（結束後就沒有）
         if let Some(s) = &self.scheduler {
             let st = s.status();

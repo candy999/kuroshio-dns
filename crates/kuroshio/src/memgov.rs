@@ -436,7 +436,12 @@ pub fn reserve_from_cfg(cfg: &Value) -> Reserve {
     };
     sysinfo::set_host_extra(extra);
     if extra > 0 {
-        r.how = format!("{}；整台機器那一側照整台機器算，多留 {} MB", r.how, mb_round(extra));
+        // 「多留」容易看成上限管不到（3.6.6 CR6608 回報）：寫成兩側各自的門檻，管不到時另外有提醒
+        r.how = format!(
+            "{}；整台機器那一側另外要系統可用 ≥ {} MB（照整台機器算，上限設得合理時通常由 cgroup 那一側先到）",
+            r.how,
+            mb_round(r.bytes + extra)
+        );
     }
     r
 }
