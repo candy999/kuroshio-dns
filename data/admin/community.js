@@ -149,6 +149,20 @@
 	}
 
 	// ---------------------------------------------------------------- 好友與請求
+	// 好友卡片的「業者」（3.6.7）：AS 號碼（業者名稱）。對方自報的 ASN 優先；沒有時用對方給的 ISP 群組
+	// （兩邊都開 community.shareIspGroup 才有）的主要 AS 號碼。台灣已知業者的 AS 號碼同 data/geo/tw-ip.json 的群組
+	var ISP_NAME = { cht: '中華電信', twm: '台灣大哥大', tstar: '台灣之星', fet: '遠傳', aptg: '亞太電信', kbro: '凱擘', cns: '中嘉寬頻', tbc: '台灣寬頻', cable: '有線電視寬頻', tanet: '學術網路', gsn: '政府網路' };
+	var ISP_ASNS = { cht: [3462, 17421, 17419, 131598], twm: [24158, 131614, 131647, 131648, 131649, 131650, 9924, 4636, 4747], tstar: [24157], fet: [9674, 18412, 4780, 9919, 24161], aptg: [17709, 24154, 24155, 7482, 131142], kbro: [38841], cns: [9416, 18042], tbc: [131596], cable: [24159, 131602, 131607, 131611, 131625, 131627, 132738, 18413, 9922, 17809, 18419, 24163, 24164, 24165, 18182], tanet: [1659, 17713, 17717, 131150, 18043, 7539, 18414, 9264, 18217, 24167, 9916, 17711, 17712, 17716, 18047, 18177, 18420, 38844, 38847, 38848, 63899], gsn: [4782] };
+	var ASN_ISP = {};
+	Object.keys(ISP_ASNS).forEach(function (g) { ISP_ASNS[g].forEach(function (a) { ASN_ISP[a] = g; }); });
+	function ispLine(info) {
+		var g = info.asn ? ASN_ISP[info.asn] : info.isp;
+		var a = info.asn || (ISP_ASNS[info.isp] || [])[0];
+		var name = g ? (ISP_NAME[g] || g) : '';
+		if (a) return 'AS' + a + (name ? '（' + name + '）' : '');
+		return name;
+	}
+
 	function quality(p) {
 		var sc = p.scores || {};
 		var parts = Object.keys(KIND).map(function (k) {
@@ -157,6 +171,14 @@
 			return KIND[k] + ' ' + Math.round(100 * x.score) + '%' + (x.paused ? '（暫停）' : '');
 		}).filter(Boolean);
 		return parts.length ? parts.join('、') : '-';
+	}
+	var ADDR_HELP = '對方黑潮對外的位址：只填埠號 = HTTPS（例如 8443）；DoT、DoQ 用別的埠時一起填，用空白分開（例如 8443 dot://網域:8853 doq://網域:8853）。' +
+		'會先連過去確認是對方的黑潮才儲存。留空 = 用對方身分文件寫的位址。';
+	/** 3.6.7：通訊位址（對方身分文件寫的 + 我手動指定的） */
+	function addrLine(p) {
+		var list = (p.endpoints || []).slice();
+		(p.manualEndpoints || []).forEach(function (e) { list.unshift(e + '（手動）'); });
+		return list.join('、');
 	}
 	function peerCard(p) {
 		var d = p.domain, info = p.info || {}, st = p.stats || {};
@@ -180,6 +202,15 @@
 		}
 		if (p.myBlock) acts.push(btn('解除封鎖', '/api/community/unblock', { domain: d }, '', '已解除封鎖'));
 		else if (p.rel === 'none') acts.push(btn('加好友', '/api/community/add', { domain: d }, 'primary', '已送出請求'));
+		// 3.6.7：對方換了埠（例如 443 給別的服務用、改到 8443）→ 先確認新位址連得到才存，存了立刻重試
+		if (!p.myBlock && p.rel !== 'in') {
+			acts.push(actBtn('更改位址', 'small', function () {
+				var v = window.prompt(ADDR_HELP, (p.manualEndpoints || []).join(' '));
+				if (v === null) return;
+				return act('/api/community/address', { domain: d, address: v.trim() }, p.rel === 'friend' ? '已更改位址並同步' : '已更改位址並送出請求');
+			}));
+		}
+		if (p.rel === 'none' && !p.myBlock) acts.push(btn('刪除紀錄', '/api/community/forget', { domain: d }, 'danger', '已刪除紀錄', '刪除 ' + d + ' 的紀錄？之後對方再送請求會當成第一次。'));
 		if (p.pendingKey) {
 			acts.push(btn('接受新金鑰', '/api/community/accept-key', { domain: d }, '', '已接受新金鑰',
 				'確定是 ' + d + ' 本人換的金鑰嗎？新指紋：' + (p.pendingKey.fingerprint || '-')));
@@ -199,7 +230,11 @@
 
 		var hit = st.tried ? Math.round(100 * (st.ok || 0) / st.tried) + '%（' + st.ok + '/' + st.tried + '）' : '-';
 		var kv = [
-			['業者 · 機房', (info.asn ? 'AS' + info.asn : '-') + (info.colo ? ' · ' + info.colo : '')],
+			['業者', ispLine(info)],
+			['機房', info.colo || ''],
+			// 3.6.7：對方在同步回應裡給的版本；同步成功過卻沒給的是 3.6.6 以前的版本
+			['版本', info.ver || (p.lastSyncOk ? '3.6.6 或更舊' : '')],
+			['位址', addrLine(p)],
 			['連線品質', info.rttMs != null ? info.rttMs + ' ms（抖動 ' + (info.jitterMs || 0) + '、掉包 ' + (info.lossPct || 0) + '%）' : '-'],
 			['最後同步', fmtTime(p.lastSyncOk)],
 			['提供筆數', (st.offered || 0) + (st.invalid ? ' / 違規 ' + st.invalid : '')],
@@ -208,6 +243,8 @@
 			['管道', p.channel ? (CHANNEL[p.channel] || p.channel) + (p.preferChannel ? '（指定 ' + (CHANNEL[p.preferChannel] || p.preferChannel) + '）' : '') : '-'],
 			['加入', p.invitedAt ? '透過邀請碼，' + fmtTime(p.invitedAt) : (p.friendSince ? '成為好友 ' + fmtTime(p.friendSince) : '-')]
 		];
+		// 3.6.7：沒有資料的「業者」「機房」不顯示（以前一直是「-」：ASN、機房黑潮目前不填，ISP 群組要兩邊都開分享才有）
+		kv = kv.filter(function (x) { return x[1] !== ''; });
 		var notes = [];
 		if (p.lastError) notes.push(el('p', { class: 'cell-err', text: p.lastError }));
 		if (p.oldVersion) notes.push(el('p', { class: 'msg warn', text: '對方版本較舊（v1），每 6 小時重試' }));

@@ -87,6 +87,9 @@ pub struct PeerInfo {
     /// 對方在同步回應裡給的 ISP 群組（3.5.0 E10；對方有給、而且這台也開了 `shareIspGroup` 才有）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isp: Option<String>,
+    /// 對方的黑潮版本（3.6.7：對方在同步回應裡給的；3.6.6 以前的版本不給，是 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ver: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -193,6 +196,15 @@ pub struct Peer {
     /// 透過我的邀請碼加入的時間（0 = 不是）
     #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_u64")]
     pub invited_at: u64,
+    /// 3.6.7：使用者手動指定、確認連得到的端點（對方的身分文件沒列出的才記；例如對方忘了設「對外埠號」）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_endpoints: Vec<String>,
+    /// 3.6.7：上次成功通知這個好友的「我的端點」；跟現在的不一樣就再通知一次（改埠、開關 DoT / DoQ）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told_endpoints: Vec<String>,
+    /// 3.6.7：因為長期連不上被自動刪除的時間（0 = 不是）。只有這種會在對方用同一把金鑰回來時自動恢復
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_u64")]
+    pub lost_at: u64,
     /// 不認識的欄位原樣保留（新舊版本來回切換不遺失資料）
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -203,6 +215,17 @@ fn is_zero(x: &u64) -> bool {
 }
 
 impl Peer {
+    /// 曾經是好友、因為長期連不上被自動刪除（不是我手動刪的、不是資料品質太低刪的、沒有封鎖）：
+    /// 對方用同一把金鑰回來就自動恢復。3.6.6 以前刪的沒有 `lost_at`，用「最後一次是連線錯誤」判斷
+    pub fn is_lost(&self) -> bool {
+        self.rel == Rel::None
+            && self.deleted_at == 0
+            && self.friend_since > 0
+            && !self.my_block
+            && !self.their_block
+            && (self.lost_at > 0 || self.last_error.is_some())
+    }
+
     pub fn blank(domain: &str, now: u64) -> Peer {
         Peer {
             domain: domain.to_string(),
@@ -237,12 +260,16 @@ impl Peer {
             malformed: vec![],
             note: String::new(),
             invited_at: 0,
+            manual_endpoints: vec![],
+            told_endpoints: vec![],
+            lost_at: 0,
             extra: Map::new(),
         }
     }
 
     /// 成為好友時清掉封鎖 / 拒絕旗標（同 2.1.5）
     fn become_friend(&mut self, pair_id: String, now: u64) {
+        self.lost_at = 0;
         self.rel = Rel::Friend;
         self.pair_id = Some(pair_id);
         self.friend_since = now;
@@ -397,6 +424,17 @@ impl PeerStore {
         list.sort();
         for (_, _, d) in list.into_iter().take(n - MAX_STRANGERS) {
             self.peers.remove(&d);
+        }
+    }
+
+    /// 整筆刪掉沒有關係的紀錄（不是好友、沒有進行中的請求、沒有被我封鎖）。回傳有沒有刪
+    pub fn forget(&mut self, domain: &str) -> bool {
+        match self.get(domain) {
+            Some(p) if p.rel == Rel::None && !p.my_block => {
+                self.peers.remove(&domain.to_ascii_lowercase());
+                true
+            }
+            _ => false,
         }
     }
 
@@ -814,6 +852,9 @@ impl PeerStore {
             .collect();
         for d in &gone {
             self.remove(d, false, &format!("{stale_days} 天無法通訊"), now);
+            if let Some(p) = self.get_mut(d) {
+                p.lost_at = now;
+            }
         }
         gone
     }
@@ -1194,6 +1235,27 @@ mod tests {
         let r = a.start_request("b.test", false, now);
         assert!(!r.ok && r.reason.contains("封鎖"));
         assert!(a.start_request("b.test", true, now).ok);
+    }
+
+    /// 3.6.7：只有「長期連不上」自動刪的算失聯（會自動恢復）；手動刪、資料品質太低刪的不算
+    #[test]
+    fn only_unreachable_friends_count_as_lost() {
+        let mut p = Peer::blank("x.test", 1);
+        p.friend_since = 1;
+        assert!(!p.is_lost(), "沒有失聯紀錄也沒有連線錯誤");
+        p.lost_at = 5;
+        assert!(p.is_lost());
+        p.deleted_at = 6;
+        assert!(!p.is_lost(), "手動刪過的有墓碑");
+        p.deleted_at = 0;
+        p.my_block = true;
+        assert!(!p.is_lost(), "我封鎖的");
+        p.my_block = false;
+        p.lost_at = 0;
+        p.last_error = Some("Connection refused".into());
+        assert!(p.is_lost(), "3.6.6 以前自動刪的：最後一次是連線錯誤");
+        p.rel = Rel::Friend;
+        assert!(!p.is_lost(), "還是好友");
     }
 
     #[test]

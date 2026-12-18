@@ -118,7 +118,7 @@ const XSS_TEXT = '<img src=x onerror=';
         const fr = await cardText('friend.example.net');
         /420 \/ 違規 3/.test(fr) ? ok('社群頁：提供筆數 / 違規（stats.invalid）') : bad(`社群頁：沒有違規筆數\n     ${fr}`);
         /節點池 97%、網站驗證 90%、上游 DNS 50%（暫停）/.test(fr) && !/跨 CDN/.test(fr) ? ok('社群頁：資料品質（各 kind 分數、暫停、沒試過的不列）') : bad(`社群頁：資料品質不對\n     ${fr}`);
-        /DoQ（指定 DoT）/.test(fr) && /透過邀請碼/.test(fr) && /90%（45\/50）/.test(fr) && /AS4780 · TPE/.test(fr) ? ok('社群頁：目前管道、指定管道、加入方式、命中率、業者') : bad(`社群頁：好友細節不對\n     ${fr}`);
+        /DoQ（指定 DoT）/.test(fr) && /透過邀請碼/.test(fr) && /90%（45\/50）/.test(fr) && /AS4780（遠傳）/.test(fr) && /機房\s*TPE/.test(fr) ? ok('社群頁：目前管道、指定管道、加入方式、命中率、業者（AS 號碼與業者名稱）、機房') : bad(`社群頁：好友細節不對\n     ${fr}`);
         (await card('friend.example.net').locator('select.kuroshio-channel').inputValue().catch(() => '')) === 'dot' ? ok('社群頁：指定管道選單顯示目前的指定') : bad('社群頁：指定管道選單不對');
         const ks = await cardText('keyswap.example.org');
         /同步失敗：連線逾時/.test(ks) && /對方版本較舊（v1）/.test(ks) && /NEW0-KEY1-2222/.test(ks) && /成為好友/.test(ks) ? ok('社群頁：最後錯誤、舊版本、待確認的新金鑰') : bad(`社群頁：好友提醒不對\n     ${ks}`);
@@ -130,8 +130,9 @@ const XSS_TEXT = '<img src=x onerror=';
         await noScript('社群頁（好友清單）');
         // 每種狀態的按鈕
         const btns = async d => (await card(d).locator('.kuroshio-peer-actions button').allInnerTexts()).join(',');
-        const want = { 'req.example.net': '同意,拒絕,封鎖', 'friend.example.net': '立即同步,刪除,刪除並封鎖', 'keyswap.example.org': '立即同步,刪除,刪除並封鎖,接受新金鑰',
-            'wait.example.com': '取消', 'spam.example.com': '解除封鎖', 'blockedme.example.net': '加好友', 'gone.example.net': '加好友' };
+        // 3.6.7：好友與沒有關係的紀錄可以「更改位址」；沒有關係（也沒封鎖）的紀錄可以「刪除紀錄」
+        const want = { 'req.example.net': '同意,拒絕,封鎖', 'friend.example.net': '立即同步,刪除,刪除並封鎖,更改位址', 'keyswap.example.org': '立即同步,刪除,刪除並封鎖,更改位址,接受新金鑰',
+            'wait.example.com': '取消,更改位址', 'spam.example.com': '解除封鎖', 'blockedme.example.net': '加好友,更改位址,刪除紀錄', 'gone.example.net': '加好友,更改位址,刪除紀錄' };
         for (const d of Object.keys(want)) {
             const b = await btns(d);
             b === want[d] ? ok(`社群頁：${d} 的按鈕 ${b}`) : bad(`社群頁：${d} 的按鈕應該是 ${want[d]}，實際 ${b}`);
@@ -169,6 +170,12 @@ const XSS_TEXT = '<img src=x onerror=';
         await expectCall('取消請求', () => button('wait.example.com', '取消').click(), '/api/community/delete', 'domain=wait.example.com');
         await expectCall('解除封鎖', () => button('spam.example.com', '解除封鎖').click(), '/api/community/unblock', 'domain=spam.example.com');
         await expectCall('加好友（已刪除的對象）', () => button('gone.example.net', '加好友').click(), '/api/community/add', 'domain=gone.example.net');
+        await expectCall('更改位址（埠 8443）', async () => {
+            await button('gone.example.net', '更改位址').click();
+            await page.locator('.modal input').fill('8443');
+            await page.locator('.modal button:has-text("確定")').click();
+        }, '/api/community/address', 'domain=gone.example.net&address=8443');
+        await expectCall('刪除紀錄（確認）', async () => { await button('gone.example.net', '刪除紀錄').click(); await confirm(); }, '/api/community/forget', 'domain=gone.example.net');
         // 用網域加好友：失敗時顯示原因、輸入框保留；成功後清空
         await page.fill('#kuroshio-community-add-input', 'bad.example.com');
         await expectCall('新增好友（失敗）', () => page.press('#kuroshio-community-add-input', 'Enter'), '/api/community/add', 'domain=bad.example.com');

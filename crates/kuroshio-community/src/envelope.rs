@@ -437,6 +437,10 @@ pub struct SyncResponse {
     pub full: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctx: Option<NetInfo>,
+    /// 回應這一方的黑潮版本（3.6.7；只在同步回應，已經是好友才拿得到，身分文件不放）。
+    /// 舊版不送、也不認得這個欄位（解碼時略過），格式不變
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ver: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upserts: Vec<Lenient>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -461,6 +465,9 @@ pub struct PokeBody {
     pub what: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    /// 3.6.7：`what = "address"` 時帶上我現在的端點（舊版不認得這個欄位與這種 poke，略過）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

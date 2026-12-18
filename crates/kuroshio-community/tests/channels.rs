@@ -90,6 +90,15 @@ async fn channels_and_fallback() {
     assert_eq!(d.c.admin("/api/community/channel", &q).await.unwrap()["prefer"], "https");
     sync(&d, "e.test").await;
     assert_eq!(d.peer("e.test").channel.as_deref(), Some("https"));
+    // 3.6.7：三個管道都不通 → 錯誤訊息列出每個管道各自的原因（以前只留最後一個）
+    e.faults.tcp_down.store(true, Ordering::SeqCst);
+    let res = sync(&d, "e.test").await;
+    assert_ne!(res["ok"], true, "{res}");
+    let err = d.peer("e.test").last_error.unwrap_or_default();
+    for name in ["HTTPS：", "DoT：", "DoQ："] {
+        assert!(err.contains(name), "錯誤訊息要有 {name}：{err}");
+    }
+    e.faults.tcp_down.store(false, Ordering::SeqCst);
     e.faults.quic_down.store(false, Ordering::SeqCst);
 
     // 整合端 API 的路徑處理

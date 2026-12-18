@@ -41,6 +41,11 @@ impl Community {
             "block" => self.decide(&d, "block").await,
             "unblock" => self.unblock(&d),
             "delete" => self.remove_friend(&d, flag("block")).await,
+            "forget" => self.forget(&d),
+            "address" => {
+                self.change_address(&d, q.get("address").or(q.get("port")).map(String::as_str).unwrap_or(""))
+                    .await
+            }
             "sync" => self.sync_peer(&d).await,
             "rotate" => self.rotate(),
             "accept-key" => self.accept_key(&d),
@@ -157,7 +162,7 @@ impl Community {
             "oldVersion": p.old_version_since != 0, "oldVersionSince": nz(p.old_version_since),
             "friendSince": nz(p.friend_since), "lastContact": nz(p.last_contact), "lastSyncOk": nz(p.last_sync_ok),
             "lastError": p.last_error, "nextTry": nz(p.next_try), "shared": shared, "note": p.note,
-            "invitedAt": nz(p.invited_at),
+            "invitedAt": nz(p.invited_at), "manualEndpoints": p.manual_endpoints,
         })
     }
 

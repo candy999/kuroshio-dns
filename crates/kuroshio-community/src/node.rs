@@ -16,6 +16,9 @@ use crate::rules::{self, Action};
 use crate::share::{remote_load, remote_snapshot, RemoteSet, ShareSet};
 use crate::transport::{canonical_ip, Endpoint, Scheme, Timeouts};
 use crate::util::{b64, friend_hash, hex, now_ms, random_bytes, unb64, valid_domain, DAY, HOUR, MINUTE};
+
+/// 這一版的黑潮版本（同步回應的 `ver`，3.6.7；工作區的套件共用同一個版本號）
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -92,6 +95,8 @@ pub(crate) enum Job {
     Identity(String),
     Rotate(String),
     Poke(String, &'static str),
+    /// 好友通知換了位址（已驗證簽名與配對）：網域、對方說的新端點
+    Address(String, Vec<String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -327,8 +332,18 @@ impl Community {
             }
             Job::Rotate(d) => self.send_rotate(&d).await,
             Job::Poke(d, what) => {
-                let _ = self.poke(&d, what).await;
+                let ok = self.poke(&d, what).await;
+                if ok && what == "address" {
+                    let mine = self.my_endpoints();
+                    let mut st = self.lock();
+                    // 送到了：之後再改端點就馬上通知，不用等一小時
+                    st.poke_last.remove(&format!("addr:{d}"));
+                    if let Some(p) = st.store.get_mut(&d) {
+                        p.told_endpoints = mine;
+                    }
+                }
             }
+            Job::Address(d, eps) => self.on_address(&d, eps).await,
         }
     }
 
@@ -692,8 +707,16 @@ impl Community {
             .filter(|e| e.host == domain)
             .collect();
         if v.is_empty() {
-            return Endpoint::defaults(domain, None);
+            v = Endpoint::defaults(domain, None);
         }
+        // 使用者指定、確認過連得到的端點（對方的身分文件沒列出時）：排在同一種管道的最前面
+        let manual: Vec<Endpoint> = p
+            .manual_endpoints
+            .iter()
+            .filter_map(|e| Endpoint::parse(e))
+            .filter(|e| e.host == domain && !v.contains(e))
+            .collect();
+        v.splice(0..0, manual);
         let prefer = p.prefer_channel.as_deref().and_then(Scheme::parse);
         let last = p.channel.as_deref().and_then(Scheme::parse);
         v.sort_by_key(|e| (Some(e.scheme) != prefer, Some(e.scheme) != last, e.scheme.rank()));
@@ -938,6 +961,12 @@ impl Community {
             .await
             .map(|v| v.into_iter().any(|x| canonical_ip(x) == ip))
             .unwrap_or(false);
+        // 3.6.7：長期連不上被自動刪除的好友，用同一把金鑰回來 → 自動恢復（我手動刪除的不算，照樣人工審核）。
+        // 要在比對金鑰之前看：不是好友的紀錄，比對時會直接換成身分文件的金鑰
+        let returning = self.lock().store.get(&from).is_some_and(|p| {
+            let signer = hex(&idn.signer);
+            p.is_lost() && p.active_keys(now).any(|k| k.kid == signer)
+        });
         if let Err(e) = self.reconcile_keys(&from, &idn, now) {
             return Ok(self.relation_reply(&from, &View::of("key-mismatch"), Some(req.req_id), Some(e)));
         }
@@ -978,6 +1007,8 @@ impl Community {
         };
         let my_asn = self.provider.net_ctx().asn;
         let mut rule_name = String::new();
+        // 3.6.7：長期連不上被自動刪除的好友，用同一把金鑰回來 → 自動恢復（我手動刪除的不算，照樣人工審核）
+
         let view = {
             let mut st = self.lock();
             st.last_inbound = Some((from.clone(), now));
@@ -987,6 +1018,14 @@ impl Community {
                     // 邀請碼有效：不套用自動規則，下面直接同意
                     if invited {
                         return Action::Manual;
+                    }
+                    if returning {
+                        rule_name = "長期失聯的好友回來（同一把金鑰）".into();
+                        return if friend_count >= cfg.max_friends {
+                            Action::Manual
+                        } else {
+                            Action::Accept
+                        };
                     }
                     let (a, name) = rules::decide(
                         &cfg.rules,
@@ -1120,6 +1159,8 @@ impl Community {
             isp: self.my_isp(),
             ..self.provider.net_ctx()
         });
+        // 3.6.7：版本給好友（好友卡片顯示，看得出對方有沒有升級）；整個工作區同一個版本號
+        resp.ver = Some(VERSION.to_string());
         if d.unchanged {
             resp.status = "unchanged".into();
             return Ok(self.sealed("sync", to_cbor(&resp)));
@@ -1148,7 +1189,11 @@ impl Community {
             let st = self.lock();
             st.store
                 .get(&head.from)
-                .map(|p| p.rel == Rel::Friend && p.pair_id.is_some() && p.pair_id == pk.pair_id)
+                .map(|p| {
+                    (p.rel == Rel::Friend && p.pair_id.is_some() && p.pair_id == pk.pair_id)
+                        // 3.6.7：我這邊因為長期連不上刪掉、對方還當我是好友：換位址的通知照收（簽名已是已知的金鑰）
+                        || (pk.what == "address" && p.is_lost())
+                })
                 .unwrap_or(false)
         };
         if !ok {
@@ -1159,9 +1204,68 @@ impl Community {
         match pk.what.as_str() {
             "data" | "relation" => self.later(delay, Job::Sync(head.from.clone())),
             "rotate" => self.later(0, Job::Identity(head.from.clone())),
+            "address" => self.later(0, Job::Address(head.from.clone(), pk.endpoints)),
             _ => {}
         }
         quiet
+    }
+
+    /// 好友通知換了位址（3.6.7）。防冒名替換：
+    /// - 通知本身要是好友現在的金鑰簽的、配對編號相符（`on_poke` 已驗證）；
+    /// - 新端點的主機必須是同一個網域；
+    /// - 從新端點重新讀身分文件，簽名的金鑰必須是已知的金鑰，才換成身分文件寫的端點
+    pub(crate) async fn on_address(&self, domain: &str, eps: Vec<String>) {
+        let cands: Vec<Endpoint> = eps
+            .iter()
+            .filter_map(|e| Endpoint::parse(e))
+            .filter(|e| e.host == domain)
+            .take(6)
+            .collect();
+        if cands.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.lock();
+            let same = st.store.get(domain).is_some_and(|p| p.endpoints == eps);
+            if same || !st.busy.insert(format!("addr:{domain}")) {
+                return;
+            }
+        }
+        let got = self.fetch_identity(domain, cands, false, true).await;
+        let now = now_ms();
+        let mut st = self.lock();
+        st.busy.remove(&format!("addr:{domain}"));
+        let idn = match got {
+            Ok(x) => x,
+            Err(e) => {
+                debug!("社群：{domain} 通知的新位址讀不到身分文件：{e}");
+                return;
+            }
+        };
+        let signer = hex(&idn.signer);
+        let Some(p) = st.store.get_mut(domain).filter(|p| p.rel == Rel::Friend || p.is_lost()) else {
+            return;
+        };
+        if !p.active_keys(now).any(|k| k.kid == signer) {
+            st.store.event(domain, "不採用新位址", "新位址的身分文件不是已知的金鑰簽的");
+            return;
+        }
+        p.endpoints = idn.endpoints.clone();
+        p.manual_endpoints.retain(|m| !idn.endpoints.contains(m));
+        p.next_try = 0;
+        let friend = p.rel == Rel::Friend;
+        let list = idn.endpoints.join("、");
+        st.store.event(domain, "對方更改通訊位址", &list);
+        drop(st);
+        // 好友 → 馬上同步；長期失聯被自動刪除的 → 用新位址重新送請求（對方還當我是好友，會直接同意）
+        self.later(
+            0,
+            if friend {
+                Job::Sync(domain.to_string())
+            } else {
+                Job::Request(domain.to_string())
+            },
+        );
     }
 
     /// rotate：對方換金鑰（舊金鑰簽名）

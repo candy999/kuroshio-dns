@@ -174,6 +174,7 @@ fn build() -> Vec<Value> {
         pair_id: Some("0123456789abcdef01234567".into()),
         what: "data".into(),
         seq: Some(7),
+        endpoints: vec![],
     };
     out.push(case("poke", "poke", &seal(&k, "poke", to_cbor(&poke), None), "通知有新資料"));
     let rot = RotateBody {

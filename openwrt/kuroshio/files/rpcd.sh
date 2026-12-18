@@ -98,7 +98,7 @@ call)
 		/api/site/regenerate-detail) ;;
 		/api/community/check|/api/community/add|/api/community/accept|/api/community/reject|/api/community/block|/api/community/unblock|/api/community/delete|/api/community/sync) ;;
 		/api/community/invite/refresh|/api/community/invite/use) ;;
-		/api/community/rotate|/api/community/accept-key|/api/community/channel) ;;
+		/api/community/rotate|/api/community/accept-key|/api/community/channel|/api/community/address|/api/community/forget) ;;
 		/api/ddns/desec/captcha|/api/ddns/desec/signup|/api/ddns/desec/signup/check|/api/ddns/desec/signup/apply|/api/ddns/desec/signup/cancel) ;;
 		*) echo '{"ok":false,"error":"不允許的路徑"}'; exit 0 ;;
 		esac

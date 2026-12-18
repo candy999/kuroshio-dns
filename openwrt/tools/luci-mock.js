@@ -459,7 +459,7 @@ function kuroshio(method, args) {
             { priority: 2, alpn: ['dot'], port: 853, dohpath: null, addrs: ['192.168.1.1'] }] };
     case 'action':
         calls.push({ path: args.path, query: args.query || '' });
-        if (/^\/api\/community\/(check|add|accept|reject|block|unblock|delete|sync|rotate|accept-key|channel)$/.test(args.path)) return { ok: true, result: COMMUNITY_ACTION(args.path, args.query) };
+        if (/^\/api\/community\/(check|add|accept|reject|block|unblock|delete|sync|rotate|accept-key|channel|address|forget)$/.test(args.path)) return { ok: true, result: COMMUNITY_ACTION(args.path, args.query) };
         if (args.path === '/api/ddns/update') return wrap('/api/ddns');
         if (/^\/api\/ddns\/desec\//.test(args.path)) return DOWN ? wrap(args.path) : { ok: true, result: DESEC_ACTION(args.path, args.query) };
         if (args.path === '/api/community/invite/refresh') { inviteN++; return wrap('/api/community/invite'); }

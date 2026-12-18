@@ -29,6 +29,9 @@ v2 **不相容** v1。目前只有兩位使用者（兩台路由器），兩邊�
 - 身分文件在三種管道都可以取得（TLS / QUIC 管道用動作 `identity`）。
 - 端點寫法：`https://網域[:埠]`、`dot://網域[:埠]`、`doq://網域[:埠]`。端點的主機名稱一定要等於對方網域（同 v1，避免被指使去連別人）。
 - 選擇順序：依上次成功的管道；失敗時依 DoQ → DoT → HTTPS 輪流嘗試。
+  - 3.6.7：回應不是黑潮的（HTTP 非 200、內容也不是黑潮的信封，例如埠被別的網站接走回 404）也換下一個管道；全部不通時才照這個回應判斷（舊版 v1）。
+  - 3.6.7：全部失敗時錯誤訊息列出每個管道各自的原因（「HTTPS：…；DoT：…；DoQ：…」），以前只留最後一個。
+  - 3.6.7：解析好友網域時，這台判斷「IPv6 現在不能用」也不拿掉 IPv6 位址，排在最後再試（只有 IPv6 連得到的好友）。
 - TLS 一律驗證公開 CA 憑證，SNI = 對方網域。
 - 大小上限：請求 64 KB；回應壓縮後 8 MB、解壓後 32 MB（防壓縮炸彈，邊解邊數）。
 - 逾時：連線 10 秒、整筆 30 秒。
@@ -218,10 +221,14 @@ A（請求者）                                   B（接收者）
 ```
 sync 請求 { t:"sync", from, to, ts, nonce, pairId, epoch?, since? }
 sync 回應 { t:"sync", from, to, ts, nonce, status, epoch, seq, full:bool,
-            ctx:{asn,colo,isp?}, upserts:[記錄…], deletes:[[kind,key]…] }
+            ctx:{asn,colo,isp?}, ver?, upserts:[記錄…], deletes:[[kind,key]…] }
           整個回應 body 用 zstd 壓縮後再簽名（信封多一個欄位 "enc":"zstd"）
 status：ok / unchanged / not-friend / blocked / …（同 relation）
 ```
+
+- `ver`（3.6.7）：回應這一方的黑潮版本（例如 `3.6.7`）。只在同步回應（已經是好友才拿得到），身分文件不放；`ok`、`unchanged` 都帶。
+  收到的一方只留最多 24 個字元的純文字，存在好友的 `info.ver`，好友卡片顯示「版本」；同步成功過卻沒有 `ver` 的是 3.6.6 以前的版本。
+  舊版不送，也不認得這個欄位（沒有 `deny_unknown_fields`，解碼時略過），彼此照常同步。
 
 - `epoch` 與我上次拿到的一樣、而且 `since` 還在對方保留的刪除標記範圍內 → 回增量；否則回完整集合（`full:true`）。
 - `seq` 沒變 → `status:"unchanged"`，回應很小。
@@ -230,12 +237,18 @@ status：ok / unchanged / not-friend / blocked / …（同 relation）
 ### 7.4 通知（poke）
 
 ```
-poke { t:"poke", from, to, ts, nonce, pairId, what:"data"|"relation"|"rotate", seq? }
+poke { t:"poke", from, to, ts, nonce, pairId, what:"data"|"relation"|"rotate"|"address", seq?, endpoints? }
 ```
 
 - 只告訴對方「我這邊有變化」，**不帶資料**；對方在 1–5 分鐘內（隨機）來拉。
 - 發送頻率：每個好友最多每 10 分鐘一次；關係變化（同意、刪除）立即送。
 - 收到不是好友、或 `pairId` 不符的 poke → 忽略，不回應任何資訊。
+- `address`（3.6.7）：我的端點變了（改對外埠號、開關 DoT / DoQ），`endpoints` 帶現在的端點。
+  - 送的一方：每個好友記下上次成功通知的端點（`toldEndpoints`），跟現在的不一樣就送；第一次升級到 3.6.7 會每個好友送一次。送不到的每小時最多再試一次，送到了之後再改就馬上送。
+  - 收的一方：只收 host 是寄件者網域的端點（最多 6 個），從這些端點重新讀身分文件（不用快取），**簽名金鑰必須是已知的金鑰**才把端點換成身分文件寫的；不是的記一筆「不採用新位址」。好友 → 馬上同步。
+  - 我這邊因為長期連不上把對方自動刪掉（沒有墓碑、曾經是好友、沒有封鎖）時，`address` 照收（不看 `pairId`，簽名已經是已知的金鑰），換好端點後用新位址重新送請求。
+  - 舊版不認得 `address` 與 `endpoints`，略過。
+- 長期連不上被自動刪除的好友（同上），之後用同一把金鑰送請求 → 自動同意（事件「長期失聯的好友回來（同一把金鑰）」；好友數到上限時改人工審核）。手動刪除過的照樣人工審核；資料品質太低自動刪的不算失聯（照一般請求處理，避免刪了又加）。紀錄是 `lostAt`（刪除時間）；3.6.6 以前自動刪的沒有，用「最後一次是連線錯誤」判斷。
 
 ### 7.5 互相檢查狀態
 
@@ -302,6 +315,10 @@ poke { t:"poke", from, to, ts, nonce, pairId, what:"data"|"relation"|"rotate", s
 - 新增：
   - `/api/community/rotate`：產生新金鑰並通知好友。
   - `/api/community/accept-key?domain=`：人工接受未經舊金鑰簽名的金鑰變更。
+  - `POST /api/community/address?domain=&address=`（3.6.7）：更改對方的位址。`address` 是一到三個位址（空白或逗號分隔）：埠號（HTTPS）、`網域:埠`、`https://` `dot://` `doq://` 開頭的網址，主機一定要是對方的網域；空白 = 改回身分文件的位址。逐一連過去讀身分文件，好友還要是已知的金鑰，連得到的才存成 `manualEndpoints`（身分文件已經列出的不另外記），都連不上回 `{ok:false, reason:"新位址連不上，沒有儲存：…"}`；存了之後好友立刻同步、不是好友重新送請求，回應就是那個動作的結果，部分位址不通時多 `skipped`。
+  - `POST /api/community/forget?domain=`（3.6.7）：整筆刪掉沒有關係的紀錄（不是好友、沒有進行中的請求、沒有被我封鎖）。
+  - `peers` 每筆多 `manualEndpoints`（3.6.7）。`/api/community/add?domain=網域:埠` 用的埠如果對方身分文件沒列出，也記成 `manualEndpoints`。
+  - 連線順序：手動指定的端點排在同一種管道的最前面。
   - `GET /api/community/invite`：我的邀請碼 `{ok, code, qr（SVG）, createdAt, domain, fingerprint, ready, problems}`；第一次查看時產生密鑰。
   - `POST /api/community/invite/refresh`：重新產生（回應同上），舊的立刻失效。
   - `POST /api/community/invite/use?code=`（或 JSON 內容 `{code}`）：貼上好友的邀請碼。回 `{ok, stage, status, domain, steps:[{step, ok, text}], problems?, reason?}`；`stage` = `format` / `ready` / `self` / `identity` / `fingerprint` / `request` / `sent`（送出了、等對方審核）/ `accepted`。

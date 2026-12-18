@@ -118,10 +118,20 @@ impl Community {
     /// 所以能重做的訊息（sync、relation、poke）每個端點都用新的 nonce 重新簽。
     async fn post_each(&self, domain: &str, action: &str, max_wire: usize, make: impl Fn() -> Envelope) -> Result<Reply> {
         let eps = self.peer_endpoints(domain);
-        let mut last = anyhow!("沒有可用的端點");
+        // 3.6.7：每個管道的錯誤都記下來，全部失敗時一起回報（以前只留最後一個：HTTPS 的埠被別的服務接走、
+        // 憑證不符，卡片上卻只看到 DoT 的「Connection refused」）
+        let mut errs: Vec<String> = Vec::new();
+        // 不是黑潮回的錯誤（例如埠被別的網站接走回 404）：先記著、繼續試下一個管道；都不通才交給呼叫端判斷（舊版 v1）
+        let mut foreign: Option<Reply> = None;
         for ep in eps {
             let env = make();
+            let name = channel_name(ep.scheme);
             match crate::transport::call(&*self.resolver, &ep, action, Some(&env), self.timeouts(max_wire)).await {
+                Ok(r) if r.status != 200 && Envelope::decode(&r.body).is_err() => {
+                    tracing::debug!("社群 {domain} {action} 經 {ep}：HTTP {}，不是黑潮的回應，換下一個管道", r.status);
+                    errs.push(format!("{name}：HTTP {}，不是黑潮的回應", r.status));
+                    foreign.get_or_insert(r);
+                }
                 Ok(r) => {
                     let mut st = self.lock();
                     if let Some(p) = st.store.get_mut(domain) {
@@ -129,13 +139,21 @@ impl Community {
                     }
                     return Ok(r);
                 }
+                // 回應超過上限：對方有回應、只是內容不對，換管道只會再收一次大檔；原樣交給呼叫端記錄
+                Err(e) if e.downcast_ref::<crate::transport::TooLarge>().is_some() => return Err(e),
                 Err(e) => {
                     tracing::debug!("社群 {domain} {action} 經 {ep} 失敗：{e}");
-                    last = e;
+                    errs.push(format!("{name}：{e}"));
                 }
             }
         }
-        Err(last)
+        if let Some(r) = foreign {
+            return Ok(r);
+        }
+        if errs.is_empty() {
+            return Err(anyhow!("沒有可用的端點"));
+        }
+        Err(anyhow!("{}", errs.join("；")))
     }
 
     pub(crate) async fn post(&self, domain: &str, action: &str, body: Vec<u8>, max_wire: usize) -> Result<Reply> {
@@ -314,6 +332,15 @@ impl Community {
             let mut st = self.lock();
             if let Some(p) = st.store.get_mut(domain) {
                 p.endpoints = idn.endpoints.clone();
+                // 使用者指定的埠：身分文件已經列出就不用另外記；沒列出（對方忘了設對外埠號）就記下來，之後都先試它
+                if let Some(port) = port {
+                    let listed = idn.endpoints.iter().filter_map(|e| Endpoint::parse(e)).any(|e| e.port == port);
+                    let mine = format!("https://{domain}:{port}");
+                    if !listed && idn.channel == crate::transport::Scheme::Https && !p.manual_endpoints.contains(&mine) {
+                        p.manual_endpoints = vec![mine];
+                    }
+                }
+                p.manual_endpoints.retain(|m| !idn.endpoints.contains(m));
                 p.info.colo = idn.net.colo.clone();
                 p.info.proto = idn.proto.clone();
                 p.info.caps = idn.caps.clone();
@@ -468,6 +495,86 @@ impl Community {
     }
 
     /// 刪除好友（block = 同時封鎖）；也用來取消送出的請求
+    /// 更改對方的通訊位址（3.6.7）。`input` = 一個或多個位址（空白或逗號分隔，最多 3 個）：
+    /// `8443`（HTTPS 埠）、`網域:8443`、`https://網域:8443`、`dot://網域:8853`、`doq://網域:8853`；空白 = 用對方身分文件寫的位址。
+    /// 先逐一連過去讀身分文件、確認是對方的黑潮（好友還要是已知的金鑰）才儲存；都連不上就不改。
+    /// 好友 → 儲存後立刻同步；不是好友 → 用新位址重新送好友請求
+    pub async fn change_address(&self, domain: &str, input: &str) -> Value {
+        let eps = match parse_address_input(domain, input) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        let (friend, known) = {
+            let st = self.lock();
+            let Some(p) = st.store.get(domain) else {
+                return fail("沒有這個對象");
+            };
+            if p.my_block {
+                return fail("已封鎖，先解除封鎖");
+            }
+            let now = now_ms();
+            let known: Vec<String> = p.active_keys(now).map(|k| k.kid.clone()).collect();
+            (p.rel == Rel::Friend, known)
+        };
+        let mut ok: Vec<Endpoint> = Vec::new();
+        let mut errs: Vec<String> = Vec::new();
+        let mut doc: Option<PeerIdentity> = None;
+        for ep in &eps {
+            match self.fetch_identity(domain, vec![ep.clone()], false, true).await {
+                Ok(idn) if friend && !known.is_empty() && !known.contains(&hex(&idn.signer)) => {
+                    errs.push(format!("{ep}：身分文件的金鑰跟記住的不一樣"));
+                }
+                Ok(idn) => {
+                    ok.push(ep.clone());
+                    doc.get_or_insert(idn);
+                }
+                Err(e) => errs.push(format!("{ep}：{e}")),
+            }
+        }
+        if !eps.is_empty() && ok.is_empty() {
+            return fail(format!("新位址連不上，沒有儲存：{}", errs.join("；")));
+        }
+        {
+            let mut st = self.lock();
+            let Some(p) = st.store.get_mut(domain) else {
+                return fail("沒有這個對象");
+            };
+            if let Some(idn) = &doc {
+                p.endpoints = idn.endpoints.clone();
+            }
+            let listed = p.endpoints.clone();
+            p.manual_endpoints = ok.iter().map(|e| e.to_string()).filter(|e| !listed.contains(e)).collect();
+            p.next_try = 0;
+            let what = if eps.is_empty() {
+                "改回對方身分文件的位址".to_string()
+            } else {
+                ok.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("、")
+            };
+            st.store.event(domain, "更改通訊位址", &what);
+        }
+        let mut r = if friend {
+            self.sync_peer(domain).await
+        } else {
+            self.send_request(domain, true).await
+        };
+        if !errs.is_empty() {
+            r["skipped"] = json!(errs);
+        }
+        r
+    }
+
+    /// 整筆刪掉沒有關係的紀錄（好友、請求中、我封鎖的不行，要先刪除或解除封鎖）
+    pub fn forget(&self, domain: &str) -> Value {
+        let mut st = self.lock();
+        if !st.store.forget(domain) {
+            return fail("只能刪除沒有好友關係、也沒有封鎖的紀錄");
+        }
+        st.remote.remove(domain);
+        st.id_cache.remove(domain);
+        tracing::info!("社群：刪除 {domain} 的紀錄");
+        json!({ "ok": true })
+    }
+
     pub async fn remove_friend(&self, domain: &str, block: bool) -> Value {
         let now = now_ms();
         let old = {
@@ -617,7 +724,13 @@ impl Community {
                     return out;
                 }
                 "unchanged" => {
-                    self.lock().store.note_success(domain, now);
+                    let mut st = self.lock();
+                    st.store.note_success(domain, now);
+                    // 3.6.7：資料沒變動也更新對方的版本（對方升級後第一次同步多半是「沒變動」）
+                    if let Some(p) = st.store.get_mut(domain) {
+                        p.info.ver = peer_version(&resp);
+                    }
+                    drop(st);
                     return json!({ "ok": true, "status": "unchanged" });
                 }
                 other => {
@@ -692,6 +805,7 @@ impl Community {
                 c.isp = None;
             }
         }
+        let ver = peer_version(&resp);
         // 全部好友的資料合計有上限（跟著記憶體縮放），每個好友平分；滿了之後新的記錄不收（舊的照常更新），
         // 等記錄過期或對方下次給完整集合時自己恢復
         let budget = crate::share::friend_budget(crate::share::record_budget(cfg.max_plain_bytes()), st.store.friends().count());
@@ -775,6 +889,8 @@ impl Community {
         // 品質分數：格式錯誤算 invalid；被暫停的 kind 只放一小批
         let p = st.store.get_mut(domain).unwrap();
         p.info.isp = resp.ctx.as_ref().and_then(|c| c.isp.clone());
+        // 3.6.7：對方的版本（對方給的文字，只留短的一段純文字；沒給的是舊版）
+        p.info.ver = ver;
         for (k, n) in &invalid {
             score::entry(&mut p.score, *k).add(Outcome::Invalid, *n, now);
         }
@@ -907,6 +1023,7 @@ impl Community {
             pair_id: Some(pair_id),
             what: what.to_string(),
             seq: (what == "data").then_some(seq),
+            endpoints: if what == "address" { self.my_endpoints() } else { vec![] },
         };
         self.post_fresh(domain, "poke", MAX_REQUEST, || {
             let mut b = body.clone();
@@ -1101,6 +1218,34 @@ impl Community {
                 self.later(0, Job::Poke(d, "data"));
             }
         }
+        // 3.6.7：我的端點跟上次告訴好友的不一樣（改了對外埠號、開關 DoT / DoQ）→ 通知好友；
+        // 送不到的好友每小時最多再試一次
+        let mine = self.my_endpoints();
+        if !mine.is_empty() {
+            let tell: Vec<String> = {
+                let mut st = self.lock();
+                let list: Vec<String> = st
+                    .store
+                    .friends()
+                    .filter(|p| p.told_endpoints != mine)
+                    .map(|p| p.domain.clone())
+                    .collect();
+                list.into_iter()
+                    .filter(|d| {
+                        let k = format!("addr:{d}");
+                        let last = st.poke_last.get(&k).copied().unwrap_or(0);
+                        let go = last == 0 || now.saturating_sub(last) >= HOUR;
+                        if go {
+                            st.poke_last.insert(k, now);
+                        }
+                        go
+                    })
+                    .collect()
+            };
+            for d in tell {
+                self.later(0, Job::Poke(d, "address"));
+            }
+        }
         let due: Vec<(String, Rel)> = {
             let st = self.lock();
             st.store
@@ -1168,6 +1313,11 @@ impl Community {
         for (d, k, s) in drop_peers {
             st.store
                 .remove(&d, false, &format!("{} 資料品質 {:.0}% 太低", k.as_str(), s * 100.0), now);
+            // 資料品質太低刪的不是「失聯」：對方回來照一般請求處理，不自動恢復（不然會刪了又加、加了又刪）
+            if let Some(p) = st.store.get_mut(&d) {
+                p.lost_at = 0;
+                p.last_error = None;
+            }
             st.remote.remove(&d);
         }
         for r in st.remote.values_mut() {
@@ -1196,6 +1346,58 @@ fn remote_seq(st: &State, domain: &str) -> u64 {
 pub(crate) fn p_block(st: &mut State, domain: &str, why: &str) {
     st.store.block(domain, why);
     st.remote.remove(domain);
+}
+
+/// 管道在錯誤訊息裡的名稱
+fn channel_name(s: crate::transport::Scheme) -> &'static str {
+    match s {
+        crate::transport::Scheme::Https => "HTTPS",
+        crate::transport::Scheme::Dot => "DoT",
+        crate::transport::Scheme::Doq => "DoQ",
+    }
+}
+
+/// 對方在同步回應裡給的黑潮版本（3.6.7）：對方給的文字，只留短的一段純文字；沒給的（3.6.6 以前）是 `None`
+fn peer_version(resp: &SyncResponse) -> Option<String> {
+    resp.ver.as_deref().map(|v| crate::util::clean(v, 24)).filter(|v| !v.is_empty())
+}
+
+/// 「更改位址」的輸入：空白、逗號、頓號分隔，最多 3 個；只填埠號或「網域:埠」= HTTPS。主機一定要是對方的網域
+pub(crate) fn parse_address_input(domain: &str, input: &str) -> std::result::Result<Vec<Endpoint>, String> {
+    let mut out: Vec<Endpoint> = Vec::new();
+    for item in input
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '，' || c == '、')
+        .filter(|s| !s.is_empty())
+    {
+        let item = item.trim().to_ascii_lowercase();
+        let e = if item.contains("://") {
+            Endpoint::parse(&item)
+        } else if let Ok(port) = item.parse::<u16>() {
+            (port > 0).then(|| Endpoint {
+                scheme: crate::transport::Scheme::Https,
+                host: domain.to_string(),
+                port,
+            })
+        } else {
+            Endpoint::parse(&format!("https://{item}"))
+        };
+        let Some(e) = e else {
+            return Err(format!(
+                "看不懂「{}」：填埠號（例如 8443）或 https:// dot:// doq:// 開頭的位址",
+                crate::util::clean(&item, 64)
+            ));
+        };
+        if e.host != domain {
+            return Err(format!("位址的主機要是 {domain}，不能換成別的網域"));
+        }
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    if out.len() > 3 {
+        return Err("最多填 3 個位址（HTTPS、DoT、DoQ 各一個）".into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -999,7 +999,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             { domain: 'in.example.net', rel: 'in', info: { asn: 3462, colo: 'TPE', rttMs: 12, jitterMs: 2, lossPct: 0 }, stats: {}, fingerprint: 'AB:CD:EF:01:23:45:67:89:AB:CD' },
             { domain: 'in2.example.net', rel: 'in', info: { asn: 17421, colo: 'KHH' }, stats: {} },
             { domain: 'friend.example.com', rel: 'friend', channel: 'doq', invitedAt: now - 86400000, friendSince: now - 86400000, lastSyncOk: now - 60000,
-                info: { asn: 4780, colo: 'TPE', rttMs: 25, jitterMs: 3, lossPct: 1 }, stats: { offered: 120, invalid: 2, tried: 40, ok: 38, fail: 2 },
+                info: { isp: 'cht', colo: 'TPE', ver: '3.6.7', rttMs: 25, jitterMs: 3, lossPct: 1 }, stats: { offered: 120, invalid: 2, tried: 40, ok: 38, fail: 2 },
                 scores: { node: { score: 0.9, ok: 9, fail: 0, invalid: 0 }, site: { score: 0.95, ok: 38, fail: 2, invalid: 0 } } },
             { domain: 'keys.example.org', rel: 'friend', channel: 'https', preferChannel: 'https', lastError: '連線逾時（對方回應 500 ' + XSS + '）', pendingKey: { kid: 'aa', fingerprint: '11:22:33' }, stats: {},
                 info: { asn: 9924, colo: XSS } },
@@ -1015,12 +1015,14 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             if (name === 'events') return json([{ at: now, domain: 'friend.example.com', type: '成為好友', detail: '透過邀請碼加入' }, { at: now - 1000, domain: 'in.example.net', type: '收到請求', detail: '' },
                 { at: now - 2000, domain: 'keys.example.org', type: '同步失敗', detail: XSS }]);
             if (r.request().method() !== 'POST' || name === 'check' || name.startsWith('invite')) return r.continue();
-            posted.push({ name, domain: d, block: u.searchParams.get('block'), channel: u.searchParams.get('channel'), method: r.request().method() });
+            posted.push({ name, domain: d, block: u.searchParams.get('block'), channel: u.searchParams.get('channel'), address: u.searchParams.get('address'), method: r.request().method() });
             const p = peers.find(x => x.domain === d);
             if (name === 'accept' && p) p.rel = 'friend';
             else if (name === 'reject' && p) { p.rel = 'none'; p.rejectedUntil = now + 7 * 86400000; }
             else if (name === 'delete' && p) peers = peers.filter(x => x !== p);
             else if (name === 'unblock' && p) p.myBlock = false;
+            else if (name === 'forget' && p) peers = peers.filter(x => x !== p);
+            else if (name === 'address' && p) p.manualEndpoints = u.searchParams.get('address') ? ['https://' + d + ':' + u.searchParams.get('address')] : [];
             else if (name === 'channel' && p) p.preferChannel = u.searchParams.get('channel') === 'auto' ? null : u.searchParams.get('channel');
             else if (name === 'add' && d === 'xss.example.com') return json({ ok: false, reason: '對方回應 403 ' + XSS });
             else if (name === 'add') peers.push({ domain: d, rel: 'out', stats: {} });
@@ -1032,9 +1034,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.waitForSelector(card('friend.example.com'), { timeout: 10000 }).catch(() => {});
         check(await page.locator('#community-peers .cm-peer').count() === 6, '好友與請求：每個對象一張卡片', String(await page.locator('#community-peers .cm-peer').count()));
         const fr = await page.textContent(card('friend.example.com')).catch(() => '');
-        check(/好友/.test(fr) && /AS4780 · TPE/.test(fr) && /25 ms（抖動 3、掉包 1%）/.test(fr) && /DoQ/.test(fr) && /透過邀請碼/.test(fr) && /95%（38\/40）/.test(fr)
-            && /120 \/ 違規 2/.test(fr) && /節點池 90%/.test(fr) && /網站驗證 95%/.test(fr), '好友：狀態、業者 · 機房、連線品質、管道、邀請碼加入、命中率、提供筆數、資料品質', fr);
-        check(/待我審核/.test(await page.textContent(card('in.example.net'))) && /AS3462 · TPE/.test(await page.textContent(card('in.example.net'))), '待我審核的請求');
+        check(/好友/.test(fr) && /業者AS3462（中華電信）機房TPE版本3\.6\.7/.test(fr) && /25 ms（抖動 3、掉包 1%）/.test(fr) && /DoQ/.test(fr) && /透過邀請碼/.test(fr) && /95%（38\/40）/.test(fr)
+            && /120 \/ 違規 2/.test(fr) && /節點池 90%/.test(fr) && /網站驗證 95%/.test(fr), '好友：狀態、業者（ISP 群組換成主要 AS 號碼與業者名稱）、機房、版本、連線品質、管道、邀請碼加入、命中率、提供筆數、資料品質', fr);
+        // 3.6.7：沒有業者資料時不顯示這一列（以前一直是「-」）
+        const outCard = await page.textContent(card('out.example.org')).catch(() => '');
+        check(outCard !== '' && !/業者|機房|版本/.test(outCard), '好友：沒有資料時不顯示「業者」「機房」「版本」', outCard);
+        check(/待我審核/.test(await page.textContent(card('in.example.net'))) && /業者AS3462（中華電信）機房TPE/.test(await page.textContent(card('in.example.net'))), '待我審核的請求');
         check(/等待對方同意/.test(await page.textContent(card('out.example.org'))) && /已封鎖/.test(await page.textContent(card('blocked.example.net'))), '等待對方同意、已封鎖');
         const kc = await page.textContent(card('keys.example.org'));
         check(/連線逾時/.test(kc) && /沒有用舊金鑰簽名/.test(kc) && /指定 HTTPS/.test(kc), '最後錯誤、待確認的新金鑰、指定的管道', kc);
@@ -1095,6 +1100,16 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.click(`${card('blocked.example.net')} button:has-text("解除封鎖")`);
         await page.waitForFunction(s => !/已封鎖/.test(document.querySelector(s).textContent), card('blocked.example.net'), { timeout: 5000 }).catch(() => {});
         check(lastPost().name === 'unblock' && await page.locator(`${card('blocked.example.net')} button:has-text("加好友")`).count() === 1, '解除封鎖後可以再加好友', JSON.stringify(lastPost()));
+        // 3.6.7：沒有關係的紀錄可以更改位址（之後「加好友」帶上埠號）、整筆刪除
+        page.once('dialog', dl => dl.accept('8443'));
+        await page.click(`${card('blocked.example.net')} button:has-text("更改位址")`);
+        await page.waitForTimeout(300);
+        check(lastPost().name === 'address' && lastPost().domain === 'blocked.example.net' && lastPost().address === '8443', '更改位址：送出網域與位址', JSON.stringify(lastPost()));
+        check(/位址https:\/\/blocked\.example\.net:8443（手動）/.test(await page.textContent(card('blocked.example.net'))), '更改位址後卡片顯示手動指定的位址', await page.textContent(card('blocked.example.net')));
+        page.once('dialog', dl => dl.accept());
+        await page.click(`${card('blocked.example.net')} button:has-text("刪除紀錄")`);
+        await page.waitForFunction(s => !document.querySelector(s), card('blocked.example.net'), { timeout: 5000 }).catch(() => {});
+        check(lastPost().name === 'forget' && await page.locator(card('blocked.example.net')).count() === 0, '刪除紀錄：確認後整筆刪掉', JSON.stringify(lastPost()));
         await page.fill('#community-add-input', 'new.example.com');
         await page.press('#community-add-input', 'Enter');
         await page.waitForSelector(card('new.example.com'), { timeout: 5000 }).catch(() => {});

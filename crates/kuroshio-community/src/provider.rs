@@ -166,8 +166,11 @@ impl Resolver for PublicResolver {
     fn lookup<'a>(&'a self, host: &'a str) -> BoxFut<'a, Result<Vec<IpAddr>>> {
         // 好友的網域是對方給的：只連公開網路上的位址（不讓別人叫這台機器去連本機 / 區網）
         Box::pin(async move {
-            let all = kuroshio_net::tls::resolve_host(host).await?;
-            let ips: Vec<IpAddr> = all.into_iter().filter(|ip| crate::transport::is_public_ip(*ip)).collect();
+            // 3.6.7：IPv6 不拿掉，排在後面。以前用 `resolve_host`：這台判斷「IPv6 現在不能用」（沒有 IPv6 路由、
+            // 剛連失敗幾次在退避中）時直接拿掉好友的 IPv6 位址，只有 IPv6 連得到的好友（IPv4 的埠沒開、在 CGNAT 後面）
+            // 就一直是 IPv4 的「Connection refused」。現在照順序試（transport 一個一個連），能用的先、IPv6 最後再試一次
+            let all = kuroshio_net::tls::resolve_host_unfiltered(host).await?;
+            let ips = peer_addr_order(all, crate::transport::is_public_ip, kuroshio_net::path::addr_usable);
             if ips.is_empty() {
                 anyhow::bail!("{host} 解析到的不是公開網路上的位址");
             }
@@ -177,6 +180,14 @@ impl Resolver for PublicResolver {
     fn txt<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<Vec<String>>> {
         Box::pin(kuroshio_net::tls::lookup_txt(name))
     }
+}
+
+/// 好友位址的連線順序（3.6.7）：只留公開網路上的位址（`public`）；這台現在能用的（`usable`）先，其他（判斷 IPv6 不能用時的
+/// IPv6）排在最後、不拿掉。各組裡的順序不變
+pub fn peer_addr_order(all: Vec<IpAddr>, public: impl Fn(IpAddr) -> bool, usable: impl Fn(IpAddr) -> bool) -> Vec<IpAddr> {
+    let (mut ips, later): (Vec<IpAddr>, Vec<IpAddr>) = all.into_iter().filter(|ip| public(*ip)).partition(|ip| usable(*ip));
+    ips.extend(later);
+    ips
 }
 
 /// 固定對照表（測試、或使用者指定的 hosts）：查不到的回錯誤，不會退回公共 DNS
@@ -212,5 +223,28 @@ impl Resolver for StaticResolver {
             .cloned()
             .unwrap_or_default();
         Box::pin(async move { Ok(r) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 3.6.7：判斷 IPv6 不能用時，好友的 IPv6 位址排在最後、不拿掉（只有 IPv6 連得到的好友才連得上）
+    #[test]
+    fn peer_v6_is_kept_last_when_v6_looks_unusable() {
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        let lan: IpAddr = "192.168.1.2".parse().unwrap();
+        // 文件用的位址不算公開網路，這裡用「不是區網」代替
+        let public = |ip: IpAddr| ip != lan;
+        let no_v6 = |ip: IpAddr| ip.is_ipv4();
+        assert_eq!(
+            peer_addr_order(vec![v6, v4, lan], public, no_v6),
+            vec![v4, v6],
+            "區網位址不連；IPv6 留著排最後"
+        );
+        assert_eq!(peer_addr_order(vec![v4, v6], public, |_| true), vec![v4, v6], "都能用時順序不變");
+        assert!(peer_addr_order(vec![lan], crate::transport::is_public_ip, |_| true).is_empty());
     }
 }

@@ -1626,6 +1626,8 @@ mod tests {
             "/api/community/add",
             "/api/community/accept",
             "/api/community/delete",
+            "/api/community/address",
+            "/api/community/forget",
             "/api/community/rotate",
             "/api/community/accept-key",
             "/api/community/check",

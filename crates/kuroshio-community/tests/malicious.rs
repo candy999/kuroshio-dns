@@ -156,6 +156,7 @@ async fn malicious_inputs() {
         pair_id: Some("nope".into()),
         what: "data".into(),
         seq: None,
+        endpoints: vec![],
     });
     assert_eq!(
         send(&r, &n, Scheme::Dot, "poke", &u.c.seal_envelope("poke", poke, None))
