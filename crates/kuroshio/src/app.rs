@@ -1850,6 +1850,7 @@ impl AppState {
             "arch": self.info.arch,
             "aes": self.info.aes,
             "persist": persist,
+            "workerLag": crate::lagwatch::json(),
         })
     }
 }
@@ -2941,6 +2942,28 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     }
     if governor_on || get(cfg, "system.memoryWatchdog").and_then(Value::as_bool).unwrap_or(true) {
         spawn_monitor(reserve.clone(), memgov.clone(), cdn.clone());
+    }
+    // 3.6.7：工作執行緒延遲 1 秒以上記一次（CR6608 第五輪分不出停頓是不是工作執行緒被佔住）
+    crate::lagwatch::spawn();
+    {
+        let r = Arc::downgrade(&resolver);
+        crate::lagwatch::set_context(move || {
+            let tasks = tokio::runtime::Handle::try_current()
+                .map(|h| h.metrics().num_alive_tasks())
+                .unwrap_or(0);
+            match r.upgrade() {
+                Some(r) => {
+                    let j = r.jobs_json();
+                    format!(
+                        "（正在問上游的工作 {}，上限 {}；記憶體 {}；進行中的工作 {tasks}）",
+                        j["running"],
+                        j["cap"],
+                        j["pressure"].as_str().unwrap_or("")
+                    )
+                }
+                None => format!("（進行中的工作 {tasks}）"),
+            }
+        });
     }
     let encrypted = start_encrypted(cfg, &resolver, &base_dir).await;
     let scheduler = Some(start_scheduler(cfg, &persister, &base_dir, cdn.as_ref(), Some(&access)));

@@ -2210,7 +2210,11 @@ async fn evict_cdn(
         crate::app::yield_cdn_for_pending_locked(&p, Some(&cdn), &sources, None, false);
         let t_stage = t0.elapsed();
         let mut pg = p.lock().unwrap();
-        let wrote = pg.flush_all(crate::persist::now_secs())?;
+        // 3.6.7：只寫在記憶體裡最大的幾片（最多 EVICT_WRITE_SHARDS 片），其他有變動的檔照平常的節奏寫。
+        // 以前全部寫出：洪水中新網域分散到每一片，幾乎每片都有變動，CR6608 上一次寫 258 份要 33 秒，
+        // 只移出 512 KB 也一樣；這段期間拿著快照寫入器，狀態頁讀不到寫入狀態
+        let (only, left) = pick_shards_to_write(&cdn.shard_lens(), |f| pg.is_pending(f), EVICT_WRITE_SHARDS);
+        let wrote = pg.flush_only(crate::persist::now_secs(), &only)?;
         let t_write = t0.elapsed();
         let r = cdn.evict_coldest(target, protect_ms, &|rel| !pg.is_pending(rel));
         drop(pg);
@@ -2218,8 +2222,13 @@ async fn evict_cdn(
         // 3.6.1：寫分片（序列化、壓縮）與移出的暫存在這條執行緒上放掉，做完整理一次
         crate::allocator::collect_thread("移出 CDN 冷資料");
         let s = |d: std::time::Duration| format!("{:.1}", d.as_secs_f64());
+        let left = if left > 0 {
+            format!("（另 {left} 片照平常寫）")
+        } else {
+            String::new()
+        };
         let timing = format!(
-            "登記 {} 秒、寫出 {wrote} 份 {} 秒、移出 {} 秒、整理 {} 秒",
+            "登記 {} 秒、寫出 {wrote} 份 {} 秒{left}、移出 {} 秒、整理 {} 秒",
             s(t_stage),
             s(t_write - t_stage),
             s(t_evict - t_write),
@@ -2228,6 +2237,25 @@ async fn evict_cdn(
         Ok((r, timing))
     })
     .await?
+}
+
+/// 移出 CDN 冷資料時一次最多寫幾片（3.6.7）。CR6608 洪水中每片約 0.13 秒，32 片約 4 秒；
+/// 不夠的下一次移出（記憶體控制照距離再來）時再寫別的片
+pub const EVICT_WRITE_SHARDS: usize = 32;
+
+/// 從有變動（`pending`）的分片裡挑記憶體裡筆數最多的 `max` 片來寫；回傳（要寫的檔名，沒挑到、留給平常寫的片數）。
+/// 沒變動的分片本來就在磁碟上，不用寫也能移出
+fn pick_shards_to_write(lens: &[usize], pending: impl Fn(&str) -> bool, max: usize) -> (std::collections::HashSet<String>, usize) {
+    let n = lens.len();
+    let mut c: Vec<(usize, String)> = (0..n)
+        .map(|i| (lens[i], kuroshio_cdn::db::shard_file(n, i)))
+        .filter(|(_, f)| pending(f))
+        .collect();
+    // 筆數多的先；一樣多的照片號，結果固定
+    c.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let left = c.len().saturating_sub(max);
+    c.truncate(max);
+    (c.into_iter().map(|(_, f)| f).collect(), left)
 }
 
 /// 最近這麼久以內出現過的網域不移出（3.5.1 G1；剛查過、剛驗證完的很可能馬上又用到）
@@ -2643,6 +2671,24 @@ impl Step for ProtectedStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.6.7：移出冷資料時只寫有變動、記憶體裡最大的幾片；沒挑到的數出來寫進日誌
+    #[test]
+    fn evict_writes_only_the_largest_changed_shards() {
+        let n = 8;
+        let lens = [5, 90, 40, 0, 70, 70, 10, 30];
+        let f = |i| kuroshio_cdn::db::shard_file(n, i);
+        let pending: std::collections::HashSet<String> = [1, 2, 3, 4, 5, 6].into_iter().map(f).collect();
+        let (only, left) = pick_shards_to_write(&lens, |x| pending.contains(x), 3);
+        // 有變動的是 1、2、3、4、5、6；最大的三片：1（90）、4 和 5（70）。7（30）沒變動，不用寫
+        let want: std::collections::HashSet<String> = [1, 4, 5].into_iter().map(f).collect();
+        assert_eq!(only, want);
+        assert_eq!(left, 3);
+        let (all, left) = pick_shards_to_write(&lens, |x| pending.contains(x), EVICT_WRITE_SHARDS);
+        assert_eq!((all.len(), left), (6, 0), "沒超過上限就全寫");
+        let (none, left) = pick_shards_to_write(&lens, |_| false, 3);
+        assert!(none.is_empty() && left == 0);
+    }
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// 3.5.0 J3：同一段於事無補裡讀數掉回保留量以下好幾次，「缺口是其他程式造成」只寫一次；離開後再進入才重新寫

@@ -656,12 +656,18 @@ impl Persister {
 
     /// 定時呼叫：到了間隔、而且今天的寫入量還沒超過節奏目標的才寫；到了最久未存上限的一定寫
     pub fn flush(&mut self, now: u64) -> std::io::Result<usize> {
-        self.flush_inner(now, false, false, None).map(|x| x.0)
+        self.flush_inner(now, false, false, None, None).map(|x| x.0)
+    }
+
+    /// 只把 `only` 裡有變動的檔寫出（不管間隔與每日額度），回傳寫了幾份。其他檔照平常的節奏寫。
+    /// 記憶體控制移出 CDN 冷資料用（3.6.7）：只寫這一次要移出的分片，不必等所有有變動的檔都寫完
+    pub fn flush_only(&mut self, now: u64, only: &std::collections::HashSet<String>) -> std::io::Result<usize> {
+        self.flush_inner(now, true, false, None, Some(only)).map(|x| x.0)
     }
 
     /// 關機時：有變動的全部寫出
     pub fn flush_all(&mut self, now: u64) -> std::io::Result<usize> {
-        self.flush_inner(now, true, false, None).map(|x| x.0)
+        self.flush_inner(now, true, false, None, None).map(|x| x.0)
     }
 
     /// 關機：有變動的全部寫出，回傳（寫了幾份, 磁碟上一共幾 bytes）。
@@ -677,12 +683,12 @@ impl Persister {
     pub fn flush_for_shutdown_within(&mut self, now: u64, budget: std::time::Duration) -> std::io::Result<(usize, u64)> {
         // 先寫暫存檔、最後一起落地（batch）只在 Unix：Windows 沒有 syncfs，暫存檔要各自 FlushFileBuffers。
         // 小檔先寫與時間上限兩邊都要（3.4.2 Windows 實測：以前只有 Unix 有，Windows 照名稱一份一份寫、沒有上限）
-        self.flush_inner(now, true, cfg!(unix), Some(budget))
+        self.flush_inner(now, true, cfg!(unix), Some(budget), None)
     }
 
     /// 有變動的全部寫出，回傳（寫了幾份, 磁碟上一共幾 bytes）：管理介面的「立即儲存學習資料」
     pub fn flush_all_counted(&mut self, now: u64) -> std::io::Result<(usize, u64)> {
-        self.flush_inner(now, true, false, None)
+        self.flush_inner(now, true, false, None, None)
     }
 
     /// 估計大小（磁碟上）
@@ -987,7 +993,14 @@ impl Persister {
     }
 
     /// `shutdown` = 關機（小檔先寫，寫到這個時間上限就停）
-    fn flush_inner(&mut self, now: u64, force: bool, batch: bool, shutdown: Option<std::time::Duration>) -> std::io::Result<(usize, u64)> {
+    fn flush_inner(
+        &mut self,
+        now: u64,
+        force: bool,
+        batch: bool,
+        shutdown: Option<std::time::Duration>,
+        only: Option<&std::collections::HashSet<String>>,
+    ) -> std::io::Result<(usize, u64)> {
         self.roll_day(now);
         let interval = effective_interval(&self.policy, self.mem);
         let critical = self.mem.pressure() == Pressure::Critical;
@@ -995,6 +1008,7 @@ impl Persister {
         let mut names: Vec<(bool, bool, u64, String)> = self
             .entries
             .iter()
+            .filter(|(k, _)| only.is_none_or(|o| o.contains(k.as_str())))
             .filter_map(|(k, e)| {
                 let size = if shutdown.is_some() { self.size_estimate(k, e) } else { 0 };
                 e.pending
@@ -1722,6 +1736,25 @@ mod tests {
 
     /// 3.4.2：關機的批次寫入。全部寫好、沒有留下暫存檔；舊格式與被取代的舊檔改名之後才刪；
     /// 小檔排在大檔前面、分片清單在分片之後
+    /// 3.6.7：記憶體控制移出 CDN 冷資料只寫要移出的分片，其他有變動的檔留著照平常寫
+    #[test]
+    fn flush_only_writes_just_the_named_files() {
+        let dir = tmpdir("only");
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 1)); // 每天 1 KB：照樣寫
+        let t = 6_000 * 86400;
+        for n in ["cdn/d1.json", "cdn/d2.json", "jobs.json"] {
+            p.stage_with(n, Snapshot::Bytes(vec![b'a'; 2000]), Opts::default(), t);
+        }
+        let only: std::collections::HashSet<String> = ["cdn/d2.json".to_string(), "cdn/d9.json".to_string()].into();
+        assert_eq!(p.flush_only(t, &only).unwrap(), 1, "沒有登記的名稱不算");
+        assert!(dir.join("cdn/d2.json").exists());
+        assert!(!dir.join("cdn/d1.json").exists() && !dir.join("jobs.json").exists());
+        assert!(!p.is_pending("cdn/d2.json"));
+        assert!(p.is_pending("cdn/d1.json") && p.is_pending("jobs.json"), "其他的還在等寫");
+        assert_eq!(p.flush_all(t).unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn shutdown_batch_flush() {
         let dir = tmpdir("batch");

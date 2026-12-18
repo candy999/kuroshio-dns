@@ -491,7 +491,9 @@ fn install_panic_hook() {
 
 /// `kuroshio run --log-file [檔案]`：沒寫檔名 = 設定檔旁邊的 kuroshio.log（跟 Windows 服務同一個位置）
 fn run_log_file(config: &std::path::Path, arg: Option<Option<PathBuf>>) -> Option<PathBuf> {
+    // 3.6.7：換成完整路徑（Windows 實測：`-c config.json` 時設定頁「存放位置」只顯示 `kuroshio.log`，其他路徑都是完整的）
     arg.map(|p| p.unwrap_or_else(|| config.parent().unwrap_or(std::path::Path::new(".")).join("kuroshio.log")))
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
 }
 
 /// 打開日誌檔（追加）：啟動時超過 5 MB 先改名成 .log.old；儲存空間不足時日誌最先刪（規格 05 第 5.6 節）
@@ -2666,21 +2668,29 @@ mod tests {
             super::Cmd::Run { config, log_file, .. } => super::run_log_file(&config, log_file),
             _ => unreachable!(),
         };
+        let abs = |p: PathBuf| std::path::absolute(p).unwrap();
         let dir = PathBuf::from("srv").join("dns");
         let conf = dir.join("config.json");
         let c = conf.to_str().unwrap();
         assert_eq!(parse(&["kuroshio", "run", "-c", c]), None);
-        assert_eq!(parse(&["kuroshio", "run", "-c", c, "--log-file"]), Some(dir.join("kuroshio.log")));
+        assert_eq!(
+            parse(&["kuroshio", "run", "-c", c, "--log-file"]),
+            Some(abs(dir.join("kuroshio.log")))
+        );
         assert_eq!(
             parse(&["kuroshio", "run", "--log-file", "-c", c]),
-            Some(dir.join("kuroshio.log")),
+            Some(abs(dir.join("kuroshio.log"))),
             "後面接別的參數"
         );
         let other = PathBuf::from("logs").join("k.log");
         assert_eq!(
             parse(&["kuroshio", "run", "-c", c, "--log-file", other.to_str().unwrap()]),
-            Some(other)
+            Some(abs(other))
         );
+        // 3.6.7：設定檔只寫檔名（在目前的資料夾）時，日誌檔也是完整路徑
+        let got = parse(&["kuroshio", "run", "-c", "config.json", "--log-file"]).unwrap();
+        assert!(got.is_absolute(), "{}", got.display());
+        assert_eq!(got, abs(PathBuf::from("kuroshio.log")));
     }
 
     /// QUIC 函式庫的日誌預設只記錯誤（3.5.1 K3 加上 `quinn_udp`：Windows 的 `sendmsg error` 不洗版）

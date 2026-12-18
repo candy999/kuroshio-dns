@@ -27,6 +27,7 @@ pub mod httpsys;
 pub mod iiscert;
 pub mod integration;
 pub mod ipfilter;
+pub mod lagwatch;
 pub mod listenbank;
 pub mod listensock;
 pub mod logring;

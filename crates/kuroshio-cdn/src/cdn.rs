@@ -1591,6 +1591,13 @@ impl Cdn {
         self.yield_space_writing(short, deadline, &[])
     }
 
+    /// 每一片在記憶體裡有幾筆（移出到磁碟的不算）；長度是 [`Cdn::shard_count`]。
+    /// 記憶體控制移出冷資料時先寫最大的幾片用（3.6.7）
+    pub fn shard_lens(&self) -> Vec<usize> {
+        let st = self.state();
+        (0..st.db.shards).map(|i| st.db.domains.shard(i).len()).collect()
+    }
+
     /// 網域資料庫現在有幾片（[`Cdn::yield_space_writing`] 的 `writing` 照這個長度、[`db::shard_file`] 的名稱）
     pub fn shard_count(&self) -> usize {
         self.state().db.shards
