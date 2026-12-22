@@ -16,7 +16,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 /// 檔案位置
@@ -310,6 +310,8 @@ pub struct Cdn {
     bg: Mutex<Bg>,
     pub(crate) verify_sem: Arc<Semaphore>,
     pub(crate) ecs_sem: Arc<Semaphore>,
+    /// 驗證速率被壓低時，ECS 探測再排這一條、一次只過一個（3.6.8，[`Cdn::ecs_permit`]）
+    ecs_slow: Arc<Semaphore>,
     pub(crate) cross_sem: Arc<Semaphore>,
     hints: RwLock<Option<Arc<dyn Hints>>>,
     on_low_pool: RwLock<Option<LowPoolFn>>,
@@ -576,6 +578,7 @@ impl Cdn {
             bg_started: Default::default(),
             bg_done: Default::default(),
             ecs_sem: Arc::new(Semaphore::new(c.ecs.concurrency.max(1))),
+            ecs_slow: Arc::new(Semaphore::new(1)),
             cross_sem: Arc::new(Semaphore::new(c.cross.concurrency.max(1))),
             state: Mutex::new(State {
                 db,
@@ -1730,6 +1733,13 @@ impl Cdn {
         self.bg.lock().unwrap().pace.spread = false;
     }
 
+    /// 測試用：驗證速率直接回到上限（真的要 CPU 低好幾個 10 秒才會慢慢升回去；3.6.8）
+    #[cfg(test)]
+    pub(crate) fn unslow(&self) {
+        let p = &mut self.bg.lock().unwrap().pace;
+        p.rate = p.rmax;
+    }
+
     /// 測試用：取出記錄的背景工作
     pub fn take_tasks(&self) -> Vec<Task> {
         self.bg.lock().unwrap().record.as_mut().map(std::mem::take).unwrap_or_default()
@@ -1846,7 +1856,7 @@ impl Cdn {
                 }
                 rt.spawn(async move {
                     let g = BgSlot(me, Kind::Ecs, name);
-                    let _permit = g.0.ecs_sem.clone().acquire_owned().await;
+                    let _permit = g.0.ecs_permit().await;
                     g.0.ensure_loaded(&g.2);
                     g.0.bg_count(Kind::Ecs, false);
                     g.0.ecs_probe(&g.2, &ips4, &ips6).await;
@@ -1986,6 +1996,19 @@ impl Cdn {
         self.bg.lock().unwrap().deferred
     }
 
+    /// ECS 探測的並行名額。平常最多 `cdn.ecs.concurrency` 個；驗證速率被壓低時（CPU 高或記憶體吃緊）
+    /// 一次只做 1 個，速率回到上限就恢復（3.6.8）。拿到名額的當下才判斷，已經在排的也馬上照新的做
+    pub(crate) async fn ecs_permit(&self) -> (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>) {
+        let p = self.ecs_sem.clone().acquire_owned().await.ok();
+        let slowed = self.bg.lock().unwrap().pace.slowed();
+        let s = if slowed {
+            self.ecs_slow.clone().acquire_owned().await.ok()
+        } else {
+            None
+        };
+        (p, s)
+    }
+
     /// 背景工作中的數量（驗證，ECS，跨 CDN）
     pub fn inflight(&self) -> (usize, usize, usize) {
         let bg = self.bg.lock().unwrap();
@@ -2030,6 +2053,7 @@ impl Cdn {
             "usedLastMin": last,
             "usedThisMin": this,
             "cpuPct": p.cpu,
+            "ecsMax": if p.slowed() { 1 } else { self.cfg.ecs.concurrency.max(1) },
             "waited": self.pace_waited.load(Ordering::Relaxed),
             "capped": p.capped,
             "spaced": p.spaced,

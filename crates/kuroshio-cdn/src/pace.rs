@@ -224,6 +224,12 @@ impl Pace {
         t
     }
 
+    /// 速率正被壓低（CPU 高或記憶體吃緊，還沒回到 `Rmax`）：ECS 探測跟著減量用（3.6.8）。
+    /// 不看 `paced`：那個在新網域很多時也會進入、要連續 5 分鐘安靜才離開，小機器（`cdn.lite`）還永遠算減量
+    pub fn slowed(&self) -> bool {
+        self.rate < self.rmax
+    }
+
     /// 上一分鐘（剛好前一分鐘）用了幾個、這一分鐘到現在用了幾個
     pub fn used(&self, now: u64) -> (u32, u32) {
         let m = minute_of(now);
@@ -428,7 +434,9 @@ mod tests {
     #[test]
     fn pace_drops_to_rmin_under_memory_pressure() {
         let mut p = whole(60);
+        assert!(!p.slowed());
         assert_eq!(p.load(Some(1), false, T0), Some(Transition::Enter));
+        assert!(p.slowed(), "記憶體吃緊：ECS 也減量");
         assert_eq!((p.rate, p.paced), (p.rmin, true), "記憶體壓力：Rmin，不停止驗證");
         // CPU 量不到也一樣
         let mut p = whole(60);

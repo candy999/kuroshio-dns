@@ -688,11 +688,13 @@ D9 實測（D3 單獨運作、每秒 20 個不重複的新網域）：中位 409
 - 這一分鐘有任何一個排不進、或速率低於上限 → 「減量中」：只問過 1 次的網域不排驗證（它的 ECS、延遲量測、跨 CDN 探索也一起不排）；連續 5 分鐘名額都沒用完、速率回到上限才離開。
   進入、離開各一行 INFO。減量中時查詢路徑每分鐘最多一次順便檢查能不能離開（一個原子操作），主程式沒有交 CPU 讀數也會自己恢復。
 - 名額分散放（3.6.8）：有存量上限的權杖桶（GCRA），每 `60 ÷ r` 秒放 1 個、最多存 `max(2, r ÷ 10)` 個，每分鐘的總量照舊不超過 `r`；還沒輪到的不排（下一次查詢再排），算 `spaced`、不算排不進（不進減量）；手動不受影響。以前整格在整分一次放出，CR6608 洪水中每分鐘第 2～8 秒 CPU 尖峰、DNS 劣化 5～16 秒；照「這一分鐘過了多久」放（沒有存量上限）時，安靜後突然忙起來一次放出 20～37 個，劣化 11～13 秒。
+- ECS 探測跟著減量（3.6.8）：`r < Rmax` 時一次只做 1 個，回到 `Rmax` 就恢復 `cdn.ecs.concurrency`（拿到並行名額的當下判斷，已經在排的也馬上照新的做）。不看「減量中」：那個在新網域很多時也會進入，小機器還永遠算減量。
+  CR6608 第十輪對照（同時 4 對 1）：1 個時查詢錯誤與劣化都比較少；CPU 比較低，但幅度在誤差範圍內。
 - 名額的順序（沒有佇列，用「這一分鐘的總用量推到多少為止」實作；固定的分鐘窗，同 3.4.2 的 `lite`）：手動 `POST /api/cdn/verify` 不受限制但算進用量；
   已經有結果、到期重驗的與問過 2 次以上的可以用到 `r`；跨 CDN 探索每次算 1 個，只能推到 `r × 3/4`；只問過 1 次的只在不是減量中時排、只能推到 `r ÷ 2`。
   名額在去重與排隊上限之後才用（同一個網域已經在排、排隊已滿的不用掉名額）。
 - 沒有持久的佇列：排不進的丟掉、下一次查詢再排，壓力解除後不會湧出一波積壓。`cdn.lite` 等於「永遠減量、上限 30」，`liteWaited`／`liteCapped` 照舊累加。
-- 狀態：`/api/status` 的 `cdn.pace`（`enabled`、`lite`、`perMin`、`maxPerMin`、`minPerMin`、`paced`、`usedLastMin`、`usedThisMin`、`cpuPct`、`waited`、`capped`、`spaced`、`since`）、
+- 狀態：`/api/status` 的 `cdn.pace`（`enabled`、`lite`、`perMin`、`maxPerMin`、`minPerMin`、`paced`、`usedLastMin`、`usedThisMin`、`cpuPct`、`ecsMax`、`waited`、`capped`、`spaced`、`since`）、
   `cdn.bg`（`verify`／`ecs`／`cross`／`latency` 各自的 `{ started, done }`：拿到並行名額開始做、正常做完；被取消的不算完成）、
   `findings` 的 `cdn-verify-paced`（小機器永遠在減量，不報）、`/api/cdn/explain` 的 `paced-waiting`。細節見[規格 11 的 F12](11-v3.5.0.md) 與它的實作備註。
 

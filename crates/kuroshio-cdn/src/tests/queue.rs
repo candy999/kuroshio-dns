@@ -58,6 +58,48 @@ fn verify_queue_is_capped_and_slots_return_when_cancelled() {
     });
 }
 
+/// 3.6.8（CR6608 第九、十輪）：驗證速率被壓低時 ECS 一次只做 1 個，恢復後回到原本的上限
+#[tokio::test(start_paused = true)]
+async fn ecs_runs_one_at_a_time_while_slowed() {
+    let c = real(
+        json!({ "lite": true, "ecs": { "concurrency": 4 }, "providers": { "cloudflare": { "enabled": true } } }),
+        "queue-ecs",
+    );
+    let wait = std::time::Duration::from_millis(50);
+    // 現在還能再拿到幾個（最多試 10 個）；拿到的都留著
+    async fn grab(c: &Arc<Cdn>, wait: std::time::Duration) -> Vec<impl Sized> {
+        let mut v = Vec::new();
+        for _ in 0..10 {
+            match tokio::time::timeout(wait, c.ecs_permit()).await {
+                Ok(p) => v.push(p),
+                Err(_) => break,
+            }
+        }
+        v
+    }
+    assert_eq!(c.pace_json()["ecsMax"], 4, "小機器平常不減（`paced` 是 true 也一樣）");
+    assert_eq!(c.pace_json()["paced"], true);
+    let held = grab(&c, wait).await;
+    assert_eq!(held.len(), 4);
+    // 第 5 個在排隊時機器忙起來：前面的做完之後，它跟後面的一次只過一個
+    let c2 = c.clone();
+    let queued = tokio::spawn(async move { c2.ecs_permit().await });
+    tokio::time::sleep(wait).await;
+    c.set_load(Some(90));
+    assert_eq!(c.pace_json()["ecsMax"], 1);
+    drop(held);
+    let first = queued.await.unwrap();
+    assert_eq!(grab(&c, wait).await.len(), 0, "已經有 1 個在做");
+    drop(first);
+    let one = grab(&c, wait).await;
+    assert_eq!(one.len(), 1, "減量，不是關掉");
+    drop(one);
+    // 速率回到上限：回到 4 個
+    c.unslow();
+    assert_eq!(c.pace_json()["ecsMax"], 4);
+    assert_eq!(grab(&c, wait).await.len(), 4);
+}
+
 #[test]
 fn latency_probes_are_capped() {
     let c = real(json!({ "providers": { "cloudflare": { "enabled": true } } }), "queue-lat");
