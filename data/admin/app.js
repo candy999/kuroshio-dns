@@ -204,8 +204,11 @@
 	};
 	function validate(f, s) { return f.validate && VALID[f.validate] ? VALID[f.validate](s) : { val: s }; }
 
-	/** 複製文字到剪貼簿（設定頁在 127.0.0.1，可以用 Clipboard API；不行時退回舊方法） */
-	function copyText(text) {
+	/**
+	 * 複製文字到剪貼簿（設定頁在 127.0.0.1，可以用 Clipboard API；不行時退回舊方法，
+	 * 再不行就跳出已經全選的文字框讓人手動複製）。label = 提示裡的說明（長文字不整段顯示）
+	 */
+	function copyText(text, label) {
 		var legacy = function () {
 			var ta = el('textarea', { class: 'offscreen', readonly: true, 'aria-hidden': 'true' });
 			ta.value = text;
@@ -217,8 +220,34 @@
 			return okc ? Promise.resolve() : Promise.reject(new Error('copy'));
 		};
 		var p = navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).catch(legacy) : legacy();
-		return p.then(function () { toast('已複製：' + text); }, function () { toast('無法複製，請手動選取文字', true); });
+		return p.then(function () {
+			toast(label ? '已複製' + label + '（' + text.length + ' 字）' : text.length > 120 ? '已複製（' + text.length + ' 字）' : '已複製：' + text);
+		}, function () { manualCopy(text); });
 	}
+	/** 瀏覽器不讓網頁複製：跳出已全選的文字框 */
+	function manualCopy(text) {
+		var ta = el('textarea', { readonly: true, rows: 14 });
+		ta.value = text;
+		var box = el('div', { role: 'dialog', 'aria-modal': 'true', class: 'copybox' }, [
+			el('div', { class: 'card' }, [
+				el('p', { text: '這個瀏覽器不讓網頁直接複製：文字已經全選，請按 Ctrl+C（手機長按「複製」）。' }),
+				ta,
+				el('p', {}, [el('button', { type: 'button', class: 'btn small', text: '關閉', onclick: function () { document.body.removeChild(box); } })])
+			])
+		]);
+		document.body.appendChild(box);
+		ta.focus();
+		ta.select();
+	}
+	/** 存成文字檔 */
+	function downloadText(text, name) {
+		var a = el('a', { download: name });
+		a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+		document.body.appendChild(a);
+		a.click();
+		setTimeout(function () { URL.revokeObjectURL(a.href); document.body.removeChild(a); }, 1000);
+	}
+	function stamp() { var d = new Date(), p = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()); }
 
 	var toastTimer;
 	function toast(text, isErr) {
@@ -477,12 +506,29 @@
 		});
 		$('log-refresh').addEventListener('click', refreshLog);
 		$('log-filter').addEventListener('input', showLog);
-		// 查詢紀錄（3.5.0）：暫時開啟／關閉、篩選
-		$('qlog-on').addEventListener('click', function () { api('/api/querylog/enable?minutes=10', { method: 'POST' }).then(refreshQlog); });
-		$('qlog-off').addEventListener('click', function () { api('/api/querylog/enable?minutes=0', { method: 'POST' }).then(refreshQlog); });
+		// 查詢紀錄（3.5.0；3.6.8 時間區間、結果篩選、標記、除錯網址、一鍵複製）
+		$('qlog-on').addEventListener('click', function () { api('/api/querylog/enable?minutes=60', { method: 'POST' }).then(refreshQlog); });
+		$('qlog-off').addEventListener('click', function () { api('/api/querylog/enable?minutes=0', { method: 'POST' }).then(function (r) { if (r.ok && r.data && r.data.message) toast(r.data.message); refreshQlog(); }); });
 		$('qlog-refresh').addEventListener('click', refreshQlog);
-		$('qlog-name').addEventListener('change', refreshQlog);
-		$('qlog-client').addEventListener('change', refreshQlog);
+		['qlog-name', 'qlog-client', 'qlog-result', 'qlog-since', 'qlog-until', 'qlog-mark'].forEach(function (id) { $(id).addEventListener('change', refreshQlog); });
+		[].forEach.call(document.querySelectorAll('[data-qlog-min]'), function (b) {
+			b.addEventListener('click', function () {
+				var m = +b.getAttribute('data-qlog-min');
+				$('qlog-mark').value = '';
+				$('qlog-since').value = m ? toLocalInput(Date.now() - m * 60000) : '';
+				$('qlog-until').value = '';
+				refreshQlog();
+			});
+		});
+		$('qlog-copy').addEventListener('click', function () {
+			if (!qlogLast) return toast('先按「查詢」', true);
+			copyText(core.qlogText(qlogLast.data, qlogLast.opt), '查詢紀錄');
+		});
+		$('qlog-copy-all').addEventListener('click', function () { qlogAll(false); });
+		$('qlog-dl').addEventListener('click', function () { qlogAll(true); });
+		$('mark-add').addEventListener('click', addMark);
+		$('dkey-exp').addEventListener('change', function () { $('dkey-until').hidden = $('dkey-exp').value !== 'until'; });
+		$('dkey-add').addEventListener('click', addDebugKey);
 		var saved = {};
 		try { saved = JSON.parse(store.get(LOG_KEY) || '{}') || {}; } catch (e) { saved = {}; }
 		if (saved.lines) $('log-lines').value = String(saved.lines);
@@ -732,6 +778,12 @@
 			finds.forEach(function (f) {
 				ex.appendChild(el('p', { class: 'msg ' + (f.sev === 'warn' ? 'warn' : 'info') + (f.dim ? ' dim' : ''), text: f.text + '（' + f.meta + '）' }));
 			});
+			// 3.6.8：一鍵複製給 AI
+			ex.appendChild(el('p', {}, el('button', { type: 'button', class: 'btn small', id: 'st-findings-copy', text: '複製發現（給 AI）', onclick: function () {
+				copyText(['黑潮 DNS 狀態的「發現」（版本 ' + (st.version || UI_VERSION) + '，' + fmtTime(Date.now(), 'sec') + '）'].concat(finds.map(function (f) {
+					return '- ' + (f.sev === 'warn' ? '[警告] ' : '') + f.text + '（' + f.meta + '）';
+				})).join('\n'), '發現');
+			} })));
 		}
 		var fresh = Array.isArray(st.freshness) && typeof core.freshnessView === 'function' ? core.freshnessView(st.freshness) : null;
 		if (fresh && fresh.length) {
@@ -2343,13 +2395,20 @@
 		var out = el('pre', { class: 'out', hidden: true });
 		var verdict = el('p', { class: 'verdict', hidden: true });
 		var body = el('div', { class: 'ctl-row' });
-		var card = el('div', { class: 'card tool' + (wide ? ' wide' : ''), id: 'tool-' + id }, [el('h3', { text: title }), desc ? el('p', { text: desc }) : null, body, verdict, out]);
+		// 3.6.8：結果一鍵複製（給 AI 看：工具名稱、版本、時間、結果、詳細內容）
+		var copy = el('button', { type: 'button', class: 'btn small copy-out', text: '複製結果（給 AI）', hidden: true, onclick: function () {
+			var t = ['黑潮 DNS ' + title + '（版本 ' + (S.session && S.session.version || UI_VERSION) + '，' + fmtTime(Date.now(), 'sec') + '）', '結果：' + verdict.textContent];
+			if (!out.hidden) t.push('詳細：', out.textContent);
+			copyText(t.join('\n'), '結果');
+		} });
+		var card = el('div', { class: 'card tool' + (wide ? ' wide' : ''), id: 'tool-' + id }, [el('h3', { text: title }), desc ? el('p', { text: desc }) : null, body, verdict, out, copy]);
 		card.show = function (text, kind, data) {
 			verdict.textContent = text || '';
 			verdict.className = 'verdict ' + (kind || '');
 			verdict.hidden = !text;
 			out.hidden = data === undefined;
 			if (data !== undefined) out.textContent = pretty(data);
+			copy.hidden = !text || /中…$/.test(text);
 		};
 		card.body = body;
 		return card;
@@ -2741,26 +2800,190 @@
 		});
 	}
 	var QLOG_RESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料' };
-	var qlogBusy = false;
+	var QLOG_TYPE = { 1: 'A', 5: 'CNAME', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
+	var qlogBusy = false, qlogLast = null, qlogMarks = [];
+	function p2(n) { return (n < 10 ? '0' : '') + n; }
+	function toLocalInput(ms) {
+		if (!ms) return '';
+		var d = new Date(ms);
+		return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + 'T' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
+	}
+	function fromLocalInput(v) { if (!v) return ''; var t = new Date(v).getTime(); return isNaN(t) ? '' : t; }
+	function qlogMarkOf(id) { for (var i = 0; i < qlogMarks.length; i++) if (String(qlogMarks[i].id) === String(id)) return qlogMarks[i]; return null; }
+	/** 畫面上的篩選條件 → API 參數與 qlogText 的說明 */
+	function qlogQuery(limit) {
+		var q = {
+			limit: limit,
+			name: $('qlog-name').value.trim(),
+			client: $('qlog-client').value.trim(),
+			result: $('qlog-result').value,
+			since: fromLocalInput($('qlog-since').value),
+			until: fromLocalInput($('qlog-until').value),
+			id: $('qlog-mark').value
+		};
+		var m = qlogMarkOf(q.id);
+		var opt = {
+			version: S.session && S.session.version || UI_VERSION, now: Date.now(), tz: -new Date().getTimezoneOffset(),
+			since: q.since || (m ? m.from : undefined), until: q.until || (m ? m.to : undefined),
+			name: q.name, client: q.client, result: q.result,
+			mark: m ? { at: m.at, note: m.note } : null,
+			title: m ? '黑潮 DNS 查詢紀錄：「出問題了」標記（給 AI 除錯用）' : undefined
+		};
+		return { path: (q.id ? '/api/querylog/mark?' : '/api/querylog?') + qs(q), opt: opt };
+	}
+	function qlogAll(dl) {
+		var x = qlogQuery(5000);
+		api(x.path).then(function (r) {
+			if (!r.ok) return toast('讀取失敗：' + errText(r), true);
+			var text = core.qlogText(r.data, x.opt);
+			if (dl) downloadText(text, 'kuroshio-querylog-' + stamp() + '.txt');
+			else copyText(text, '查詢紀錄');
+		});
+	}
+	function qlogStateText(d) {
+		if (!d.enabled) return '沒有開啟（「出問題了」標記也只收得到之後的紀錄）';
+		var t = d.permanent ? '一律保留 ' + d.keepMinutes + ' 分鐘' : '暫時開啟，到 ' + fmtTime(d.until) + ' 自動關閉';
+		t += '：' + (d.size || 0) + ' 筆（最多 ' + (d.capacity || 0) + ' 筆';
+		if (d.shrunk) t += '，記憶體不足暫時從 ' + d.configuredCapacity + ' 筆縮小';
+		t += '）';
+		if (d.oldest) t += '；實際可回看到 ' + fmtTime(d.oldest, 'sec');
+		if (d.dropped) t += '；忙不過來丟掉 ' + d.dropped + ' 筆';
+		return t;
+	}
 	function refreshQlog() {
 		if (qlogBusy) return;
 		qlogBusy = true;
-		var q = { limit: 200 };
-		if ($('qlog-name').value.trim()) q.name = $('qlog-name').value.trim();
-		if ($('qlog-client').value.trim()) q.client = $('qlog-client').value.trim();
-		api('/api/querylog?' + qs(q)).then(function (r) {
+		var x = qlogQuery(200);
+		Promise.all([api(x.path), api('/api/querylog/marks'), api('/api/debug/keys')]).then(function (rs) {
 			qlogBusy = false;
+			var r = rs[0];
 			if (r.status === 401) return;
+			renderMarks(rs[1]);
+			renderDebugKeys(rs[2]);
 			var body = $('qlog-body');
 			body.textContent = '';
 			if (!r.ok) { $('qlog-state').textContent = '讀取失敗：' + errText(r); return; }
 			var d = r.data || {};
-			$('qlog-state').textContent = d.enabled
-				? (d.permanent ? '常開（設定裡打開了）' : '開啟中，到 ' + fmtTime(d.until) + ' 自動關閉') + '：' + (d.size || 0) + ' 筆（最多 ' + (d.capacity || 0) + ' 筆）' + (d.dropped ? '，忙不過來丟掉 ' + d.dropped + ' 筆' : '')
-				: '沒有開啟';
+			qlogLast = { data: d, opt: x.opt };
+			if (!$('qlog-mark').value) $('qlog-state').textContent = qlogStateText(d);
+			$('qlog-on').hidden = !!d.permanent;
+			$('qlog-off').hidden = !!d.permanent || !d.enabled;
+			var n = (d.entries || []).length;
+			$('qlog-count').textContent = n ? '顯示最新 ' + n + ' 筆' + (d.total > n ? '（符合 ' + d.total + ' 筆；複製全部最多 5,000 筆）' : '') : '沒有符合的紀錄';
 			(d.entries || []).forEach(function (e) {
-				body.appendChild(el('tr', {}, [fmtTime(e.at), e.client, e.name, String(e.type), (QLOG_RESULT[e.result] || e.result) + (e.rcode ? '（rcode ' + e.rcode + '）' : ''), e.ms + ' ms', e.source || ''].map(function (x) { return el('td', { text: x }); })));
+				var ans = [].concat(e.answers || []).join(' ');
+				var more = (e.answerCount || 0) - (e.answers || []).length;
+				if (more > 0) ans += ' +' + more;
+				if (e.original) ans += '（原 ' + e.original + '）';
+				if (e.cname) ans += ' CNAME';
+				body.appendChild(el('tr', {}, [
+					fmtTime(e.at, 'sec'), e.count ? '×' + e.count : '', e.client, e.name, QLOG_TYPE[e.type] || String(e.type),
+					(QLOG_RESULT[e.result] || e.result) + (e.rcode ? '（rcode ' + e.rcode + '）' : ''), e.ms + ' ms', ans || '-', e.source || ''
+				].map(function (v) { return el('td', { text: v }); })));
 			});
+		});
+	}
+	function renderMarks(r) {
+		var box = $('mark-list'), sel = $('qlog-mark'), cur = sel.value;
+		box.textContent = '';
+		if (!r || !r.ok) { box.appendChild(el('p', { class: 'muted', text: '讀取標記失敗：' + (r ? errText(r) : '') })); return; }
+		qlogMarks = r.data.marks || [];
+		while (sel.options.length > 1) sel.remove(1);
+		qlogMarks.forEach(function (m) {
+			sel.appendChild(el('option', { value: String(m.id), text: fmtTime(m.at, 'sec') + (m.note ? '「' + m.note + '」' : '') }));
+			box.appendChild(markCard(m));
+		});
+		sel.value = qlogMarkOf(cur) ? cur : '';
+		if (!qlogMarks.length) box.appendChild(el('p', { class: 'muted', text: '目前沒有標記（最多 ' + r.data.max + ' 個，每個最多 ' + r.data.recordsMax + ' 筆）' }));
+	}
+	function markCard(m) {
+		var num = function (v, min, max, label) { return el('input', { type: 'number', min: min, max: max, value: String(v), 'aria-label': label, class: 'num-sm' }); };
+		var before = num(m.before, 0, 120, '前幾分鐘'), after = num(m.after, 0, 120, '後幾分鐘');
+		var keep = num(Math.max(1, Math.round((m.expires - m.at) / 3600000)), 1, 168, '保留幾小時');
+		var note = el('input', { type: 'search', maxlength: '100', value: m.note || '', 'aria-label': '附註' });
+		var grab = function (dl) {
+			api('/api/querylog/mark?' + qs({ id: m.id, limit: 5000 })).then(function (r) {
+				if (!r.ok) return toast('讀取失敗：' + errText(r), true);
+				var text = core.qlogText(r.data, { version: S.session && S.session.version || UI_VERSION, now: Date.now(), tz: -new Date().getTimezoneOffset(), since: m.from, until: m.to, mark: { at: m.at, note: m.note }, title: '黑潮 DNS 查詢紀錄：「出問題了」標記（給 AI 除錯用）' });
+				if (dl) downloadText(text, 'kuroshio-mark-' + stamp() + '.txt'); else copyText(text, '標記的紀錄');
+			});
+		};
+		var flags = [];
+		if (m.active) flags.push('收集中');
+		if (m.cutByCap) flags.push('筆數上限捨棄了兩端');
+		if (m.cutByMemory) flags.push('因記憶體不足縮短');
+		return el('div', { class: 'card mark' }, [
+			el('p', {}, [el('strong', { text: fmtTime(m.at, 'sec') + (m.note ? '「' + m.note + '」' : '') }), flags.length ? ' （' + flags.join('、') + '）' : '']),
+			el('p', { class: 'muted', text: '實際涵蓋 ' + fmtTime(m.from, 'sec') + '～' + fmtTime(m.to, 'sec') + '，' + m.size + ' 筆；' + fmtTime(m.expires) + ' 自動刪除' }),
+			el('div', { class: 'log-ctl' }, [
+				el('button', { type: 'button', class: 'btn small', text: '看紀錄', onclick: function () { $('qlog-mark').value = String(m.id); $('qlog-since').value = ''; $('qlog-until').value = ''; refreshQlog(); } }),
+				el('button', { type: 'button', class: 'btn small', text: '複製（給 AI）', onclick: function () { grab(false); } }),
+				el('button', { type: 'button', class: 'btn small', text: '下載 .txt', onclick: function () { grab(true); } }),
+				el('button', { type: 'button', class: 'btn small danger', text: '刪除', onclick: function () {
+					if (!window.confirm('刪除這個標記？鎖住的紀錄會一起清掉。')) return;
+					api('/api/querylog/mark/delete?' + qs({ id: m.id }), { method: 'POST' }).then(function (r) { toast(r.ok ? '已刪除標記' : '刪除失敗：' + errText(r), !r.ok); refreshQlog(); });
+				} })
+			]),
+			el('div', { class: 'log-ctl' }, ['前', before, '分鐘、後', after, '分鐘，保留', keep, '小時', note,
+				el('button', { type: 'button', class: 'btn small', text: '儲存', onclick: function () {
+					api('/api/querylog/mark/update?' + qs({ id: m.id, before: before.value, after: after.value, keep: keep.value, note: note.value }), { method: 'POST' }).then(function (r) {
+						toast(r.ok ? '已更新：涵蓋 ' + fmtTime(r.data.from, 'sec') + '～' + fmtTime(r.data.to, 'sec') + '，' + r.data.size + ' 筆' : '更新失敗：' + errText(r), !r.ok);
+						refreshQlog();
+					});
+				} })])
+		]);
+	}
+	function addMark() {
+		api('/api/querylog/mark/add?' + qs({ note: $('mark-note').value.trim() }), { method: 'POST' }).then(function (r) {
+			if (!r.ok) return toast('標記失敗：' + errText(r), true);
+			$('mark-note').value = '';
+			toast(r.data.warning || '已標記：鎖住 ' + r.data.size + ' 筆，之後 ' + r.data.after + ' 分鐘的也會收進來');
+			refreshQlog();
+		});
+	}
+	function renderDebugKeys(r) {
+		var body = $('dkey-body');
+		body.textContent = '';
+		if (!r || !r.ok) { body.appendChild(el('tr', {}, [el('td', { colspan: '6', text: '讀取失敗：' + (r ? errText(r) : '') })])); return; }
+		var keys = r.data.keys || [];
+		if (!keys.length) body.appendChild(el('tr', {}, [el('td', { colspan: '6', class: 'muted', text: '還沒有除錯網址' })]));
+		keys.forEach(function (k) {
+			body.appendChild(el('tr', {}, [
+				el('td', { text: k.name || '（沒有名稱）' }),
+				el('td', { text: k.act ? '可以操作' : '唯讀' }),
+				el('td', { text: fmtTime(k.created) }),
+				el('td', { text: k.expires ? fmtTime(k.expires) + (k.expired ? '（已過期）' : '') : '無期限' }),
+				el('td', { text: k.lastUsed ? fmtTime(k.lastUsed, 'sec') + (k.lastIp ? '（' + k.lastIp + '）' : '') : '-' }),
+				el('td', {}, [el('button', { type: 'button', class: 'btn small danger', text: '作廢', onclick: function () {
+					if (!window.confirm('作廢「' + (k.name || k.id) + '」？用這組網址的裝置會立刻打不開。')) return;
+					api('/api/debug/keys/revoke?' + qs({ id: k.id }), { method: 'POST' }).then(function (x) { toast(x.ok ? '已作廢' : '作廢失敗：' + errText(x), !x.ok); refreshQlog(); });
+				} })])
+			]));
+		});
+	}
+	function addDebugKey() {
+		var exp = $('dkey-exp').value, q = { name: $('dkey-name').value.trim(), act: $('dkey-act').checked ? 1 : 0 };
+		if (exp === 'until') {
+			q.until = fromLocalInput($('dkey-until').value);
+			if (!q.until || q.until <= Date.now()) return toast('到期時間要填未來的時間', true);
+		} else if (exp !== '0') q.days = exp;
+		api('/api/debug/keys/add?' + qs(q), { method: 'POST' }).then(function (r) {
+			if (!r.ok) return toast('新增失敗：' + errText(r), true);
+			var d = r.data, box = $('dkey-new');
+			box.textContent = '';
+			var link = d.url || d.path;
+			box.appendChild(el('p', {}, [el('strong', { text: '只會顯示這一次：' }), '請現在存到手機（加入書籤或掃 QR 碼）。']));
+			box.appendChild(el('p', { class: 'mono', text: link }));
+			if (!d.url) box.appendChild(el('p', { class: 'msg warn', text: '找不到這台的網域或 DoH 沒開：請在前面接上「https://你的網域:DoH 對外埠號」。' }));
+			if (d.qr) box.appendChild(el('img', { src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(d.qr), alt: '除錯網址 QR 碼', width: '180', height: '180' }));
+			box.appendChild(el('p', {}, [
+				el('button', { type: 'button', class: 'btn small', text: '複製網址', onclick: function () { copyText(link); } }),
+				' ',
+				el('button', { type: 'button', class: 'btn small', text: '我存好了', onclick: function () { box.hidden = true; box.textContent = ''; } })
+			]));
+			box.hidden = false;
+			$('dkey-name').value = '';
+			refreshQlog();
 		});
 	}
 	function showLog() {

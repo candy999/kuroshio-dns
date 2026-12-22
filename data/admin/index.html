@@ -145,16 +145,67 @@
       <pre class="log" id="log-pre"></pre>
       <div class="qlog" id="qlog">
         <h3>查詢紀錄</h3>
-        <p class="muted">每一筆查詢的網域、來源、結果與延遲，除錯用。只在記憶體、不寫磁碟、不進備份；暫時開啟最長 60 分鐘，到時間自動關閉。</p>
+        <p class="muted">每一筆查詢的網域、來源、結果、回給裝置的 IP 與延遲，除錯用（不遮 IP）。只在記憶體、不寫磁碟、不進備份。設定裡勾「查詢紀錄一律保留」可以一直記錄（保留時間可調，記憶體不夠時自動縮短）；沒勾時可以暫時開啟 60 分鐘。</p>
         <p id="qlog-state" class="muted"></p>
         <div class="log-ctl">
-          <button type="button" class="btn small primary" id="qlog-on">開啟 10 分鐘</button>
-          <button type="button" class="btn small" id="qlog-off">關閉</button>
+          <button type="button" class="btn small primary" id="qlog-on">暫時開啟 60 分鐘</button>
+          <button type="button" class="btn small" id="qlog-off">取消暫時開啟</button>
           <input type="search" id="qlog-name" placeholder="網域（包含這段文字）" aria-label="網域">
           <input type="search" id="qlog-client" placeholder="來源 IP" aria-label="來源 IP">
-          <button type="button" class="btn small" id="qlog-refresh">重新整理</button>
+          <label>結果<select id="qlog-result">
+            <option value="">全部</option>
+            <option value="blocked">擋掉</option>
+            <option value="fail">失敗（rcode 不是 0）</option>
+            <option value="swap">CDN 換過節點</option>
+            <option value="miss">上游</option>
+            <option value="hit">快取</option>
+            <option value="stale">過期資料</option>
+          </select></label>
         </div>
-        <div class="table-wrap"><table><thead><tr><th>時間</th><th>來源</th><th>網域</th><th>類型</th><th>結果</th><th>延遲</th><th>答案來源</th></tr></thead><tbody id="qlog-body"></tbody></table></div>
+        <div class="log-ctl">
+          <label>從 <input type="datetime-local" id="qlog-since" step="1"></label>
+          <label>到 <input type="datetime-local" id="qlog-until" step="1"></label>
+          <button type="button" class="btn small" data-qlog-min="5">最近 5 分鐘</button>
+          <button type="button" class="btn small" data-qlog-min="15">15 分鐘</button>
+          <button type="button" class="btn small" data-qlog-min="60">60 分鐘</button>
+          <button type="button" class="btn small" data-qlog-min="0">全部</button>
+          <label>標記<select id="qlog-mark"><option value="">（不限）</option></select></label>
+        </div>
+        <div class="log-ctl">
+          <button type="button" class="btn small primary" id="qlog-refresh">查詢</button>
+          <button type="button" class="btn small" id="qlog-copy">複製目前顯示的</button>
+          <button type="button" class="btn small" id="qlog-copy-all">複製這個區間的全部（給 AI）</button>
+          <button type="button" class="btn small" id="qlog-dl">下載 .txt</button>
+          <span class="muted" id="qlog-count"></span>
+        </div>
+        <div class="table-wrap"><table><thead><tr><th>時間</th><th>次數</th><th>來源</th><th>網域</th><th>類型</th><th>結果</th><th>延遲</th><th>答案</th><th>答案來源</th></tr></thead><tbody id="qlog-body"></tbody></table></div>
+
+        <h3>「出問題了」標記</h3>
+        <p class="muted">遇到問題時按一下：前後各 30 分鐘的查詢紀錄會被鎖住（預設保留 48 小時），不會被新紀錄擠掉，回家再查或貼給 AI。前後幾分鐘、保留多久都可以改。</p>
+        <div class="log-ctl">
+          <input type="search" id="mark-note" maxlength="100" placeholder="附一句話（例如：某 App 打不開）" aria-label="附註">
+          <button type="button" class="btn small primary" id="mark-add">出問題了</button>
+        </div>
+        <div id="mark-list" class="mark-list"></div>
+
+        <h3>帶金鑰的除錯網址</h3>
+        <p class="muted">給手機在外面用：打開就能看查詢紀錄、按「出問題了」、檢查網域、一鍵複製給 AI。網址走 DoH 的埠號（要先開 DoH 與網域），金鑰只在新增時顯示一次，黑潮只存雜湊；最多 10 組，不用了就作廢。</p>
+        <div class="log-ctl">
+          <input type="search" id="dkey-name" maxlength="40" placeholder="名稱（例如：我的手機）" aria-label="名稱">
+          <label>期限<select id="dkey-exp">
+            <option value="0">無期限</option>
+            <option value="1">1 天</option>
+            <option value="7" selected>7 天</option>
+            <option value="30">30 天</option>
+            <option value="90">90 天</option>
+            <option value="until">到指定時間</option>
+          </select></label>
+          <input type="datetime-local" id="dkey-until" aria-label="到期時間" hidden>
+          <label class="chk"><input type="checkbox" id="dkey-act"> 可以操作（清快取、不換節點、暫時放行）</label>
+          <button type="button" class="btn small primary" id="dkey-add">新增</button>
+        </div>
+        <div id="dkey-new" class="card" hidden></div>
+        <div class="table-wrap"><table><thead><tr><th>名稱</th><th>權限</th><th>建立</th><th>到期</th><th>上次使用</th><th></th></tr></thead><tbody id="dkey-body"></tbody></table></div>
       </div>
     </section>
 

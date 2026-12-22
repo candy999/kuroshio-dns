@@ -249,7 +249,10 @@ fn debug_key_add(st: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
             let path = format!("{}{key}/", crate::debugurl::PREFIX);
             v["key"] = json!(key);
             v["path"] = json!(path);
-            v["url"] = json!(debug_base_url(st).map(|b| format!("{b}{path}")));
+            let url = debug_base_url(st).map(|b| format!("{b}{path}"));
+            // 手機掃描用（只有這一次看得到金鑰）
+            v["qr"] = json!(url.as_deref().and_then(crate::about::qr_svg));
+            v["url"] = json!(url);
             ok(v)
         }
         Err(e) => bad(&e, 400),

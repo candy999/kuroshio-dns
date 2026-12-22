@@ -999,7 +999,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             { domain: 'in.example.net', rel: 'in', info: { asn: 3462, colo: 'TPE', rttMs: 12, jitterMs: 2, lossPct: 0 }, stats: {}, fingerprint: 'AB:CD:EF:01:23:45:67:89:AB:CD' },
             { domain: 'in2.example.net', rel: 'in', info: { asn: 17421, colo: 'KHH' }, stats: {} },
             { domain: 'friend.example.com', rel: 'friend', channel: 'doq', invitedAt: now - 86400000, friendSince: now - 86400000, lastSyncOk: now - 60000,
-                info: { isp: 'cht', colo: 'TPE', ver: '3.6.7', rttMs: 25, jitterMs: 3, lossPct: 1 }, stats: { offered: 120, invalid: 2, tried: 40, ok: 38, fail: 2 },
+                info: { isp: 'cht', colo: 'TPE', ver: '3.6.7', rttMs: 25, jitterMs: 3, lossPct: 1 }, stats: { offered: 120, stored: 345, invalid: 2, tried: 40, ok: 38, fail: 2 },
                 scores: { node: { score: 0.9, ok: 9, fail: 0, invalid: 0 }, site: { score: 0.95, ok: 38, fail: 2, invalid: 0 } } },
             { domain: 'keys.example.org', rel: 'friend', channel: 'https', preferChannel: 'https', lastError: '連線逾時（對方回應 500 ' + XSS + '）', pendingKey: { kid: 'aa', fingerprint: '11:22:33' }, stats: {},
                 info: { asn: 9924, colo: XSS } },
@@ -1035,7 +1035,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         check(await page.locator('#community-peers .cm-peer').count() === 6, '好友與請求：每個對象一張卡片', String(await page.locator('#community-peers .cm-peer').count()));
         const fr = await page.textContent(card('friend.example.com')).catch(() => '');
         check(/好友/.test(fr) && /業者AS3462（中華電信）機房TPE版本3\.6\.7/.test(fr) && /25 ms（抖動 3、掉包 1%）/.test(fr) && /DoQ/.test(fr) && /透過邀請碼/.test(fr) && /95%（38\/40）/.test(fr)
-            && /120 \/ 違規 2/.test(fr) && /節點池 90%/.test(fr) && /網站驗證 95%/.test(fr), '好友：狀態、業者（ISP 群組換成主要 AS 號碼與業者名稱）、機房、版本、連線品質、管道、邀請碼加入、命中率、提供筆數、資料品質', fr);
+            && /收到 120 筆（違規 2）/.test(fr) && /保存筆數345 筆/.test(fr) && /節點池 90%/.test(fr) && /網站驗證 95%/.test(fr), '好友：狀態、業者（ISP 群組換成主要 AS 號碼與業者名稱）、機房、版本、連線品質、管道、邀請碼加入、命中率、上次同步（收到筆數）、保存筆數、資料品質', fr);
         // 3.6.7：沒有業者資料時不顯示這一列（以前一直是「-」）
         const outCard = await page.textContent(card('out.example.org')).catch(() => '');
         check(outCard !== '' && !/業者|機房|版本/.test(outCard), '好友：沒有資料時不顯示「業者」「機房」「版本」', outCard);
@@ -1268,12 +1268,42 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.fill('#log-filter', '重新載入');
         check(!/管理 API/.test(await page.textContent('#log-pre')) && /重新載入/.test(await page.textContent('#log-pre')), '日誌：關鍵字篩選');
         await page.fill('#log-filter', '');
-        // 查詢紀錄（3.5.0）：預設沒開；按「開啟 10 分鐘」之後顯示到幾點自動關閉；按「關閉」又關掉
-        await page.waitForFunction(() => /沒有開啟|開啟中|常開/.test(document.getElementById('qlog-state').textContent), null, { timeout: 10000 }).catch(() => {});
+        // 查詢紀錄（3.5.0；3.6.8 文字）：預設沒開；按「暫時開啟 60 分鐘」之後顯示到幾點自動關閉；按「取消暫時開啟」又關掉
+        await page.waitForFunction(() => /沒有開啟|暫時開啟|一律保留/.test(document.getElementById('qlog-state').textContent), null, { timeout: 10000 }).catch(() => {});
         check(/沒有開啟/.test(await page.textContent('#qlog-state')), '日誌：查詢紀錄預設沒開');
         await page.click('#qlog-on');
-        await page.waitForFunction(() => /開啟中，到 .* 自動關閉/.test(document.getElementById('qlog-state').textContent), null, { timeout: 10000 }).catch(() => {});
-        check(/開啟中，到 .* 自動關閉/.test(await page.textContent('#qlog-state')), '日誌：查詢紀錄暫時開啟');
+        await page.waitForFunction(() => /暫時開啟，到 .* 自動關閉/.test(document.getElementById('qlog-state').textContent), null, { timeout: 10000 }).catch(() => {});
+        check(/暫時開啟，到 .* 自動關閉/.test(await page.textContent('#qlog-state')), '日誌：查詢紀錄暫時開啟');
+        check(/實際可回看到/.test(await page.textContent('#qlog-state')) || /0 筆/.test(await page.textContent('#qlog-state')), '日誌：顯示實際可回看到幾點（或還沒有紀錄）');
+        // 3.6.8「出問題了」標記：新增 → 出現在清單與標記下拉選單 → 刪除
+        await page.fill('#mark-note', 'e2e 測試標記');
+        await page.click('#mark-add');
+        await page.waitForFunction(() => /e2e 測試標記/.test(document.getElementById('mark-list').textContent), null, { timeout: 10000 }).catch(() => {});
+        check(/e2e 測試標記/.test(await page.textContent('#mark-list')) && /收集中/.test(await page.textContent('#mark-list')), '日誌：「出問題了」標記出現在清單（收集中）');
+        check(await page.$$eval('#qlog-mark option', os => os.length) === 2, '日誌：標記可以在下拉選單選');
+        // 一鍵複製（給 AI 的文字）：測試環境的剪貼簿可能不能用，退回手動複製框也算
+        await page.click('#qlog-copy-all');
+        await page.waitForFunction(() => /已複製查詢紀錄/.test(document.getElementById('toast').textContent) || document.querySelector('.copybox'), null, { timeout: 5000 }).catch(() => {});
+        const copied = await page.evaluate(() => { const b = document.querySelector('.copybox textarea'); return b ? b.value : document.getElementById('toast').textContent; });
+        check(/查詢紀錄|已複製/.test(copied), '日誌：複製這個區間的全部', copied.slice(0, 80));
+        await page.evaluate(() => { const b = document.querySelector('.copybox'); if (b) b.parentNode.removeChild(b); });
+        page.once('dialog', d => d.accept());
+        await page.click('#mark-list .btn.danger');
+        await page.waitForFunction(() => !/e2e 測試標記/.test(document.getElementById('mark-list').textContent), null, { timeout: 10000 }).catch(() => {});
+        check(!/e2e 測試標記/.test(await page.textContent('#mark-list')), '日誌：刪除標記');
+        // 3.6.8 帶金鑰的除錯網址：新增（只顯示一次）→ 清單 → 作廢
+        await page.fill('#dkey-name', 'e2e 手機');
+        await page.click('#dkey-add');
+        await page.waitForSelector('#dkey-new:not([hidden])', { timeout: 10000 }).catch(() => {});
+        const dk = await page.textContent('#dkey-new');
+        check(/只會顯示這一次/.test(dk) && /\/debug\/[0-9a-f]{32}\//.test(dk), '日誌：新增除錯網址，顯示一次金鑰', dk.slice(0, 120));
+        check(/e2e 手機/.test(await page.textContent('#dkey-body')) && /唯讀/.test(await page.textContent('#dkey-body')), '日誌：除錯網址清單（預設唯讀）');
+        check(!(await page.textContent('#dkey-body')).includes((dk.match(/[0-9a-f]{32}/) || ['x'])[0]), '日誌：清單不顯示金鑰');
+        await page.click('#dkey-new button:last-child');
+        page.once('dialog', d => d.accept());
+        await page.click('#dkey-body .btn.danger');
+        await page.waitForFunction(() => !/e2e 手機/.test(document.getElementById('dkey-body').textContent), null, { timeout: 10000 }).catch(() => {});
+        check(!/e2e 手機/.test(await page.textContent('#dkey-body')), '日誌：作廢除錯網址');
         await page.click('#qlog-off');
         await page.waitForFunction(() => /沒有開啟/.test(document.getElementById('qlog-state').textContent), null, { timeout: 10000 }).catch(() => {});
         check(/沒有開啟/.test(await page.textContent('#qlog-state')), '日誌：查詢紀錄關閉');

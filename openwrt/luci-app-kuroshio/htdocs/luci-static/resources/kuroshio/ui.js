@@ -460,6 +460,54 @@ return baseclass.extend({
 		return b;
 	},
 
+	/**
+	 * 複製長文字（3.6.8，給 AI 看的除錯資料）：能用 Clipboard API 就用（https），不行用選取＋複製，
+	 * 再不行跳出已經全選的文字框讓人手動複製。回 Promise（true = 已複製）
+	 */
+	copyText: function(text) {
+		var manual = function() {
+			var ta = E('textarea', { 'readonly': '', 'rows': 14, 'style': 'width:100%;font-size:12px;font-family:monospace' });
+			ta.value = text;
+			ui.showModal(_('手動複製'), [
+				E('p', {}, _('這個瀏覽器不讓網頁直接複製：文字已經全選，請按 Ctrl+C（手機長按「複製」）。')),
+				ta,
+				E('div', { 'class': 'right' }, E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, _('關閉')))
+			]);
+			ta.focus();
+			ta.select();
+			return false;
+		};
+		var legacy = function() {
+			var ta = E('textarea', { 'style': 'position:fixed;left:-9999px;top:0;opacity:0', 'readonly': '' });
+			ta.value = text;
+			document.body.appendChild(ta);
+			ta.select();
+			var ok = false;
+			try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+			document.body.removeChild(ta);
+			return ok ? true : manual();
+		};
+		var done = function(ok) {
+			if (ok) ui.addNotification(null, E('p', {}, _('已複製（%d 字）').format(text.length)), 'info');
+			return ok;
+		};
+		if (navigator.clipboard && window.isSecureContext)
+			return navigator.clipboard.writeText(text).then(function() { return true; }, legacy).then(done);
+		return Promise.resolve(legacy()).then(done);
+	},
+
+	/** 存成文字檔（3.6.8） */
+	download: function(text, name) {
+		var a = E('a', { 'download': name });
+		a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+		document.body.appendChild(a);
+		a.click();
+		window.setTimeout(function() { URL.revokeObjectURL(a.href); document.body.removeChild(a); }, 1000);
+	},
+
+	/** 查詢紀錄 → 給 AI 看的純文字（ui-core.js 的 qlogText，3.6.8） */
+	qlogText: function(d, opt) { return needCore().qlogText(d, opt); },
+
 	/** 路徑＋複製按鈕；沒有值時顯示「（沒有）」 */
 	pathCell: function(p) {
 		if (p == null || p === '') return T('em', {}, _('（沒有）'));

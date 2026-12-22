@@ -236,8 +236,9 @@
 			['版本', info.ver || (p.lastSyncOk ? '3.6.6 或更舊' : '')],
 			['位址', addrLine(p)],
 			['連線品質', info.rttMs != null ? info.rttMs + ' ms（抖動 ' + (info.jitterMs || 0) + '、掉包 ' + (info.lossPct || 0) + '%）' : '-'],
-			['最後同步', fmtTime(p.lastSyncOk)],
-			['提供筆數', (st.offered || 0) + (st.invalid ? ' / 違規 ' + st.invalid : '')],
+			// 3.6.8：「提供筆數」其實是上次同步收到幾筆，改成「上次同步」與「保存筆數」
+			['上次同步', p.lastSyncOk ? fmtTime(p.lastSyncOk) + '，收到 ' + (st.offered || 0) + ' 筆' + (st.invalid ? '（違規 ' + st.invalid + '）' : '') : '-'],
+			['保存筆數', st.stored != null ? st.stored + ' 筆' : ''],
 			['命中率', hit],
 			['資料品質', quality(p)],
 			['管道', p.channel ? (CHANNEL[p.channel] || p.channel) + (p.preferChannel ? '（指定 ' + (CHANNEL[p.preferChannel] || p.preferChannel) + '）' : '') : '-'],
@@ -246,7 +247,10 @@
 		// 3.6.7：沒有資料的「業者」「機房」不顯示（以前一直是「-」：ASN、機房黑潮目前不填，ISP 群組要兩邊都開分享才有）
 		kv = kv.filter(function (x) { return x[1] !== ''; });
 		var notes = [];
-		if (p.lastError) notes.push(el('p', { class: 'cell-err', text: p.lastError }));
+		if (p.lastError) notes.push(el('p', { class: 'cell-err' }, [p.lastError, ' ', el('button', { type: 'button', class: 'btn small', text: '複製（給 AI）', onclick: function () {
+			K.copyText(['黑潮 DNS 好友同步錯誤（' + fmtTime(Date.now(), 'sec') + '）', '好友：' + d, '狀態：' + peerState(p), '錯誤：' + p.lastError,
+				'上次同步成功：' + fmtTime(p.lastSyncOk), '下次重試：' + fmtTime(p.nextTry), '管道：' + (p.channel || '-'), '位址：' + addrLine(p), '對方版本：' + ((p.info || {}).ver || '-')].join('\n'), '錯誤');
+		} })]));
 		if (p.oldVersion) notes.push(el('p', { class: 'msg warn', text: '對方版本較舊（v1），每 6 小時重試' }));
 		if (p.pendingKey) notes.push(el('p', { class: 'msg warn', text: '對方換了金鑰，但沒有用舊金鑰簽名：確認是對方本人換的才接受。新指紋 ' + (p.pendingKey.fingerprint || '-') }));
 		if (p.autoBlockAt) notes.push(el('p', { class: 'muted', text: '自動封鎖於 ' + fmtTime(p.autoBlockAt) }));

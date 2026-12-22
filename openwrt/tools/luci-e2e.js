@@ -116,7 +116,7 @@ const XSS_TEXT = '<img src=x onerror=';
             b.startsWith(states[d]) ? ok(`社群頁：${d} 狀態「${b}」`) : bad(`社群頁：${d} 狀態應該是 ${states[d]}，實際「${b}」`);
         }
         const fr = await cardText('friend.example.net');
-        /420 \/ 違規 3/.test(fr) ? ok('社群頁：提供筆數 / 違規（stats.invalid）') : bad(`社群頁：沒有違規筆數\n     ${fr}`);
+        /收到 420 筆（違規 3）/.test(fr) && /1234 筆/.test(fr) ? ok('社群頁：上次同步收到幾筆（違規）、保存筆數（3.6.8）') : bad(`社群頁：上次同步／保存筆數不對\n     ${fr}`);
         /節點池 97%、網站驗證 90%、上游 DNS 50%（暫停）/.test(fr) && !/跨 CDN/.test(fr) ? ok('社群頁：資料品質（各 kind 分數、暫停、沒試過的不列）') : bad(`社群頁：資料品質不對\n     ${fr}`);
         /DoQ（指定 DoT）/.test(fr) && /透過邀請碼/.test(fr) && /90%（45\/50）/.test(fr) && /AS4780（遠傳）/.test(fr) && /機房\s*TPE/.test(fr) ? ok('社群頁：目前管道、指定管道、加入方式、命中率、業者（AS 號碼與業者名稱）、機房') : bad(`社群頁：好友細節不對\n     ${fr}`);
         (await card('friend.example.net').locator('select.kuroshio-channel').inputValue().catch(() => '')) === 'dot' ? ok('社群頁：指定管道選單顯示目前的指定') : bad('社群頁：指定管道選單不對');
@@ -225,6 +225,22 @@ const XSS_TEXT = '<img src=x onerror=';
             await page.click('button:has-text("更新過濾清單")');
             await page.waitForFunction(() => [].some.call(document.querySelectorAll('.alert-message'), x => x.innerText.includes('過濾清單沒有變化')), null, { timeout: 8000 })
                 .then(() => ok('狀態頁：更新過濾清單等背景結束、照結果顯示（沒有變化）'), () => bad('狀態頁：更新過濾清單沒有等背景結果'));
+        }
+        // 3.6.8：日誌頁有查詢紀錄（時間區間、一鍵複製）、「出問題了」標記、帶金鑰的除錯網址
+        if (NAME === 'kuroshio' && p === 'log') {
+            /查詢紀錄/.test(text) && /出問題了/.test(text) && /帶金鑰的除錯網址/.test(text) && /複製這個區間的全部/.test(text)
+                ? ok('日誌頁：查詢紀錄、「出問題了」標記、除錯網址') : bad('日誌頁：少了查詢紀錄／標記／除錯網址');
+            // 真的容器：按「出問題了」→ 標記出現 → 刪除（rpcd 白名單、核心 API 一起測）
+            if (!MOCK) {
+                await page.fill('#view input[placeholder^="附一句話"]', 'luci e2e');
+                await page.click('#view button:has-text("出問題了")');
+                await page.waitForFunction(() => /luci e2e/.test(document.getElementById('kuroshio-marks').innerText), null, { timeout: 10000 })
+                    .then(() => ok('日誌頁：「出問題了」標記新增成功'), () => bad('日誌頁：「出問題了」標記沒有出現'));
+                page.once('dialog', d => d.accept());
+                await page.click('#kuroshio-marks button:has-text("刪除")').catch(() => {});
+                await page.waitForFunction(() => !/luci e2e/.test(document.getElementById('kuroshio-marks').innerText), null, { timeout: 10000 })
+                    .then(() => ok('日誌頁：刪除標記'), () => bad('日誌頁：標記刪不掉'));
+            }
         }
         // 黑潮：基本設定頁要有網域與憑證、固定網域 / DDNS、DNR、存放位置
         if (NAME === 'kuroshio' && p === 'settings') {

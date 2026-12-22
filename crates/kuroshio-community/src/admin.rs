@@ -133,7 +133,8 @@ impl Community {
         })
     }
 
-    fn peer_json(&self, p: &Peer, shared: Option<u64>, now: u64) -> Value {
+    fn peer_json(&self, p: &Peer, remote: Option<&crate::share::RemoteSet>, now: u64) -> Value {
+        let shared = remote.map(|r| r.updated);
         let scores: serde_json::Map<String, Value> = Kind::ALL
             .iter()
             .map(|k| {
@@ -156,7 +157,8 @@ impl Community {
             "fingerprint": current.and_then(|c| unb64(&c)).map(|b| fingerprint(&b)),
             "endpoint": p.endpoints.first(), "endpoints": p.endpoints, "channel": p.channel, "preferChannel": p.prefer_channel,
             "info": p.info, "ipMatch": p.info.ip_match, "hasTxt": p.info.has_txt, "proto": p.info.proto,
-            "stats": { "offered": p.stats.offered, "invalid": p.stats.invalid, "tried": site.0 + site.1, "ok": site.0, "fail": site.1 },
+            // offered = 上次同步收到幾筆（有效）；stored = 現在保存對方的資料幾筆（3.6.8）
+            "stats": { "offered": p.stats.offered, "stored": remote.map_or(0, |r| r.recs.len()), "invalid": p.stats.invalid, "tried": site.0 + site.1, "ok": site.0, "fail": site.1 },
             "scores": scores, "keys": keys,
             "pendingKey": p.pending_key.as_ref().map(|k| json!({ "kid": k.kid, "fingerprint": unb64(&k.public).map(|b| fingerprint(&b)) })),
             "oldVersion": p.old_version_since != 0, "oldVersionSince": nz(p.old_version_since),
@@ -209,11 +211,7 @@ impl Community {
         };
         let mut v: Vec<&Peer> = st.store.peers.values().collect();
         v.sort_by(|a, b| order(a.rel).cmp(&order(b.rel)).then(a.domain.cmp(&b.domain)));
-        Value::Array(
-            v.into_iter()
-                .map(|p| self.peer_json(p, st.remote.get(&p.domain).map(|r| r.updated), now))
-                .collect(),
-        )
+        Value::Array(v.into_iter().map(|p| self.peer_json(p, st.remote.get(&p.domain), now)).collect())
     }
 
     pub fn events_json(&self) -> Value {

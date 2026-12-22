@@ -243,7 +243,12 @@ return view.extend({
 				common.badge(f.sev === 'warn' ? _('注意') : _('資訊'), f.sev === 'warn' ? 'warn' : 'off'), ' ', String(f.text == null ? '' : f.text), ' ',
 				T('span', { 'class': 'cbi-value-description', 'style': 'display:inline' }, f.meta)
 			]);
-		}) : [E('p', { 'class': 'cbi-section-descr' }, _('目前沒有觀察到特別的現象'))], { 'id': 'kuroshio-findings' }) : '';
+		}).concat([E('p', {}, E('button', { 'class': 'btn cbi-button', 'click': function() {
+			// 3.6.8：一鍵複製給 AI
+			common.copyText([_('黑潮 DNS 狀態的「發現」（版本 %s，%s）').format(api.version || '-', new Date().toLocaleString())].concat(finds.map(function(f) {
+				return '- ' + (f.sev === 'warn' ? _('[注意] ') : '') + f.text + '（' + f.meta + '）';
+			})).join('\n'));
+		} }, _('複製發現（給 AI）')))]) : [E('p', { 'class': 'cbi-section-descr' }, _('目前沒有觀察到特別的現象'))], { 'id': 'kuroshio-findings' }) : '';
 
 		// 這條線到得了哪些台灣機房（3.5.0 E3～E7）：一句話＋摺疊的機房表；CDN 關、舊版核心時不顯示
 		var rv = api.cdn ? common.reachView(api.cdn) : null;

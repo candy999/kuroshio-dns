@@ -227,6 +227,10 @@ return view.extend({
 				out.innerHTML = '';
 				out.appendChild(E('p', {}, [E('strong', {}, verdict), x.rule ? ' — ' + x.rule : '', x.tier ? '（' + (x.tier === 'custom' ? _('自訂規則') : _('訂閱清單')) + '）' : '']));
 				out.appendChild(common.pre(JSON.stringify(x, null, 2)));
+				// 3.6.8：結果一鍵複製（給 AI）
+				out.appendChild(E('button', { 'class': 'btn cbi-button', 'click': function() {
+					common.copyText(_('黑潮 DNS 過濾規則檢查：%s（%s）').format(name, new Date().toLocaleString()) + '\n' + _('結果：') + verdict + (x.rule ? ' — ' + x.rule : '') + '\n' + JSON.stringify(x, null, 2));
+				} }, _('複製結果（給 AI）')));
 			});
 		};
 		input.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); check(); } });

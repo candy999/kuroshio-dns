@@ -226,8 +226,9 @@ return view.extend({
 			[_('版本'), info.ver || (p.lastSyncOk ? _('3.6.6 或更舊') : '')],
 			[_('位址'), addrLine(p)],
 			[_('連線品質'), info.rttMs != null ? _('%d ms（抖動 %d、掉包 %d%%）').format(info.rttMs, info.jitterMs || 0, info.lossPct || 0) : '-'],
-			[_('最後同步'), fmtTime(p.lastSyncOk)],
-			[_('提供筆數'), (st.offered || 0) + (st.invalid ? ' / ' + _('違規 %d').format(st.invalid) : '')],
+			// 3.6.8：「提供筆數」其實是上次同步收到幾筆，改成「上次同步」與「保存筆數」
+			[_('上次同步'), p.lastSyncOk ? fmtTime(p.lastSyncOk) + _('，收到 %d 筆').format(st.offered || 0) + (st.invalid ? _('（違規 %d）').format(st.invalid) : '') : '-'],
+			[_('保存筆數'), st.stored != null ? _('%d 筆').format(st.stored) : ''],
 			[_('命中率'), hit],
 			[_('資料品質'), quality(p)],
 			[_('管道'), p.channel ? (CHANNEL[p.channel] || p.channel) + (p.preferChannel ? _('（指定 %s）').format(CHANNEL[p.preferChannel] || p.preferChannel) : '') : '-'],
@@ -237,7 +238,13 @@ return view.extend({
 		kv = kv.filter(function (x) { return x[1] !== ''; });
 		var notes = [];
 		// 好友回的錯誤原因（存在核心，每次開頁都會顯示）：當純文字
-		if (p.lastError) notes.push(T('div', { 'class': 'kuroshio-peer-error', 'style': 'color:#c00;font-size:12px' }, p.lastError));
+		if (p.lastError) notes.push(E('div', { 'class': 'kuroshio-peer-error', 'style': 'color:#c00;font-size:12px' }, [T('span', {}, p.lastError), ' ',
+			E('button', { 'class': 'btn cbi-button', 'style': 'padding:0 .6em;line-height:1.8em', 'click': function(ev) {
+				ev.preventDefault();
+				common.copyText([_('黑潮 DNS 好友同步錯誤（%s）').format(fmtTime(Date.now())), _('好友：') + d, _('錯誤：') + p.lastError,
+					_('上次同步成功：') + fmtTime(p.lastSyncOk), _('下次重試：') + fmtTime(p.nextTry), _('管道：') + (p.channel || '-'), _('位址：') + addrLine(p),
+					_('對方版本：') + ((p.info || {}).ver || '-')].join('\n'));
+			} }, _('複製（給 AI）'))]));
 		if (p.oldVersion) notes.push(E('div', { 'style': 'color:#b36b00;font-size:12px' }, _('對方版本較舊（v1），每 6 小時重試')));
 		if (p.pendingKey) notes.push(T('div', { 'style': 'color:#b36b00;font-size:12px' }, _('對方換了金鑰，但沒有用舊金鑰簽名：確認是對方本人換的才接受。新指紋 %s').format(p.pendingKey.fingerprint || '-')));
 		if (p.autoBlockAt) notes.push(T('div', { 'style': MUTED }, _('自動封鎖於 %s').format(fmtTime(p.autoBlockAt))));

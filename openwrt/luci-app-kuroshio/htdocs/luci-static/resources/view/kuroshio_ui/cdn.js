@@ -197,7 +197,12 @@ return view.extend({
 		var show = function(r) {
 			out.innerHTML = '';
 			if (!r || r.ok === false) return common.notify(r);
-			out.appendChild(common.pre(JSON.stringify(r.result, null, 2)));
+			var body = JSON.stringify(r.result, null, 2);
+			// 3.6.8：結果一鍵複製（給 AI）
+			out.appendChild(E('button', { 'class': 'btn cbi-button', 'click': function() {
+				common.copyText(_('黑潮 DNS 網域工具：%s（%s）').format(nameIn.value.trim(), new Date().toLocaleString()) + '\n' + body);
+			} }, _('複製結果（給 AI）')));
+			out.appendChild(common.pre(body));
 		};
 		var name = function() { var v = nameIn.value.trim().toLowerCase(); if (!v) ui.addNotification(null, E('p', {}, _('請輸入網域')), 'warning'); return v; };
 		var btn = function(label, fn, cls) { return E('button', { 'class': 'btn cbi-button ' + (cls || ''), 'click': ui.createHandlerFn(null, fn) }, label); };

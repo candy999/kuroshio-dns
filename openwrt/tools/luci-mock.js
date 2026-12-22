@@ -199,7 +199,7 @@ const community = {
     peers: [
         PEER({ domain: 'req.example.net', rel: 'in', fingerprint: 'AAAA-1111-2222-3333-4444-5555-6666-7777', info: { asn: 3462, colo: 'TPE', rttMs: 9, jitterMs: 2, lossPct: 0 } }),
         PEER({ domain: 'friend.example.net', rel: 'friend', fingerprint: '1111-2222-3333-4444-5555-6666-7777-8888', channel: 'doq', preferChannel: 'dot',
-            info: { asn: 4780, colo: 'TPE', rttMs: 12, jitterMs: 3, lossPct: 1 }, stats: { offered: 420, invalid: 3, tried: 50, ok: 45, fail: 5 },
+            info: { asn: 4780, colo: 'TPE', rttMs: 12, jitterMs: 3, lossPct: 1 }, stats: { offered: 420, stored: 1234, invalid: 3, tried: 50, ok: 45, fail: 5 },
             scores: { node: SCORE(0.97, 120, 2, 1), site: SCORE(0.9, 45, 5, 0), cross: SCORE(0, 0, 0, 0), upstream: SCORE(0.5, 2, 1, 1, true) },
             friendSince: NOW - 20 * D, invitedAt: NOW - 20 * D, lastSyncOk: NOW - 5 * 60000 }),
         PEER({ domain: 'keyswap.example.org', rel: 'friend', fingerprint: '9999-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-0000', channel: 'https',
