@@ -687,11 +687,12 @@ D9 實測（D3 單獨運作、每秒 20 個不重複的新網域）：中位 409
   量不到 CPU 時不依 CPU 降，速率低於上限時照「30% 以下」慢慢加回（不然記憶體壓力解除後會卡在下限）。
 - 這一分鐘有任何一個排不進、或速率低於上限 → 「減量中」：只問過 1 次的網域不排驗證（它的 ECS、延遲量測、跨 CDN 探索也一起不排）；連續 5 分鐘名額都沒用完、速率回到上限才離開。
   進入、離開各一行 INFO。減量中時查詢路徑每分鐘最多一次順便檢查能不能離開（一個原子操作），主程式沒有交 CPU 讀數也會自己恢復。
+- 名額在一分鐘裡分散放（3.6.8）：整分先放 `max(2, r ÷ 10)` 個，之後照經過的時間比例放，到分鐘結束剛好放滿 `r`；還沒輪到的不排（下一次查詢再排），算 `spaced`、不算排不進（不進減量）；手動不受影響。以前整格在整分一次放出，CR6608 洪水中每分鐘第 2～8 秒 CPU 尖峰、DNS 劣化 5～16 秒。
 - 名額的順序（沒有佇列，用「這一分鐘的總用量推到多少為止」實作；固定的分鐘窗，同 3.4.2 的 `lite`）：手動 `POST /api/cdn/verify` 不受限制但算進用量；
   已經有結果、到期重驗的與問過 2 次以上的可以用到 `r`；跨 CDN 探索每次算 1 個，只能推到 `r × 3/4`；只問過 1 次的只在不是減量中時排、只能推到 `r ÷ 2`。
   名額在去重與排隊上限之後才用（同一個網域已經在排、排隊已滿的不用掉名額）。
 - 沒有持久的佇列：排不進的丟掉、下一次查詢再排，壓力解除後不會湧出一波積壓。`cdn.lite` 等於「永遠減量、上限 30」，`liteWaited`／`liteCapped` 照舊累加。
-- 狀態：`/api/status` 的 `cdn.pace`（`enabled`、`lite`、`perMin`、`maxPerMin`、`minPerMin`、`paced`、`usedLastMin`、`usedThisMin`、`cpuPct`、`waited`、`capped`、`since`）、
+- 狀態：`/api/status` 的 `cdn.pace`（`enabled`、`lite`、`perMin`、`maxPerMin`、`minPerMin`、`paced`、`usedLastMin`、`usedThisMin`、`cpuPct`、`waited`、`capped`、`spaced`、`since`）、
   `cdn.bg`（`verify`／`ecs`／`cross`／`latency` 各自的 `{ started, done }`：拿到並行名額開始做、正常做完；被取消的不算完成）、
   `findings` 的 `cdn-verify-paced`（小機器永遠在減量，不報）、`/api/cdn/explain` 的 `paced-waiting`。細節見[規格 11 的 F12](11-v3.5.0.md) 與它的實作備註。
 
@@ -709,7 +710,7 @@ D9 實測（D3 單獨運作、每秒 20 個不重複的新網域）：中位 409
 | `scan.samplesPerSubnet`、`pool.candidatesPerProvider` / `speedTop` / `speedSeconds` / `nearestProbeTop` | 6、1,500 / 16 / 2（3.5.1；以前 5） / 1,500 | 依等級調低 | 工作規模；接近保留量時整個工作延後 |
 | `jobs.cdn-scan.enabled` | true | tiny 停用 | 接近保留量時延後 |
 | `filter.maxDomains` / `maxComplex` | 1,000 萬 / 2 萬 | 40 萬… / 2,000… | 09：載入前依空間估計 |
-| `system.queryLogRing` | 20,000 | 實體記憶體 160 MB 以下最多 1,000、512 MB 以下最多 5,000（3.5.0） | 暫時開啟查詢紀錄的筆數上限；每筆固定約 270 bytes（3.6.8 起記答案），只在開啟時配置（預設關閉）。「一律保留」（`log.queryLog`）的上限另外算：160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000（3.6.8） |
+| `system.queryLogRing` | 20,000 | 實體記憶體 160 MB 以下最多 1,000、512 MB 以下最多 5,000（3.5.0） | 暫時開啟查詢紀錄的筆數上限；每筆固定約 270 bytes（3.6.8 起記答案），只在開啟時配置（預設關閉）。「一律保留」（`log.queryLog`）的上限另外算：160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000（3.6.8）。這一列的「實體記憶體」都是黑潮看到的：在上限更小的 cgroup 裡用 cgroup 的上限 |
 | `community.maxBundleMB` / `maxFriends` | 32 / 50 | 4 / 8、10 / 20 | 好友資料另受保留量以上空間的 1/4 限制；好友數是防濫用上限 |
 
 網域資料庫的分片是要寫的時候才邊序列化邊寫進檔案（邊寫邊壓縮），整份 JSON 不會放在記憶體裡。

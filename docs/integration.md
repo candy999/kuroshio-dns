@@ -906,7 +906,7 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 
 ```json
 "pace": { "enabled": true, "lite": false, "perMin": 30, "maxPerMin": 60, "minPerMin": 7, "paced": true,
-          "usedLastMin": 30, "usedThisMin": 12, "cpuPct": 41, "waited": 1234, "capped": 56, "since": 1795486200000 },
+          "usedLastMin": 30, "usedThisMin": 12, "cpuPct": 41, "waited": 1234, "capped": 56, "spaced": 210, "since": 1795486200000 },
 "bg": { "verify": { "started": 1200, "done": 1190 }, "ecs": { "started": 80, "done": 80 },
         "cross": { "started": 12, "done": 12 }, "latency": { "started": 300, "done": 300 } }
 ```
@@ -914,7 +914,7 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 - `enabled`：`cdn.verifyPacing`；`lite`：`cdn.lite`。關掉節流時 `perMin`／`maxPerMin` 在小機器是 30（3.4.2 的上限照舊）、其他機器是 `null`，`minPerMin` 是 `null`，`paced` 是 `false`。
 - `perMin`：目前的速率，在 `minPerMin`（`max(6, maxPerMin ÷ 8)`）與 `maxPerMin` 之間；`maxPerMin` 依機器換算（小機器 30，或 `cdn.verifyPerMin` 比 30 小時照填的）。主程式每 10 秒量一次黑潮自己這 10 秒用掉的 CPU 佔整台的比例（`cpuPct`；還沒交或量不到是 `null`）：55% 以上減半、30% 以下加 `maxPerMin ÷ 10`、中間不動；記憶體壓力不是 Normal 時是 `minPerMin`。量不到 CPU 時不依 CPU 降，壓力解除後照「30% 以下」慢慢加回 `maxPerMin`。
 - `paced`：減量中。這一分鐘有任何一個排不進（名額用完、或只問過一次的網域碰到一半的上限）、或速率低於上限時進入；連續 5 分鐘名額都沒用完而且速率回到上限才離開（主程式沒接上 CPU 讀數時，查詢路徑每分鐘順便檢查一次，照樣會自己離開）。進入、離開各一行 INFO（小機器不寫進入那一行）。減量中只問過 1 次的網域不排驗證、ECS、延遲量測、跨 CDN 探索（照常回原本的答案，`/api/cdn/explain` 是 `paced-waiting`）；`since` 是進入的時間（毫秒，不在減量中是 `null`）。**小機器（`lite: true`）永遠在減量**，`paced` 一直是 `true`、`since` 是 `null`。
-- `usedLastMin`：上一個整分鐘用掉的名額，`usedThisMin`：這一分鐘到現在（手動 `POST /api/cdn/verify` 不受限制但算進去）；`waited`：減量中只問過一次、所以沒排的查詢次數；`capped`：名額用完沒排的工作數（都是啟動後累計）。名額在去重與排隊上限之後才用：同一個網域已經在排、或排隊已滿的不用掉名額。同一分鐘裡到期重驗與問過 2 次以上的新網域可以用到 `perMin`，跨 CDN 探索只能把這一分鐘的總用量推到 `perMin` × 3/4，只問過一次的新網域只能推到 `perMin` ÷ 2。`cdn.lite` 照舊有 `stats.liteWaited`／`liteCapped`，`pace.waited`／`capped` 是所有機器的。
+- `usedLastMin`：上一個整分鐘用掉的名額，`usedThisMin`：這一分鐘到現在（手動 `POST /api/cdn/verify` 不受限制但算進去）；`waited`：減量中只問過一次、所以沒排的查詢次數；`capped`：名額用完沒排的工作數；`spaced`（3.6.8）：名額在一分鐘裡分散放，這一刻還沒輪到所以沒排的工作數，不算排不進、不會進入減量（都是啟動後累計）。名額在去重與排隊上限之後才用：同一個網域已經在排、或排隊已滿的不用掉名額。同一分鐘裡到期重驗與問過 2 次以上的新網域可以用到 `perMin`，跨 CDN 探索只能把這一分鐘的總用量推到 `perMin` × 3/4，只問過一次的新網域只能推到 `perMin` ÷ 2。`cdn.lite` 照舊有 `stats.liteWaited`／`liteCapped`，`pace.waited`／`capped` 是所有機器的。
 - `bg`：驗證、ECS、跨 CDN、延遲量測各自「開始幾個（拿到並行名額、開始做）、完成幾個（正常做完；被取消的不算）」的累計，給壓測分辨成本在哪一種工作。
 - `findings` 多 `cdn-verify-paced`（info）「新網域很多，CDN 驗證減量中（每分鐘 N 個）」；小機器永遠在減量，那是常態，不報。
 - 舊版核心沒有 `pace`；`pace` 是空物件時介面不顯示（ui-core.js 的 `paceView`；小機器不用提醒樣式）。
@@ -1154,7 +1154,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   - `GET /api/querylog?limit=200&name=&client=&since=&until=&result=` 讀紀錄（新的在前）。`limit` 最多 5,000；`name` 是「包含這段文字」、`client` 是來源 IP、`since`／`until` 是毫秒時間戳、`result` 是 `hit`／`miss`／`blocked`／`stale`／`swap`（CDN 換過節點）／`fail`（rcode 不是 0）。回應另有 `total`（符合條件的總筆數）與狀態欄位：`enabled`、`permanent`（一律保留）、`keepMinutes`、`until`（暫時開啟到幾點）、`capacity`、`configuredCapacity`、`shrunk`（記憶體不足縮小中）、`size`、`oldest`（最早一筆的毫秒時間，「實際可回看到」）、`dropped`、`bytes`、`marks`。
   - 每一筆：`{at, name, type, client, result, rcode, ms, source, answers[]（最多 4 個 IP）, answerCount, ttl, cname}`；2 秒內合併的另有 `count`、`last`；CDN 換過節點的另有 `original`（上游給的第一個 IP）。擋掉的 `source` 是「分類：規則」。
   - `POST /api/querylog/enable?minutes=60` 暫時開啟（1～60 分鐘；`minutes=0` 取消暫時開啟，一律保留時照樣記錄）。
-  - 一律保留：`log.queryLog: true` ＋ `log.queryLogMinutes`（1～1440，預設 120；OpenWrt `main.query_log`、`main.query_log_minutes`）。筆數上限：實體記憶體 160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000；暫時開啟用 `system.queryLogRing`（160 MB 以下最多 1,000、512 MB 以下最多 5,000）。每筆約 270 bytes，固定大小、寫入不配置記憶體；查詢不等紀錄的鎖，拿不到就丟掉那一筆（`dropped`）。
+  - 一律保留：`log.queryLog: true` ＋ `log.queryLogMinutes`（1～1440，預設 120；OpenWrt `main.query_log`、`main.query_log_minutes`）。筆數上限：實體記憶體（在上限更小的 cgroup 裡用 cgroup 的上限）160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000；暫時開啟用 `system.queryLogRing`（160 MB 以下最多 1,000、512 MB 以下最多 5,000）。每筆約 270 bytes，固定大小、寫入不配置記憶體；查詢不等紀錄的鎖，拿不到就丟掉那一筆（`dropped`）。
   - 記憶體控制「診斷緩衝」那一步把紀錄縮一半（最少 1,000 筆），「只轉送」那一步縮到 1,000 筆、標記減半；恢復時長回來。重新載入設定時紀錄與標記交給新的解析器（60 秒內沒接走就放掉）。
   - 隱私：含裝置位址、網域與答案 IP，**只在記憶體**（不寫磁碟、不進備份、不給公開頁、不傳給上游／下游／好友），不遮 IP（除錯用）。串接中，上游放行的下游黑潮的查詢也會出現在上游的紀錄裡。
 - **「出問題了」標記**（3.6.8）：

@@ -11,6 +11,11 @@
 //!   這一分鐘就不算安靜。以前減量中根本不排它們，看起來沒有排不進的，5 分鐘後離開、新網域的驗證一下子湧進來、
 //!   幾秒內又進入減量——D3 壓測每 8 分鐘來回一次，每次 CPU 掉到三到六成閒置、查快取的 95% 跳到 120～400 ms
 //!
+//! - 名額在一分鐘裡分散放（3.6.8）：整分時先給 `max(2, r ÷ 10)` 個，之後照經過的時間比例放（30 個／分 ≈ 每 2 秒 1 個）。
+//!   以前整格名額在整分一次放出來，新網域很多時幾秒內就用完：每個驗證在沒有 AES 的 MIPS 上約 1 核心秒，
+//!   CR6608 實測每分鐘第 2～8 秒 CPU 尖峰、DNS 劣化 5～16 秒。總量不變；還沒輪到的跟名額用完一樣丟掉、下一次查詢再排，
+//!   但不算「排不進」（不進減量、不算 `capped`，另外算 `spaced`）。
+//!
 //! 全部在 `Cdn` 既有的 `bg` 鎖裡（`schedule()` 本來就拿），沒有新的鎖；時間戳（64 位元）也在鎖裡。
 
 /// CPU 佔比到這裡以上：`r` 減半
@@ -23,6 +28,8 @@ pub const ADJUST_GAP_MS: u64 = 9_000;
 pub const QUIET_MINUTES: u32 = 5;
 /// `Rmin` 的絕對下限（每分鐘）
 pub const RMIN_FLOOR: u32 = 6;
+/// 整分時先給的名額下限（3.6.8；實際是 `max(這個, r ÷ 10)`）
+pub const SPREAD_BURST_MIN: u32 = 2;
 
 /// 一個工作屬於哪一類（名額的順序）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +72,10 @@ pub struct Pace {
     pub cpu: Option<u8>,
     /// 名額用完沒排的累計
     pub capped: u32,
+    /// 這一分鐘的名額還沒放到（分散放，3.6.8）所以沒排的累計
+    pub spaced: u32,
+    /// 分散放（3.6.8）；只有測試會關掉（用真實時間、要測整分鐘上限的測試）
+    pub spread: bool,
     /// [`Pace::note_waited`]：上一次看到的累計、這一分鐘的量、是哪一分鐘
     seen_waited: u32,
     waited: u32,
@@ -77,6 +88,13 @@ pub fn rmin_of(rmax: u32) -> u32 {
 
 fn minute_of(now: u64) -> u32 {
     (now / 60_000).min(u32::MAX as u64) as u32
+}
+
+/// 這一分鐘到 `now` 為止放出來的名額（3.6.8）：整分先給 `max(2, r ÷ 10)` 個，之後照經過的時間比例放，最後一定放滿 `r`
+fn released(rate: u32, now: u64) -> u32 {
+    let into = now % 60_000;
+    let gained = (u64::from(rate) * into).div_ceil(60_000).min(u64::from(u32::MAX)) as u32;
+    (rate / 10).max(SPREAD_BURST_MIN).saturating_add(gained)
 }
 
 impl Pace {
@@ -95,6 +113,8 @@ impl Pace {
             last_adjust: 0,
             cpu: None,
             capped: 0,
+            spaced: 0,
+            spread: true,
             seen_waited: 0,
             waited: 0,
             waited_minute: 0,
@@ -156,12 +176,17 @@ impl Pace {
             Cat::Cross => (r * 3 / 4).max(1),
             Cat::FirstSeen => (r / 2).max(1),
         };
-        if self.used < limit {
-            self.used = self.used.saturating_add(1);
-            return (true, t);
+        if self.used >= limit {
+            self.capped = self.capped.saturating_add(1);
+            return (false, self.busy(now).or(t));
         }
-        self.capped = self.capped.saturating_add(1);
-        (false, self.busy(now).or(t))
+        // 分散放（3.6.8）：還沒輪到的丟掉、下一次查詢再排；不算排不進（不進減量）
+        if self.spread && cat != Cat::Manual && self.used >= released(r, now) {
+            self.spaced = self.spaced.saturating_add(1);
+            return (false, t);
+        }
+        self.used = self.used.saturating_add(1);
+        (true, t)
     }
 
     /// 主程式每 10 秒交一次 CPU 佔比（`None` = 量不到：不依 CPU 降，低於 Rmax 時照「CPU 低」慢慢升回去）與記憶體壓力
@@ -225,6 +250,38 @@ mod tests {
 
     const T0: u64 = 1_800_000_000_000;
     const MIN: u64 = 60_000;
+    /// 一分鐘的最後一刻：名額已經全部放出來（分散放，3.6.8）
+    const END: u64 = MIN - 1;
+
+    #[test]
+    fn tokens_are_spread_over_the_minute() {
+        // CR6608：30 個名額整分一次放、幾秒內用完，每分鐘第 2～8 秒 CPU 尖峰；現在整分先給 3 個，之後約每 2 秒 1 個
+        assert_eq!(T0 % MIN, 0);
+        let mut p = Pace::new(30);
+        let n = |p: &mut Pace, t: u64| (0..100).filter(|_| p.take(Cat::Regular, t).0).count();
+        assert_eq!(n(&mut p, T0), 3, "整分先給 max(2, r ÷ 10)");
+        assert_eq!(n(&mut p, T0 + 1), 1, "剛過整分：比例放出第 1 個");
+        assert_eq!(n(&mut p, T0 + 1_000), 0);
+        assert_eq!(n(&mut p, T0 + 2_001), 1, "約每 2 秒 1 個");
+        assert_eq!(n(&mut p, T0 + 30_000), 13, "半分鐘放到 3 + 15 = 18，已經用了 5");
+        assert_eq!(n(&mut p, T0 + END), 12, "最後放滿 30（上限擋住多出來的）");
+        assert_eq!(p.used(T0 + END), (0, 30), "總量不變");
+        assert_eq!(p.capped, 88, "只有最後那一次是名額用完");
+        assert!(p.spaced > 0);
+        // 只是還沒輪到：不算排不進，不進減量
+        let mut p = Pace::new(30);
+        for i in 0..60 {
+            p.take(Cat::Regular, T0 + i * 100);
+        }
+        assert!(!p.paced && p.capped == 0, "沒到上限：不進減量");
+        // 手動不受分散限制
+        let mut p = Pace::new(30);
+        assert_eq!((0..10).filter(|_| p.take(Cat::Manual, T0).0).count(), 10);
+        // 小上限也至少先給 2 個；大上限給十分之一
+        assert_eq!(released(6, T0), 2);
+        assert_eq!(released(480, T0), 48);
+        assert_eq!(released(480, T0 + END), 528);
+    }
 
     #[test]
     fn stays_paced_while_new_domains_keep_coming() {
@@ -232,7 +289,7 @@ mod tests {
         let mut p = Pace::new(60);
         let mut t = T0;
         for _ in 0..40 {
-            p.take(Cat::FirstSeen, t);
+            p.take(Cat::FirstSeen, t + END);
         }
         assert!(p.paced);
         let mut total = 0u32;
@@ -268,13 +325,13 @@ mod tests {
     #[test]
     fn categories_reserve_for_regular() {
         let mut p = Pace::new(60);
-        let n = |p: &mut Pace, cat: Cat, k: usize| (0..k).filter(|_| p.take(cat, T0).0).count();
+        let n = |p: &mut Pace, cat: Cat, k: usize| (0..k).filter(|_| p.take(cat, T0 + END).0).count();
         assert_eq!(n(&mut p, Cat::FirstSeen, 100), 30, "只問過一次的最多一半");
         assert!(p.paced, "有排不進的：進入減量中");
         assert_eq!(n(&mut p, Cat::Cross, 100), 15, "跨 CDN 用到四分之三");
         assert_eq!(n(&mut p, Cat::Regular, 100), 15, "第 2 類用剩下的全部");
         assert_eq!(n(&mut p, Cat::Manual, 5), 5, "手動不受限");
-        assert_eq!(p.used(T0), (0, 65), "手動算進用量");
+        assert_eq!(p.used(T0 + END), (0, 65), "手動算進用量");
         // 下一分鐘重算
         assert!(p.take(Cat::Regular, T0 + MIN).0);
         assert_eq!(p.used(T0 + MIN), (65, 1));
@@ -382,7 +439,7 @@ mod tests {
         // 3 分鐘一直灌新網域：只進入一次（日誌一行）
         for m in 0..3 {
             for _ in 0..30 {
-                count(p.take(Cat::FirstSeen, T0 + m * MIN).1);
+                count(p.take(Cat::FirstSeen, T0 + m * MIN + END).1);
             }
         }
         assert!(p.paced);
@@ -422,7 +479,7 @@ mod tests {
     fn no_backlog_after_load_stops() {
         // 沒有佇列：排不進的不記，下一分鐘不會湧出積壓的工作
         let mut p = Pace::new(10);
-        let n = (0..100).filter(|_| p.take(Cat::Regular, T0).0).count();
+        let n = (0..100).filter(|_| p.take(Cat::Regular, T0 + END).0).count();
         assert_eq!(n, 10);
         assert_eq!(p.capped, 90);
         assert_eq!(p.used(T0 + MIN), (10, 0), "下一分鐘從 0 開始，沒有東西自己跑出來");

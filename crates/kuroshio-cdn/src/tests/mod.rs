@@ -254,6 +254,8 @@ pub fn paths_no_seed(tag: &str) -> Paths {
 pub fn cdn_with(cfg: Value, paths: Paths, net: Arc<MockNet>) -> Arc<Cdn> {
     let c = Cdn::load(&json!({ "cdn": cfg }), paths, net);
     c.record_tasks();
+    // 這些測試用真實時間、要測整分鐘的名額：不分散放（分散放在 `pace.rs` 用注入的時間測，3.6.8）
+    c.no_spread();
     c
 }
 

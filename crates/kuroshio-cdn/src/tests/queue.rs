@@ -5,7 +5,10 @@ use crate::cdn::Task;
 
 /// 真的排背景工作（`cdn_with` 只記錄、不執行）
 fn real(cfg: Value, tag: &str) -> Arc<Cdn> {
-    Cdn::load(&json!({ "cdn": cfg }), paths_no_seed(tag), MockNet::new())
+    let c = Cdn::load(&json!({ "cdn": cfg }), paths_no_seed(tag), MockNet::new());
+    // 一次排上百個、要測排隊上限：名額不分散放（3.6.8）
+    c.no_spread();
+    c
 }
 
 fn verify(i: usize) -> Task {

@@ -1724,6 +1724,12 @@ impl Cdn {
         self.bg.lock().unwrap().record = Some(Vec::new());
     }
 
+    /// 測試用：驗證名額不分散放（`tests::cdn_with` 都會呼叫；3.6.8）
+    #[cfg(test)]
+    pub(crate) fn no_spread(&self) {
+        self.bg.lock().unwrap().pace.spread = false;
+    }
+
     /// 測試用：取出記錄的背景工作
     pub fn take_tasks(&self) -> Vec<Task> {
         self.bg.lock().unwrap().record.as_mut().map(std::mem::take).unwrap_or_default()
@@ -1745,14 +1751,16 @@ impl Cdn {
     fn take_token(&self, bg: &mut Bg, kind: Option<Kind>, cat: Cat) -> (bool, Option<Transition>, bool) {
         let now = now_ms();
         let c = &self.cfg;
+        // 只是這一分鐘的名額還沒放到（分散放，3.6.8）不算小機器的上限擋下
+        let capped = bg.pace.capped;
         match kind {
             Some(Kind::Verify) if c.verify_pacing => {
                 let (ok, tr) = bg.pace.take(cat, now);
-                (ok, tr, !ok && c.lite)
+                (ok, tr, !ok && c.lite && bg.pace.capped != capped)
             }
             Some(Kind::Verify) if c.lite => {
                 let (ok, _) = bg.pace.take(Cat::Regular, now);
-                (ok, None, !ok)
+                (ok, None, !ok && bg.pace.capped != capped)
             }
             Some(Kind::Cross) if c.verify_pacing => {
                 let (ok, tr) = bg.pace.take(Cat::Cross, now);
@@ -2024,6 +2032,7 @@ impl Cdn {
             "cpuPct": p.cpu,
             "waited": self.pace_waited.load(Ordering::Relaxed),
             "capped": p.capped,
+            "spaced": p.spaced,
             "since": (on && p.paced && p.since > 0).then_some(p.since),
         })
     }
