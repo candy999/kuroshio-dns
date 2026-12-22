@@ -221,6 +221,10 @@ pub static PROVIDERS: &[Provider] = &[
             "wsdvs.com",
             // 權威 DNS 是自己的，但主機名稱用網宿的 `wsall.` 慣例
             "wcdnga.com",
+            // 3.6.8：權威 DNS 是網宿的 `cdn20.org`／`cdn20.info`
+            "whecloud.com",
+            // 3.6.8：權威 DNS 是自己的，依台灣各電信給電信網路裡的節點，跟網宿的其他後綴一樣
+            "wtxcdn.com",
         ],
     )),
     capable(base(
@@ -804,6 +808,8 @@ mod tests {
             "www.example.com.wswebpic.com",
             "www.example.com.wswebcdn.com",
             "www.example.com.cdn20.com",
+            "www.example.com.whecloud.com",
+            "www.example.com.wtxcdn.com",
         ] {
             assert_eq!(provider_by_cname(host), Some("wangsu"), "{host}");
         }
