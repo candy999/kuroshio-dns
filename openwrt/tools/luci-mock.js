@@ -469,6 +469,8 @@ try { defaults = JSON.parse(execFileSync(BIN, ['defaults', '--json'], { encoding
 
 function kuroshio(method, args) {
     const wrap = (p, q) => (DOWN ? { ok: false, error: '服務沒有回應（可能尚未啟動）' } : (API[p] ? { ok: true, result: API[p](q) } : { ok: true, result: {} }));
+    // 同 rpcd.sh 的 valid_query（3.6.8：encodeURIComponent 不編 ! ' ( ) *，附註打 (it's)! 會被擋）
+    if ((method === 'api' || method === 'action') && /[^A-Za-z0-9._=&%:-]/.test((args && args.query) || '')) return { ok: false, error: '參數格式錯誤' };
     switch (method) {
     case 'status': return DOWN ? { running: false } : { running: true, api: wrap('/api/status') };
     case 'api': return wrap(args.path, args.query);

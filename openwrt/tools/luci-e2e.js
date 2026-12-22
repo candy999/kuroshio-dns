@@ -230,11 +230,12 @@ const XSS_TEXT = '<img src=x onerror=';
         if (NAME === 'kuroshio' && p === 'log') {
             /查詢紀錄/.test(text) && /出問題了/.test(text) && /帶金鑰的除錯網址/.test(text) && /複製這個區間的全部/.test(text)
                 ? ok('日誌頁：查詢紀錄、「出問題了」標記、除錯網址') : bad('日誌頁：少了查詢紀錄／標記／除錯網址');
-            await page.fill('#view input[placeholder^="附一句話"]', 'luci e2e');
+            // 附註帶 ' ( ) !：rpcd 的白名單不能擋（3.6.8，encodeURIComponent 不編這幾個字）
+            await page.fill('#view input[placeholder^="附一句話"]', "luci e2e (it's)!");
             await page.click('#view button:has-text("出問題了")');
             if (MOCK) {
                 // mock：按「出問題了」→ 標記出現（送出的附註）→ 刪除（確認視窗）→ 標記不見
-                await page.waitForFunction(() => /luci e2e/.test(document.getElementById('kuroshio-marks').innerText), null, { timeout: 10000 })
+                await page.waitForFunction(() => /luci e2e \(it's\)!/.test(document.getElementById('kuroshio-marks').innerText), null, { timeout: 10000 })
                     .then(() => ok('日誌頁：「出問題了」標記新增成功'), () => bad('日誌頁：「出問題了」標記沒有出現'));
                 page.once('dialog', d => d.accept());
                 await page.click('#kuroshio-marks button:has-text("刪除")').catch(() => {});

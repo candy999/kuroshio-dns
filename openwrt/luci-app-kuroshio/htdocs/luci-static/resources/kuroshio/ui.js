@@ -613,9 +613,13 @@ return baseclass.extend({
 		});
 	},
 
+	// encodeURIComponent 不編 ! ' ( ) *：rpcd 的白名單（A-Za-z0-9._=&%:-）會擋，附註打 (it's)! 就送不出去（3.6.8，padavan-tw 回報）
 	query: function(params) {
+		var enc = function(v) {
+			return encodeURIComponent(v).replace(/[!'()*]/g, function(c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); });
+		};
 		return Object.keys(params || {}).map(function(k) {
-			return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+			return enc(k) + '=' + enc(params[k]);
 		}).join('&');
 	},
 
