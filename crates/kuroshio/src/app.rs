@@ -102,17 +102,36 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
     kuroshio_net::comm::set_enabled(get(cfg, "filter.protectComm").and_then(Value::as_bool) != Some(false));
     let r = Resolver::new(Params::from_cfg(cfg), ups, cache_max, iprank, local);
     adopt_cache(cfg, &r);
-    // 查詢紀錄（3.5.0）：筆數上限依設定與實體記憶體；`log.queryLog` 是常開，否則預設關閉、從管理介面暫時開啟
+    // 查詢紀錄（3.5.0）：筆數上限依設定與實體記憶體；`log.queryLog` 是一律保留（3.6.8：保留 `log.queryLogMinutes` 分鐘），
+    // 否則預設關閉、從管理介面暫時開啟。重新載入時接手上一輪的紀錄與標記（3.6.8）
     let ring = get(cfg, "system.queryLogRing").and_then(Value::as_u64).unwrap_or(20_000);
     let permanent = get(cfg, "log.queryLog").and_then(Value::as_bool).unwrap_or(false);
-    r.querylog
-        .configure(crate::querylog::capacity_for(ring, crate::sysinfo::mem_bytes().0), permanent);
+    let minutes = get(cfg, "log.queryLogMinutes")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .unwrap_or(crate::querylog::KEEP_DEFAULT_MINUTES as u64);
+    if let Some(h) = take_qlog_handoff() {
+        r.querylog.adopt(h, crate::querylog::now());
+    }
+    r.querylog.configure(crate::querylog::Config::for_memory(
+        ring,
+        permanent,
+        minutes,
+        crate::sysinfo::mem_bytes().0,
+    ));
     Ok(r)
 }
 
 /// 重新載入設定時交給下一輪的 DNS 快取：（答案相關設定的指紋, 過濾設定的指紋, 交出的時間, 快取）
 type CacheHandoff = (String, String, Instant, crate::cache::Cache);
 static CACHE_HANDOFF: Mutex<Option<CacheHandoff>> = Mutex::new(None);
+
+/// 重新載入時交給下一輪的查詢紀錄與標記（3.6.8；跟設定無關，一律接手；1 分鐘內沒人接手就丟掉）
+static QLOG_HANDOFF: Mutex<Option<(crate::querylog::Handoff, Instant)>> = Mutex::new(None);
+
+fn take_qlog_handoff() -> Option<crate::querylog::Handoff> {
+    let (h, at) = QLOG_HANDOFF.lock().unwrap().take()?;
+    (at.elapsed() <= Duration::from_secs(60)).then_some(h)
+}
 
 /// `cdn` 裡只影響背景工作或觀測、不改變「這一筆查詢回什麼」的鍵（3.5.0 F5）：改了不清 DNS 快取
 const CDN_BACKGROUND_KEYS: [&str; 8] = [
@@ -251,6 +270,10 @@ fn filter_fingerprint(cfg: &Value) -> String {
 /// 時快取是空的、要問上游，碰上執行環境關閉就會失敗，那種失敗不能當成答案回給用戶端
 fn hand_over_cache(cfg: &Value, r: &Resolver) {
     r.serving.retire();
+    let q = r.querylog.hand_over();
+    if !q.is_empty() {
+        *QLOG_HANDOFF.lock().unwrap() = Some((q, Instant::now()));
+    }
     let c = r.cache.lock().unwrap().take();
     if c.is_empty() {
         return;
@@ -305,6 +328,11 @@ impl CacheBack {
 impl Drop for CacheBack {
     fn drop(&mut self) {
         let Some(r) = self.0.take() else { return };
+        // 查詢紀錄與標記（3.6.8）也交回去
+        let q = r.querylog.hand_over();
+        if !q.is_empty() {
+            QLOG_HANDOFF.lock().unwrap().get_or_insert((q, Instant::now()));
+        }
         let Some((fp, ffp, at)) = CACHE_ADOPTED_FROM.lock().unwrap().take() else {
             return;
         };
@@ -3010,6 +3038,8 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         cfg: Arc::new(cfg.clone()),
         memgov,
     });
+    // 除錯網址（3.6.8）：DoH 監聽要用設定頁的 API（不持有，避免互相參照）
+    let _ = resolver.debug.set(Arc::downgrade(&state));
     // 公開頁：需要整體狀態（唯讀 API），所以最後才建立；DoH 監聽之後才會開始轉給它
     if let Some(site) = crate::site::Site::new(cfg, state.clone(), resolver.presence.get().cloned()) {
         site.spawn();

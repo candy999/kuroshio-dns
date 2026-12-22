@@ -185,12 +185,19 @@ pub fn is_action(path: &str, q: &HashMap<String, String>) -> bool {
         | "/api/chain/accept-key"
         | "/api/site/regenerate-detail"
         | "/api/querylog/enable"
+        | "/api/querylog/mark/add"
+        | "/api/querylog/mark/update"
+        | "/api/querylog/mark/delete"
+        | "/api/debug/keys/add"
+        | "/api/debug/keys/revoke"
         | "/api/ddns/desec/captcha"
         | "/api/ddns/desec/signup/check"
         | "/api/ddns/desec/signup/apply"
         | "/api/ddns/desec/signup/cancel" => true,
         // 設定頁直接註冊 deSEC（3.6.0 P7）：GET 是看狀態，帶了註冊內容（email）是送出註冊
         "/api/ddns/desec/signup" => q.contains_key("email"),
+        // 帶 name 是放行或取消（動作）；不帶是看清單
+        "/api/filter/allow-temp" => q.contains_key("name"),
         // 帶 date 是改標記（動作）；不帶是看目前標了哪些
         "/api/stats/exclude" => q.contains_key("date"),
         p => match p.strip_prefix("/api/community/") {
@@ -200,6 +207,107 @@ pub fn is_action(path: &str, q: &HashMap<String, String>) -> bool {
             Some(_) => true,
             None => false,
         },
+    }
+}
+
+/// 查詢紀錄的篩選條件（管理 API 與除錯頁共用；3.6.8）
+pub fn qlog_filter(q: &HashMap<String, String>, default_limit: usize) -> crate::querylog::Filter {
+    let ms = |k: &str| {
+        q.get(k)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| (ms / 1000).min(u32::MAX as u64) as u32)
+    };
+    crate::querylog::Filter {
+        limit: q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(default_limit),
+        name: q.get("name").cloned(),
+        client: q.get("client").and_then(|v| v.trim().parse().ok()),
+        since: ms("since"),
+        until: ms("until"),
+        result: q.get("result").cloned(),
+    }
+}
+
+fn num(q: &HashMap<String, String>, k: &str) -> Option<u32> {
+    q.get(k).and_then(|v| v.trim().parse().ok())
+}
+
+/// `POST /api/debug/keys/add?name=&days=&until=&act=1`：期限用 `days`（天數）或 `until`（毫秒），都沒有 = 無期限
+fn debug_key_add(st: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
+    let now = crate::persist::now_secs() * 1000;
+    let expires = match (num(q, "days"), q.get("until").and_then(|v| v.trim().parse::<u64>().ok())) {
+        (_, Some(u)) if u > 0 => u,
+        (Some(d), _) if d > 0 => now + u64::from(d.min(3650)) * 86_400_000,
+        _ => 0,
+    };
+    match crate::debugurl::add(
+        &crate::debugurl::path(&st.cfg),
+        q.get("name").map_or("", String::as_str),
+        expires,
+        flag(q, "act"),
+    ) {
+        Ok((key, mut v)) => {
+            let path = format!("{}{key}/", crate::debugurl::PREFIX);
+            v["key"] = json!(key);
+            v["path"] = json!(path);
+            v["url"] = json!(debug_base_url(st).map(|b| format!("{b}{path}")));
+            ok(v)
+        }
+        Err(e) => bad(&e, 400),
+    }
+}
+
+/// 除錯網址的開頭：`https://<網域>[:<DoH 對外埠號>]`（沒有網域或 DoH 沒開時 None）
+fn debug_base_url(st: &Arc<AppState>) -> Option<String> {
+    let cfg = &st.cfg;
+    let s = |k: &str| {
+        kuroshio_config::get(cfg, k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let domain = [s("site.hostname"), s("tls.domain"), s("domain")]
+        .into_iter()
+        .find(|d| !d.is_empty())?;
+    st.encrypted.doh?;
+    let port = crate::app::public_doh_port(cfg, true);
+    Some(if port == 443 {
+        format!("https://{domain}")
+    } else {
+        format!("https://{domain}:{port}")
+    })
+}
+
+/// `POST /api/querylog/mark/add?note=&before=&after=&keep=`：前後分鐘（0～120，預設 30）、保留小時（1～168，預設 48）
+pub fn mark_add(r: &crate::resolver::Resolver, q: &HashMap<String, String>) -> Response {
+    use crate::querylog::{MARK_KEEP_DEFAULT_H, MARK_SIDE_DEFAULT};
+    match r.querylog.mark_create(
+        crate::querylog::now(),
+        q.get("note").map_or("", String::as_str),
+        num(q, "before").unwrap_or(MARK_SIDE_DEFAULT),
+        num(q, "after").unwrap_or(MARK_SIDE_DEFAULT),
+        num(q, "keep").unwrap_or(MARK_KEEP_DEFAULT_H),
+    ) {
+        Ok(v) => ok(v),
+        Err(e) => bad(&e, 400),
+    }
+}
+
+/// `POST /api/querylog/mark/update?id=&note=&before=&after=&keep=`：沒給的不改
+pub fn mark_update(r: &crate::resolver::Resolver, q: &HashMap<String, String>) -> Response {
+    let Some(id) = num(q, "id") else {
+        return bad("缺少 id", 400);
+    };
+    match r.querylog.mark_update(
+        crate::querylog::now(),
+        id,
+        q.get("note").map(String::as_str),
+        num(q, "before"),
+        num(q, "after"),
+        num(q, "keep"),
+    ) {
+        Ok(v) => ok(v),
+        Err(e) => bad(&e, 404),
     }
 }
 
@@ -974,14 +1082,9 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
         "/api/upstreams" => ok(r.upstreams.list_json()),
         // 串接模式（3.4.0）：同 /api/status 的 chain；recheck = 立刻做一次路徑檢查與探測（背景進行）
         "/api/chain" => ok(crate::chain::client::api_json()),
-        // 查詢紀錄（3.5.0）：只在記憶體、預設關閉；`limit` 最多 1,000，`name`（包含這段）、`client`、`since`（毫秒）可以篩選
-        "/api/querylog" => {
-            let now = crate::querylog::now();
-            let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(200);
-            let client = q.get("client").and_then(|v| v.parse().ok());
-            let since = q.get("since").and_then(|v| v.parse::<u64>().ok()).map(|ms| (ms / 1000) as u32);
-            ok(r.querylog.read(now, limit, q.get("name").map(String::as_str), client, since))
-        }
+        // 查詢紀錄（3.5.0／3.6.8）：只在記憶體。`limit` 最多 5,000；`name`（包含這段）、`client`、`since`／`until`（毫秒）、
+        // `result`（hit／miss／blocked／stale／swap／fail）可以篩選；`total` 是符合條件的總筆數
+        "/api/querylog" => ok(r.querylog.read(crate::querylog::now(), qlog_filter(q, 200))),
         // 暫時開啟 minutes 分鐘（1～60，預設 10）；minutes=0 關閉暫時開啟
         "/api/querylog/enable" => {
             let now = crate::querylog::now();
@@ -989,6 +1092,32 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             r.querylog.enable_for(m, now);
             ok(r.querylog.status(now))
         }
+        // 除錯網址（3.6.8）：列表、新增（金鑰只回這一次）、作廢
+        "/api/debug/keys" => ok(crate::debugurl::list(&crate::debugurl::path(&st.cfg))),
+        "/api/debug/keys/add" => debug_key_add(st, q),
+        "/api/debug/keys/revoke" => match q.get("id") {
+            Some(id) => match crate::debugurl::revoke(&crate::debugurl::path(&st.cfg), id) {
+                Ok(()) => ok(json!({ "ok": true })),
+                Err(e) => bad(&e, 404),
+            },
+            None => bad("缺少 id", 400),
+        },
+        // 「出問題了」標記（3.6.8）：列表、讀內容、新增、修改、刪除
+        "/api/querylog/marks" => ok(r.querylog.marks(crate::querylog::now())),
+        "/api/querylog/mark" => match q.get("id").and_then(|v| v.parse().ok()) {
+            Some(id) => match r.querylog.mark_read(crate::querylog::now(), id, qlog_filter(q, 200)) {
+                Some(v) => ok(v),
+                None => bad("找不到這個標記（可能已經到期刪除）", 404),
+            },
+            None => bad("缺少 id", 400),
+        },
+        "/api/querylog/mark/add" => mark_add(r, q),
+        "/api/querylog/mark/update" => mark_update(r, q),
+        "/api/querylog/mark/delete" => match q.get("id").and_then(|v| v.parse().ok()) {
+            Some(id) if r.querylog.mark_delete(id) => ok(json!({ "ok": true })),
+            Some(_) => bad("找不到這個標記（可能已經到期刪除）", 404),
+            None => bad("缺少 id", 400),
+        },
         "/api/chain/recheck" => {
             if !crate::pathcheck::enabled() {
                 return bad("路徑檢查關閉（upstream.pathCheck）：串接沒有偵測來源", 400);
@@ -1030,9 +1159,24 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
         "/api/interfaces" => ok(crate::netif::json()),
         "/api/paths" => ok(crate::app::paths_json(&st.cfg, st.webui.config_file.get().map(|p| p.as_path()))),
         "/api/backup/last-import" => ok(crate::backup::last_import(&st.backup)),
-        "/api/cache/flush" => {
-            r.flush();
-            ok(json!({ "ok": true }))
+        // 3.6.8：帶 name 只清這個網域（所有類型）
+        "/api/cache/flush" => match q.get("name").filter(|n| !n.trim().is_empty()) {
+            Some(n) => ok(json!({ "ok": true, "removed": r.flush_name(n) })),
+            None => {
+                r.flush();
+                ok(json!({ "ok": true }))
+            }
+        },
+        // 暫時放行（3.6.8 除錯）：GET 看清單；POST ?name=&minutes=（1～120，預設 30；0 = 取消）
+        "/api/filter/allow-temp" => {
+            let now = crate::querylog::now();
+            match q.get("name") {
+                None => ok(r.temp_allow_json(now)),
+                Some(n) => match r.allow_for(n, num(q, "minutes").unwrap_or(30), now) {
+                    Ok(v) => ok(v),
+                    Err(e) => bad(&e, 400),
+                },
+            }
         }
         "/api/jobs" => ok(st.scheduler.as_ref().map(|s| s.status()).unwrap_or(Value::Null)),
         "/api/jobs/run" => match (&st.scheduler, q.get("name")) {
@@ -1504,8 +1648,8 @@ mod tests {
                 .filter(|p| p.starts_with("/api/"))
                 .collect()
         };
-        // 動作那一段用的參數：社群的指定管道帶 channel、deSEC 的送出註冊帶 email
-        let q: HashMap<String, String> = [("channel", "x"), ("email", "user@example.com")]
+        // 動作那一段用的參數：社群的指定管道帶 channel、deSEC 的送出註冊帶 email、暫時放行帶 name
+        let q: HashMap<String, String> = [("channel", "x"), ("email", "user@example.com"), ("name", "example.com")]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
@@ -1623,6 +1767,11 @@ mod tests {
             "/api/notify/wan-changed",
             "/api/chain/recheck",
             "/api/querylog/enable",
+            "/api/querylog/mark/add",
+            "/api/querylog/mark/update",
+            "/api/querylog/mark/delete",
+            "/api/debug/keys/add",
+            "/api/debug/keys/revoke",
             "/api/community/add",
             "/api/community/accept",
             "/api/community/delete",
@@ -1645,6 +1794,8 @@ mod tests {
             "/api/status",
             "/api/chain",
             "/api/querylog",
+            "/api/querylog/marks",
+            "/api/querylog/mark",
             "/api/cdn/explain",
             "/api/trace",
             "/api/filter/check",

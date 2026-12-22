@@ -1175,3 +1175,15 @@ fn shipped_uci_config_dns_provider() {
         assert_eq!(g(&c, k), g(&defaults(), k), "{k}");
     }
 }
+
+/// 3.6.8：查詢紀錄一律保留＋保留時間（分鐘）
+#[test]
+fn query_log_keep_minutes() {
+    let d = load(&default_text(), &env());
+    assert_eq!(g(&d, "log.queryLog"), &json!(false));
+    assert_eq!(g(&d, "log.queryLogMinutes"), &json!(120), "沒寫就是預設 120");
+    let text = default_text().replace("\toption query_log '0'", "\toption query_log '1'\n\toption query_log_minutes '600'");
+    let d = load(&text, &env());
+    assert_eq!(g(&d, "log.queryLog"), &json!(true));
+    assert_eq!(g(&d, "log.queryLogMinutes"), &json!(600));
+}

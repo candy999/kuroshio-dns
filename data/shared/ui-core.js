@@ -30,6 +30,7 @@
  *   desecForm(f, tr)                在設定頁註冊 deSEC：表單檢查（email、名稱、驗證碼、同意條款）
  *   desecPausedNote(tr)             deSEC 註冊區塊上方的提醒（2026-09 起暫停新的 dedyn.io 註冊）
  *   desecSignupView(st, tr, now)    /api/ddns/desec/signup 的狀態 → 顯示用（等待中、完成、放棄的原因）
+ *   qlogText(d, opt)                /api/querylog（或標記）的回應 → 一鍵複製給 AI 看的純文字（說明、摘要、Tab 分隔明細；3.6.8）
  *   format(template, args)          %s / %d 代換
  * 每個函式的輸入與預期輸出在 data/shared/ui-core.tests.json（CI 用 tools/ui-core-test.js 檢查）。
  *
@@ -863,7 +864,93 @@
 		return out;
 	}
 
+	var QTYPE = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
+	var QRESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料' };
+	var QFILTER = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', swap: 'CDN 換過', fail: '失敗' };
+	var RCODE = { 0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
+
+	/**
+	 * 查詢紀錄 → 一鍵複製給 AI 看的純文字（3.6.8）。d = /api/querylog 或 /api/querylog/mark 的回應（entries 新的在前）；
+	 * opt = { version, now（毫秒）, tz（時區偏移分鐘，例如 480；沒給用瀏覽器的）, since, until（毫秒）,
+	 *         name, client, result（篩選條件）, mark（標記：{at, note}）, title }。
+	 * 不遮任何東西：來源 IP、答案 IP 照實寫（除錯用）
+	 */
+	function qlogText(d, opt) {
+		opt = opt || {};
+		d = d || {};
+		var tz = typeof opt.tz === 'number' ? opt.tz : undefined;
+		var es = [].concat(d.entries || []).reverse();
+		var t = function (ms, mode) { return fmtTime(ms, mode || 'sec', tz); };
+		var tzText = tz === undefined ? '' : '（UTC' + (tz < 0 ? '-' : '+') + p2(Math.floor(Math.abs(tz) / 60)) + ':' + p2(Math.abs(tz) % 60) + '）';
+		var L = [];
+		L.push(opt.title || '黑潮 DNS 查詢紀錄（給 AI 除錯用）');
+		L.push('版本：' + (opt.version || '-') + '｜匯出：' + t(opt.now) + tzText);
+		if (opt.mark) L.push('「出問題了」標記：' + t(opt.mark.at) + (opt.mark.note ? '「' + opt.mark.note + '」' : ''));
+		var range = [];
+		if (opt.since || opt.until) range.push('區間：' + (opt.since ? t(opt.since) : '最早') + ' ～ ' + (opt.until ? t(opt.until) : '現在'));
+		var f = [];
+		if (opt.name) f.push('網域含「' + opt.name + '」');
+		if (opt.client) f.push('來源 ' + opt.client);
+		if (opt.result && QFILTER[opt.result]) f.push('結果：' + QFILTER[opt.result]);
+		if (f.length) range.push('篩選：' + f.join('、'));
+		if (range.length) L.push(range.join('｜'));
+		var total = typeof d.total === 'number' ? d.total : es.length;
+		L.push('筆數：' + es.length + ' 筆' + (total > es.length ? '（符合 ' + total + ' 筆，只附最新的 ' + es.length + ' 筆）' : ''));
+		if (d.oldest) L.push('紀錄最早可回看到：' + t(d.oldest) + (d.shrunk ? '（記憶體不足，已自動縮短）' : ''));
+		L.push('');
+		L.push('欄位說明：');
+		L.push('- 時間：查詢時間；次數 ×N = 2 秒內同樣的查詢（同來源、網域、類型、結果、答案）重複 N 次，已合併成一筆，「至」是最後一次');
+		L.push('- 結果：快取＝黑潮快取直接回答；上游＝問了上游；擋掉＝過濾擋掉；過期資料＝上游失敗或更新中，先回舊資料');
+		L.push('- rcode：NOERROR 正常、SERVFAIL 失敗、NXDOMAIN 網域不存在、REFUSED 拒絕');
+		L.push('- 答案：回給裝置的 IP（最多 4 個，「+N」表示還有 N 個）；「原 IP」＝CDN 換節點之前上游給的 IP；CNAME＝經過別名');
+		L.push('- 上游：答案從哪裡來（上游網址、cache）；擋掉時是「分類：規則」');
+		L.push('');
+		var cnt = { hit: 0, miss: 0, blocked: 0, stale: 0 }, fail = 0, swap = 0, top = {}, blocked = {}, failed = {};
+		es.forEach(function (e) {
+			var n = e.count || 1;
+			cnt[e.result] = (cnt[e.result] || 0) + n;
+			top[e.name] = (top[e.name] || 0) + n;
+			if (e.result === 'blocked') blocked[e.name] = (blocked[e.name] || 0) + n;
+			else if (e.rcode) { fail += n; var k = e.name + '（' + (RCODE[e.rcode] || 'rcode ' + e.rcode) + '）'; failed[k] = (failed[k] || 0) + n; }
+			if (e.original) swap += n;
+		});
+		var rank = function (o, max) {
+			return Object.keys(o).sort(function (a, b) { return o[b] - o[a] || (a < b ? -1 : a > b ? 1 : 0); }).slice(0, max)
+				.map(function (k) { return k + ' ×' + o[k]; }).join('、') || '無';
+		};
+		L.push('摘要：');
+		L.push('- 快取 ' + cnt.hit + '、上游 ' + cnt.miss + '、擋掉 ' + cnt.blocked + '、過期資料 ' + cnt.stale + '；失敗（rcode 不是 NOERROR）' + fail + '；CDN 換過節點 ' + swap);
+		L.push('- 被擋：' + rank(blocked, 20));
+		L.push('- 失敗：' + rank(failed, 20));
+		L.push('- 最常查：' + rank(top, 10));
+		L.push('');
+		L.push('明細（舊 → 新，Tab 分隔）：');
+		L.push(['時間', '次數', '來源', '網域', '類型', '結果', 'rcode', '延遲ms', 'TTL', '答案', '上游'].join('\t'));
+		es.forEach(function (e) {
+			var ans = [].concat(e.answers || []).join(' ');
+			var more = (e.answerCount || 0) - (e.answers || []).length;
+			if (more > 0) ans += ' +' + more;
+			if (e.original) ans += '（原 ' + e.original + '）';
+			if (e.cname) ans = (ans ? ans + ' ' : '') + 'CNAME';
+			L.push([
+				t(e.at),
+				e.count ? '×' + e.count + ' 至 ' + t(e.last, 'timesec') : '1',
+				e.client || '',
+				e.name || '',
+				QTYPE[e.type] || String(e.type),
+				QRESULT[e.result] || e.result || '',
+				RCODE[e.rcode] || String(e.rcode),
+				String(e.ms === undefined ? '' : e.ms),
+				String(e.ttl === undefined ? '' : e.ttl),
+				ans || '-',
+				e.source || ''
+			].join('\t'));
+		});
+		return L.join('\n');
+	}
+
 	var core = {
+		qlogText: qlogText,
 		fmtTime: fmtTime,
 		fmtBytes: fmtBytes,
 		pct: pct,

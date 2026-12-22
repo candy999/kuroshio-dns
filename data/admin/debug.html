@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>黑潮除錯</title>
+<style>
+:root { --bg: #f6f8fa; --fg: #1f2328; --muted: #59636e; --card: #fff; --line: #d1d9e0; --accent: #0969da; --warn: #9a6700; --bad: #d1242f; --ok: #1a7f37; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --card: #151b23; --line: #3d444d; --accent: #4493f8; --warn: #d29922; --bad: #f85149; --ok: #3fb950; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+header { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 2; }
+header h1 { margin: 0; font-size: 17px; }
+header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+main { max-width: 960px; margin: 0 auto; padding: 12px 16px 48px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin: 0 0 12px; }
+h2 { font-size: 16px; margin: 0 0 8px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
+input, select, button, textarea { font: inherit; color: inherit; }
+input, select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; min-width: 0; }
+input[type=search], input[type=text] { flex: 1 1 160px; }
+button { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.big { font-size: 17px; padding: 10px 16px; }
+button:disabled { opacity: .5; }
+.muted { color: var(--muted); font-size: 13px; }
+.warn { color: var(--warn); }
+.bad { color: var(--bad); }
+.ok { color: var(--ok); }
+.list { display: flex; flex-direction: column; gap: 6px; }
+.item { border: 1px solid var(--line); border-radius: 8px; padding: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.item b { font-size: 14px; }
+.tag { display: inline-block; border: 1px solid var(--line); border-radius: 10px; padding: 0 6px; font-size: 12px; margin-right: 4px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; max-height: 360px; overflow: auto; margin: 6px 0 0; }
+#toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 14px; border-radius: 8px; display: none; z-index: 5; max-width: calc(100% - 32px); }
+#copybox { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: none; z-index: 4; padding: 16px; }
+#copybox div { background: var(--card); border-radius: 10px; padding: 12px; max-width: 720px; margin: 10vh auto 0; }
+#copybox textarea { width: 100%; height: 50vh; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>黑潮除錯</h1>
+  <p id="who">載入中…</p>
+</header>
+<main>
+  <section>
+    <h2>出問題了</h2>
+    <p class="muted">按一下就把前後各 30 分鐘的查詢紀錄鎖住（預設保留 48 小時），回家再慢慢查或貼給 AI。</p>
+    <div class="row"><input type="text" id="mark-note" maxlength="100" placeholder="附一句話（例如：某 App 打不開）"></div>
+    <div class="row"><button type="button" class="primary big" id="mark-add">出問題了</button></div>
+    <div class="list" id="marks"></div>
+  </section>
+
+  <section>
+    <h2>查詢紀錄</h2>
+    <p class="muted" id="ql-state"></p>
+    <div class="row">
+      <input type="search" id="ql-name" placeholder="網域（包含這段文字）" autocapitalize="off" autocomplete="off">
+      <input type="search" id="ql-client" placeholder="來源 IP" autocapitalize="off" autocomplete="off">
+      <select id="ql-result" aria-label="結果">
+        <option value="">全部結果</option>
+        <option value="blocked">擋掉</option>
+        <option value="fail">失敗（rcode 不是 0）</option>
+        <option value="swap">CDN 換過</option>
+        <option value="miss">上游</option>
+        <option value="hit">快取</option>
+        <option value="stale">過期資料</option>
+      </select>
+    </div>
+    <div class="row">
+      <label class="muted">從 <input type="datetime-local" id="ql-since" step="1"></label>
+      <label class="muted">到 <input type="datetime-local" id="ql-until" step="1"></label>
+    </div>
+    <div class="row">
+      <button type="button" data-min="5">最近 5 分鐘</button>
+      <button type="button" data-min="15">15 分鐘</button>
+      <button type="button" data-min="60">60 分鐘</button>
+      <button type="button" data-min="0">全部</button>
+      <select id="ql-mark" aria-label="標記"><option value="">（不限標記）</option></select>
+    </div>
+    <div class="row">
+      <button type="button" class="primary" id="ql-go">查詢</button>
+      <button type="button" id="ql-copy">複製目前顯示的</button>
+      <button type="button" id="ql-copy-all">複製這個區間的全部</button>
+      <button type="button" id="ql-dl">下載 .txt</button>
+      <button type="button" id="ql-on" hidden>暫時開啟 60 分鐘</button>
+    </div>
+    <p class="muted" id="ql-count"></p>
+    <div class="list" id="ql-list"></div>
+  </section>
+
+  <section>
+    <h2>網域檢查</h2>
+    <p class="muted">一次看：有沒有被擋、有沒有換 CDN 節點、最近 60 分鐘給了什麼答案。</p>
+    <div class="row">
+      <input type="search" id="ck-name" placeholder="網域，例如 www.example.com" autocapitalize="off" autocomplete="off">
+      <button type="button" class="primary" id="ck-go">檢查</button>
+      <button type="button" id="ck-copy">複製</button>
+    </div>
+    <div class="row" id="ck-acts" hidden>
+      <button type="button" id="ck-flush">清掉這個網域的快取</button>
+      <button type="button" id="ck-never">這個網域不換節點</button>
+      <button type="button" id="ck-auto">恢復自動換節點</button>
+      <button type="button" id="ck-allow">暫時放行 30 分鐘</button>
+      <button type="button" id="ck-unallow">取消暫時放行</button>
+    </div>
+    <pre id="ck-out" hidden></pre>
+  </section>
+
+  <section>
+    <h2>狀態與日誌</h2>
+    <div class="row">
+      <button type="button" id="st-copy">複製狀態</button>
+      <button type="button" id="lg-copy">複製最近日誌</button>
+      <button type="button" id="up-copy">複製上游清單</button>
+    </div>
+    <p class="muted" id="st-line"></p>
+  </section>
+</main>
+<div id="copybox" role="dialog" aria-modal="true"><div>
+  <p>這個瀏覽器不讓網頁直接複製：文字已經全選，請長按「複製」。</p>
+  <textarea id="copytext" readonly></textarea>
+  <div class="row"><button type="button" id="copyclose">關閉</button></div>
+</div></div>
+<div id="toast"></div>
+<script src="ui-core.js"></script>
+<script src="debug.js"></script>
+</body>
+</html>

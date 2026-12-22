@@ -596,7 +596,11 @@ return view.extend({
 			o.datatype = 'port';
 			o.placeholder = '8054';
 
-			o = s.option(form.Flag, 'query_log', _('查詢紀錄常開'), _('除錯用。查詢紀錄只在記憶體（不寫進 Flash、不進備份），在「日誌」頁看；平常不用打開，需要時在「日誌」頁暫時開啟（最長 60 分鐘）。'));
+			o = s.option(form.Flag, 'query_log', _('查詢紀錄一律保留'), _('打開後一直記錄，保留下面設定的時間，出問題時可以回頭查（含回給用戶端的 IP）。只在記憶體（不寫進 Flash、不進備份），重新開機就沒了；記憶體不足時會自動縮短，在「日誌」頁看實際可回看到幾點。沒打開時可以在「日誌」頁暫時開啟（最長 60 分鐘）。'));
+			o = s.option(form.Value, 'query_log_minutes', _('查詢紀錄保留幾分鐘'), _('1～1440 分鐘（預設 120）。實際能保留多久還要看筆數上限（依記憶體 8,000～100,000 筆）與查詢量。'));
+			o.datatype = 'range(1,1440)';
+			o.placeholder = '120';
+			o.depends('query_log', '1');
 			o = s.option(form.ListValue, 'log_level', _('日誌等級'));
 			o.value('info', _('一般'));
 			o.value('debug', _('除錯（更詳細）'));

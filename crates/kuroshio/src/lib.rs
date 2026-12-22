@@ -19,6 +19,7 @@ pub mod compare;
 pub mod confhook;
 pub mod console;
 pub mod ddns;
+pub mod debugurl;
 pub mod dnr;
 pub mod dnsprov;
 pub mod encrypted;

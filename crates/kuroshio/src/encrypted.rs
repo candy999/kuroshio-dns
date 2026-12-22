@@ -1011,6 +1011,13 @@ pub async fn doh_core(
         Some(ok) => ok,
         None => return txt(StatusCode::FORBIDDEN, "forbidden\n"),
     };
+    // 除錯網址（3.6.8）：帶金鑰的 `/debug/<金鑰>/`，跟公開頁無關（公開頁關著也能用）
+    if req.path.starts_with(crate::debugurl::PREFIX) {
+        let app = r.debug.get().and_then(std::sync::Weak::upgrade);
+        let rep = crate::debugurl::handle(app, req.method.as_str(), &req.path, req.query.as_deref().unwrap_or(""), client).await;
+        let code = StatusCode::from_u16(rep.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (code, rep.headers(), Bytes::from(rep.body));
+    }
     // 社群共享 v2（HTTPS 管道）
     if req.path.starts_with(kuroshio_community::BASE_PATH) {
         if let Some(c) = r.community.get() {

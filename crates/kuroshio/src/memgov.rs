@@ -2033,9 +2033,9 @@ impl Step for DiagStep {
             self.shed.store(true, Ordering::Relaxed);
             let a = crate::logring::shed(true);
             let b = self.stats.stats.shed_tops(Some(SHED_TOP_KEEP));
-            // 查詢紀錄（3.5.0）：關閉並釋放緩衝；恢復時不自動再開（暫時開啟的要使用者重新按）
-            let q = self.stats.querylog.release();
-            let ql = if q > 0 { "、關閉查詢紀錄" } else { "" };
+            // 查詢紀錄（3.6.8）：主紀錄減半、留最新的（最少 1,000 筆）；標記不動。恢復時長回設定值
+            let (q, qd) = self.stats.querylog.shrink(1);
+            let ql = if qd.is_empty() { String::new() } else { format!("、{qd}") };
             Ok(Outcome {
                 bytes: (a + b) as u64 + q,
                 detail: format!("日誌 {} 行、排行前 {SHED_TOP_KEEP} 名{ql}", crate::logring::SHED_LINES),
@@ -2046,6 +2046,7 @@ impl Step for DiagStep {
         Box::pin(async move {
             crate::logring::shed(false);
             self.stats.stats.shed_tops(None);
+            self.stats.querylog.regrow();
             self.shed.store(false, Ordering::Relaxed);
             Ok(Outcome::default())
         })
@@ -2582,6 +2583,12 @@ impl Step for FloorStep {
             };
             let (before, after, mut bytes) = apply_cap(&self.resolver, &cap);
             let mut detail = format!("快取 {before} → {after} 筆");
+            // 查詢紀錄（3.6.8）：主紀錄只留 1,000 筆、「出問題了」標記各縮一半（從離標記最遠的兩端）
+            let (qb, qd) = self.resolver.querylog.shrink(2);
+            bytes += qb as usize;
+            if !qd.is_empty() {
+                detail.push_str(&format!("、{qd}"));
+            }
             if let Some((cdn, p, sources)) = &self.cdn {
                 // CDN 暫停：資料庫整個寫進磁碟、移出記憶體（寫不了也照樣暫停調整）
                 match evict_cdn(cdn, p, sources, usize::MAX, 0).await {
@@ -2607,6 +2614,7 @@ impl Step for FloorStep {
             };
             self.resolver.cache.lock().unwrap().max = cap.effective().max(16);
             self.resolver.cdn_suspended.store(false, Ordering::Relaxed);
+            self.resolver.querylog.regrow_to(1);
             self.on.store(false, Ordering::Relaxed);
             // CDN 資料庫：查到時讀回；CDN 步驟恢復時全部讀回
             Ok(Outcome {

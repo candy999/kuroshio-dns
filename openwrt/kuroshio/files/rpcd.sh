@@ -82,6 +82,7 @@ call)
 		/api/status|/api/access|/api/sysinfo|/api/upstreams|/api/benchmark|/api/cdn/pools|/api/cdn/v6nodes|/api/cdn/summary|/api/cdn/domains|/api/jobs|/api/trace|/api/filter/check|/api/routing|/api/ddns|/api/paths|/api/interfaces) ;;
 		/api/dashboard) ;;
 		/api/chain|/api/cdn/domain|/api/cdn/cross|/api/cdn/explain|/api/querylog) ;;
+		/api/querylog/marks|/api/querylog/mark|/api/filter/allow-temp|/api/debug/keys) ;;
 		/api/cdn/status|/api/protocols|/api/backup/last-import) ;;
 		/api/community/status|/api/community/peers|/api/community/events|/api/community/invite) ;;
 		/api/ddns/desec/signup) ;;
@@ -96,6 +97,7 @@ call)
 		/api/cache/flush|/api/filter/update|/api/jobs/run|/api/cdn/verify|/api/cdn/policy|/api/cdn/ecs|/api/ddns/update) ;;
 		/api/filter/reset-rules|/api/persist/flush|/api/memory/trim|/api/chain/recheck|/api/chain/accept-key|/api/querylog/enable) ;;
 		/api/site/regenerate-detail) ;;
+		/api/querylog/mark/add|/api/querylog/mark/update|/api/querylog/mark/delete|/api/filter/allow-temp|/api/debug/keys/add|/api/debug/keys/revoke) ;;
 		/api/community/check|/api/community/add|/api/community/accept|/api/community/reject|/api/community/block|/api/community/unblock|/api/community/delete|/api/community/sync) ;;
 		/api/community/invite/refresh|/api/community/invite/use) ;;
 		/api/community/rotate|/api/community/accept-key|/api/community/channel|/api/community/address|/api/community/forget) ;;

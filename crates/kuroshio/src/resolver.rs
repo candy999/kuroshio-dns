@@ -248,8 +248,13 @@ pub struct Resolver {
     pub chain: std::sync::OnceLock<Arc<crate::chain::responder::Responder>>,
     /// 本機對外 IP 的 /24（啟動後偵測）
     pub ecs_subnet: RwLock<Option<(IpAddr, u8)>>,
-    /// 查詢紀錄（3.5.0）：只在記憶體、預設關閉、有上限；只給管理 API
+    /// 查詢紀錄（3.5.0）：只在記憶體、預設關閉、有上限；只給管理 API 與除錯網址（3.6.8）
     pub querylog: crate::querylog::QueryLog,
+    /// 暫時放行（3.6.8 除錯）：網域 → 到期的 unix 秒；最多 [`TEMP_ALLOW_MAX`] 個，到期自動恢復過濾
+    pub temp_allow: Mutex<Vec<(String, u32)>>,
+    temp_allow_on: std::sync::atomic::AtomicBool,
+    /// 除錯網址（3.6.8）：DoH 監聽上的 `/debug/<金鑰>`；設定頁啟動後才有
+    pub debug: std::sync::OnceLock<std::sync::Weak<crate::app::AppState>>,
     /// 這一輪的監聽迴圈與處理中的查詢（重新載入時先停下來、等做完才交出快取，3.5.1）
     pub serving: crate::server::Serving,
     /// 這一輪接手了上一輪的 DNS 快取（重新載入；接手了就不重跑開機預熱，3.5.1）
@@ -349,6 +354,9 @@ impl Resolver {
             chain: std::sync::OnceLock::new(),
             ecs_subnet: RwLock::new(None),
             querylog: Default::default(),
+            temp_allow: Mutex::new(Vec::new()),
+            temp_allow_on: Default::default(),
+            debug: std::sync::OnceLock::new(),
             serving: Default::default(),
             cache_adopted: Default::default(),
             hot_prev: Default::default(),
@@ -458,6 +466,67 @@ impl Resolver {
 
     pub fn flush(&self) {
         self.cache.lock().unwrap().clear();
+    }
+
+    /// 清掉某個網域（所有類型）的快取（3.6.8 除錯）；回傳清掉幾筆
+    pub fn flush_name(&self, name: &str) -> usize {
+        let n = normalize(name);
+        self.cache
+            .lock()
+            .unwrap()
+            .remove_where(|k| k.rsplit_once('|').is_some_and(|(_, q)| q == n))
+    }
+
+    /// 暫時放行（3.6.8 除錯）：`minutes` 分鐘內這個網域（含子網域）不擋，到期自動恢復；0 = 取消。
+    /// 最多 [`TEMP_ALLOW_MAX`] 個、最長 [`TEMP_ALLOW_MAX_MINUTES`] 分鐘。放行時順便清掉這個網域的快取
+    pub fn allow_for(&self, name: &str, minutes: u32, now: u32) -> Result<Value, String> {
+        let n = normalize(name);
+        if n.is_empty() || !n.contains('.') {
+            return Err("需要網域".into());
+        }
+        {
+            let mut g = self.temp_allow.lock().unwrap();
+            g.retain(|(d, until)| *until > now && *d != n);
+            if minutes > 0 {
+                if g.len() >= TEMP_ALLOW_MAX {
+                    return Err(format!("暫時放行最多 {TEMP_ALLOW_MAX} 個，請先取消不要的"));
+                }
+                let m = minutes.min(TEMP_ALLOW_MAX_MINUTES);
+                g.push((n.clone(), now.saturating_add(m * 60)));
+                tracing::info!("暫時放行 {n} {m} 分鐘（除錯；到期自動恢復過濾）");
+            } else {
+                tracing::info!("取消暫時放行 {n}");
+            }
+            self.temp_allow_on.store(!g.is_empty(), Ordering::Relaxed);
+        }
+        self.flush_name(&n);
+        Ok(self.temp_allow_json(now))
+    }
+
+    pub fn temp_allow_json(&self, now: u32) -> Value {
+        let g = self.temp_allow.lock().unwrap();
+        let list: Vec<Value> = g
+            .iter()
+            .filter(|(_, u)| *u > now)
+            .map(|(d, u)| json!({ "name": d, "until": u64::from(*u) * 1000 }))
+            .collect();
+        json!({ "allow": list, "max": TEMP_ALLOW_MAX, "maxMinutes": TEMP_ALLOW_MAX_MINUTES })
+    }
+
+    /// 這個網域現在暫時放行嗎（沒有暫時放行時只有一次原子讀取）
+    fn temp_allowed(&self, name: &str) -> bool {
+        if !self.temp_allow_on.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = crate::querylog::now();
+        let mut g = self.temp_allow.lock().unwrap();
+        g.retain(|(_, u)| *u > now);
+        if g.is_empty() {
+            self.temp_allow_on.store(false, Ordering::Relaxed);
+            return false;
+        }
+        g.iter()
+            .any(|(d, _)| name == d || name.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.')))
     }
 
     pub fn note_error(&self, msg: String) {
@@ -601,13 +670,23 @@ impl Resolver {
         // 1. 過濾
         if let Some(v) = self.filter_check(&qname, qtype) {
             // 串接模式（3.4.0）：只有「繞過防護」清單擋的、而且來源是登記了這個名稱的下游黑潮時不擋（照一般查詢往下走）
-            if v.block && !(v.bypass && self.bypass_exempt(ctx.client, &qname)) {
+            if v.block && !(v.bypass && self.bypass_exempt(ctx.client, &qname)) && !self.temp_allowed(&qname) {
                 self.stats.blocked(v.category);
                 self.stats.blocked_name(&qname, ctx.client, v.category);
                 let code = if v.category == "malware" { ede::BLOCKED } else { ede::FILTERED };
                 debug!("{} {qname} 攔截（{}）{}", ctx.proto, v.category, v.rule);
                 let out = logic::blocked_response(&query, self.params.blocked_ttl, code, &format!("{}：{}", v.category, v.rule));
-                self.qlog(&qname, qtype, ctx, crate::querylog::Kind::Blocked, &out, t0, v.category);
+                self.qlog(
+                    &qname,
+                    qtype,
+                    ctx,
+                    crate::querylog::Kind::Blocked,
+                    &out,
+                    t0,
+                    v.category,
+                    &v.rule,
+                    &[],
+                );
                 return msg(out);
             }
         }
@@ -660,7 +739,7 @@ impl Resolver {
                 } else {
                     crate::querylog::Kind::Hit
                 };
-                self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source);
+                self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers);
                 return msg(out);
             }
         }
@@ -694,18 +773,43 @@ impl Resolver {
         } else {
             crate::querylog::Kind::Miss
         };
-        self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source);
+        self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers);
         msg(out)
     }
 
     /// 記一筆查詢紀錄（關閉時只有一次原子讀取；開著時拿不到鎖就丟掉，不等）
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn qlog(&self, qname: &str, qtype: u16, ctx: &Ctx, kind: crate::querylog::Kind, out: &Message, t0: Instant, source: &str) {
+    /// 3.6.8：連回給用戶端的答案（IP、TTL）、換之前的原答案、擋掉時命中的規則一起記
+    fn qlog(
+        &self,
+        qname: &str,
+        qtype: u16,
+        ctx: &Ctx,
+        kind: crate::querylog::Kind,
+        out: &Message,
+        t0: Instant,
+        source: &str,
+        detail: &str,
+        original: &[Record],
+    ) {
         if self.querylog.enabled() {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.querylog
-                .push(crate::querylog::now(), qname, qtype, ctx.client, kind, out.rcode as u8, ms, source);
+            self.querylog.push(
+                crate::querylog::now(),
+                &crate::querylog::Item {
+                    name: qname,
+                    qtype,
+                    client: ctx.client,
+                    kind,
+                    rcode: out.rcode as u8,
+                    ms,
+                    source,
+                    detail,
+                    answers: &out.answers,
+                    original,
+                },
+            );
         }
     }
 
@@ -1775,6 +1879,10 @@ const LATE_TRACK: usize = 32;
 
 /// 通訊類網域（推播）同時最多預取幾個（3.5.0）
 pub const COMM_PREFETCH_MAX: u32 = 16;
+
+/// 暫時放行最多幾個、最長幾分鐘（3.6.8 除錯）
+pub const TEMP_ALLOW_MAX: usize = 20;
+pub const TEMP_ALLOW_MAX_MINUTES: u32 = 120;
 
 /// 效能計數器（3.5.0，規格 11 C12）：每次詢問（ask）實際送出幾個上游查詢、背景補問送出幾個。
 /// 只在 ask() 結束時加一次（`AtomicU32`，沒有鎖）；32 位元機器沒有 64 位元原子操作，溢位就從 0 重來

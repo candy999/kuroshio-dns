@@ -204,7 +204,7 @@ fn getrandom(b: &mut [u8]) -> Result<(), ()> {
 }
 
 /// 固定時間比較（token 不讓時間差洩漏）
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

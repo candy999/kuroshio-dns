@@ -490,7 +490,12 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         "admin".into(),
         json!({ "enabled": true, "host": "127.0.0.1", "port": port_of("main", "admin_port", 8054) }),
     );
-    out.insert("log".into(), json!({ "queryLog": flag("main", "query_log", false), "level": if s("main", "log_level").is_empty() { "info".into() } else { s("main", "log_level") }, "fileLog": false }));
+    let mut log = json!({ "queryLog": flag("main", "query_log", false), "level": if s("main", "log_level").is_empty() { "info".into() } else { s("main", "log_level") }, "fileLog": false });
+    // 查詢紀錄保留幾分鐘（3.6.8）：跟預設（120）一樣就不寫，既有設定的轉換結果不變
+    if let Some(m) = num(&s("main", "query_log_minutes")).filter(|m| m.as_u64() != Some(120)) {
+        log["queryLogMinutes"] = m;
+    }
+    out.insert("log".into(), log);
 
     // 公開網頁（OpenWrt 預設關閉）
     let mut site = Map::new();
