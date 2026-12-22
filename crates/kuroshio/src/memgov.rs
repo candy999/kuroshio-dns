@@ -2203,6 +2203,8 @@ async fn evict_cdn(
         let _low = crate::app::LowPriority::enter();
         // 3.6.6：各階段花多久（CR6608 上一次要 20～38 秒、最後還擋住查詢；寫進「移出」那一行日誌，找出是哪一段）
         let t0 = std::time::Instant::now();
+        // 3.6.8：等鎖期間舉旗，平常的快照寫入看到就寫到一半先停（以前要等整輪寫完，CR6608 上可能幾十秒）
+        let wait = crate::app::PersistWait::enter();
         // 先寫出：移出的只會是已經在磁碟上、之後沒變過的分片（登記與移出期間不會有新的登記）
         let _g = crate::app::STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 3.6.1：寫出時空間不夠，先請 CDN 讓位，再刪過濾清單的本機副本
@@ -2211,6 +2213,7 @@ async fn evict_cdn(
         crate::app::yield_cdn_for_pending_locked(&p, Some(&cdn), &sources, None, false);
         let t_stage = t0.elapsed();
         let mut pg = p.lock().unwrap();
+        drop(wait);
         // 3.6.7：只寫在記憶體裡最大的幾片（最多 EVICT_WRITE_SHARDS 片），其他有變動的檔照平常的節奏寫。
         // 以前全部寫出：洪水中新網域分散到每一片，幾乎每片都有變動，CR6608 上一次寫 258 份要 33 秒，
         // 只移出 512 KB 也一樣；這段期間拿著快照寫入器，狀態頁讀不到寫入狀態

@@ -373,6 +373,13 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
             }
         }
     }
+    // 3.6.8：DoT／DoQ 的外網埠號（上游的路由器把外面的埠號轉到這台、數字不同時）；沒寫或一樣就不輸出
+    for k in ["dot", "doq"] {
+        let wan = port_of(k, "wan_port", 0);
+        if wan != 0 && wan != port_of(k, "port", 853) {
+            listen[k]["publicPort"] = json!(wan);
+        }
+    }
     // DoH 開放外網、而且外網埠跟本機埠不同（防火牆把 WAN 的 443 轉到本機 8443）：
     // 公開頁、描述檔、Alt-Svc、HTTPS 記錄要用外面看到的埠號
     if flag("doh", "open_wan", false) {
@@ -701,6 +708,11 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
 
     // ---------------- 社群共享 ----------------
     // 對外網址：DoH 開放外網時用外網埠（443 就不寫埠），否則用本機埠
+    // DoT／DoQ：有外網埠號（3.6.8）就用外網的
+    let public_of = |k: &str| match port_of(k, "wan_port", 0) {
+        0 => port_of(k, "port", 853),
+        p => p,
+    };
     let doh_wan = if flag("doh", "open_wan", false) {
         port_of("doh", "wan_port", 443)
     } else {
@@ -708,12 +720,12 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     };
     let endpoints = json!({
         "doh": if doh_on && !domain.is_empty() { json!(format!("https://{domain}{}/.well-known/kuroshio", if doh_wan == 443 { String::new() } else { format!(":{doh_wan}") })) } else { Value::Null },
-        "dot": if dot_on && !domain.is_empty() { json!(format!("dot://{domain}:{}", port_of("dot", "port", 853))) } else { Value::Null },
+        "dot": if dot_on && !domain.is_empty() { json!(format!("dot://{domain}:{}", public_of("dot"))) } else { Value::Null },
     });
     // 3.0 新增：DoQ 開著時才加（關閉時跟 2.x 的輸出一樣）
     let mut endpoints = endpoints;
     if doq_on && !domain.is_empty() {
-        endpoints["doq"] = json!(format!("doq://{domain}:{}", port_of("doq", "port", 853)));
+        endpoints["doq"] = json!(format!("doq://{domain}:{}", public_of("doq")));
     }
     let rules: Vec<Value> = of_type("community_rule")
         .iter()

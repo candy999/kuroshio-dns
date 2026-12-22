@@ -52,6 +52,7 @@
           "fields": [
             { "key": "listen.dot.enabled", "type": "bool", "label": "啟用" },
             { "key": "listen.dot.port", "type": "port", "label": "監聽埠號" },
+            { "key": "listen.dot.publicPort", "type": "port", "label": "對外的 DoT 埠號", "help": "路由器把外面的埠號轉到這台、而且數字不同（例如外面 8853 → 本機 853）時填外面的埠號；好友的連線位址與公開頁都用它。0 = 跟監聽的埠號一樣。注意 Android「私人 DNS」只能連 853。", "pro": true, "allowZero": true },
             { "key": "listen.dot.host", "type": "host", "label": "監聽位址", "pro": true, "validate": "ip" },
             { "key": "listen.dot.binds", "type": "list", "label": "多個監聽位址", "help": "一行一個 IP，有填就取代「監聽位址」。IPv4 與 IPv6 可以同時寫。", "pro": true, "validate": "ip", "picker": "addrs", "placeholder": "0.0.0.0\n::" }
           ]
@@ -62,6 +63,7 @@
           "fields": [
             { "key": "listen.doq.enabled", "type": "bool", "label": "啟用" },
             { "key": "listen.doq.port", "type": "port", "label": "監聽埠號（UDP）", "pro": true },
+            { "key": "listen.doq.publicPort", "type": "port", "label": "對外的 DoQ 埠號（UDP）", "help": "路由器把外面的 UDP 埠號轉到這台、而且數字不同時填外面的埠號；好友的連線位址用它。0 = 跟監聽的埠號一樣。", "pro": true, "allowZero": true },
             { "key": "listen.doq.host", "type": "host", "label": "監聽位址", "pro": true, "validate": "ip" },
             { "key": "listen.doq.binds", "type": "list", "label": "多個監聽位址", "help": "一行一個 IP，有填就取代「監聽位址」。IPv4 與 IPv6 可以同時寫。", "pro": true, "validate": "ip", "picker": "addrs", "placeholder": "0.0.0.0\n::" }
           ]

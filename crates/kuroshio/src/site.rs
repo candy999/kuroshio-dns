@@ -581,7 +581,7 @@ impl Site {
             detail_path: dp,
             doh_path,
             doh_port: crate::app::public_doh_port(cfg, crate::app::doh_uses_tls(cfg, &crate::app::config_dir(cfg))),
-            dot_port: get(cfg, "listen.dot.port").and_then(Value::as_u64).unwrap_or(853) as u16,
+            dot_port: crate::app::public_port(cfg, "dot", 853),
             dash_dir: crate::app::share_dir(cfg).join("dashboard"),
             hostname,
             state: Arc::downgrade(&state),

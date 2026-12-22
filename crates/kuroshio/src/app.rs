@@ -499,6 +499,12 @@ fn listen_port(cfg: &Value, sec: &str, fallback: u16) -> u16 {
         .unwrap_or(fallback)
 }
 
+/// 裝置從外面連 DoT／DoQ 用的埠號（3.6.8）：`listen.<sec>.publicPort`（> 0，路由器做了埠號轉送、
+/// 外面看到的跟監聽的不同）→ 監聽的埠號。好友的連線位址、公開頁的 DoT 說明都用這個
+pub fn public_port(cfg: &Value, sec: &str, fallback: u16) -> u16 {
+    cfg_port(cfg, &format!("listen.{sec}.publicPort")).unwrap_or_else(|| listen_port(cfg, sec, fallback))
+}
+
 /// 裝置從外面連 DoH 用的 TCP 埠號（公開頁、描述檔、QR 碼、Cloudflare HTTPS 記錄、Alt-Svc 都用這個）：
 /// 1. `listen.doh.publicPort`（> 0）：外面看到的埠號跟監聽的不同時（例如路由器把 WAN 443 轉到本機 8443）
 /// 2. DoH 自己做 TLS（`tls`）：`listen.doh.port`（超出範圍時跟監聽一樣用預設值）——DoH 可以用任何埠號，例如 443 被占用時改用 8443
@@ -1306,10 +1312,10 @@ pub fn community_section(cfg: &Value, base: &std::path::Path) -> Option<Value> {
         eps.insert("doh".into(), json!(format!("https://{domain}{p}/.well-known/kuroshio")));
     }
     if on("dot") {
-        eps.insert("dot".into(), json!(format!("dot://{domain}:{}", listen_port(cfg, "dot", 853))));
+        eps.insert("dot".into(), json!(format!("dot://{domain}:{}", public_port(cfg, "dot", 853))));
     }
     if on("doq") {
-        eps.insert("doq".into(), json!(format!("doq://{domain}:{}", listen_port(cfg, "doq", 853))));
+        eps.insert("doq".into(), json!(format!("doq://{domain}:{}", public_port(cfg, "doq", 853))));
     }
     if let Some(o) = c.as_object_mut() {
         o.insert("endpoints".into(), Value::Object(eps));
@@ -2454,6 +2460,26 @@ fn cdn_source(c: Arc<kuroshio_cdn::Cdn>) -> SnapSource {
 /// （登記會把分片的變動取走，取走之後到寫出之前，記憶體裡的才是最新的）
 pub static STAGE_LOCK: Mutex<()> = Mutex::new(());
 
+/// 有幾個人在等快照寫入器（3.6.8：記憶體控制移出 CDN 冷資料）。平常的寫入每寫完一份看一次，
+/// 不是 0 就先停、把鎖讓出來（沒寫的下一輪寫）。32 位元原子（MT7621 沒有 64 位元原子操作）
+pub static PERSIST_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 等快照寫入器期間舉著 [`PERSIST_WAITERS`]，拿到鎖（或中途結束）就放下
+pub struct PersistWait;
+
+impl PersistWait {
+    pub fn enter() -> PersistWait {
+        PERSIST_WAITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PersistWait
+    }
+}
+
+impl Drop for PersistWait {
+    fn drop(&mut self) {
+        PERSIST_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// 停止、重新載入、手動儲存、匯出備份時 CDN 讓位最多花多久（3.6.1）：到了就停，照原本的順序刪
 /// （日誌 → 過濾清單的本機副本 → 可重建），不讓關機變慢
 pub const WRITE_YIELD_MAX: Duration = Duration::from_secs(1);
@@ -2672,7 +2698,10 @@ fn spawn_persist_loop(
                 // 記憶體越多、留在記憶體越久；記憶體吃緊時提早寫出、放掉待寫內容
                 p.set_mem(mem_now(&reserve));
                 p.check_space();
-                let wrote = match p.flush(crate::persist::now_secs()) {
+                // 3.6.8：記憶體控制在等（要移出 CDN 冷資料）就寫到一半先停，讓它先做
+                let wrote = match p.flush_yielding(crate::persist::now_secs(), &|| {
+                    PERSIST_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0
+                }) {
                     Ok(n) => n,
                     Err(e) => {
                         warn!("寫入快照失敗：{e}");
@@ -3524,6 +3553,14 @@ mod tests {
         let env = kuroshio_config::uci::Env::default();
         let cfg = kuroshio_config::build(&kuroshio_config::uci::overrides(&uci, &env));
         assert_eq!((listen_port(&cfg, "doh", 8443), public_doh_port(&cfg, true)), (8443, 8443));
+        // 3.6.8：DoT／DoQ 的對外埠號
+        let d = |v: Value| kuroshio_config::with_overrides(&json!({ "listen": { "dot": v.clone(), "doq": v } }));
+        let cfg = d(json!({ "port": 853 }));
+        assert_eq!((public_port(&cfg, "dot", 853), public_port(&cfg, "doq", 853)), (853, 853));
+        let cfg = d(json!({ "port": 853, "publicPort": 8853 }));
+        assert_eq!((public_port(&cfg, "dot", 853), public_port(&cfg, "doq", 853)), (8853, 8853));
+        let cfg = d(json!({ "port": 8853, "publicPort": 0 }));
+        assert_eq!(public_port(&cfg, "dot", 853), 8853, "0 = 跟監聽的一樣");
     }
 
     /// 3.6.5：DDNS 發布 AAAA、開著的加密 DNS 只聽 IPv4 時提醒；有聽 IPv6、只聽本機、沒開 IPv6 發布時不提醒

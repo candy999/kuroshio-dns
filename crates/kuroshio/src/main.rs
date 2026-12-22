@@ -912,7 +912,7 @@ fn console_info(
                 }),
                 ui.1.map(|f| f.display().to_string()),
                 on("listen.doh.enabled").then(|| n("listen.doh.port", 8053)),
-                on("listen.dot.enabled").then(|| n("listen.dot.port", 853)),
+                on("listen.dot.enabled").then(|| kuroshio::app::public_port(cfg, "dot", 853)),
                 on("site.enabled") && on("listen.doh.enabled"),
                 cfg!(windows) && kuroshio::httpsys::configured(cfg) == "httpsys",
             )

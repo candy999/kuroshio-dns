@@ -647,8 +647,13 @@ return view.extend({
 		o.placeholder = '853';
 		o = s.option(form.Flag, 'open_wan', _('開放外網連線'));
 		o.rmempty = false;
-		if (pro)
+		if (pro) {
+			// 3.6.8：上游的路由器（數據機）做了埠號轉送、外面的數字跟這裡不同時填
+			o = s.option(form.Value, 'wan_port', _('外網埠號'), _('外面看到的埠號跟監聽的不同（例如上游路由器把 8853 轉到這台的 853）時填外面的；好友的連線位址與公開頁都用它。空白 = 跟監聽的一樣。Android「私人 DNS」只能連 853。'));
+			o.datatype = 'port';
+			o.placeholder = _('跟監聽的一樣');
 			bindsOption('binds', _('多個監聽位址'), _('空白 = 0.0.0.0（所有 IPv4 位址）。IPv4 與 IPv6 可以同時寫。'));
+		}
 
 		s = m.section(form.NamedSection, 'doq', 'doq', _('DNS over QUIC（DoQ）'), _('UDP 853，延遲最低；AdGuard 系列 App 支援。跟 DoT 共用憑證與「開放外網連線」設定。記憶體 200 MB 以下的路由器不會開 QUIC。'));
 		o = s.option(form.Flag, 'enabled', _('啟用'));
@@ -657,6 +662,9 @@ return view.extend({
 			o = s.option(form.Value, 'port', _('監聽埠號（UDP）'));
 			o.datatype = 'port';
 			o.placeholder = '853';
+			o = s.option(form.Value, 'wan_port', _('外網埠號（UDP）'), _('外面看到的 UDP 埠號跟監聽的不同時填外面的；好友的連線位址用它。空白 = 跟監聽的一樣。'));
+			o.datatype = 'port';
+			o.placeholder = _('跟監聽的一樣');
 			bindsOption('binds', _('多個監聽位址'), _('空白 = 0.0.0.0（所有 IPv4 位址）。IPv4 與 IPv6 可以同時寫。'));
 		}
 		common.panel(s, '_listeners', _('目前的監聽狀態'), function() {

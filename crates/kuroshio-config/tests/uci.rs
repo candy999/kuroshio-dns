@@ -1187,3 +1187,34 @@ fn query_log_keep_minutes() {
     assert_eq!(g(&d, "log.queryLog"), &json!(true));
     assert_eq!(g(&d, "log.queryLogMinutes"), &json!(600));
 }
+
+/// 3.6.8：DoT／DoQ 的外網埠號（上游路由器做了埠號轉送）
+#[test]
+fn dot_doq_wan_port() {
+    // 測試用的預設檔沒有 doq 段（2.x 的格式），自己加
+    let base = default_text().replace(
+        "config dot 'dot'\n\toption enabled '0'",
+        "config doq 'doq'\n\toption enabled '1'\n\toption port '853'\n\nconfig dot 'dot'\n\toption enabled '1'",
+    );
+    let d = load(&base, &env());
+    assert_eq!(g(&d, "listen.dot.publicPort"), &json!(0), "沒寫就是 0（跟監聽的一樣）");
+    let text = base
+        .replace(
+            "config dot 'dot'\n\toption enabled '1'",
+            "config dot 'dot'\n\toption enabled '1'\n\toption wan_port '8853'",
+        )
+        .replace(
+            "config doq 'doq'\n\toption enabled '1'",
+            "config doq 'doq'\n\toption enabled '1'\n\toption wan_port '8853'",
+        );
+    let d = load(&text, &env());
+    assert_eq!(g(&d, "listen.dot.publicPort"), &json!(8853));
+    assert_eq!(g(&d, "listen.doq.publicPort"), &json!(8853));
+    assert_eq!(g(&d, "listen.dot.port"), &json!(853), "監聽的埠號不變");
+    // 跟監聽的一樣：不輸出
+    let same = base.replace(
+        "config dot 'dot'\n\toption enabled '1'",
+        "config dot 'dot'\n\toption enabled '1'\n\toption wan_port '853'",
+    );
+    assert_eq!(g(&load(&same, &env()), "listen.dot.publicPort"), &json!(0));
+}

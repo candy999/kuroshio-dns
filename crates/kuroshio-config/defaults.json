@@ -53,6 +53,7 @@
       "host": "0.0.0.0",
       "binds": [],
       "port": 853,
+      "publicPort": 0,
       "cert": "",
       "key": ""
     },
@@ -77,7 +78,8 @@
       "enabled": false,
       "host": "0.0.0.0",
       "binds": [],
-      "port": 853
+      "port": 853,
+      "publicPort": 0
     },
     "ddr": false,
     "proxyProtocol": false

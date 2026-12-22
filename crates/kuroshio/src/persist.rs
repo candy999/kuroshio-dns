@@ -656,18 +656,24 @@ impl Persister {
 
     /// 定時呼叫：到了間隔、而且今天的寫入量還沒超過節奏目標的才寫；到了最久未存上限的一定寫
     pub fn flush(&mut self, now: u64) -> std::io::Result<usize> {
-        self.flush_inner(now, false, false, None, None).map(|x| x.0)
+        self.flush_inner(now, false, false, None, None, None).map(|x| x.0)
+    }
+
+    /// 同 [`flush`](Self::flush)，每寫完一份問一次 `stop`：回 true 就先停，沒寫的留到下一輪（3.6.8）。
+    /// 平常 5 分鐘一輪的寫入用：記憶體控制要移出 CDN 冷資料時不必等整輪寫完（CR6608 一輪可能幾十秒）
+    pub fn flush_yielding(&mut self, now: u64, stop: &dyn Fn() -> bool) -> std::io::Result<usize> {
+        self.flush_inner(now, false, false, None, None, Some(stop)).map(|x| x.0)
     }
 
     /// 只把 `only` 裡有變動的檔寫出（不管間隔與每日額度），回傳寫了幾份。其他檔照平常的節奏寫。
     /// 記憶體控制移出 CDN 冷資料用（3.6.7）：只寫這一次要移出的分片，不必等所有有變動的檔都寫完
     pub fn flush_only(&mut self, now: u64, only: &std::collections::HashSet<String>) -> std::io::Result<usize> {
-        self.flush_inner(now, true, false, None, Some(only)).map(|x| x.0)
+        self.flush_inner(now, true, false, None, Some(only), None).map(|x| x.0)
     }
 
     /// 關機時：有變動的全部寫出
     pub fn flush_all(&mut self, now: u64) -> std::io::Result<usize> {
-        self.flush_inner(now, true, false, None, None).map(|x| x.0)
+        self.flush_inner(now, true, false, None, None, None).map(|x| x.0)
     }
 
     /// 關機：有變動的全部寫出，回傳（寫了幾份, 磁碟上一共幾 bytes）。
@@ -683,12 +689,12 @@ impl Persister {
     pub fn flush_for_shutdown_within(&mut self, now: u64, budget: std::time::Duration) -> std::io::Result<(usize, u64)> {
         // 先寫暫存檔、最後一起落地（batch）只在 Unix：Windows 沒有 syncfs，暫存檔要各自 FlushFileBuffers。
         // 小檔先寫與時間上限兩邊都要（3.4.2 Windows 實測：以前只有 Unix 有，Windows 照名稱一份一份寫、沒有上限）
-        self.flush_inner(now, true, cfg!(unix), Some(budget), None)
+        self.flush_inner(now, true, cfg!(unix), Some(budget), None, None)
     }
 
     /// 有變動的全部寫出，回傳（寫了幾份, 磁碟上一共幾 bytes）：管理介面的「立即儲存學習資料」
     pub fn flush_all_counted(&mut self, now: u64) -> std::io::Result<(usize, u64)> {
-        self.flush_inner(now, true, false, None, None)
+        self.flush_inner(now, true, false, None, None, None)
     }
 
     /// 估計大小（磁碟上）
@@ -1000,6 +1006,7 @@ impl Persister {
         batch: bool,
         shutdown: Option<std::time::Duration>,
         only: Option<&std::collections::HashSet<String>>,
+        stop: Option<&dyn Fn() -> bool>,
     ) -> std::io::Result<(usize, u64)> {
         self.roll_day(now);
         let interval = effective_interval(&self.policy, self.mem);
@@ -1031,6 +1038,11 @@ impl Persister {
         // 一份寫失敗：放回待寫、繼續寫下一份（不讓後面的檔整輪都寫不到），最後回報第一個錯誤
         let mut first_err: Option<std::io::Error> = None;
         for (_, lazy_late, _, name) in names {
+            // 有人在等這把鎖（記憶體控制移出 CDN 冷資料）：先停，沒寫的下一輪寫（3.6.8）
+            if stop.is_some_and(|f| f()) {
+                debug!("寫快照：讓位給移出 CDN 冷資料，已寫 {n} 份，其他的下一輪寫");
+                break;
+            }
             if shutdown.is_some() {
                 if lazy_late {
                     all_lazy += 1;
@@ -1752,6 +1764,27 @@ mod tests {
         assert!(!p.is_pending("cdn/d2.json"));
         assert!(p.is_pending("cdn/d1.json") && p.is_pending("jobs.json"), "其他的還在等寫");
         assert_eq!(p.flush_all(t).unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_yielding_stops_and_keeps_the_rest() {
+        let dir = tmpdir("yield");
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Disk, 0, 0));
+        let t = 6_000 * 86400;
+        for n in ["a.json", "b.json", "c.json"] {
+            p.stage_with(n, Snapshot::Bytes(vec![b'x'; 100]), Opts::default(), t);
+        }
+        // 寫完第一份之後有人在等
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert_eq!(p.flush_yielding(t, &stop).unwrap(), 1);
+        assert!(dir.join("a.json").exists() && !p.is_pending("a.json"));
+        assert!(p.is_pending("b.json") && p.is_pending("c.json"), "沒寫的留到下一輪");
+        assert_eq!(p.flush_yielding(t + 600, &|| false).unwrap(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
