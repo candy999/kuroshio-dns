@@ -444,6 +444,26 @@ const API = { '/api/ddns/desec/signup': () => desec, '/api/access': ACCESS, '/ap
     '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/domains': DOMAINS_API,
     '/api/filter/check': query => (/ads\./.test(new URLSearchParams(query || '').get('name') || '') ? { action: 'block', rule: '||ads.example.com^', cat: 'ads', tier: 'list' } : { action: 'none' }),
     '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80', 'www.example.com 300 IN TXT "' + XSS + '"'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };
+// 「出問題了」標記（3.6.8）：記在記憶體，新增、刪除照核心的回應格式
+const MARKS = [];
+let markId = 0;
+API['/api/querylog/marks'] = () => ({ marks: MARKS, max: 5, recordsMax: 20000 });
+function MARK_ACTION(path, query) {
+    const q = new URLSearchParams(query || ''), now = Date.now();
+    if (path === '/api/querylog/mark/add') {
+        if (MARKS.length >= 5) return { ok: false, error: '標記最多 5 個，請先刪除不要的' };
+        const m = { id: ++markId, at: now, note: q.get('note') || '', before: 30, after: 30, expires: now + 48 * 3600000, from: now - 1800000, to: now, size: 42, bytes: 11340, active: true, cutByCap: false, cutByMemory: false };
+        MARKS.push(m);
+        return { ok: true, result: Object.assign({}, m) };
+    }
+    if (path === '/api/querylog/mark/delete') {
+        const i = MARKS.findIndex(m => String(m.id) === q.get('id'));
+        if (i < 0) return { ok: true, result: { error: '找不到這個標記（可能已經到期刪除）', status: 404 } };
+        MARKS.splice(i, 1);
+        return { ok: true, result: { ok: true } };
+    }
+    return { ok: true, result: { ok: true } };
+}
 let defaults = null;
 try { defaults = JSON.parse(execFileSync(BIN, ['defaults', '--json'], { encoding: 'utf-8' })); } catch (e) { console.log('（沒有 kuroshio 執行檔：預設值提示不顯示）'); }
 
@@ -461,6 +481,7 @@ function kuroshio(method, args) {
         calls.push({ path: args.path, query: args.query || '' });
         if (/^\/api\/community\/(check|add|accept|reject|block|unblock|delete|sync|rotate|accept-key|channel|address|forget)$/.test(args.path)) return { ok: true, result: COMMUNITY_ACTION(args.path, args.query) };
         if (args.path === '/api/ddns/update') return wrap('/api/ddns');
+        if (/^\/api\/querylog\/mark\/(add|delete)$/.test(args.path)) return DOWN ? wrap(args.path) : MARK_ACTION(args.path, args.query);
         if (/^\/api\/ddns\/desec\//.test(args.path)) return DOWN ? wrap(args.path) : { ok: true, result: DESEC_ACTION(args.path, args.query) };
         if (args.path === '/api/community/invite/refresh') { inviteN++; return wrap('/api/community/invite'); }
         if (args.path === '/api/community/invite/use') return { ok: true, result: INVITE_USE(args.query) };

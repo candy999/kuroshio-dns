@@ -230,16 +230,22 @@ const XSS_TEXT = '<img src=x onerror=';
         if (NAME === 'kuroshio' && p === 'log') {
             /查詢紀錄/.test(text) && /出問題了/.test(text) && /帶金鑰的除錯網址/.test(text) && /複製這個區間的全部/.test(text)
                 ? ok('日誌頁：查詢紀錄、「出問題了」標記、除錯網址') : bad('日誌頁：少了查詢紀錄／標記／除錯網址');
-            // 真的容器：按「出問題了」→ 標記出現 → 刪除（rpcd 白名單、核心 API 一起測）
-            if (!MOCK) {
-                await page.fill('#view input[placeholder^="附一句話"]', 'luci e2e');
-                await page.click('#view button:has-text("出問題了")');
+            await page.fill('#view input[placeholder^="附一句話"]', 'luci e2e');
+            await page.click('#view button:has-text("出問題了")');
+            if (MOCK) {
+                // mock：按「出問題了」→ 標記出現（送出的附註）→ 刪除（確認視窗）→ 標記不見
                 await page.waitForFunction(() => /luci e2e/.test(document.getElementById('kuroshio-marks').innerText), null, { timeout: 10000 })
                     .then(() => ok('日誌頁：「出問題了」標記新增成功'), () => bad('日誌頁：「出問題了」標記沒有出現'));
                 page.once('dialog', d => d.accept());
                 await page.click('#kuroshio-marks button:has-text("刪除")').catch(() => {});
                 await page.waitForFunction(() => !/luci e2e/.test(document.getElementById('kuroshio-marks').innerText), null, { timeout: 10000 })
                     .then(() => ok('日誌頁：刪除標記'), () => bad('日誌頁：標記刪不掉'));
+            } else {
+                // 真的容器沒有跑核心：rpcd 要放行這個路徑（回「服務沒有回應」，不是「不允許的路徑」）
+                await page.waitForFunction(() => /服務沒有回應|不允許的路徑|參數格式錯誤/.test(document.body.innerText), null, { timeout: 10000 }).catch(() => {});
+                const body = await page.textContent('body');
+                /服務沒有回應/.test(body) && !/不允許的路徑|參數格式錯誤/.test(body)
+                    ? ok('日誌頁：rpcd 放行「出問題了」（核心沒跑時回服務沒有回應）') : bad('日誌頁：rpcd 沒有放行「出問題了」');
             }
         }
         // 黑潮：基本設定頁要有網域與憑證、固定網域 / DDNS、DNR、存放位置
