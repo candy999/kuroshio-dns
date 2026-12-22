@@ -871,7 +871,8 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 
 - 新的動作路徑 `POST /api/community/address?domain=&address=`（更改好友位址：先連過去確認才儲存）與 `POST /api/community/forget?domain=`（整筆刪掉沒有關係的紀錄）。有路徑白名單的整合（OpenWrt rpcd 已經加了）要把這兩個放進動作白名單。
 - `/api/community/peers` 每筆多 `manualEndpoints`（使用者指定、確認過連得到、對方身分文件沒列出的端點）；`endpoints` 照舊是身分文件寫的。
-- 社群端點由監聽設定自動產生：DoH 用 `listen.doh.publicPort`（有設時）或監聽的埠，DoT、DoQ 用監聽的埠。對外的埠跟這些不一樣（路由器轉埠）時，DoH 設 `listen.doh.publicPort`，DoT、DoQ 用 `community.endpoints` 直接指定，身分文件與換位址的通知才會寫對外的埠。
+- 社群端點由監聽設定自動產生：DoH 用 `listen.doh.publicPort`（有設時）或監聽的埠，DoT、DoQ 用 `listen.dot.publicPort`／`listen.doq.publicPort`（3.6.8，有設時）或監聽的埠。對外的埠跟這些不一樣（路由器轉埠）時設這三個（或用 `community.endpoints` 直接指定），身分文件與換位址的通知才會寫對外的埠。公開頁的 `dotPort` 也用 `listen.dot.publicPort`。
+- 好友清單（`/api/community/peers`）的 `stats`：`offered` 是上次同步收到幾筆（有效）、`stored`（3.6.8）是現在保存這位好友的資料幾筆、`invalid` 是違規筆數。
 
 ## 實測修正（3.5.0 F 組）
 
@@ -1138,16 +1139,35 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   | `/api/cdn/cross` | 唯讀 | 3.0 | 沒有（給查詢用） |
   | `/api/cdn/explain` | 唯讀 | 3.5.0 | CDN 頁「為什麼沒換到台灣」 |
   | `/api/querylog` | 唯讀 | 3.5.0 | 日誌頁「查詢紀錄」 |
-  | `/api/querylog/enable` | 動作（POST） | 3.5.0 | 日誌頁「開啟 10 分鐘」「關閉」 |
+  | `/api/querylog/enable` | 動作（POST） | 3.5.0 | 日誌頁「暫時開啟 60 分鐘」「取消暫時開啟」 |
+  | `/api/querylog/marks`、`/api/querylog/mark` | 唯讀 | 3.6.8 | 日誌頁「出問題了」標記 |
+  | `/api/querylog/mark/add`、`/update`、`/delete` | 動作（POST） | 3.6.8 | 日誌頁「出問題了」、改標記、刪除 |
+  | `/api/filter/allow-temp` | 唯讀（帶 `name` 時是動作） | 3.6.8 | 沒有（除錯網址用） |
+  | `/api/debug/keys` | 唯讀 | 3.6.8 | 日誌頁「帶金鑰的除錯網址」 |
+  | `/api/debug/keys/add`、`/api/debug/keys/revoke` | 動作（POST） | 3.6.8 | 日誌頁新增、作廢除錯網址 |
   | `/api/cdn/status`、`/api/protocols`、`/api/backup/last-import` | 唯讀 | 3.0～3.3（rpcd 3.5.0 才開放） | 沒有（給查詢用） |
 
   刻意不開放：`/api/memory/simulate`、`/api/memory/restart`（只給測試，`system.testHooks` 開著才能用）、`/api/notify/wan-changed`（系統通知用）、`/api/session`（網頁登入）；`/api/about`、`/api/defaults`、ACME 走 rpcd 自己的方法。
 
   `kuroshio` 套件裡有一個測試確認 rpcd 的唯讀白名單沒有會改變狀態的路徑、動作白名單都是會改變狀態的路徑。
-- **查詢紀錄**（3.5.0）：`GET /api/querylog?limit=200&name=&client=&since=` 讀最近的查詢（新的在前，`limit` 最多 1,000；`name` 是「包含這段文字」，`client` 是來源 IP，`since` 是毫秒時間戳）；`POST /api/querylog/enable?minutes=10` 暫時開啟（1～60 分鐘，到時間自動關閉並釋放；`minutes=0` 關閉）。`log.queryLog: true` 是常開。每一筆是 `{at, name, type, client, result（hit／miss／blocked／stale）, rcode, ms, source}`。
-  - 隱私：查詢紀錄含裝置位址與網域，是最敏感的資料：**只在記憶體**（不寫磁碟、不進備份、不給公開頁、不傳給上游／下游／好友），預設關閉，`/api/status` 的 `queryLog` 只顯示開著與否、到幾點、幾筆。串接中，上游放行的下游黑潮的查詢也會出現在上游的紀錄裡。
-  - 上限：筆數（環狀，`system.queryLogRing`，實體記憶體 160 MB 以下最多 1,000、512 MB 以下最多 5,000）、時間（暫時開啟最長 60 分鐘）。查詢不等紀錄的鎖：拿不到就丟掉那一筆（`dropped`）。
-  - OpenWrt 的 rpcd 開放 `/api/querylog`（唯讀）與 `/api/querylog/enable`（動作）。
+- **查詢紀錄**（3.5.0；3.6.8 擴充，使用說明在[除錯](guide/debugging.md)）：
+  - `GET /api/querylog?limit=200&name=&client=&since=&until=&result=` 讀紀錄（新的在前）。`limit` 最多 5,000；`name` 是「包含這段文字」、`client` 是來源 IP、`since`／`until` 是毫秒時間戳、`result` 是 `hit`／`miss`／`blocked`／`stale`／`swap`（CDN 換過節點）／`fail`（rcode 不是 0）。回應另有 `total`（符合條件的總筆數）與狀態欄位：`enabled`、`permanent`（一律保留）、`keepMinutes`、`until`（暫時開啟到幾點）、`capacity`、`configuredCapacity`、`shrunk`（記憶體不足縮小中）、`size`、`oldest`（最早一筆的毫秒時間，「實際可回看到」）、`dropped`、`bytes`、`marks`。
+  - 每一筆：`{at, name, type, client, result, rcode, ms, source, answers[]（最多 4 個 IP）, answerCount, ttl, cname}`；2 秒內合併的另有 `count`、`last`；CDN 換過節點的另有 `original`（上游給的第一個 IP）。擋掉的 `source` 是「分類：規則」。
+  - `POST /api/querylog/enable?minutes=60` 暫時開啟（1～60 分鐘；`minutes=0` 取消暫時開啟，一律保留時照樣記錄）。
+  - 一律保留：`log.queryLog: true` ＋ `log.queryLogMinutes`（1～1440，預設 120；OpenWrt `main.query_log`、`main.query_log_minutes`）。筆數上限：實體記憶體 160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000；暫時開啟用 `system.queryLogRing`（160 MB 以下最多 1,000、512 MB 以下最多 5,000）。每筆約 270 bytes，固定大小、寫入不配置記憶體；查詢不等紀錄的鎖，拿不到就丟掉那一筆（`dropped`）。
+  - 記憶體控制「診斷緩衝」那一步把紀錄縮一半（最少 1,000 筆），「只轉送」那一步縮到 1,000 筆、標記減半；恢復時長回來。重新載入設定時紀錄與標記交給新的解析器（60 秒內沒接走就放掉）。
+  - 隱私：含裝置位址、網域與答案 IP，**只在記憶體**（不寫磁碟、不進備份、不給公開頁、不傳給上游／下游／好友），不遮 IP（除錯用）。串接中，上游放行的下游黑潮的查詢也會出現在上游的紀錄裡。
+- **「出問題了」標記**（3.6.8）：
+  - `GET /api/querylog/marks` → `{marks:[…], max, recordsMax}`；每個標記 `{id, at, note, before, after, expires, from, to（實際涵蓋）, size, bytes, active（還在收集）, cutByCap, cutByMemory}`（時間都是毫秒）。
+  - `GET /api/querylog/mark?id=&limit=&name=&client=&since=&until=&result=` 讀標記鎖住的紀錄（格式同 `/api/querylog`）。
+  - `POST /api/querylog/mark/add?note=&before=30&after=30&keep=48`（分鐘、分鐘、小時；0～120、0～120、1～168）。查詢紀錄沒開時暫時開到標記結束，回應有 `warning`。
+  - `POST /api/querylog/mark/update?id=&note=&before=&after=&keep=`：改長了從還在的紀錄補回來。`POST /api/querylog/mark/delete?id=`。
+  - 上限：最多 5 個、每個 20,000 筆（實體記憶體 512 MB 以下 3 個、5,000 筆）；超過時捨棄離標記時間最遠的兩端。
+- **暫時放行與清單一個網域的快取**（3.6.8）：`GET /api/filter/allow-temp` 列出暫時放行中的網域（`{allow:[{name, until}]}`）；`POST /api/filter/allow-temp?name=&minutes=30` 暫時放行這個網域與它的子網域（最長 120 分鐘、最多 20 個，到時間自動恢復過濾；`minutes=0` 取消）。`POST /api/cache/flush?name=` 只清這個網域的快取（沒帶 `name` 照舊清全部）。
+- **帶金鑰的除錯網址**（3.6.8）：`https://<網域>:<DoH 對外埠號>/debug/<金鑰>/`，由 DoH 的監聽處理（公開頁關著也能用）。
+  - 管理：`GET /api/debug/keys`（不含金鑰）；`POST /api/debug/keys/add?name=&days=|until=&act=1`（`days` 天數或 `until` 毫秒，都沒有 = 無期限；`act=1` 可以操作）回 `{id, name, created, expires, act, key, path, url, qr}`，**金鑰只在這裡出現一次**，`url` 在找不到網域或 DoH 沒開時是 `null`，`qr` 是 SVG；`POST /api/debug/keys/revoke?id=`。最多 10 組；存在 `<狀態目錄>/debug-keys.json`（只存 SHA-256，0600）。
+  - 除錯網址底下的 `api/<路徑>` 轉給管理 API，只開放：讀取 `status`、`querylog`、`querylog/marks`、`querylog/mark`、`filter/check`、`filter/allow-temp`、`cdn/explain`、`upstreams`、`log`；動作（POST）`querylog/enable`、`querylog/mark/*`、`cache/flush`、`cdn/policy`、`filter/allow-temp`。唯讀的金鑰只能做 `querylog/mark/*`。其他回 403。
+  - 錯誤的金鑰：同一個來源一分鐘內錯 10 次就回 429 一分鐘。回應標頭 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex`、CSP。
 - **為什麼沒換到台灣**（3.5.0）：`GET /api/cdn/explain?name=example.com` 回這個網域哪家 CDN、換或不換台灣節點、為什麼，以及驗證結果（`steps`：`v4`、`v6`、`ecs`、`cross`）。只讀：不增加查詢次數、不排驗證、不連網路（要重新驗證用 `POST /api/cdn/verify`）。CDN 沒開時也回答（`cdn-disabled`）。`decision` 的代碼（介面依代碼顯示；`text` 是核心給的白話）：
 
   | 代碼 | 意思 |

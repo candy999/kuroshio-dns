@@ -86,6 +86,8 @@ Windows 版跟 OpenWrt 版是同一個核心程式（`kuroshio.exe`），差別�
     HTTP.sys 預設都是 2 分鐘。只設在自己的網址群組，不影響 IIS；設定失敗只記警告
   - 每筆查詢最多 10 秒，逾時回 SERVFAIL。HTTP.sys 不通知用戶端放棄，所以放棄的請求最多佔 10 秒名額
 - 網址一律以 `/` 結尾（HTTP.sys 的規定，請求 `/dns-query` 也對得到 `/dns-query/`），埠號是 `listen.doh.port`（要跟 IIS 共用請設 443）
+- DoH 的網址、社群的 `/.well-known/kuroshio/` 之外，3.6.8 起另外登記 `/debug/`（帶金鑰的除錯網址，公開頁關著也要能用）。
+  一般權限跑、之前只登記了 DoH 與社群的 urlacl 時這個會登記失敗（記警告），用系統管理員再執行一次 `kuroshio setup`
 - 公開頁：先登記 `https://<網域>:<埠>/`；已經被 IIS 站台登記（`ERROR_ALREADY_EXISTS`）時改登記公開頁實際用到的路徑
   （`/index.html`、`/robots.txt`、`/favicon.*`、`/qr.svg`、`/api/public/`、`/apple/`、詳細頁），首頁 `/` 照常由 IIS 處理
 - 一般權限、沒有 urlacl 時登記失敗（`ERROR_ACCESS_DENIED`）：記警告「請用系統管理員執行一次 kuroshio setup」，其他監聽照常

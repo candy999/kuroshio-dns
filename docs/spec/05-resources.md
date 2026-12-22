@@ -709,7 +709,7 @@ D9 實測（D3 單獨運作、每秒 20 個不重複的新網域）：中位 409
 | `scan.samplesPerSubnet`、`pool.candidatesPerProvider` / `speedTop` / `speedSeconds` / `nearestProbeTop` | 6、1,500 / 16 / 2（3.5.1；以前 5） / 1,500 | 依等級調低 | 工作規模；接近保留量時整個工作延後 |
 | `jobs.cdn-scan.enabled` | true | tiny 停用 | 接近保留量時延後 |
 | `filter.maxDomains` / `maxComplex` | 1,000 萬 / 2 萬 | 40 萬… / 2,000… | 09：載入前依空間估計 |
-| `system.queryLogRing` | 20,000 | 實體記憶體 160 MB 以下最多 1,000、512 MB 以下最多 5,000（3.5.0） | 查詢紀錄的筆數上限；每筆固定約 160 bytes，只在開啟時配置（預設關閉） |
+| `system.queryLogRing` | 20,000 | 實體記憶體 160 MB 以下最多 1,000、512 MB 以下最多 5,000（3.5.0） | 暫時開啟查詢紀錄的筆數上限；每筆固定約 270 bytes（3.6.8 起記答案），只在開啟時配置（預設關閉）。「一律保留」（`log.queryLog`）的上限另外算：160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000（3.6.8） |
 | `community.maxBundleMB` / `maxFriends` | 32 / 50 | 4 / 8、10 / 20 | 好友資料另受保留量以上空間的 1/4 限制；好友數是防濫用上限 |
 
 網域資料庫的分片是要寫的時候才邊序列化邊寫進檔案（邊寫邊壓縮），整份 JSON 不會放在記憶體裡。

@@ -1,7 +1,8 @@
 //! 模式 B「HTTP.sys 共用」（規格 07 第 2 節）：透過 Windows HTTP Server API（HTTP API 2.0）向 HTTP.sys
 //! 登記黑潮 DNS 自己的網址，跟 IIS 共用 TCP 443；TLS（與開了 `EnableHttp3` 時的 HTTP/3）由 HTTP.sys 處理。
 //!
-//! - 登記：`https://<網域>:<埠>/dns-query/`、`https://<網域>:<埠>/.well-known/kuroshio/`，公開頁開啟時加上
+//! - 登記：`https://<網域>:<埠>/dns-query/`、`https://<網域>:<埠>/.well-known/kuroshio/`、
+//!   `https://<網域>:<埠>/debug/`（帶金鑰的除錯網址，3.6.8），公開頁開啟時加上
 //!   `https://<網域>:<埠>/`；首頁已經被 IIS 站台登記時，改登記公開頁的實際路徑（`/api/public/`、`/apple/`…）
 //! - 請求交給跟 TCP DoH 一樣的 [`crate::encrypted::doh_core`] 處理；用戶端 IP 取自 HTTP.sys（不看 X-Forwarded-For）
 //! - 接收：兩條專用執行緒做同步的 `HttpReceiveHttpRequest`，處理交給 tokio；回應與讀剩下的內容各有專用執行緒
@@ -126,7 +127,12 @@ pub fn url_prefixes(domain: &str, port: u16, doh_path: &str, site: Option<&str>)
     let community = kuroshio_community::BASE_PATH.trim_end_matches('/');
     // 社群用 /.well-known/kuroshio/ 底下的路徑（版本可能再加）
     let community = community.rsplit_once('/').map(|(a, _)| a).unwrap_or(community);
-    let mut doh = vec![prefix(domain, port, doh_path), prefix(domain, port, community)];
+    // 帶金鑰的除錯網址（3.6.8）：公開頁關著也要能用
+    let mut doh = vec![
+        prefix(domain, port, doh_path),
+        prefix(domain, port, community),
+        prefix(domain, port, crate::debugurl::PREFIX),
+    ];
     doh.dedup();
     let (site_root, site_paths) = match site {
         Some(detail) => {
@@ -1093,7 +1099,8 @@ mod tests {
             p.doh,
             vec![
                 "https://dns.example.net:443/dns-query/",
-                "https://dns.example.net:443/.well-known/kuroshio/"
+                "https://dns.example.net:443/.well-known/kuroshio/",
+                "https://dns.example.net:443/debug/"
             ]
         );
         assert!(p.site_root.is_none() && p.site_paths.is_empty());
@@ -1107,7 +1114,7 @@ mod tests {
         assert!(p.site_paths.contains(&"https://dns.example.net:8443/assets/".to_string()));
         assert!(p.site_paths.iter().all(|u| u.ends_with('/')));
         // urlacl 登記首頁就涵蓋底下所有路徑
-        assert_eq!(p.acl().len(), 3);
+        assert_eq!(p.acl().len(), 4);
         // 從設定
         let cfg = json!({ "domain": "DNS.example.net", "listen": { "doh": { "port": 443, "path": "/dns-query" } }, "site": { "enabled": true, "detailPath": "/detail" } });
         let (d, port, p) = plan(&cfg).unwrap();

@@ -32,6 +32,7 @@
 | `listen.doh.http3` | `false` | 同時提供 DoH3 |
 | `listen.doh.http3Port` | `0` | DoH3 另外指定 UDP 埠（`0` ＝ 跟 DoH 同一個數字） |
 | `listen.doh.publicPort` | `0` | 路由器把外面的 443 轉到本機其他埠時，填外面看到的埠 |
+| `listen.dot.publicPort` / `listen.doq.publicPort` | `0` | DoT／DoQ 外面看到的埠跟監聽的不同時填外面的（3.6.8；OpenWrt `dot.wan_port`、`doq.wan_port`）：好友的連線位址與公開頁用它 |
 | `listen.<協議>.binds` | 空 | 同時監聽多個位址（設定頁從本機網卡位址挑） |
 | `listen.ddr` | `false` | DDR 自動發現 |
 | `system.maxTlsConnectionsPerIp` | `auto` | 每個來源最多幾條 DoT／DoH 連線（OpenWrt：`max_tls_connections_per_ip`；`0` ＝ 不限） |
@@ -43,6 +44,7 @@
 - 公開頁的網址、QR 碼、iPhone 描述檔、Windows 範本、`kuroshio url`、Alt-Svc、Cloudflare HTTPS 記錄都跟著帶埠號。
 - DoH3 預設用同一個數字的 UDP 埠，只有那個 UDP 埠被占用時（例如 HTTP.sys 開了 HTTP/3、或另一個 QUIC 服務）才用 `listen.doh.http3Port` 另外指定；用戶端從 Alt-Svc 或 HTTPS 記錄知道 HTTP/3 在哪裡。
 - 路由器把外面的 443 轉到本機其他埠時填 `listen.doh.publicPort`（OpenWrt 開放外網時自動帶入）。
+- DoT、DoQ 也一樣（3.6.8）：上游的路由器把外面的 8853 轉到這台的 853 時，填 `listen.dot.publicPort`／`listen.doq.publicPort`。
 - 注意 Android「私人 DNS」只支援 DoT、固定 853 埠（不能帶埠號、不能填 DoH 網址），公開頁會說明。
 
 ## 多位址監聽
