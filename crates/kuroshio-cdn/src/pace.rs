@@ -11,10 +11,11 @@
 //!   這一分鐘就不算安靜。以前減量中根本不排它們，看起來沒有排不進的，5 分鐘後離開、新網域的驗證一下子湧進來、
 //!   幾秒內又進入減量——D3 壓測每 8 分鐘來回一次，每次 CPU 掉到三到六成閒置、查快取的 95% 跳到 120～400 ms
 //!
-//! - 名額在一分鐘裡分散放（3.6.8）：整分時先給 `max(2, r ÷ 10)` 個，之後照經過的時間比例放（30 個／分 ≈ 每 2 秒 1 個）。
-//!   以前整格名額在整分一次放出來，新網域很多時幾秒內就用完：每個驗證在沒有 AES 的 MIPS 上約 1 核心秒，
-//!   CR6608 實測每分鐘第 2～8 秒 CPU 尖峰、DNS 劣化 5～16 秒。總量不變；還沒輪到的跟名額用完一樣丟掉、下一次查詢再排，
-//!   但不算「排不進」（不進減量、不算 `capped`，另外算 `spaced`）。
+//! - 名額分散放（3.6.8）：有存量上限的權杖桶，每 `60 ÷ r` 秒放 1 個（30 個／分 = 每 2 秒 1 個），最多存 `max(2, r ÷ 10)` 個；
+//!   每分鐘的總量上限照舊。以前整格名額在整分一次放出來，新網域很多時幾秒內就用完：每個驗證在沒有 AES 的 MIPS 上約 1 核心秒，
+//!   CR6608 第七輪每分鐘第 2～8 秒 CPU 尖峰、DNS 劣化 5～16 秒。存量要有上限：第八輪先試「照這一分鐘過了多久放」，
+//!   安靜一陣子後突然忙起來，沒用掉的一次放出（10 秒內 20 個、20 秒內 37 個），接著劣化 11～13 秒。
+//!   還沒輪到的跟名額用完一樣丟掉、下一次查詢再排，但不算「排不進」（不進減量、不算 `capped`，另外算 `spaced`）。
 //!
 //! 全部在 `Cdn` 既有的 `bg` 鎖裡（`schedule()` 本來就拿），沒有新的鎖；時間戳（64 位元）也在鎖裡。
 
@@ -76,6 +77,8 @@ pub struct Pace {
     pub spaced: u32,
     /// 分散放（3.6.8）；只有測試會關掉（用真實時間、要測整分鐘上限的測試）
     pub spread: bool,
+    /// 權杖桶（GCRA）的「理論上下一個名額的時間」（毫秒）：比現在早就是桶滿（3.6.8）
+    tat: u64,
     /// [`Pace::note_waited`]：上一次看到的累計、這一分鐘的量、是哪一分鐘
     seen_waited: u32,
     waited: u32,
@@ -90,11 +93,9 @@ fn minute_of(now: u64) -> u32 {
     (now / 60_000).min(u32::MAX as u64) as u32
 }
 
-/// 這一分鐘到 `now` 為止放出來的名額（3.6.8）：整分先給 `max(2, r ÷ 10)` 個，之後照經過的時間比例放，最後一定放滿 `r`
-fn released(rate: u32, now: u64) -> u32 {
-    let into = now % 60_000;
-    let gained = (u64::from(rate) * into).div_ceil(60_000).min(u64::from(u32::MAX)) as u32;
-    (rate / 10).max(SPREAD_BURST_MIN).saturating_add(gained)
+/// 權杖桶最多存幾個（3.6.8）：`max(2, r ÷ 10)`
+pub fn burst_of(rate: u32) -> u32 {
+    (rate / 10).max(SPREAD_BURST_MIN)
 }
 
 impl Pace {
@@ -115,6 +116,7 @@ impl Pace {
             capped: 0,
             spaced: 0,
             spread: true,
+            tat: 0,
             seen_waited: 0,
             waited: 0,
             waited_minute: 0,
@@ -181,9 +183,16 @@ impl Pace {
             return (false, self.busy(now).or(t));
         }
         // 分散放（3.6.8）：還沒輪到的丟掉、下一次查詢再排；不算排不進（不進減量）
-        if self.spread && cat != Cat::Manual && self.used >= released(r, now) {
-            self.spaced = self.spaced.saturating_add(1);
-            return (false, t);
+        if self.spread && cat != Cat::Manual {
+            // GCRA：每 `step` 放 1 個、最多存 `burst` 個；`tat` 比現在早 = 桶是滿的（存量不會超過上限）
+            let step = 60_000 / u64::from(r.max(1));
+            let room = step.saturating_mul(u64::from(burst_of(r) - 1));
+            let tat = self.tat.max(now);
+            if tat - now > room {
+                self.spaced = self.spaced.saturating_add(1);
+                return (false, t);
+            }
+            self.tat = tat + step;
         }
         self.used = self.used.saturating_add(1);
         (true, t)
@@ -253,40 +262,64 @@ mod tests {
     /// 一分鐘的最後一刻：名額已經全部放出來（分散放，3.6.8）
     const END: u64 = MIN - 1;
 
+    /// 不分散放（測名額的類別、上限、減量的測試；分散放在 `tokens_are_spread_and_do_not_pile_up` 測）
+    fn whole(rmax: u32) -> Pace {
+        let mut p = Pace::new(rmax);
+        p.spread = false;
+        p
+    }
+
     #[test]
-    fn tokens_are_spread_over_the_minute() {
-        // CR6608：30 個名額整分一次放、幾秒內用完，每分鐘第 2～8 秒 CPU 尖峰；現在整分先給 3 個，之後約每 2 秒 1 個
-        assert_eq!(T0 % MIN, 0);
+    fn tokens_are_spread_and_do_not_pile_up() {
+        // CR6608 第七輪：30 個名額整分一次放、幾秒內用完；第八輪：照「這一分鐘過了多久」放時，安靜後突然忙起來一次放出 20～37 個。
+        // 現在每 2 秒 1 個、最多存 3 個
         let mut p = Pace::new(30);
         let n = |p: &mut Pace, t: u64| (0..100).filter(|_| p.take(Cat::Regular, t).0).count();
-        assert_eq!(n(&mut p, T0), 3, "整分先給 max(2, r ÷ 10)");
-        assert_eq!(n(&mut p, T0 + 1), 1, "剛過整分：比例放出第 1 個");
-        assert_eq!(n(&mut p, T0 + 1_000), 0);
-        assert_eq!(n(&mut p, T0 + 2_001), 1, "約每 2 秒 1 個");
-        assert_eq!(n(&mut p, T0 + 30_000), 13, "半分鐘放到 3 + 15 = 18，已經用了 5");
-        assert_eq!(n(&mut p, T0 + END), 12, "最後放滿 30（上限擋住多出來的）");
-        assert_eq!(p.used(T0 + END), (0, 30), "總量不變");
-        assert_eq!(p.capped, 88, "只有最後那一次是名額用完");
-        assert!(p.spaced > 0);
-        // 只是還沒輪到：不算排不進，不進減量
+        assert_eq!(n(&mut p, T0), 3, "桶滿：一次最多 max(2, r ÷ 10) 個");
+        assert_eq!(n(&mut p, T0 + 1), 0);
+        assert_eq!(n(&mut p, T0 + 1_999), 0);
+        assert_eq!(n(&mut p, T0 + 2_000), 1, "每 2 秒 1 個");
+        assert_eq!(n(&mut p, T0 + 40_000), 3, "安靜了半分多鐘：存量還是最多 3 個，不會一次放出 20 個");
+        assert_eq!(p.capped, 0, "沒到上限：不算排不進");
+        assert!(!p.paced && p.spaced > 0, "還沒輪到：不進減量");
+        // 一直有新網域（每 100 ms 一個、3 分鐘）：每分鐘接近 30 個，換分鐘時不會一次放出一批
         let mut p = Pace::new(30);
-        for i in 0..60 {
-            p.take(Cat::Regular, T0 + i * 100);
+        let mut per_min = [0u32; 3];
+        let mut head = [0u32; 3];
+        for i in 0..1_800u64 {
+            let t = T0 + i * 100;
+            if p.take(Cat::Regular, t).0 {
+                let m = (i / 600) as usize;
+                per_min[m] += 1;
+                if t % MIN < 6_000 {
+                    head[m] += 1;
+                }
+            }
         }
-        assert!(!p.paced && p.capped == 0, "沒到上限：不進減量");
+        assert!(per_min.iter().all(|&k| (29..=30).contains(&k)), "{per_min:?}");
+        assert!(
+            head.iter().all(|&k| k <= 3 + 3),
+            "每分鐘前 6 秒：桶裡的 3 個＋每 2 秒 1 個 {head:?}"
+        );
         // 手動不受分散限制
         let mut p = Pace::new(30);
         assert_eq!((0..10).filter(|_| p.take(Cat::Manual, T0).0).count(), 10);
-        // 小上限也至少先給 2 個；大上限給十分之一
-        assert_eq!(released(6, T0), 2);
-        assert_eq!(released(480, T0), 48);
-        assert_eq!(released(480, T0 + END), 528);
+        // 存量：小上限 2 個、大上限十分之一
+        assert_eq!(burst_of(6), 2);
+        assert_eq!(burst_of(30), 3);
+        assert_eq!(burst_of(480), 48);
+        // 速率減半：間隔跟著變長
+        let mut p = Pace::new(30);
+        p.rate = 15;
+        assert_eq!(n(&mut p, T0), 2);
+        assert_eq!(n(&mut p, T0 + 2_000), 0, "15 個／分 = 每 4 秒 1 個");
+        assert_eq!(n(&mut p, T0 + 4_000), 1);
     }
 
     #[test]
     fn stays_paced_while_new_domains_keep_coming() {
         // 3.5.1：減量中先不排的新網域還很多時不離開（以前看起來安靜，5 分鐘後離開、一下子湧進來、幾秒內又進入）
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         let mut t = T0;
         for _ in 0..40 {
             p.take(Cat::FirstSeen, t + END);
@@ -324,7 +357,7 @@ mod tests {
 
     #[test]
     fn categories_reserve_for_regular() {
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         let n = |p: &mut Pace, cat: Cat, k: usize| (0..k).filter(|_| p.take(cat, T0 + END).0).count();
         assert_eq!(n(&mut p, Cat::FirstSeen, 100), 30, "只問過一次的最多一半");
         assert!(p.paced, "有排不進的：進入減量中");
@@ -339,7 +372,7 @@ mod tests {
 
     #[test]
     fn pace_halves_at_55_and_grows_by_tenth_below_30_and_holds_between() {
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         let mut t = T0;
         let mut step = |p: &mut Pace, pct: u8| {
             t += 10_000;
@@ -360,7 +393,7 @@ mod tests {
 
     #[test]
     fn pace_bounded_by_rmin_rmax() {
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         let mut t = T0;
         for _ in 0..20 {
             t += 10_000;
@@ -375,7 +408,7 @@ mod tests {
         }
         assert_eq!(p.rate, p.rmax);
         // 降得快、升得慢：60 → 7 只要 3 次；7 → 60 要 9 次（約 1.5 分鐘）
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         let mut n = 0;
         while p.rate > p.rmin {
             t += 10_000;
@@ -394,18 +427,18 @@ mod tests {
 
     #[test]
     fn pace_drops_to_rmin_under_memory_pressure() {
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         assert_eq!(p.load(Some(1), false, T0), Some(Transition::Enter));
         assert_eq!((p.rate, p.paced), (p.rmin, true), "記憶體壓力：Rmin，不停止驗證");
         // CPU 量不到也一樣
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         p.load(None, false, T0);
         assert_eq!(p.rate, p.rmin);
         // 壓力解除：照 CPU 慢慢升回來
         p.load(Some(10), true, T0 + 10_000);
         assert_eq!(p.rate, p.rmin + 6);
         // CPU 量不到也會回到 Rmax（不卡在 Rmin），然後 5 分鐘後離開減量中
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         p.load(None, false, T0);
         let mut t = T0;
         let mut left = false;
@@ -419,7 +452,7 @@ mod tests {
 
     #[test]
     fn cpu_unreadable_keeps_rmax() {
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         for i in 1..30 {
             assert_eq!(p.load(None, true, T0 + i * 10_000), None);
         }
@@ -428,7 +461,7 @@ mod tests {
 
     #[test]
     fn paced_enters_once_and_leaves_after_five_quiet_minutes() {
-        let mut p = Pace::new(10);
+        let mut p = whole(10);
         let mut enters = 0;
         let mut leaves = 0;
         let mut count = |t: Option<Transition>| match t {
@@ -454,7 +487,7 @@ mod tests {
         count(p.roll(T0 + 9 * MIN));
         assert_eq!((enters, leaves), (1, 1));
         // 速率沒有回到 Rmax：不離開
-        let mut p = Pace::new(60);
+        let mut p = whole(60);
         let mut t = T0;
         p.load(Some(90), true, t);
         assert!(p.paced);
@@ -478,7 +511,7 @@ mod tests {
     #[test]
     fn no_backlog_after_load_stops() {
         // 沒有佇列：排不進的不記，下一分鐘不會湧出積壓的工作
-        let mut p = Pace::new(10);
+        let mut p = whole(10);
         let n = (0..100).filter(|_| p.take(Cat::Regular, T0 + END).0).count();
         assert_eq!(n, 10);
         assert_eq!(p.capped, 90);
