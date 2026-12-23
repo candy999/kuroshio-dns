@@ -75,6 +75,7 @@ impl Spent {
 }
 
 /// /proc/self/stat → （utime + stime，majflt）。程式名稱可能有空白與括號，從最後一個 `)` 之後算
+#[cfg(any(target_os = "linux", test))]
 fn parse_stat(t: &str) -> Option<(u64, u64)> {
     let mut f = t.get(t.rfind(')')? + 1..)?.split_ascii_whitespace();
     let majflt = f.nth(9)?.parse().ok()?;
@@ -84,6 +85,7 @@ fn parse_stat(t: &str) -> Option<(u64, u64)> {
 }
 
 /// /proc/uptime 的第二個數字（秒，兩位小數）→ 1/100 秒
+#[cfg(any(target_os = "linux", test))]
 fn parse_idle(t: &str) -> Option<u64> {
     let (s, c) = t.split_ascii_whitespace().nth(1)?.split_once('.')?;
     Some(s.parse::<u64>().ok()? * 100 + c.get(..2)?.parse::<u64>().ok()?)

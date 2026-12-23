@@ -144,9 +144,11 @@ fn generation(cfg: &Value) -> Gen {
     g
 }
 
-/// 等到全部放掉（blocking 執行緒收尾要一點時間），回傳還抓著的
+/// 等到全部放掉（blocking 執行緒收尾要一點時間），回傳還抓著的。
+/// 平常馬上放掉；最多等 60 秒：CI 的 Windows 機器偶爾停十幾秒（3.6.9 的 CI 遇過一次剩 CDN 還沒放），
+/// 要分得出「慢」跟「真的互相抓著、永遠不放」，檢查的是後者
 fn settle(g: &Gen) -> Vec<&'static str> {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let v = g.alive();
         if v.is_empty() || Instant::now() > end {
