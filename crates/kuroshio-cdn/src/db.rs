@@ -1065,7 +1065,10 @@ pub enum Mark {
     Clean,
     /// 只有計數（查詢次數、最後出現時間）：不單獨觸發寫入，等這片因為別的原因要寫、或到了最久未存的上限
     Counters,
-    /// 驗證結果、IP、策略、ECS、跨 CDN、新增 / 刪除網域
+    /// 新看到的網域、IP、CNAME：照樣觸發寫入，但沒有驗證結果，沒寫到的話再問一次就有。
+    /// 只影響關機時的先後：排在有學到東西的分片後面（3.6.9）
+    Seen,
+    /// 驗證結果、策略、ECS、跨 CDN、換業者、刪除網域
     Important,
 }
 
@@ -1125,6 +1128,8 @@ pub struct Db {
     /// 筆數接近上限時「問第二次才記」的名單（3.5.1 H1）：名稱雜湊的直接對應表，固定 [`SEEN_ONCE_SLOTS`] 格、
     /// 新的蓋掉舊的（不必清，也不會長大）。沒接近上限時是空的、不佔記憶體
     seen_once: Vec<u32>,
+    /// 停止長大時已經收了幾個：（第幾個小時，個數），見 [`Db::admit_held`]（3.6.9）
+    held_window: (u32, u32),
     /// 一次性網域定期忘掉（3.5.1 H2）：下一輪從第幾個分片開始
     forget_cursor: usize,
     /// 筆數上限的淘汰（[`Db::prune`]）還沒回報的筆數，依組（[`prune_group`]）分；回報時歸零（[`Db::take_cap_pruned`]）。
@@ -1143,6 +1148,10 @@ pub const FORGET_ONE_SHOT_MAX: usize = 8192;
 pub const ADMIT_SECOND_PERCENT: usize = 90;
 /// 「問第二次才記」的名單有幾格（每格 4 bytes，共 16 KB）：大約記得最近 4,096 個只問過一次的新網域
 pub const SEEN_ONCE_SLOTS: usize = 4096;
+/// 停止長大時（K4）每小時最多還收幾個「一直有人問」的新網域（3.6.9；約 100 KB 以內）
+pub const HELD_ADMIT_PER_HOUR: u32 = 128;
+/// 停止長大時，隔多久再問一次才算「一直有人問」（同一次上網的 A／AAAA／HTTPS 不算兩次）
+pub const HELD_TICK_MS: u64 = 30_000;
 
 /// `switch_provider()` 的結果
 enum Switch {
@@ -1471,6 +1480,7 @@ impl Db {
             budget_sweep: false,
             multi_cdn: true,
             seen_once: Vec::new(),
+            held_window: (0, 0),
             forget_cursor: 0,
             cap_pruned: [0; PRUNE_GROUPS],
             cap_prune_rounds: 0,
@@ -1790,15 +1800,15 @@ impl Db {
         self.dirty || self.marks.iter().any(|m| *m != Mark::Clean)
     }
 
-    /// 取出有變動的分片（`all` = 全部算重要變動）並清除：（分片編號，是否重要）
-    pub fn take_marks(&mut self, all: bool) -> Vec<(usize, bool)> {
+    /// 取出有變動的分片（`all` = 全部算重要變動）並清除：（分片編號，變動程度）
+    pub fn take_marks(&mut self, all: bool) -> Vec<(usize, Mark)> {
         let full = std::mem::take(&mut self.dirty) || all;
         let out = self
             .marks
             .iter()
             .enumerate()
             .filter(|(_, m)| full || **m != Mark::Clean)
-            .map(|(i, m)| (i, full || *m == Mark::Important))
+            .map(|(i, m)| (i, if full { Mark::Important } else { *m }))
             .collect();
         self.marks.iter_mut().for_each(|m| *m = Mark::Clean);
         out
@@ -2313,7 +2323,7 @@ impl Db {
             if plan.shards.len() >= cap {
                 break;
             }
-            if self.dirty || self.marks[*i] == Mark::Important {
+            if self.dirty || self.marks[*i] >= Mark::Seen {
                 plan.shards.push((*i, keep));
             }
         }
@@ -2415,7 +2425,7 @@ impl Db {
             if j == 0 {
                 continue;
             }
-            let anyway = self.dirty || self.marks[i] == Mark::Important || writing.get(i).copied().unwrap_or(false);
+            let anyway = self.dirty || self.marks[i] >= Mark::Seen || writing.get(i).copied().unwrap_or(false);
             if anyway && out.len() < cap {
                 out.push(i);
             } else {
@@ -2465,7 +2475,7 @@ impl Db {
     /// 這一輪要看哪些分片（`rotate` 時輪流的那幾片往後移）；一片都沒有是 None
     pub fn forget_pick(&mut self, rotate: bool) -> Option<Vec<bool>> {
         let n = self.shards;
-        let mut pick: Vec<bool> = self.marks.iter().map(|m| *m == Mark::Important || self.dirty).collect();
+        let mut pick: Vec<bool> = self.marks.iter().map(|m| *m >= Mark::Seen || self.dirty).collect();
         if rotate {
             let k = (n / 16).max(1);
             for j in 0..k {
@@ -2538,6 +2548,37 @@ impl Db {
         false
     }
 
+    /// 記憶體控制停止長大時（K4）新網域收不收（3.6.9；呼叫端先確定 `name` 不在資料庫裡）：
+    /// 只收「隔一段時間（不同的 [`HELD_TICK_MS`]）又有人問」的，每小時最多 [`HELD_ADMIT_PER_HOUR`] 個。
+    /// 洪水裡只問一次的照樣不收；真的有人在用的網域不必等到洪水結束（CR6608 第十二輪：每 30 秒問一次的網域
+    /// 等了 16 分鐘）。跟 [`admit_new`](Self::admit_new) 用同一張固定大小的表：格子位置已經含雜湊的低位元，
+    /// 所以每格的最低 4 位元改放時間
+    pub fn admit_held(&mut self, name: &str, now_ms: u64) -> bool {
+        if self.seen_once.is_empty() {
+            self.seen_once = vec![0; SEEN_ONCE_SLOTS];
+        }
+        let h = name_hash(name).max(1);
+        let key = (h & !15) | ((now_ms / HELD_TICK_MS) & 15) as u32;
+        let slot = &mut self.seen_once[(h as usize) % SEEN_ONCE_SLOTS];
+        if *slot & !15 != h & !15 {
+            *slot = key;
+            return false;
+        }
+        if *slot == key {
+            return false;
+        }
+        let hour = (now_ms / util::HOUR_MS) as u32;
+        if self.held_window.0 != hour {
+            self.held_window = (hour, 0);
+        }
+        if self.held_window.1 >= HELD_ADMIT_PER_HOUR {
+            return false;
+        }
+        self.held_window.1 += 1;
+        *slot = 0;
+        true
+    }
+
     pub fn get(&self, name: &str) -> Option<&Domain> {
         self.domains.get(name)
     }
@@ -2602,8 +2643,9 @@ impl Db {
         let shard = shard_of(name, self.shards);
         let multi_cdn = self.multi_cdn;
         let e = self.domains.get_mut(name).unwrap();
-        // 剛新增的（hits 還是 0）算重要變動；其他只有計數變了的，不單獨觸發寫入
-        let mut important = e.hits == 0;
+        // 剛新增的（hits 還是 0）、IP 或 CNAME 變了的要寫（`seen`）；其他只有計數變了的，不單獨觸發寫入
+        let mut important = false;
+        let mut seen = e.hits == 0;
         if !provider.is_empty() && e.provider() != Some(provider) {
             if !multi_cdn || e.provider().is_none() {
                 e.provider = Field::Val(util::intern(provider));
@@ -2645,23 +2687,23 @@ impl Db {
         if let Some(c) = cname {
             if e.cname.val().map(|x| x.as_str()) != Some(c) {
                 e.cname = Field::Val(c.to_string());
-                important = true;
+                seen = true;
             }
         }
         if !ips4.is_empty() && *e.ips4 != ips4[..ips4.len().min(4)] {
             e.ips4 = ips4.iter().take(4).copied().collect();
-            important = true;
+            seen = true;
         }
         if !ips6.is_empty() && *e.ips6 != ips6[..ips6.len().min(2)] {
             e.ips6 = ips6.iter().take(2).copied().collect();
-            important = true;
+            seen = true;
         }
         let m = &mut self.marks[shard];
-        if important {
-            *m = Mark::Important;
-        } else if *m == Mark::Clean {
-            *m = Mark::Counters;
-        }
+        *m = (*m).max(match (important, seen) {
+            (true, _) => Mark::Important,
+            (_, true) => Mark::Seen,
+            _ => Mark::Counters,
+        });
         out
     }
 
@@ -3737,7 +3779,7 @@ mod tests {
             let dropped = db.budget_prune(&plan.shards, NOW);
             assert!(dropped <= before / 8, "一輪最多動八分之一的分片：{dropped} / {before}");
             for (i, important) in db.take_marks(false) {
-                assert!(important);
+                assert_eq!(important, Mark::Important);
                 rewritten[i] += 1;
             }
             assert!(rounds <= 64, "要會結束");

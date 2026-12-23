@@ -1184,6 +1184,31 @@ fn new_domains_held_when_growth_stops() {
     assert!(c.state().db.get("new.example.com").is_some(), "恢復後照常收");
 }
 
+/// 3.6.9：停止長大時，隔一段時間又有人問的網域照收（每小時有上限）；同一次上網的 A／AAAA 不算兩次、只問一次的不收
+#[test]
+fn held_growth_still_admits_domains_people_keep_asking() {
+    use crate::db::{HELD_ADMIT_PER_HOUR, HELD_TICK_MS};
+    let mut db = crate::db::Db::new(200_000);
+    let t = 1_000 * crate::util::HOUR_MS;
+    assert!(!db.admit_held("app.example.com", t), "第一次不收");
+    assert!(!db.admit_held("app.example.com", t + 5), "同一次上網的另一種類型不算");
+    // 中間有洪水：只問一次的都不收（同一格被別人蓋掉時只是晚一次收；這裡挑不會撞到的）
+    let flood = (0..150).filter(|i| db.admit_held(&format!("f{i}.example.net"), t + 1000)).count();
+    assert_eq!(flood, 0);
+    assert!(db.admit_held("app.example.com", t + HELD_TICK_MS), "隔 30 秒又問：收");
+    // 每小時有上限，下一個小時恢復
+    let mut n = 1;
+    for i in 0..400 {
+        let name = format!("r{i}.example.org");
+        db.admit_held(&name, t + 2 * HELD_TICK_MS);
+        n += u32::from(db.admit_held(&name, t + 3 * HELD_TICK_MS));
+    }
+    assert_eq!(n, HELD_ADMIT_PER_HOUR);
+    let t = t + crate::util::HOUR_MS;
+    db.admit_held("later.example.org", t);
+    assert!(db.admit_held("later.example.org", t + HELD_TICK_MS), "下一個小時照收");
+}
+
 #[test]
 fn new_domains_held_when_far_over_budget() {
     // 3.5.1 K4：總筆數到了磁碟預算換算筆數的 2 倍：先不收新網域（淘汰追上之後自己恢復）

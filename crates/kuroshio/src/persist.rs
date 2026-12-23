@@ -257,6 +257,8 @@ pub enum Snapshot {
 pub struct Opts {
     /// 只有計數之類不重要的變動：不單獨觸發寫入，到了最久未存上限（或關機）才寫
     pub lazy: bool,
+    /// 沒寫到的話很快會再學到的變動（只有新看到的網域、IP）：平常照樣寫，關機時排在其他重要變動之後（3.6.9）
+    pub relearn: bool,
     /// 這些檔都寫好（沒有待寫內容）之後才能寫這一份（例如分片清單要等分片）
     pub after: Vec<String>,
     /// 這一份寫好之後要刪掉的舊檔（相對路徑；一般與 .zst 都刪）
@@ -350,6 +352,8 @@ pub const DROPPED_OPTIONAL_MAX: u64 = 8 << 20;
 pub struct ShutdownFlush {
     pub important: usize,
     pub important_late: usize,
+    /// `important_late` 裡有學到東西的（其他只是新看到的網域、IP；3.6.9）
+    pub learned_late: usize,
     pub lazy: usize,
     pub lazy_late: usize,
 }
@@ -644,6 +648,12 @@ impl Persister {
         };
         let since = match &e.pending {
             Some(p) => {
+                // 兩次登記合起來：任一次有學到東西就算有（`lazy` 的那一次不算數）
+                opts.relearn = match (opts.lazy, p.opts.lazy) {
+                    (false, true) => opts.relearn,
+                    (true, false) => p.opts.relearn,
+                    _ => opts.relearn && p.opts.relearn,
+                };
                 opts.lazy &= p.opts.lazy;
                 for r in &p.opts.retire {
                     if !opts.retire.contains(r) {
@@ -680,7 +690,8 @@ impl Persister {
     }
 
     /// 關機：有變動的全部寫出，回傳（寫了幾份, 磁碟上一共幾 bytes）。
-    /// 先把每份寫成暫存檔（不各自 fsync），整個檔案系統 sync 一次，再依序改名、每個資料夾 fsync 一次。
+    /// 先把每份寫成暫存檔（不各自 fsync），寫了時限的 1/4 就整個檔案系統 sync 一次，再依序改名、每個資料夾 fsync 一次
+    /// （3.6.9：以前全部留到最後，而且不算在時限裡）。
     /// 斷電時的保證跟一份一份寫一樣（內容落地之後才改名），但 fsync 次數從「每份兩次」變成幾次（3.4.2：
     /// D3 的 USB 隨身碟上幾百份 CDN 分片一份一份寫，30 秒內寫不完被強制停止，排程紀錄也沒寫到）
     pub fn flush_for_shutdown(&mut self, now: u64) -> std::io::Result<(usize, u64)> {
@@ -1014,20 +1025,26 @@ impl Persister {
         self.roll_day(now);
         let interval = effective_interval(&self.policy, self.mem);
         let critical = self.mem.pressure() == Pressure::Critical;
-        // （有沒有先後順序，關機時是不是只有計數變動，關機時的大小，名稱）
-        let mut names: Vec<(bool, bool, u64, String)> = self
+        // （有沒有先後順序，關機時的先後：0 有學到東西的、1 再問一次就有的、2 只有計數，關機時的大小，名稱）
+        let mut names: Vec<(bool, u8, u64, String)> = self
             .entries
             .iter()
             .filter(|(k, _)| only.is_none_or(|o| o.contains(k.as_str())))
             .filter_map(|(k, e)| {
                 let size = if shutdown.is_some() { self.size_estimate(k, e) } else { 0 };
-                e.pending
-                    .as_ref()
-                    .map(|p| (!p.opts.after.is_empty(), shutdown.is_some() && p.opts.lazy, size, k.clone()))
+                e.pending.as_ref().map(|p| {
+                    let rank = match (shutdown.is_some(), p.opts.lazy, p.opts.relearn) {
+                        (false, _, _) | (_, false, false) => 0,
+                        (_, false, true) => 1,
+                        (_, true, _) => 2,
+                    };
+                    (!p.opts.after.is_empty(), rank, size, k.clone())
+                })
             })
             .collect();
         // 有先後順序的（分片清單）放最後。關機時重要變動先寫、其中小檔先寫：排程紀錄這類小檔不會排在幾百份 CDN 分片後面；
-        // 只有計數變動的（`lazy`）排在所有重要變動之後（3.5.0 C5）。平常照名稱，每日寫入額度的分配不變
+        // 只有計數變動的（`lazy`）排在所有重要變動之後（3.5.0 C5）；重要變動裡沒有驗證結果的（`relearn`）
+        // 排在有的後面（3.6.9：CR6608 洪水後 10 秒寫不完 250 份，沒寫到的要是最不可惜的）。平常照名稱，每日寫入額度的分配不變
         names.sort();
         // 批次模式（關機）：先寫暫存檔，最後一起落地、改名
         let mut staged: Vec<Staged> = Vec::new();
@@ -1036,11 +1053,17 @@ impl Persister {
         let t0 = std::time::Instant::now();
         // 關機時來不及寫的：（重要變動，只有計數變動）；以及這兩種各有幾份待寫
         let (mut late_important, mut late_lazy) = (0usize, 0usize);
+        // `late_important` 裡有學到東西的（不是再問一次就有的）
+        let mut late_learned = 0usize;
+        // 落地分批做、算進時限（3.6.9）
+        let mut landing = Landing::default();
+        let mut commit_ms = 0u32;
         let (mut all_important, mut all_lazy) = (0usize, 0usize);
         let (mut n, mut bytes) = (0, 0u64);
         // 一份寫失敗：放回待寫、繼續寫下一份（不讓後面的檔整輪都寫不到），最後回報第一個錯誤
         let mut first_err: Option<std::io::Error> = None;
-        for (_, lazy_late, _, name) in names {
+        for (_, rank, _, name) in names {
+            let lazy_late = rank == 2;
             // 有人在等這把鎖（記憶體控制移出 CDN 冷資料）：先停，沒寫的下一輪寫（3.6.8）
             if stop.is_some_and(|f| f()) {
                 debug!("寫快照：讓位給移出 CDN 冷資料，已寫 {n} 份，其他的下一輪寫");
@@ -1057,15 +1080,34 @@ impl Persister {
             // 通常是 CDN 分片）下次啟動用上一次存的。小檔先寫，排程紀錄這類小檔一定寫得到（3.4.2）。
             // 只有計數變動的檔（CDN 分片的查詢次數、最後出現時間）只用時限的一半（3.5.0 C5）：它們平常就要等到
             // 「最久未存」上限才寫，關機少寫的只是這段期間的計數；不該讓關機每次都拖到時限、在 Flash 上多寫幾百 KB
-            let elapsed = match &self.elapsed_probe {
+            let mut elapsed = match &self.elapsed_probe {
                 Some(f) if shutdown.is_some() => f(),
                 _ => t0.elapsed(),
             };
-            if shutdown.is_some_and(|b| elapsed >= if lazy_late { b / 2 } else { b }) {
+            // 落地（sync、改名）也算在時限裡（3.6.9）：每寫一段就先落地一次，被強制結束時前面幾批已經算數；
+            // 剩下的時間不夠讓已經寫好的落地時就不再寫新的。以前全部留到最後：CR6608 上 10 秒之後還要 2～3.4 秒，
+            // 這時被強制結束，整批都等於沒寫
+            if let Some(b) = shutdown.filter(|_| batch) {
+                if !staged.is_empty() && landing.due(elapsed, b) {
+                    let t = std::time::Instant::now();
+                    self.commit_staged(std::mem::take(&mut staged), &mut first_err);
+                    let cost = t.elapsed();
+                    commit_ms += cost.as_millis() as u32;
+                    landing.landed(elapsed, cost);
+                    elapsed += cost;
+                }
+            }
+            let reserve = if staged.is_empty() {
+                Default::default()
+            } else {
+                landing.reserve(elapsed)
+            };
+            if shutdown.is_some_and(|b| elapsed + reserve >= if lazy_late { b / 2 } else { b }) {
                 if lazy_late {
                     late_lazy += 1;
                 } else {
                     late_important += 1;
+                    late_learned += usize::from(rank == 0);
                 }
                 continue;
             }
@@ -1186,9 +1228,17 @@ impl Persister {
         if late_important + late_lazy > 0 {
             let secs = shutdown.unwrap_or(SHUTDOWN_BUDGET).as_secs_f32();
             let msg = format!(
-                "關機時間有限（{secs:.1} 秒）：重要變動 {all_important} 份寫了 {} 份、只有計數變動的 {all_lazy} 份有 {late_lazy} 份沒寫\
+                "關機時間有限（{secs:.1} 秒）：重要變動 {all_important} 份寫了 {} 份{}、只有計數變動的 {all_lazy} 份有 {late_lazy} 份沒寫\
                  （計數只用時限的一半；少的只是這段期間的查詢次數與最後出現時間），沒寫的下次啟動用上一次存的",
-                all_important - late_important
+                all_important - late_important,
+                if late_important > 0 {
+                    format!(
+                        "（沒寫的裡面 {late_learned} 份有驗證結果之類學到的資料，{} 份只是新看到的網域與 IP，再問一次就有）",
+                        late_important - late_learned
+                    )
+                } else {
+                    String::new()
+                }
             );
             if late_important > 0 {
                 warn!("{msg}");
@@ -1200,11 +1250,12 @@ impl Persister {
             self.last_shutdown = Some(ShutdownFlush {
                 important: all_important,
                 important_late: late_important,
+                learned_late: late_learned,
                 lazy: all_lazy,
                 lazy_late: late_lazy,
             });
         }
-        let write_ms = t0.elapsed().as_millis() as u32;
+        let write_ms = (t0.elapsed().as_millis() as u32).saturating_sub(commit_ms);
         self.commit_staged(staged, &mut first_err);
         if shutdown.is_some() {
             self.last_shutdown_ms = (write_ms, (t0.elapsed().as_millis() as u32).saturating_sub(write_ms));
@@ -1264,7 +1315,7 @@ impl Persister {
             .unwrap_or(256 * 1024)
     }
 
-    /// 最近一次關機寫入花的時間：（寫暫存檔，落地與改名），毫秒。時限只管前面那段，後面那段要等儲存裝置寫完
+    /// 最近一次關機寫入花的時間：（寫暫存檔，落地與改名），毫秒（各批加起來）
     pub fn last_shutdown_ms(&self) -> (u32, u32) {
         self.last_shutdown_ms
     }
@@ -1412,6 +1463,41 @@ pub const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 /// Windows 主控台關閉視窗／登出／關機時（3.5.0 C1）：系統在事件發生後大約 5 秒就強制結束行程，
 /// 寫快照最多 3 秒（其他準備與結束各留 1 秒）
 pub const CONSOLE_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 關機時落地（sync、改名）要留多少時間（3.6.9）：量到的「落地 ÷ 寫」比例 × 上次落地之後寫了多久
+#[derive(Debug)]
+struct Landing {
+    /// 上次落地完的時間點
+    at: std::time::Duration,
+    /// 落地時間 ÷ 寫的時間
+    ratio: f32,
+}
+
+impl Default for Landing {
+    /// 還沒量過：先當 0.5（CR6608 的 UBIFS 實測約 0.3）
+    fn default() -> Landing {
+        Landing {
+            at: std::time::Duration::ZERO,
+            ratio: 0.5,
+        }
+    }
+}
+
+impl Landing {
+    /// 寫了時限的 1/4 就落地一次：10 秒最多約 4 次，不會每一份都 sync
+    fn due(&self, elapsed: std::time::Duration, budget: std::time::Duration) -> bool {
+        elapsed.saturating_sub(self.at) >= budget / 4
+    }
+    fn reserve(&self, elapsed: std::time::Duration) -> std::time::Duration {
+        elapsed.saturating_sub(self.at).mul_f32(self.ratio)
+    }
+    /// 在 `elapsed` 開始落地、花了 `cost`。儲存裝置忽快忽慢：比例留在 0.1～2 之間
+    fn landed(&mut self, elapsed: std::time::Duration, cost: std::time::Duration) {
+        let wrote = elapsed.saturating_sub(self.at).as_secs_f32().max(0.001);
+        self.ratio = (cost.as_secs_f32() / wrote).clamp(0.1, 2.0);
+        self.at = elapsed + cost;
+    }
+}
 
 /// 批次寫入（關機）時寫好、還沒改名的一份
 struct Staged {
@@ -1908,6 +1994,7 @@ mod tests {
             Some(ShutdownFlush {
                 important: 3,
                 important_late: 0,
+                learned_late: 0,
                 lazy: 4,
                 lazy_late: 2
             })
@@ -1947,6 +2034,7 @@ mod tests {
             Some(ShutdownFlush {
                 important: 4,
                 important_late: 1,
+                learned_late: 1,
                 lazy: 3,
                 lazy_late: 3
             })
@@ -1954,6 +2042,100 @@ mod tests {
         // 管理介面的「立即儲存」沒有時限：全部寫
         assert_eq!(p.flush_all(t).unwrap(), 4);
         assert_eq!(p.pending_kinds(), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 3.6.9：落地算進時限。模擬 CR6608（一份 40 毫秒、落地是寫的 0.3 倍或突然變慢）：總時間不超過 10 秒，
+    /// 而且落地分成幾次、不是每一份一次
+    #[test]
+    fn shutdown_landing_stays_within_budget() {
+        use std::time::Duration;
+        let budget = Duration::from_secs(10);
+        for (ratio, min_files) in [(0.05f32, 200), (0.3, 170), (0.5, 140), (1.0, 100)] {
+            let (mut l, mut t, mut staged, mut n, mut lands) = (Landing::default(), Duration::ZERO, Duration::ZERO, 0, 0);
+            let file = Duration::from_millis(40);
+            for _ in 0..1000 {
+                if !staged.is_zero() && l.due(t, budget) {
+                    let cost = staged.mul_f32(ratio);
+                    l.landed(t, cost);
+                    t += cost;
+                    staged = Duration::ZERO;
+                    lands += 1;
+                }
+                let reserve = if staged.is_zero() { Duration::ZERO } else { l.reserve(t) };
+                if t + reserve >= budget {
+                    break;
+                }
+                t += file;
+                staged += file;
+                n += 1;
+            }
+            t += staged.mul_f32(ratio);
+            assert!(t <= budget + 2 * file, "比例 {ratio}：{t:?}");
+            assert!(n >= min_files, "比例 {ratio}：寫了 {n} 份");
+            assert!(lands <= 4, "比例 {ratio}：落地 {lands} 次");
+        }
+    }
+
+    /// 3.6.9：關機寫到一半，前面幾批已經改名（被強制結束也算數）；沒有驗證結果的排在有的後面，就算它比較小
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_lands_in_batches_and_writes_learned_first() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        let dir = tmpdir("landing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096));
+        let ticks = std::sync::Arc::new(AtomicU32::new(0));
+        let t2 = ticks.clone();
+        p.set_elapsed_probe(move || Duration::from_secs(t2.fetch_add(1, Ordering::Relaxed) as u64));
+        let t = 6_000 * 86400;
+        let relearn = Opts {
+            relearn: true,
+            ..Opts::default()
+        };
+        for i in 0..6usize {
+            p.stage_with(&format!("seen{i}"), Snapshot::Bytes(vec![b's'; 10 + i]), relearn.clone(), t);
+        }
+        for i in 0..3usize {
+            p.stage_with(&format!("ok{i}"), Snapshot::Bytes(vec![b'o'; 1000 + i]), Opts::default(), t);
+        }
+        // 時限 8 秒：寫了 2 秒落地一次，第 4 份開始寫的時候前 2 份已經改名
+        let landed = std::sync::Arc::new(AtomicU32::new(99));
+        let (l2, d2) = (landed.clone(), dir.clone());
+        p.stage_with(
+            "mid",
+            Snapshot::Stream(Arc::new(move |w| {
+                let n = (0..3).filter(|i| d2.join(format!("ok{i}")).exists()).count();
+                l2.store(n as u32, Ordering::Relaxed);
+                w.write_all(&[b'm'; 2000])
+            })),
+            Opts::default(),
+            t,
+        );
+        p.flush_for_shutdown_within(t, Duration::from_secs(8)).unwrap();
+        assert_eq!(landed.load(Ordering::Relaxed), 2, "前面幾份已經改名");
+        assert!(dir.join("mid").exists() && dir.join("seen0").exists());
+        let s = p.last_shutdown().unwrap();
+        assert!(s.important_late > 0 && s.learned_late == 0, "來不及的都是再問一次就有的：{s:?}");
+        // 同一片先後登記兩次：任一次有學到東西就算有；只有計數的那一次不影響
+        let lazy = Opts {
+            lazy: true,
+            ..Opts::default()
+        };
+        for (a, b, want) in [
+            (&relearn, &Opts::default(), (false, false)),
+            (&Opts::default(), &relearn, (false, false)),
+            (&relearn, &lazy, (false, true)),
+            (&lazy, &relearn, (false, true)),
+            (&lazy, &Opts::default(), (false, false)),
+        ] {
+            let mut q = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 4096));
+            q.stage_with("x", Snapshot::Bytes(b"1".to_vec()), a.clone(), t);
+            q.stage_with("x", Snapshot::Bytes(b"2".to_vec()), b.clone(), t);
+            let o = &q.entries["x"].pending.as_ref().unwrap().opts;
+            assert_eq!((o.lazy, o.relearn), want, "{a:?} 再 {b:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -283,7 +283,7 @@ fn streamed_domains_snapshot_matches_single_pass() {
     });
     let (small, ch) = c.snapshots_sharded(false);
     assert_eq!(ch.changed.len(), ch.shards, "整個資料庫有變動：每片都要寫");
-    assert!(ch.changed.iter().all(|x| x.1));
+    assert!(ch.changed.iter().all(|x| x.1 == crate::db::Mark::Important));
     assert!(ch.manifest.is_some(), "種子帶入：還沒有分片清單");
     assert!(small.iter().any(|x| x.0 == "cdn/pools.json"));
     assert!(small.iter().all(|x| x.0 != "cdn-domains.json"), "網域資料庫不整份序列化");
@@ -376,7 +376,10 @@ fn shards_migrate_and_track_changes() {
         .unwrap();
     c2.with_state(|st| st.db.set_verdict(&name, 4, |v| v.verdict = Some(crate::util::intern("fail"))));
     let (_, ch) = c2.snapshots_sharded(false);
-    assert_eq!(ch.changed, vec![(crate::db::shard_of(&name, ch.shards), true)]);
+    assert_eq!(
+        ch.changed,
+        vec![(crate::db::shard_of(&name, ch.shards), crate::db::Mark::Important)]
+    );
 
     // (iii) 只有計數（查詢次數、最後出現時間）：標成「只有計數」，不算重要變動
     let (prov, ips4) = {
@@ -390,7 +393,23 @@ fn shards_migrate_and_track_changes() {
         st.db.touch(&name, &prov, &via, &ips4, &[], cname.as_deref());
     });
     let (_, ch) = c2.snapshots_sharded(false);
-    assert_eq!(ch.changed, vec![(crate::db::shard_of(&name, ch.shards), false)], "只有計數");
+    assert_eq!(
+        ch.changed,
+        vec![(crate::db::shard_of(&name, ch.shards), crate::db::Mark::Counters)],
+        "只有計數"
+    );
+    // 新看到的網域：要寫，但排在有驗證結果的後面（3.6.9）；同一片有驗證結果時算重要
+    c2.with_state(|st| {
+        st.db.touch("brand-new.example.com", &prov, "ip", &ips4, &[], None);
+        let i = crate::db::shard_of("brand-new.example.com", st.db.shards);
+        assert_eq!(st.db.marks()[i], crate::db::Mark::Seen);
+        st.db
+            .set_verdict("brand-new.example.com", 4, |v| v.verdict = Some(crate::util::intern("ok")));
+        st.db.touch("brand-new.example.com", &prov, "ip", &[ip("198.51.100.77")], &[], None);
+        assert_eq!(st.db.marks()[i], crate::db::Mark::Important, "不會被後來的查詢降級");
+        st.db.domains.remove("brand-new.example.com");
+        st.db.take_marks(false);
+    });
     // 計數跟著分片一起寫出去
     let hits = c2.state().db.get(&name).unwrap().hits;
     write_changes(&c2, &dir, &ch);
@@ -420,7 +439,7 @@ fn shards_migrate_and_track_changes() {
     assert!(left > n / 2 && left < n, "其他分片照常載入：{left} / {n}");
     assert!(c4.state().db.get(&name).is_none());
     let (_, ch) = c4.snapshots_sharded(false);
-    let mut want = vec![(bad, true), (other, true)];
+    let mut want = vec![(bad, crate::db::Mark::Important), (other, crate::db::Mark::Important)];
     want.sort();
     assert_eq!(ch.changed, want, "只重寫壞掉的分片");
     assert!(ch.manifest.is_none());

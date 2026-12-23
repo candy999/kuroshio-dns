@@ -2434,13 +2434,14 @@ fn cdn_source(c: Arc<kuroshio_cdn::Cdn>) -> SnapSource {
         let (small, ch) = c.snapshots_sharded(false);
         let mut v: Vec<(String, Snapshot, Opts)> = small.into_iter().map(|(n, b)| (n, Snapshot::Bytes(b), Opts::default())).collect();
         let n = ch.shards;
-        for (i, important) in ch.changed {
+        for (i, mark) in ch.changed {
             let c = c.clone();
             v.push((
                 kuroshio_cdn::db::shard_file(n, i),
                 Snapshot::Stream(Arc::new(move |w| c.write_shard(n, i, w))),
                 Opts {
-                    lazy: !important,
+                    lazy: mark <= kuroshio_cdn::db::Mark::Counters,
+                    relearn: mark == kuroshio_cdn::db::Mark::Seen,
                     ..Opts::default()
                 },
             ));

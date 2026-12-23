@@ -125,7 +125,7 @@ fn handed_over_db_is_the_same_and_not_read_again() {
     assert_eq!(shard_files(&dir), on_disk, "交接不碰磁碟");
     // 還沒寫的變動照樣要寫
     let (_, ch) = c2.snapshots_sharded(false);
-    assert_eq!(ch.changed, vec![(db::shard_of(&changed, ch.shards), true)]);
+    assert_eq!(ch.changed, vec![(db::shard_of(&changed, ch.shards), db::Mark::Important)]);
     // 冷資料查到時照樣從磁碟讀回
     let cold = names.iter().find(|x| c2.state().db.is_evicted(x)).unwrap().clone();
     assert!(c2.ensure_loaded(&cold));
@@ -198,7 +198,7 @@ fn unwritten_files_are_marked_again() {
     d.remark_unwritten(db::HARVEST_FILE, false, &[]);
     d.remark_unwritten(db::MANIFEST, false, &["cdn/domains/1-000.json".to_string()]);
     d.remark_unwritten("cdn/pools.json", false, &[]);
-    assert_eq!(d.take_marks(false), vec![(1, true), (2, false)]);
+    assert_eq!(d.take_marks(false), vec![(1, db::Mark::Important), (2, db::Mark::Counters)]);
     assert!(d.harvest_dirty);
     assert_eq!(d.manifest_pending, Some(vec!["cdn/domains/1-000.json".to_string()]));
     assert_eq!(db::parse_shard_file(&db::shard_file(16, 3)), Some((16, 3)));

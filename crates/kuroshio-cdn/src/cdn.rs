@@ -127,6 +127,8 @@ pub struct Stats {
     /// 不再收新網域的期間（記憶體不能長大、或筆數超過磁碟預算的 [`ADMIT_BUDGET_FACTOR`] 倍），新網域照上游答案回、
     /// 不記進資料庫的次數（3.5.1 K4）
     pub new_held: u32,
+    /// 停止長大時還是收了的新網域：隔一段時間又有人問（3.6.9；每小時有上限）
+    pub held_admitted: u32,
     /// 積極台灣節點（3.5.2，`cdn.twFirst`）：IPv6 不是台灣節點、IPv4 是，先不回 IPv6 的次數
     /// （AAAA 回空答案、或 HTTPS 記錄拿掉 `ipv6hint`；32 位元，到上限就停）
     pub aaaa_suppressed: u32,
@@ -411,8 +413,8 @@ const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_micros(100);
 pub struct DomainChanges {
     /// 分片數
     pub shards: usize,
-    /// 有變動的分片：（編號，是否重要變動——否 = 只有計數）
-    pub changed: Vec<(usize, bool)>,
+    /// 有變動的分片：（編號，變動程度）
+    pub changed: Vec<(usize, db::Mark)>,
     /// 要寫的分片清單：（內容，清單寫好之後要刪掉的舊檔）。清單要等所有分片都寫好才寫
     pub manifest: Option<(Vec<u8>, Vec<String>)>,
 }
@@ -1302,19 +1304,24 @@ impl Cdn {
     }
 
     /// 這個網域收不收（3.5.1 K4）：已經在資料庫（含移出記憶體的）一定收；新網域要記憶體能長大、
-    /// 而且總筆數沒超過磁碟預算的 [`ADMIT_BUDGET_FACTOR`] 倍。不收的時候回傳原因（標籤用）。
+    /// （不能長大時只收一直有人問的，[`db::Db::admit_held`]），而且總筆數沒超過磁碟預算的 [`ADMIT_BUDGET_FACTOR`] 倍。不收的時候回傳原因（標籤用）。
     /// 3.5.1 H1：筆數到了 `cdn.maxEntries` 的 90% 以上，新網域問第二次才記（[`db::Db::admit_new`]；
     /// 沒有磁碟預算的大機器上 K4 不會擋，靠這個）
     pub(crate) fn admits(&self, st: &mut State, name: &str) -> Result<(), &'static str> {
         if st.db.get(name).is_some() || st.db.is_evicted(name) {
             return Ok(());
         }
-        if !self.admit_new.load(Ordering::Relaxed) {
-            return Err("新網域先不記:記憶體或磁碟預算");
-        }
         let cap = self.budget_cap.load(Ordering::Relaxed) as usize;
         if cap != 0 && st.db.total_entries() >= cap.saturating_mul(ADMIT_BUDGET_FACTOR) {
             return Err("新網域先不記:記憶體或磁碟預算");
+        }
+        // 3.6.9：停止長大時是減量、不是關掉：一直有人問的網域照收，每小時有上限
+        if !self.admit_new.load(Ordering::Relaxed) {
+            if !st.db.admit_held(name, now_ms()) {
+                return Err("新網域先不記:記憶體或磁碟預算");
+            }
+            st.stats.held_admitted = st.stats.held_admitted.saturating_add(1);
+            return Ok(());
         }
         if !st.db.admit_new(name) {
             return Err("新網域先不記:筆數接近上限，問第二次才記");

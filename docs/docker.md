@@ -30,7 +30,7 @@ services:
     volumes:
       - ./config:/config
     restart: unless-stopped
-    stop_grace_period: 15s
+    stop_grace_period: 20s
 ```
 
 不用 Compose 的話：
@@ -147,7 +147,7 @@ Synology（Container Manager）沒有用 `compose.yml` 時：停止容器 →「
 
 ### 健康檢查
 
-映像檔內建 `HEALTHCHECK`（`kuroshio health`：明文 DNS 有在回答就是 healthy），`docker ps` 看得到狀態。停止時送 SIGTERM，黑潮 DNS 會寫出快照再結束，所以 `stop_grace_period` 給 15 秒。
+映像檔內建 `HEALTHCHECK`（`kuroshio health`：明文 DNS 有在回答就是 healthy），`docker ps` 看得到狀態。停止時送 SIGTERM，黑潮 DNS 會寫出快照再結束，所以 `stop_grace_period` 給 20 秒。
 
 ### 主路由器也跑黑潮時（串接）
 
