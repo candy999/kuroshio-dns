@@ -2134,18 +2134,22 @@ impl Started {
         yield_cdn_for_pending(&self.state.persister, cdn.as_deref(), &self.state.snap_sources, deadline, true);
         // 準備快照內容（序列化）花掉的時間也算在上限裡
         let left = budget.saturating_sub(t0.elapsed());
-        let r = self
-            .state
-            .persister
-            .lock()
-            .unwrap()
-            .flush_for_shutdown_within(crate::persist::now_secs(), left);
+        let (r, (write, commit)) = {
+            let mut p = self.state.persister.lock().unwrap();
+            let r = p.flush_for_shutdown_within(crate::persist::now_secs(), left);
+            (r, p.last_shutdown_ms())
+        };
         let ms = t0.elapsed().as_millis();
+        // 3.6.9：分開寫花在哪裡（CR6608 每次停止都 11 秒多，看不出是壓縮、寫檔，還是等 Flash 落地）
+        let split = format!(
+            "準備 {}、寫檔 {write}、落地 {commit}",
+            ms.saturating_sub(u128::from(write) + u128::from(commit))
+        );
         match r {
             // 超過 5 秒時記成警告（只收警告的系統記錄也看得到；整合方停止服務時要等多久的依據）
-            Ok((n, bytes)) if ms >= 5000 => warn!("關機前寫出 {n} 份快照，{} KB，花了 {ms} ms", bytes.div_ceil(1024)),
-            Ok((n, bytes)) => info!("關機前寫出 {n} 份快照，{} KB，{ms} ms", bytes.div_ceil(1024)),
-            Err(e) => warn!("關機前寫出快照有失敗的：{e}（{ms} ms）"),
+            Ok((n, bytes)) if ms >= 5000 => warn!("關機前寫出 {n} 份快照，{} KB，花了 {ms} ms（{split}）", bytes.div_ceil(1024)),
+            Ok((n, bytes)) => info!("關機前寫出 {n} 份快照，{} KB，{ms} ms（{split}）", bytes.div_ceil(1024)),
+            Err(e) => warn!("關機前寫出快照有失敗的：{e}（{ms} ms：{split}）"),
         }
         // 行程層級的共用結果同步抓著這一輪的 CDN 資料庫：這一輪結束就放掉，不留到下一輪換上新的（3.5.1 測試版 D3）
         if let Some(s) = crate::chain::syncer() {

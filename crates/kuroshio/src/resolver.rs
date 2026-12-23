@@ -7,6 +7,7 @@ use crate::iprank::IpRank;
 use crate::stats::{Kind as StatKind, Stats};
 use crate::upstream::Upstream;
 use crate::upstreams::{Manager, Role, Up};
+use kuroshio_cdn::Check;
 use kuroshio_config::chain::Backfill;
 use kuroshio_proto::logic::{self, ede, Class};
 use kuroshio_proto::message::{normalize, rtype, Message, RData, Record};
@@ -686,6 +687,7 @@ impl Resolver {
                     v.category,
                     &v.rule,
                     &[],
+                    Check::None,
                 );
                 return msg(out);
             }
@@ -732,14 +734,14 @@ impl Resolver {
                     self.stats.blocked(cat);
                     self.stats.blocked_name(&qname, ctx.client, cat);
                 }
-                let out = self.serve(&query, &e, if stale { Some(10) } else { None }, Some(ctx.client));
+                let (out, check) = self.serve(&query, &e, if stale { Some(10) } else { None }, Some(ctx.client));
                 self.stats.hit(t0.elapsed().as_secs_f64() * 1000.0);
                 let k = if stale {
                     crate::querylog::Kind::Stale
                 } else {
                     crate::querylog::Kind::Hit
                 };
-                self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers);
+                self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers, check);
                 return msg(out);
             }
         }
@@ -766,14 +768,14 @@ impl Resolver {
             }
             self.stats.count(StatKind::ServFail);
         }
-        let out = self.serve(&query, &e, stale.then_some(10), Some(ctx.client));
+        let (out, check) = self.serve(&query, &e, stale.then_some(10), Some(ctx.client));
         self.stats.latency(false, t0.elapsed().as_secs_f64() * 1000.0);
         let k = if stale {
             crate::querylog::Kind::Stale
         } else {
             crate::querylog::Kind::Miss
         };
-        self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers);
+        self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers, check);
         msg(out)
     }
 
@@ -792,6 +794,7 @@ impl Resolver {
         source: &str,
         detail: &str,
         original: &[Record],
+        check: Check,
     ) {
         if self.querylog.enabled() {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -808,20 +811,23 @@ impl Resolver {
                     detail,
                     answers: &out.answers,
                     original,
+                    check,
                 },
             );
         }
     }
 
-    /// 由快取項目產生回應：答案 TTL 統一成剩餘秒數（過期回舊資料時用 10 秒）。
+    /// 由快取項目產生回應，附上 CDN 換不換的依據（查詢紀錄用，3.6.9）：答案 TTL 統一成剩餘秒數（過期回舊資料時用 10 秒）。
     /// `client`：查詢的來源（CNAME 目標命中「繞過防護」清單時，依來源判斷要不要豁免）
-    fn serve(&self, query: &Message, e: &Entry, force_ttl: Option<u32>, client: Option<IpAddr>) -> Message {
+    fn serve(&self, query: &Message, e: &Entry, force_ttl: Option<u32>, client: Option<IpAddr>) -> (Message, Check) {
+        let mut check = Check::None;
         if let Some(cat) = self.entry_blocked(e, client) {
             let code = if cat == "malware" { ede::BLOCKED } else { ede::FILTERED };
-            return logic::blocked_response(query, self.params.blocked_ttl, code, &format!("{cat}：CNAME"));
+            let r = logic::blocked_response(query, self.params.blocked_ttl, code, &format!("{cat}：CNAME"));
+            return (r, check);
         }
         if e.class == Class::ServFail {
-            return logic::servfail(query);
+            return (logic::servfail(query), check);
         }
         let remain = e.remaining(Instant::now()).ceil().max(1.0) as u32;
         let mut ttl = force_ttl.unwrap_or(remain);
@@ -852,6 +858,7 @@ impl Resolver {
                 None
             };
             let res = cdn.apply_with(&mut r, qname, qtype, tw_first);
+            check = res.check;
             if let Some(cap) = res.ttl_cap {
                 ttl = ttl.min(cap.max(1));
             }
@@ -879,7 +886,7 @@ impl Resolver {
         if force_ttl.is_some() {
             logic::add_ede(&mut r, ede::STALE_ANSWER, "上游更新中，先回舊資料");
         }
-        r
+        (r, check)
     }
 
     /// 串接中（有串接上游、沒有暫停）：CDN 節點由上游處理，下游不改寫也不驗證（3.4.2：

@@ -869,6 +869,20 @@
 	var QFILTER = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', swap: 'CDN 換過', fail: '失敗' };
 	var RCODE = { 0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
 
+	var QCHECK = {
+		verified: '換過，已驗證',
+		ecs: '換過，ECS 找到的（已驗證）',
+		cross: '換過，別家 CDN（已驗證）',
+		trial: '換過，還沒驗證先試用',
+		forced: '換過，手動設成一定換（不看驗證）',
+		pending: '沒換，還沒驗證完',
+		failed: '沒換，驗證失敗',
+		'no-node': '沒換，沒有更好的節點'
+	};
+
+	/** 查詢紀錄的 cdnCheck → 「CDN 換過，已驗證」（3.6.9）；沒有這個欄位是空字串，不認得的代碼照原樣寫 */
+	function qlogCheck(code) { return code ? 'CDN ' + (QCHECK[code] || code) : ''; }
+
 	/**
 	 * 查詢紀錄 → 一鍵複製給 AI 看的純文字（3.6.8）。d = /api/querylog 或 /api/querylog/mark 的回應（entries 新的在前）；
 	 * opt = { version, now（毫秒）, tz（時區偏移分鐘，例如 480；沒給用瀏覽器的）, since, until（毫秒）,
@@ -903,6 +917,7 @@
 		L.push('- 結果：快取＝黑潮快取直接回答；上游＝問了上游；擋掉＝過濾擋掉；過期資料＝上游失敗或更新中，先回舊資料');
 		L.push('- rcode：NOERROR 正常、SERVFAIL 失敗、NXDOMAIN 網域不存在、REFUSED 拒絕');
 		L.push('- 答案：回給裝置的 IP（最多 4 個，「+N」表示還有 N 個）；「原 IP」＝CDN 換節點之前上游給的 IP；CNAME＝經過別名');
+		L.push('- 〔CDN …〕：CDN 換節點的依據。「換過，已驗證」＝這個網域在換上的節點實際連過、可以用；「沒換，還沒驗證完」「沒換，驗證失敗」＝回的是上游原本的答案；沒寫＝不是 CDN、設定不換，或本來就在台灣');
 		L.push('- 上游：答案從哪裡來（上游網址、cache）；擋掉時是「分類：規則」');
 		L.push('');
 		var cnt = { hit: 0, miss: 0, blocked: 0, stale: 0 }, fail = 0, swap = 0, top = {}, blocked = {}, failed = {};
@@ -932,6 +947,7 @@
 			if (more > 0) ans += ' +' + more;
 			if (e.original) ans += '（原 ' + e.original + '）';
 			if (e.cname) ans = (ans ? ans + ' ' : '') + 'CNAME';
+			if (e.cdnCheck) ans = (ans ? ans + ' ' : '') + '〔' + qlogCheck(e.cdnCheck) + '〕';
 			L.push([
 				t(e.at),
 				e.count ? '×' + e.count + ' 至 ' + t(e.last, 'timesec') : '1',
@@ -951,6 +967,7 @@
 
 	var core = {
 		qlogText: qlogText,
+		qlogCheck: qlogCheck,
 		fmtTime: fmtTime,
 		fmtBytes: fmtBytes,
 		pct: pct,

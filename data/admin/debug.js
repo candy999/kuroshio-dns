@@ -119,7 +119,7 @@
 		if (more > 0) ans += ' +' + more;
 		var cls = e.result === 'blocked' ? 'bad' : (e.rcode ? 'warn' : '');
 		return el('div', { cls: 'item' }, [
-			el('div', {}, [el('b', { text: e.name }), ' ', el('span', { cls: 'tag ' + cls, text: (RESULT[e.result] || e.result) + (e.rcode ? '・rcode ' + e.rcode : '') }), e.original ? el('span', { cls: 'tag', text: 'CDN 換過' }) : null]),
+			el('div', {}, [el('b', { text: e.name }), ' ', el('span', { cls: 'tag ' + cls, text: (RESULT[e.result] || e.result) + (e.rcode ? '・rcode ' + e.rcode : '') }), e.cdnCheck && core.qlogCheck ? el('span', { cls: 'tag' + (e.cdnCheck === 'failed' || e.cdnCheck === 'trial' ? ' warn' : ''), text: core.qlogCheck(e.cdnCheck) }) : (e.original ? el('span', { cls: 'tag', text: 'CDN 換過' }) : null)]),
 			el('div', { cls: 'muted', text: fmt(e.at) + (e.count ? '（×' + e.count + ' 至 ' + fmt(e.last, 'timesec') + '）' : '') + '｜' + e.client + '｜' + (QTYPE[e.type] || '類型 ' + e.type) + '｜' + e.ms + ' ms｜TTL ' + e.ttl }),
 			el('div', { text: '答案：' + (ans || '-') + (e.original ? '（原 ' + e.original + '）' : '') + (e.cname ? ' CNAME' : '') }),
 			e.source ? el('div', { cls: 'muted', text: '上游：' + e.source }) : null

@@ -37,6 +37,6 @@ mod tests;
 pub use cdn::{Cdn, CrossHint, HintIp, HintKind, Hints, Paths, SharedExport, Stats, Task};
 pub use config::CdnConfig;
 pub use net::{Net, RealNet};
-pub use optimizer::{ApplyResult, Baseline, Rewrite};
+pub use optimizer::{ApplyResult, Baseline, Check, Rewrite};
 pub use pools::{Class, Cls};
 pub use reach::{LineEnv, ObserveCounters};

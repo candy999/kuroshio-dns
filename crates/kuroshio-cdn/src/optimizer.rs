@@ -37,6 +37,55 @@ impl Rewrite {
     }
 }
 
+/// 這次的答案跟 CDN 驗證的關係（3.6.9，查詢紀錄用）：換了的是依什麼換、沒換的是為什麼
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Check {
+    /// 不是 CDN、不歸這裡管、或本來就在台灣
+    #[default]
+    None = 0,
+    /// 換了：節點對這個網域驗證過
+    Verified = 1,
+    /// 換了：ECS 找到、驗證過的節點
+    Ecs = 2,
+    /// 換了：別家 CDN 的節點，驗證過
+    Cross = 3,
+    /// 換了：還沒驗證先試用（`trialMode` 不是 `original` 時才有）
+    Trial = 4,
+    /// 換了：手動設成「一定換」，不看驗證結果
+    Forced = 5,
+    /// 沒換：還沒驗證完
+    Pending = 6,
+    /// 沒換：驗證失敗
+    Failed = 7,
+    /// 沒換：沒有可用或更好的節點
+    NoNode = 8,
+}
+
+impl Check {
+    /// API 的代碼；`None` 是空字串
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Check::None => "",
+            Check::Verified => "verified",
+            Check::Ecs => "ecs",
+            Check::Cross => "cross",
+            Check::Trial => "trial",
+            Check::Forced => "forced",
+            Check::Pending => "pending",
+            Check::Failed => "failed",
+            Check::NoNode => "no-node",
+        }
+    }
+    pub fn from_u8(v: u8) -> Check {
+        use Check::*;
+        [None, Verified, Ecs, Cross, Trial, Forced, Pending, Failed, NoNode]
+            .get(v as usize)
+            .copied()
+            .unwrap_or(None)
+    }
+}
+
 /// `apply()` 的結果
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApplyResult {
@@ -50,6 +99,8 @@ pub struct ApplyResult {
     pub cross_to: Option<String>,
     /// 改寫後預估省下的毫秒
     pub gain_ms: Option<f64>,
+    /// 跟驗證的關係（查詢紀錄用，3.6.9）
+    pub check: Check,
 }
 
 /// 驗證狀態
@@ -144,6 +195,17 @@ pub struct Route {
 }
 
 impl Cdn {
+    /// 換成自己家節點時的 [`Check`]：手動「一定換」的不看驗證結果，不能說驗證過
+    fn swapped_check(entry: Option<&Domain>, trial: bool) -> Check {
+        if entry.is_some_and(|e| e.policy() == Policy::Always) {
+            Check::Forced
+        } else if trial {
+            Check::Trial
+        } else {
+            Check::Verified
+        }
+    }
+
     /// 這個網域 / 家族目前的狀態
     pub(crate) fn vstate(pools: &Pools, entry: Option<&Domain>, family: u8, now: u64) -> VState {
         let Some(e) = entry else { return VState::Trial };
@@ -491,13 +553,17 @@ impl Cdn {
                         if !list.is_empty() {
                             replace(msg, qtype, &list, |_| true);
                             res.rewritten = Some(Rewrite::Ecs);
+                            res.check = Check::Ecs;
                             res.gain_ms = e.gain_ms.get().filter(|g| *g != 0.0 && g.is_finite());
                             res.tags.push(format!("{label}→ECS"));
                             st.stats.ecs_rewrites += 1;
                         }
+                    } else {
+                        res.check = if e.is("fail") { Check::Failed } else { Check::NoNode };
                     }
                 }
                 _ => {
+                    res.check = Check::Pending;
                     if qtype == rtype::A && !ips4.is_empty() {
                         tasks.push(Task::Ecs {
                             name: name.to_string(),
@@ -626,6 +692,7 @@ impl Cdn {
             }
         }
         res.rewritten = Some(Rewrite::Cross);
+        res.check = Check::Cross;
         res.gain_ms = match (orig_ms, ms) {
             (Some(o), Some(m)) if o != 0.0 && m != 0.0 => Some(util::round(o - m, 1)),
             _ => None,
@@ -665,6 +732,7 @@ impl Cdn {
         }
         if changed {
             res.rewritten = Some(Rewrite::Cross);
+            res.check = Check::Cross;
             res.cross_to = Some(to);
             res.tags.push(format!("{label}⇄HTTPS 提示"));
         }
@@ -727,6 +795,7 @@ impl Cdn {
         // 保留最後一段的 CDN：這組憑證還沒找到可用網段時 pool 是空的，但仍要走驗證流程
         let octet = st.pools.octet_mode(provider) && family == 4 && !st.pools.pop_view(provider).pops.is_empty();
         if pool.is_empty() && !octet {
+            res.check = Check::NoNode;
             // 沒有台灣 v6 節點：只有在這家 CDN 的 v4 正在被導向台灣時才丟棄 v6，避免用戶端走 v6 繞出國
             if family == 6 && v6_policy == "drop" && st.pools.pool_size(provider, 4) > 0 {
                 // 最近節點型（Fastly）：只有這個網域的 v4 已驗證能換到好節點時才丟 v6
@@ -746,12 +815,14 @@ impl Cdn {
                 if !orig_known {
                     tasks.push(Task::Latency(needs[0]));
                 }
+                res.check = Check::NoNode;
                 res.tags.push(format!("{label}:已是最近節點"));
                 return;
             }
         }
         let state = Self::vstate(&st.pools, st.db.get(name), family, now);
         if state == VState::Fail {
+            res.check = Check::Failed;
             if family == 6 && v6_policy == "drop" && !nearest {
                 drop_provider(msg, rt, &st.pools, provider);
                 res.tags.push(format!("{label}:V6丟棄"));
@@ -784,6 +855,7 @@ impl Cdn {
                 });
             }
             if self.cfg.trial_original {
+                res.check = Check::Pending;
                 res.tags.push(format!("{label}:驗證中→原始"));
                 return;
             }
@@ -819,6 +891,7 @@ impl Cdn {
                     orig: Some(orig_ip),
                 });
             }
+            res.check = Check::NoNode;
             res.tags.push(format!("{label}:尚無可用網段→原始"));
             return;
         }
@@ -828,6 +901,7 @@ impl Cdn {
         });
         st.stats.rewrites += 1;
         res.rewritten = Some(Rewrite::Alias);
+        res.check = Self::swapped_check(st.db.get(name), state == VState::Trial);
     }
 
     /// 最近節點型（Fastly）：最近的節點有沒有明顯比原本的答案快（`cdn.nearestMinGainMs`）。回傳（夠不夠，原本的延遲量過沒有）。
@@ -1032,8 +1106,10 @@ impl Cdn {
         }
         if changed {
             res.rewritten = Some(Rewrite::Alias);
+            res.check = Self::swapped_check(st.db.get(name), trial && !original);
             res.tags.push(format!("{label}:HTTPS提示改寫"));
         } else if trial {
+            res.check = Check::Pending;
             res.tags.push(format!("{label}:驗證中→原始"));
         }
     }

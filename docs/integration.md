@@ -210,7 +210,7 @@ kuroshio notify simulate-memory --avail-mb MB [--minutes 分鐘] | --off [-c 設
 
 | 訊號 | 行為 |
 |---|---|
-| `SIGTERM`、`SIGINT` | 把還沒寫出的快照寫出後結束（結束碼 0）。Flash 上快照可能要幾秒，請給至少 15 秒再強制結束。日誌會記一行「關機前寫出 N 份快照，X KB，Y ms」，可以依實際數字調整等待時間。3.5.0 起重要變動先寫、只有計數變動的 CDN 分片只用時限的一半，來不及時多一行「關機時間有限（10.0 秒）：重要變動 N 份寫了 M 份、只有計數變動的 K 份有 J 份沒寫」（重要變動都寫完時是 info，不是 WARN） |
+| `SIGTERM`、`SIGINT` | 把還沒寫出的快照寫出後結束（結束碼 0）。Flash 上快照可能要幾秒，請給至少 15 秒再強制結束。日誌會記一行「關機前寫出 N 份快照，X KB，Y ms（準備 a、寫檔 b、落地 c）」（括號 3.6.9 起；花 5 秒以上時是 WARN。時限只管準備與寫檔，落地要等儲存裝置寫完），可以依實際數字調整等待時間。3.5.0 起重要變動先寫、只有計數變動的 CDN 分片只用時限的一半，來不及時多一行「關機時間有限（10.0 秒）：重要變動 N 份寫了 M 份、只有計數變動的 K 份有 J 份沒寫」（重要變動都寫完時是 info，不是 WARN） |
 | `SIGHUP` | 重新載入設定：效果跟設定頁按儲存、主控台輸入 `reload` 一樣（在同一個行程裡重新啟動所有監聽與工作，快照先寫出）。用 `--uci` 時重新讀 UCI（`KUROSHIO_UCI_JSON` 有設定就讀那個檔，所以要先更新它）。**新設定讀不進來或啟動不了時不會結束**，見下面 |
 | `SIGUSR1` | 立刻把所有還沒寫出的快照寫進快照目錄，不結束（例如路由器要斷電、要備份之前）。效果同 `kuroshio notify save`（Windows 用那個） |
 
@@ -1153,7 +1153,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   `kuroshio` 套件裡有一個測試確認 rpcd 的唯讀白名單沒有會改變狀態的路徑、動作白名單都是會改變狀態的路徑。
 - **查詢紀錄**（3.5.0；3.6.8 擴充，使用說明在[除錯](guide/debugging.md)）：
   - `GET /api/querylog?limit=200&name=&client=&since=&until=&result=` 讀紀錄（新的在前）。`limit` 最多 5,000；`name` 是「包含這段文字」、`client` 是來源 IP、`since`／`until` 是毫秒時間戳、`result` 是 `hit`／`miss`／`blocked`／`stale`／`swap`（CDN 換過節點）／`fail`（rcode 不是 0）。回應另有 `total`（符合條件的總筆數）與狀態欄位：`enabled`、`permanent`（一律保留）、`keepMinutes`、`until`（暫時開啟到幾點）、`capacity`、`configuredCapacity`、`shrunk`（記憶體不足縮小中）、`size`、`oldest`（最早一筆的毫秒時間，「實際可回看到」）、`dropped`、`bytes`、`marks`。
-  - 每一筆：`{at, name, type, client, result, rcode, ms, source, answers[]（最多 4 個 IP）, answerCount, ttl, cname}`；2 秒內合併的另有 `count`、`last`；CDN 換過節點的另有 `original`（上游給的第一個 IP）。擋掉的 `source` 是「分類：規則」。
+  - 每一筆：`{at, name, type, client, result, rcode, ms, source, answers[]（最多 4 個 IP）, answerCount, ttl, cname}`；2 秒內合併的另有 `count`、`last`；CDN 換過節點的另有 `original`（上游給的第一個 IP）。3.6.9 起 CDN 網域另有 `cdnCheck`（換節點的依據）：換了的是 `verified`（這個網域驗證過）、`ecs`（ECS 找到、驗證過）、`cross`（別家 CDN、驗證過）、`trial`（還沒驗證先試用，`cdn.trialMode` 不是 `original` 時才有）、`forced`（手動設成一定換，不看驗證）；沒換的是 `pending`（還沒驗證完）、`failed`（驗證失敗）、`no-node`（沒有可用或更好的節點）。不是 CDN、設定不換、本來就在台灣時沒有這個欄位；介面遇到不認得的代碼請照原樣顯示。擋掉的 `source` 是「分類：規則」。
   - `POST /api/querylog/enable?minutes=60` 暫時開啟（1～60 分鐘；`minutes=0` 取消暫時開啟，一律保留時照樣記錄）。
   - 一律保留：`log.queryLog: true` ＋ `log.queryLogMinutes`（1～1440，預設 120；OpenWrt `main.query_log`、`main.query_log_minutes`）。筆數上限：實體記憶體（在上限更小的 cgroup 裡用 cgroup 的上限）160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000；暫時開啟用 `system.queryLogRing`（160 MB 以下最多 1,000、512 MB 以下最多 5,000）。每筆約 270 bytes，固定大小、寫入不配置記憶體；查詢不等紀錄的鎖，拿不到就丟掉那一筆（`dropped`）。
   - 記憶體控制「診斷緩衝」那一步把紀錄縮一半（最少 1,000 筆），「只轉送」那一步縮到 1,000 筆、標記減半；恢復時長回來。重新載入設定時紀錄與標記交給新的解析器（60 秒內沒接走就放掉）。

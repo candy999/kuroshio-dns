@@ -12,6 +12,7 @@
 //!   （緩衝在開啟時一次配好，每筆是固定大小的結構）；標記進行中時，複製一份進標記（有筆數上限）。
 //! - 32 位元：時間用 `u32` 秒，計數器用 `AtomicU32`。
 
+use kuroshio_cdn::Check;
 use kuroshio_proto::message::{rtype, RData, Record};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -112,6 +113,8 @@ struct Rec {
     n_ans: u8,
     /// 第 i 個答案是 IPv6 的位元
     ans_v6: u8,
+    /// CDN 換不換的依據（[`Check`]，3.6.9；用原本補齊的空位，每筆大小不變）
+    check: u8,
     client: [u8; 16],
     name: [u8; NAME_MAX],
     src: [u8; SRC_MAX],
@@ -133,6 +136,7 @@ const EMPTY: Rec = Rec {
     src_len: 0,
     n_ans: 0,
     ans_v6: 0,
+    check: 0,
     client: [0; 16],
     name: [0; NAME_MAX],
     src: [0; SRC_MAX],
@@ -201,7 +205,7 @@ impl Rec {
     fn swapped_from(&self) -> Option<IpAddr> {
         (self.flags & F_SWAP != 0).then(|| get_ip(&self.orig, self.flags & F_ORIG6 != 0))
     }
-    /// 同一件事（重複合併用）：來源、網域、類型、結果、rcode、第一個答案都一樣
+    /// 同一件事（重複合併用）：來源、網域、類型、結果、rcode、第一個答案、CDN 的依據都一樣
     fn same_as(&self, o: &Rec) -> bool {
         self.qtype == o.qtype
             && self.kind == o.kind
@@ -209,6 +213,7 @@ impl Rec {
             && self.flags & F_V6 == o.flags & F_V6
             && self.client == o.client
             && self.n_ans == o.n_ans
+            && self.check == o.check
             && (self.n_ans == 0 || (self.ans[0] == o.ans[0] && self.ans_v6 & 1 == o.ans_v6 & 1))
             && self.name_len == o.name_len
             && self.name[..self.name_len as usize] == o.name[..o.name_len as usize]
@@ -231,6 +236,10 @@ impl Rec {
         if self.flags & F_CNAME != 0 {
             v["cname"] = json!(true);
         }
+        let c = Check::from_u8(self.check).as_str();
+        if !c.is_empty() {
+            v["cdnCheck"] = json!(c);
+        }
         v
     }
 }
@@ -251,6 +260,8 @@ pub struct Item<'a> {
     pub answers: &'a [Record],
     /// 換之前的答案（快取或上游給的原樣；沒有就空）
     pub original: &'a [Record],
+    /// CDN 換了的依據、沒換的原因
+    pub check: Check,
 }
 
 impl Item<'_> {
@@ -262,6 +273,7 @@ impl Item<'_> {
         rec.ms = self.ms.clamp(0.0, u16::MAX as f64) as u16;
         rec.rcode = self.rcode;
         rec.kind = self.kind as u8;
+        rec.check = self.check as u8;
         rec.flags = 0;
         if put_ip(&mut rec.client, self.client) {
             rec.flags |= F_V6;
@@ -1117,6 +1129,7 @@ mod tests {
                 detail: "",
                 answers: ans,
                 original: orig,
+                check: Check::None,
             },
         );
     }
@@ -1176,6 +1189,7 @@ mod tests {
                 detail: &"x".repeat(300),
                 answers: &[],
                 original: &[],
+                check: Check::None,
             },
         );
         let e = all(&q, 300)[0].clone();
@@ -1188,6 +1202,41 @@ mod tests {
         push(&q, 400, &cjk, ip(9), Kind::Miss);
         let n = all(&q, 400)[0]["name"].as_str().unwrap().to_string();
         assert!(n.len() <= NAME_MAX && n.chars().all(|c| c == '測'), "不切在字元中間：{n}");
+    }
+
+    /// CDN 換不換的依據（3.6.9）：寫進每一筆、不影響大小；依據變了（驗證完成）不跟前一筆合併
+    #[test]
+    fn cdn_check_is_recorded_without_growing_the_record() {
+        assert_eq!(REC_BYTES, 268, "每筆大小不變");
+        let q = QueryLog::default();
+        q.configure(cfg(10, true));
+        let put = |check| {
+            q.push(
+                100,
+                &Item {
+                    name: "www.example.com",
+                    qtype: 1,
+                    client: ip(1),
+                    kind: Kind::Hit,
+                    rcode: 0,
+                    ms: 1.0,
+                    source: "cache",
+                    detail: "",
+                    answers: &[],
+                    original: &[],
+                    check,
+                },
+            )
+        };
+        put(Check::Pending);
+        put(Check::Pending);
+        put(Check::Verified);
+        put(Check::None);
+        let e = all(&q, 100);
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(e[0].get("cdnCheck").is_none());
+        assert_eq!(e[1]["cdnCheck"], "verified");
+        assert_eq!((&e[2]["cdnCheck"], &e[2]["count"]), (&json!("pending"), &json!(2)));
     }
 
     #[test]

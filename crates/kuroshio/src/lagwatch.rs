@@ -4,7 +4,11 @@
 //! CR6608 第五輪有一次 13 秒的劣化，從外面分不出是工作執行緒被佔住、還是查詢卡在別的地方；
 //! 有了這個紀錄，日誌就看得出那段期間工作執行緒有沒有卡住、卡了多久。
 //!
-//! 開銷：每秒 4 次計時器，不配置記憶體；計數都是 32 位元原子操作（MT7621 沒有 64 位元原子操作）
+//! 3.6.9：Linux 上另外記那段期間黑潮用了多少 CPU、整台閒置多少、從磁碟讀回幾頁，日誌就分得出是黑潮自己在算、
+//! 搶不到 CPU，還是在等磁碟或鎖（CR6608 第七～十一輪都有約 1 秒的停頓，外面的取樣太疏，對不到原因）。
+//!
+//! 開銷：每秒 4 次計時器、各讀兩個很小的 /proc 檔（檔案開著重複讀），不配置記憶體；
+//! 計數都是 32 位元原子操作（MT7621 沒有 64 位元原子操作）
 
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -31,9 +35,116 @@ static LAST_AT: AtomicU32 = AtomicU32::new(0);
 
 type Context = Box<dyn Fn() -> String + Send + Sync>;
 
-/// 最近幾次：（Unix 秒，毫秒）。只在延遲發生時鎖，平常不碰
-fn recent_slot() -> &'static Mutex<VecDeque<(u32, u32)>> {
-    static R: OnceLock<Mutex<VecDeque<(u32, u32)>>> = OnceLock::new();
+/// 一個時間點的累計用量（單位是時脈，1/100 秒；量不到的是 0）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Usage {
+    /// 黑潮所有執行緒的 utime + stime
+    cpu: u64,
+    /// 從磁碟讀回的頁數（majflt）
+    majflt: u64,
+    /// 整台閒置的時間（各核心加起來）
+    idle: u64,
+}
+
+/// 停頓那段期間的用量
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spent {
+    cpu_ms: u32,
+    idle_ms: u32,
+    majflt: u32,
+}
+
+impl Spent {
+    /// `hz` = 每秒幾個時脈；/proc/uptime 固定是 1/100 秒
+    fn between(a: Usage, b: Usage, hz: u64) -> Spent {
+        let d = |x: u64, y: u64, per: u64| u32::try_from(y.saturating_sub(x) * 1000 / per.max(1)).unwrap_or(u32::MAX);
+        Spent {
+            cpu_ms: d(a.cpu, b.cpu, hz),
+            idle_ms: d(a.idle, b.idle, 100),
+            majflt: u32::try_from(b.majflt.saturating_sub(a.majflt)).unwrap_or(u32::MAX),
+        }
+    }
+    fn text(&self) -> String {
+        format!(
+            "；這段期間黑潮用了 {:.1} 秒 CPU、整台閒置 {:.1} 秒（各核心合計）、從磁碟讀回 {} 頁",
+            self.cpu_ms as f64 / 1000.0,
+            self.idle_ms as f64 / 1000.0,
+            self.majflt
+        )
+    }
+}
+
+/// /proc/self/stat → （utime + stime，majflt）。程式名稱可能有空白與括號，從最後一個 `)` 之後算
+fn parse_stat(t: &str) -> Option<(u64, u64)> {
+    let mut f = t.get(t.rfind(')')? + 1..)?.split_ascii_whitespace();
+    let majflt = f.nth(9)?.parse().ok()?;
+    let utime: u64 = f.nth(1)?.parse().ok()?;
+    let stime: u64 = f.next()?.parse().ok()?;
+    Some((utime + stime, majflt))
+}
+
+/// /proc/uptime 的第二個數字（秒，兩位小數）→ 1/100 秒
+fn parse_idle(t: &str) -> Option<u64> {
+    let (s, c) = t.split_ascii_whitespace().nth(1)?.split_once('.')?;
+    Some(s.parse::<u64>().ok()? * 100 + c.get(..2)?.parse::<u64>().ok()?)
+}
+
+/// 開著重複讀的兩個 /proc 檔；不是 Linux、或打不開時不量
+#[cfg(target_os = "linux")]
+struct Meter {
+    stat: std::fs::File,
+    uptime: std::fs::File,
+    hz: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Meter {
+    fn open() -> Option<Meter> {
+        // SAFETY: sysconf 只讀系統設定
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        Some(Meter {
+            stat: std::fs::File::open("/proc/self/stat").ok()?,
+            uptime: std::fs::File::open("/proc/uptime").ok()?,
+            hz: if hz > 0 { hz as u64 } else { 100 },
+        })
+    }
+    fn read(&self) -> Option<Usage> {
+        use std::os::unix::fs::FileExt;
+        let mut b = [0u8; 512];
+        let n = self.stat.read_at(&mut b, 0).ok()?;
+        let (cpu, majflt) = parse_stat(std::str::from_utf8(&b[..n]).ok()?)?;
+        let n = self.uptime.read_at(&mut b, 0).ok()?;
+        let idle = parse_idle(std::str::from_utf8(&b[..n]).ok()?)?;
+        Some(Usage { cpu, majflt, idle })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Meter {
+    hz: u64,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Meter {
+    fn open() -> Option<Meter> {
+        None
+    }
+    fn read(&self) -> Option<Usage> {
+        None
+    }
+}
+
+/// 一次延遲
+#[derive(Debug, Clone, Copy)]
+struct Stall {
+    at: u32,
+    ms: u32,
+    spent: Option<Spent>,
+}
+
+/// 最近幾次。只在延遲發生時鎖，平常不碰
+fn recent_slot() -> &'static Mutex<VecDeque<Stall>> {
+    static R: OnceLock<Mutex<VecDeque<Stall>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(VecDeque::with_capacity(RECENT)))
 }
 
@@ -63,15 +174,23 @@ pub fn spawn() {
         // 上一行日誌之後、還沒寫出的幾次：（Unix 秒，毫秒），最多留 RECENT 次
         let mut held: Vec<(u32, u32)> = Vec::new();
         let mut since_log = 0u32;
+        let meter = Meter::open();
+        let mut prev = meter.as_ref().and_then(Meter::read);
         loop {
             let t = Instant::now();
             tokio::time::sleep(TICK).await;
             let late = t.elapsed().saturating_sub(TICK);
             let ms = u32::try_from(late.as_millis()).unwrap_or(u32::MAX);
+            let now = meter.as_ref().and_then(Meter::read);
+            let base = std::mem::replace(&mut prev, now);
             if ms < STALL_MS {
                 continue;
             }
-            let at = record(ms);
+            let spent = match (&meter, base, now) {
+                (Some(m), Some(a), Some(b)) => Some(Spent::between(a, b, m.hz)),
+                _ => None,
+            };
+            let at = record(ms, spent);
             since_log += 1;
             if held.len() < RECENT {
                 held.push((at, ms));
@@ -94,7 +213,8 @@ pub fn spawn() {
                 } else {
                     String::new()
                 };
-                warn!("工作執行緒延遲 {:.1} 秒{more}：這段期間查詢都要等{ctx}", ms as f64 / 1000.0);
+                let used = spent.map(|s| s.text()).unwrap_or_default();
+                warn!("工作執行緒延遲 {:.1} 秒{more}：這段期間查詢都要等{ctx}{used}", ms as f64 / 1000.0);
                 last_log = Some(Instant::now());
                 since_log = 0;
                 held.clear();
@@ -103,7 +223,7 @@ pub fn spawn() {
     });
 }
 
-fn record(ms: u32) -> u32 {
+fn record(ms: u32, spent: Option<Spent>) -> u32 {
     let at = crate::persist::now_secs() as u32;
     COUNT.fetch_add(1, Ordering::Relaxed);
     MAX_MS.fetch_max(ms, Ordering::Relaxed);
@@ -113,7 +233,7 @@ fn record(ms: u32) -> u32 {
     if r.len() >= RECENT {
         r.pop_front();
     }
-    r.push_back((at, ms));
+    r.push_back(Stall { at, ms, spent });
     at
 }
 
@@ -124,7 +244,15 @@ pub fn json() -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .map(|(a, m)| json!({ "at": a, "ms": m }))
+        .map(|s| {
+            let mut v = json!({ "at": s.at, "ms": s.ms });
+            if let Some(u) = s.spent {
+                v["cpuMs"] = json!(u.cpu_ms);
+                v["idleMs"] = json!(u.idle_ms);
+                v["majorFaults"] = json!(u.majflt);
+            }
+            v
+        })
         .collect();
     json!({
         "recent": recent,
@@ -145,6 +273,31 @@ mod tests {
         assert_eq!(hms(86400 + 4 * 3600 + 45 * 60 + 5), "04:45:05");
     }
 
+    #[test]
+    fn usage_is_parsed_from_proc() {
+        // 程式名稱有空白與括號也不會錯位
+        let t = "123 (kuro (x) y) S 1 123 123 0 -1 4194560 900 0 7 0 250 50 0 0 20 0 9 0 100 0 0";
+        assert_eq!(parse_stat(t), Some((300, 7)));
+        assert_eq!(parse_stat("123 (x) S 1"), None);
+        assert_eq!(parse_idle("350735.47 234388.90\n"), Some(23_438_890));
+        assert_eq!(parse_idle("1"), None);
+        let a = Usage {
+            cpu: 300,
+            majflt: 7,
+            idle: 1000,
+        };
+        let b = Usage {
+            cpu: 420,
+            majflt: 19,
+            idle: 1030,
+        };
+        let s = Spent::between(a, b, 100);
+        assert_eq!((s.cpu_ms, s.idle_ms, s.majflt), (1200, 300, 12));
+        assert!(s.text().contains("用了 1.2 秒 CPU、整台閒置 0.3 秒"), "{}", s.text());
+        // 計數倒退（不該發生）當 0
+        assert_eq!(Spent::between(b, a, 100).cpu_ms, 0);
+    }
+
     /// 工作執行緒被卡住（這裡用 `std::thread::sleep` 佔住唯一的一條）時記得到；沒卡住時不記
     #[test]
     fn a_blocked_worker_is_recorded() {
@@ -162,6 +315,9 @@ mod tests {
             let r = v["recent"].as_array().unwrap();
             assert!(!r.is_empty() && r.len() <= RECENT, "{v}");
             assert_eq!(r.last().unwrap()["at"], v["lastAt"]);
+            // Linux 上附那段期間的用量
+            #[cfg(target_os = "linux")]
+            assert!(r.last().unwrap()["cpuMs"].as_u64().is_some(), "{v}");
         });
     }
 }

@@ -3,7 +3,7 @@
 // 原生 JS、不需要編譯。伺服器給的字串一律用 textContent 放進頁面，不組 HTML。
 (function () {
 	/** 這個設定頁本身的版本（核心版本由 /api/about 提供；兩者不同時「關於」分頁兩個都會顯示） */
-	var UI_VERSION = '3.6.8';
+	var UI_VERSION = '3.6.9';
 
 	// ---------------------------------------------------------------- 小工具
 	var $ = function (id) { return document.getElementById(id); };
@@ -2876,6 +2876,7 @@
 				if (more > 0) ans += ' +' + more;
 				if (e.original) ans += '（原 ' + e.original + '）';
 				if (e.cname) ans += ' CNAME';
+				if (e.cdnCheck && core.qlogCheck) ans += '〔' + core.qlogCheck(e.cdnCheck) + '〕';
 				body.appendChild(el('tr', {}, [
 					fmtTime(e.at, 'sec'), e.count ? '×' + e.count : '', e.client, e.name, QLOG_TYPE[e.type] || String(e.type),
 					(QLOG_RESULT[e.result] || e.result) + (e.rcode ? '（rcode ' + e.rcode + '）' : ''), e.ms + ' ms', ans || '-', e.source || ''

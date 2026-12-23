@@ -329,6 +329,8 @@ pub struct Persister {
     elapsed_probe: Option<ElapsedProbe>,
     /// 最近一次關機寫入的統計（測試、日誌用）
     last_shutdown: Option<ShutdownFlush>,
+    /// 最近一次關機寫入花的時間：（寫暫存檔，落地與改名），毫秒（3.6.9）
+    last_shutdown_ms: (u32, u32),
     /// 寫的時候空間不夠、沒寫的可省略檔（名稱，內容；合計最多 [`DROPPED_OPTIONAL_MAX`]）：
     /// 過濾清單收回記憶體（[`Persister::take_dropped_optional`]），不必再下載一次
     dropped_optional: Vec<(String, Vec<u8>)>,
@@ -438,6 +440,7 @@ impl Persister {
             free_probe: Box::new(space::free_bytes),
             elapsed_probe: None,
             last_shutdown: None,
+            last_shutdown_ms: (0, 0),
             fs_total: None,
             extra_files: Vec::new(),
             deleted: Vec::new(),
@@ -1201,7 +1204,11 @@ impl Persister {
                 lazy_late: late_lazy,
             });
         }
+        let write_ms = t0.elapsed().as_millis() as u32;
         self.commit_staged(staged, &mut first_err);
+        if shutdown.is_some() {
+            self.last_shutdown_ms = (write_ms, (t0.elapsed().as_millis() as u32).saturating_sub(write_ms));
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok((n, bytes)),
@@ -1255,6 +1262,11 @@ impl Persister {
             .max()
             .filter(|&x| x > 0)
             .unwrap_or(256 * 1024)
+    }
+
+    /// 最近一次關機寫入花的時間：（寫暫存檔，落地與改名），毫秒。時限只管前面那段，後面那段要等儲存裝置寫完
+    pub fn last_shutdown_ms(&self) -> (u32, u32) {
+        self.last_shutdown_ms
     }
 
     /// 最近一次關機寫入的統計（還沒關過機是 None）

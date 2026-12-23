@@ -6,7 +6,7 @@ use crate::db::{Cross, Ecs, Policy, Verdict};
 use crate::pools::{cidr, PoolNode};
 use crate::svcb;
 use crate::util::{intern, now_ms, Num};
-use crate::Rewrite;
+use crate::{Check, Rewrite};
 use kuroshio_proto::message::RData;
 
 fn node(ipx: &str, ms: f64) -> PoolNode {
@@ -118,6 +118,7 @@ fn cdn_rewrite() {
     let r = opt.apply(&mut m, "site.test", 1);
     assert_eq!(answer_ips(&m, 1), ["104.21.0.5", "172.67.0.9"]);
     assert_eq!(r.ttl_cap, Some(10));
+    assert_eq!(r.check, Check::Pending, "還沒驗證、沒換");
     let t = verify_tasks(&opt.take_tasks());
     assert_eq!(t, vec![("site.test".into(), "cloudflare".into(), 4, Some(ip("104.21.0.5")))]);
 
@@ -127,6 +128,7 @@ fn cdn_rewrite() {
     let r = opt.apply(&mut m, "site.test", 1);
     assert_eq!(answer_ips(&m, 1), ["104.16.161.36", "104.18.20.216"]);
     assert_eq!(r.ttl_cap, None);
+    assert_eq!(r.check, Check::Verified);
     assert_eq!(m.answers[0].ttl, 300);
     assert_eq!(r.rewritten, Some(Rewrite::Alias));
 
@@ -231,6 +233,7 @@ fn cdn_rewrite() {
     let r = opt.apply(&mut m, "www.ak.test", 1);
     assert_eq!(answer_ips(&m, 1), ["23.2.2.2"]);
     assert_eq!(r.rewritten, Some(Rewrite::Ecs));
+    assert_eq!(r.check, Check::Ecs);
     assert_eq!(m.answers[0].rtype, 5, "CNAME 保留");
 
     // 分析摘要與 CSV 匯出
@@ -247,6 +250,50 @@ fn trial_mode_alias() {
     let r = opt.apply(&mut m, "alias-mode.test", 1);
     assert_eq!(answer_ips(&m, 1), ["104.16.161.36", "104.18.20.216"]);
     assert_eq!(r.ttl_cap, Some(10));
+    assert_eq!(r.check, Check::Trial, "還沒驗證就換的，紀錄不能寫成驗證過");
+}
+
+/// 查詢紀錄要分得出「驗證過才換」「手動一定換」「驗證失敗沒換」「本來就在台灣」（3.6.9）
+#[test]
+fn check_says_why_the_answer_was_or_was_not_swapped() {
+    let (opt, _) = setup(json!({}));
+    let ask = |name: &str, qtype: u16, a: &[&str]| {
+        let mut m = if qtype == 65 {
+            https_rec(name, a, false)
+        } else {
+            msg(name, qtype, a, vec![])
+        };
+        opt.apply(&mut m, name, qtype)
+    };
+    opt.with_state(|st| {
+        for n in ["fail.test", "always.test"] {
+            st.db.touch(n, "cloudflare", "ip", &[], &[], None);
+            st.db.set_verdict(n, 4, |v| {
+                v.verdict = Some(intern("fail"));
+                v.until = Some(now_ms() + 3_600_000);
+                v.reason = Some("試了 3 個".into());
+            });
+        }
+        st.db.set_policy("always.test", Policy::Always);
+    });
+    let r = ask("fail.test", 1, &["104.21.0.5"]);
+    assert_eq!((r.check, r.rewritten), (Check::Failed, None));
+    let r = ask("always.test", 1, &["104.21.0.5"]);
+    assert_eq!((r.check, r.rewritten), (Check::Forced, Some(Rewrite::Alias)));
+    // HTTPS 記錄的 IP 提示也分得出來
+    assert_eq!(ask("hint.test", 65, &["104.21.0.5"]).check, Check::Pending);
+    set_ok(&opt, "hint.test", 4, "104.16.161.36", &["104.16.161.36"]);
+    assert_eq!(ask("hint.test", 65, &["104.21.0.5"]).check, Check::Verified);
+    // 本來就在台灣的節點、不是 CDN 的：不寫
+    assert_eq!(ask("tw.test", 1, &["104.16.161.36"]).check, Check::None);
+    assert_eq!(ask("plain.test", 1, &["192.0.2.1"]).check, Check::None);
+    // 代碼來回一致；不認得的當沒有
+    for i in 0..=8u8 {
+        let c = Check::from_u8(i);
+        assert_eq!(c as u8, i);
+        assert_eq!(c.as_str().is_empty(), i == 0);
+    }
+    assert_eq!(Check::from_u8(200), Check::None);
 }
 
 #[test]
@@ -815,6 +862,7 @@ fn cross_cdn_rewrite() {
     let r = opt.apply(&mut m, host, 1);
     assert_eq!(answer_ips(&m, 1), ["104.16.161.36"]);
     assert_eq!(r.rewritten, Some(Rewrite::Cross));
+    assert_eq!(r.check, Check::Cross);
     assert_eq!(r.cross_to.as_deref(), Some("cloudflare"));
     assert_eq!(r.gain_ms, Some(58.0));
     let mut m = msg(host, 28, &["2a04:4e42::396"], vec![]);
