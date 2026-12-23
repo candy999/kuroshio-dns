@@ -20,6 +20,8 @@ pub struct BuildOptions {
     pub max_unindexed: u64,
     /// 設定 `filter.relaxedModifiers`：把 `||domain^$third-party` 之類當成整個網域封鎖（只套用在清單層）
     pub relaxed_modifiers: bool,
+    /// 清單裡擋掉整個 CDN 的規則不採用（3.6.9，設定 `filter.protectComm`；見 [`crate::cdn`]）。自訂規則不受限
+    pub spare_cdn: bool,
 }
 
 impl Default for BuildOptions {
@@ -29,6 +31,7 @@ impl Default for BuildOptions {
             max_complex: 20_000,
             max_unindexed: 2_000,
             relaxed_modifiers: false,
+            spare_cdn: true,
         }
     }
 }
@@ -181,6 +184,7 @@ impl FilterBuilder {
             complex_dropped: 0,
             unindexed_dropped: 0,
             badfilter: 0,
+            cdn_spared: Vec::new(),
         });
         SourceWriter::new(self, idx, true, 0, Category::Custom, true)
     }
@@ -210,6 +214,7 @@ impl FilterBuilder {
             complex_dropped: 0,
             unindexed_dropped: 0,
             badfilter: 0,
+            cdn_spared: Vec::new(),
         });
         Ok(SourceWriter::new(self, idx, false, list_no, spec.category, spec.enabled))
     }
@@ -388,6 +393,7 @@ impl<'b> SourceWriter<'b> {
         st.complex_dropped = 0;
         st.unindexed_dropped = 0;
         st.badfilter = 0;
+        st.cdn_spared.clear();
     }
 
     /// 目前為止收進來的規則數（網域 + 複雜規則；最後一段沒有換行結尾的還沒算）
@@ -462,6 +468,21 @@ impl<'b> SourceWriter<'b> {
                 self.tier().bad.push(badfilter_target(text).into_boxed_str());
             }
             return;
+        }
+        // 擋掉整個 CDN 的清單規則不採用（3.6.9）：只看會擋 A／AAAA 的；放行規則與自訂規則照收
+        if !custom && self.b.opts.spare_cdn && !rule.allow && rule.dnstype.as_ref().is_none_or(|t| t.matches("A") || t.matches("AAAA")) {
+            let cdn = match &rule.body {
+                Body::Exact(_) => None,
+                Body::Suffix(d) => crate::cdn::shared_suffix(d),
+                Body::Pattern { re, .. } => crate::cdn::shared_pattern(text, |n| re.is_match(&n.chars().collect::<Vec<_>>())),
+            };
+            if let Some(d) = cdn {
+                let v = &mut self.b.sources[self.source].cdn_spared;
+                if !v.contains(&d) {
+                    v.push(d);
+                }
+                return;
+            }
         }
         let meta = meta_of(cat, self.list_no);
         let complex = matches!(rule.body, Body::Pattern { .. }) || rule.dnstype.is_some();

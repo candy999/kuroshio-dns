@@ -9,7 +9,7 @@ pub enum Class {
     Ok,
     NoData,
     NxDomain,
-    /// 被上游自己的過濾擋掉（0.0.0.0 之類的 sinkhole 位址）
+    /// 被上游自己的過濾擋掉（0.0.0.0 之類的 sinkhole 位址、停止解析名單的封鎖頁）
     Blocked,
     ServFail,
     Refused,
@@ -39,7 +39,33 @@ pub fn is_sinkhole(ip: IpAddr) -> bool {
     }
 }
 
+/// 台灣業者 DNS 的停止解析（RPZ）封鎖頁。路上的轉送器把附加區段的標記拿掉時，還認得出來（3.6.9）
+const RPZ_PAGES: [Ipv4Addr; 1] = [Ipv4Addr::new(182, 173, 0, 181)];
+
+/// 這個回應是不是上游照停止解析名單（RPZ）改寫過的（3.6.9）。
+///
+/// - 標記：附加區段有 SOA。RPZ 改寫時會附上名單的 SOA（台灣的是 `rpztw`），正常回應的 SOA 只在權威區段
+/// - 答案是內網位址的不算：公司、學校用同一套機制把自己的主機名稱指到內網
+fn rpz_rewritten(msg: &Message) -> bool {
+    let marked = msg.additionals.iter().any(|r| r.rtype == rtype::SOA);
+    if !marked {
+        return msg
+            .answers
+            .iter()
+            .any(|a| matches!(a.data, RData::A(ip) if RPZ_PAGES.contains(&ip)));
+    }
+    !msg.answers.iter().filter_map(ip_of).any(|ip| match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+        IpAddr::V6(v) => (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+    })
+}
+
 pub fn classify(msg: &Message, qtype: u16) -> Class {
+    // 停止解析名單擋的（封鎖頁、空答案、「不存在」都有）：當成「上游擋」，改用其他上游的答案，
+    // 要不要擋由這台自己的清單決定（原則 3）
+    if matches!(msg.rcode, 0 | 3) && rpz_rewritten(msg) {
+        return Class::Blocked;
+    }
     match msg.rcode {
         0 => {}
         3 => return Class::NxDomain,
@@ -241,6 +267,46 @@ mod tests {
         assert_eq!(classify(&resp(0, vec![cname.clone()]), 1), Class::NoData, "只有 CNAME");
         assert_eq!(classify(&resp(0, vec![cname]), 16), Class::Ok);
         assert_eq!(classify(&resp(2, vec![]), 1), Class::ServFail);
+    }
+
+    /// 3.6.9：停止解析名單（RPZ）改寫過的回應當成「上游擋」
+    #[test]
+    fn rpz_answers_are_blocked() {
+        let soa = Record {
+            name: "rpz.example".into(),
+            rtype: rtype::SOA,
+            class: 1,
+            ttl: 60,
+            data: RData::Soa {
+                mname: "localhost".into(),
+                rname: "h.example".into(),
+                serial: 1,
+                refresh: 1,
+                retry: 1,
+                expire: 1,
+                minimum: 60,
+            },
+        };
+        let a = |ip: [u8; 4]| vec![Record::a("a.test", 60, Ipv4Addr::from(ip))];
+        let marked = |rcode, ans| {
+            let mut m = resp(rcode, ans);
+            m.additionals.push(soa.clone());
+            // 編碼再解析：跟真的從上游收到的一樣
+            Message::parse(&m.encode()).unwrap()
+        };
+        assert_eq!(classify(&marked(0, a([192, 0, 2, 1])), 1), Class::Blocked, "封鎖頁");
+        assert_eq!(classify(&marked(0, vec![]), 28), Class::Blocked, "AAAA 是空的");
+        assert_eq!(classify(&marked(3, vec![]), 1), Class::Blocked, "改成不存在");
+        assert_eq!(classify(&marked(0, a([192, 168, 1, 2])), 1), Class::Ok, "指到內網的不算");
+        assert_eq!(classify(&marked(2, vec![]), 1), Class::ServFail);
+        // 標記被轉送器拿掉：認已知的封鎖頁
+        assert_eq!(classify(&resp(0, a(RPZ_PAGES[0].octets())), 1), Class::Blocked);
+        // 正常的否定答案：SOA 在權威區段
+        let mut m = resp(0, vec![]);
+        m.authorities.push(soa.clone());
+        assert_eq!(classify(&m, 1), Class::NoData);
+        m.rcode = 3;
+        assert_eq!(classify(&m, 1), Class::NxDomain);
     }
 
     #[test]

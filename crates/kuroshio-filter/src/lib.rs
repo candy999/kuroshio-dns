@@ -48,6 +48,7 @@
 //! ```
 
 mod builder;
+mod cdn;
 mod filter;
 mod js;
 mod parse;
@@ -190,6 +191,8 @@ pub struct SourceStats {
     pub unindexed_dropped: u64,
     /// `$badfilter` 規則數
     pub badfilter: u64,
+    /// 擋掉整個 CDN 而不採用的規則：哪幾個後綴（3.6.9，見 [`BuildOptions::spare_cdn`]）
+    pub cdn_spared: Vec<&'static str>,
 }
 
 /// 整體統計

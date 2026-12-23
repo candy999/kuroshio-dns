@@ -1039,6 +1039,8 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 "perf": crate::resolver::perf::json(),
                 // 查詢紀錄只放狀態（開著嗎、到幾點），內容要另外用 /api/querylog 讀
                 "queryLog": r.querylog.status(crate::querylog::now()),
+                // 上游擋掉（封鎖位址、停止解析名單的封鎖頁）、改看其他上游的次數（3.6.9）
+                "upstreamBlocked": r.upstream_blocked(),
                 // 通訊類網域（3.5.0）：內建與自己加的後綴數、預取中的數量（被清單擋到又放行的次數在 filter.commSpared）
                 "comm": {
                     "builtin": kuroshio_net::comm::COMM_SUFFIXES.len(), "user": kuroshio_net::comm::user_count(),

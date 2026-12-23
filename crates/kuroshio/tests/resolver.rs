@@ -222,6 +222,67 @@ async fn merges_ips_from_all_upstreams_and_ranks() {
     assert!(r.cache.lock().unwrap().peek("1+1d|merge.test").unwrap().ranked.is_none());
 }
 
+/// 最快的上游照停止解析名單回封鎖頁（附加區段有名單的 SOA）、AAAA 回空的
+async fn rpz_upstream() -> SocketAddr {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (len, peer) = s.recv_from(&mut buf).await.unwrap();
+            let q = Message::parse(&buf[..len]).unwrap();
+            let mut r = Message::response_to(&q, 0);
+            r.opt = None;
+            if q.questions[0].qtype == 1 {
+                r.answers = vec![a(&q.questions[0].name, 300, [192, 0, 2, 66])];
+            }
+            r.additionals.push(Record {
+                name: "rpz.example".into(),
+                rtype: rtype::SOA,
+                class: 1,
+                ttl: 60,
+                data: RData::Soa {
+                    mname: "localhost".into(),
+                    rname: "h.example".into(),
+                    serial: 1,
+                    refresh: 1,
+                    retry: 1,
+                    expire: 1,
+                    minimum: 60,
+                },
+            });
+            let _ = s.send_to(&r.encode(), peer).await;
+        }
+    });
+    addr
+}
+
+/// 3.6.9：一家上游回停止解析名單的封鎖頁時，第一筆就用別家的答案（快速回應也不拿它）、封鎖頁的 IP 不混進答案；
+/// 只有這一家、別家都不通時才照它的回
+#[tokio::test]
+async fn rpz_block_page_is_skipped_when_others_answer() {
+    fn real(name: &str, t: u16) -> (u16, Vec<Record>, u32) {
+        (
+            0,
+            if t == 1 { vec![a(name, 300, [198, 51, 100, 7])] } else { vec![] },
+            if t == 1 { 0 } else { 60 },
+        )
+    }
+    let bad = rpz_upstream().await;
+    let (good, _) = upstream(40, real).await;
+    let r = kuroshio::app::build_resolver(&cfg(&[bad, good], json!({}))).unwrap();
+    for i in 0..2 {
+        let m = Message::parse(&r.handle(&q(i, "shop.example.net", 1), &CTX).await.unwrap()).unwrap();
+        let ips: Vec<_> = m.answers.iter().map(|x| x.data.clone()).collect();
+        assert_eq!(ips, vec![RData::A(Ipv4Addr::new(198, 51, 100, 7))], "第 {i} 筆");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(r.upstream_blocked() >= 1);
+    let r = kuroshio::app::build_resolver(&cfg(&[bad], json!({}))).unwrap();
+    let m = Message::parse(&r.handle(&q(9, "shop.example.net", 1), &CTX).await.unwrap()).unwrap();
+    assert_eq!(m.answers[0].data, RData::A(Ipv4Addr::new(192, 0, 2, 66)), "全部都擋：照上游的");
+}
+
 #[tokio::test]
 async fn serves_stale_while_refreshing() {
     let (up, n) = upstream(0, answer).await;

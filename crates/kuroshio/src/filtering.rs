@@ -1095,6 +1095,7 @@ impl FilterService {
             max_complex: g("maxComplex").and_then(Value::as_u64).unwrap_or(20_000),
             max_unindexed: g("maxUnindexed").and_then(Value::as_u64).unwrap_or(2_000),
             relaxed_modifiers: g("relaxedModifiers").and_then(Value::as_bool).unwrap_or(false),
+            spare_cdn: g("protectComm").and_then(Value::as_bool) != Some(false),
         };
         let hours = g("updateIntervalHours").and_then(Value::as_u64).unwrap_or(24).max(1);
         let n = sources.len();
@@ -1135,7 +1136,8 @@ impl FilterService {
 
     /// 決定清單層內容的設定：啟用中的清單（網址、名稱、分類、保護、繞過防護、探測）與建置選項。
     /// 這些都沒變，重新載入時就沿用上一輪建好的清單層（[`FilterService::adopt_lists`]）；
-    /// `blockedTtl`、`protectComm`、更新間隔、自訂規則這些不影響清單層（自訂規則每一輪照樣重新讀）
+    /// `blockedTtl`、更新間隔、自訂規則這些不影響清單層（自訂規則每一輪照樣重新讀）；`protectComm` 3.6.9 起會影響
+    /// （擋掉整個 CDN 的規則收不收，`BuildOptions::spare_cdn`）
     fn layer_key(&self) -> String {
         format!("{:?}|{:?}", self.sources, self.opts)
     }
@@ -2213,6 +2215,13 @@ impl FilterService {
                 s.name, s.complex_dropped, st.max_complex, s.unindexed_dropped, st.max_unindexed
             );
         }
+        for s in st.sources.iter().filter(|s| !s.cdn_spared.is_empty()) {
+            warn!(
+                "清單「{}」有擋掉整個 CDN 的規則（{}），不採用：很多正常網站共用，照收會一起打不開（filter.protectComm；自訂規則不受限，可以回報給清單維護者）",
+                s.name,
+                s.cdn_spared.join("、")
+            );
+        }
         // 有清單下載失敗、而且它在目前的過濾器裡是載入的：保留舊的，避免少掉一整份清單。
         // 失敗的清單目前本來就沒有（例如開機時就沒下載到）：換上新的不會更少，其他恢復的清單也能用上
         let lost = failed
@@ -2804,6 +2813,8 @@ impl FilterCheck for FilterService {
                 json!({
                     "name": s.name, "category": s.category.as_str(), "rules": s.domain_rules + s.complex_rules,
                     "complexDropped": s.complex_dropped, "unindexedDropped": s.unindexed_dropped,
+                    // 擋掉整個 CDN 而不採用的規則：哪幾個後綴（3.6.9）
+                    "cdnSpared": s.cdn_spared,
                     "status": status,
                     "protect": src.map(|x| x.protect),
                     "hits": self.hits.get(i).map(|h| h.load(Ordering::Relaxed)),

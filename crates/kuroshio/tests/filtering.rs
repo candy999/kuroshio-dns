@@ -880,6 +880,48 @@ async fn comm_not_blocked_by_list_but_blocked_by_custom_rule() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 3.6.9：清單擋掉整個 CDN 的規則不採用；擋某個子網域的照擋、自訂規則照樣優先；`filter.protectComm` 關掉照清單擋
+#[tokio::test]
+async fn whole_cdn_rules_from_lists_are_not_applied() {
+    use kuroshio::resolver::FilterCheck;
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let srv = lists_by_path(
+        vec![(
+            "rpz.txt",
+            "||cloudfront.net^\n*.azureedge.net\n||bad.cloudfront.net^\n||ads.example.net^\n".to_string(),
+        )],
+        down,
+    )
+    .await;
+    let dir = std::env::temp_dir().join(format!("kuroshio-filter-cdn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("custom.txt"), "||fastly.net^\n").unwrap();
+    let make = |protect: bool| {
+        kuroshio_config::with_overrides(&json!({
+            "filter": {
+                "protectComm": protect,
+                "customRules": ["./custom.txt"],
+                "lists": [{ "name": "停止解析", "url": format!("http://{srv}/rpz.txt"), "category": "malware" }]
+            }
+        }))
+    };
+    let blocked = |f: &kuroshio::filtering::FilterService, n: &str| f.check(n, 1).is_some_and(|v| v.block);
+    let f = kuroshio::filtering::FilterService::from_cfg(&make(true), &dir).unwrap();
+    f.reload_custom(true);
+    f.update_lists(true).await.unwrap();
+    assert!(!blocked(&f, "shop.cloudfront.net"), "整個 CDN 不擋");
+    assert!(!blocked(&f, "shop.azureedge.net"), "萬用字元也一樣");
+    assert!(blocked(&f, "bad.cloudfront.net"), "只擋某個子網域的照擋");
+    assert!(blocked(&f, "ads.example.net"));
+    assert!(blocked(&f, "x.fastly.net"), "自訂規則明確要擋的照擋");
+    assert_eq!(f.stats()["sources"][0]["cdnSpared"], json!(["cloudfront.net", "azureedge.net"]));
+    let f = kuroshio::filtering::FilterService::from_cfg(&make(false), &dir).unwrap();
+    f.update_lists(true).await.unwrap();
+    assert!(blocked(&f, "shop.cloudfront.net"), "關掉保護：照清單擋");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 3.5.0 F11：內建一定通過的服務（五類各一，測試用 `*.essential.example.com` 注入）：清單要擋時放行、
 /// `rule` 是 `builtin-<類別>`、每一類分開計；自訂規則要擋照擋（使用者明確要擋 NTP 也照擋）；`filter.protectComm` 關掉照清單擋
 #[tokio::test]

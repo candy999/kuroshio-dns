@@ -262,7 +262,7 @@ KUROSHIO_ON_CONFIG_WRITE="mtd_storage.sh save" kuroshio run --uci
 - **哪些寫入會觸發**：設定檔（或 UCI 檔）所在的資料夾、設定目錄（快照目錄的上一層），以及設定裡指到的檔案所在的資料夾：自訂規則（`filter.customRules`，含它的 `.bak`）、憑證與金鑰（`tls.cert` / `key`、`listen.*.cert` / `key`、`acme.certFile` / `keyFile`）、設定頁 token（`admin.tokenFile`）、社群金鑰（`community.dir`）；`--uci` 時另加 `KUROSHIO_ETC`。所以自訂規則放在 `/etc/storage/kuroshio` 這類地方也會觸發（3.3.2 起）。**快照目錄（學習資料）與執行期目錄不會觸發**。黑潮 DNS 只在使用者操作（設定頁存檔、恢復預設自訂規則、匯入備份）或版本升級遷移時寫設定目錄，所以很少執行。
 - **合併**：最後一次寫入後等 3 秒才執行一次（恢復預設自訂規則會寫兩個檔，只執行一次）。
 - **逾時**：最多 30 秒，超過就結束它（連同它啟動的子程式）；失敗會記在日誌。
-- **結束前跑完**：收到 `SIGTERM` / `SIGINT` 時，還在等待合併的那一次立刻執行（同樣受逾時限制），之後才結束。所以停止服務時請至少等 15 秒再強制結束。
+- **結束前跑完**：收到 `SIGTERM` / `SIGINT` 時，還在等待合併的那一次立刻執行（同樣受逾時限制），之後才結束。所以停止服務時請至少等 15 秒（建議 20 秒）再強制結束。
 - 指令的環境變數 `KUROSHIO_CONFIG_FILES` 是這次寫入的檔案（完整路徑，換行分隔）。
 - **社群金鑰、身分、邀請碼**的寫入也會觸發（3.3.2 起）。
 - 指令結束後最多再等 1 秒讀它的輸出：指令留下背景程式（例如 `save.sh &`）也不會卡住之後的觸發（3.3.2 起）。
@@ -1120,7 +1120,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 ## 給整合者的建議
 
 - **健康檢查**用 `kuroshio health`（不需要管理 API、不需要 token，成本很低，可以每幾秒跑一次）；要細節才用 `kuroshio status --json`。
-- **停止**送 `SIGTERM`，等至少 15 秒。不要直接 `SIGKILL`：還沒寫出的學習資料（快照）會遺失。
+- **停止**送 `SIGTERM`，等至少 15 秒，建議 20 秒。重開機前想停得更快，可以先呼叫 `POST /api/persist/flush`（CR6608 實測：先寫好再停只要 0.7 秒）。不要直接 `SIGKILL`：還沒寫出的學習資料（快照）會遺失。
 - **斷電前**（例如 UPS 通知）送 `SIGUSR1`，或執行 `kuroshio notify save`（Windows 只能用這個），先把快照寫出。
 - **WAN 變動**時執行 `kuroshio notify wan-changed`（也會重新做路徑檢查）。
 - **多台路由器串在一起**（例如 D3 接在另一台跑黑潮的主路由器後面）：不用特別設定。下游的路徑檢查會認出「一般 DNS 被上游的黑潮接走」；兩台都是 3.4.0 以上時自動串接（見上面「串接模式」），否則評測只測加密 DNS；上游路由器把 IPv6 關掉時，下游可以帶 `upstream.ipv6 0`。
@@ -1215,6 +1215,8 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   - `sample`：`{ "bytes": 8388608, "secs": 0.144, "connectMs": 4.1, "ttfbMs": 9.3, "quick": true }`——那一次下載收到的位元組數、收內容的秒數、連線（含 TLS 握手）與送出請求到收完標頭的毫秒數；`quick` 是量到瓶頸之後只收 1 MiB 的快測（這時節點的 `speed` 記的是瓶頸的速度）。這些是 3.6 工作負載分數的量測基礎，3.5.0 只收集、不參與排序。
   - 3.5.0 F15、F16：每家多 `quickRef`（完整測的節點「前 1 MiB」速度的中位數，MB/s：快測的門檻跟它比；沒有時是 `null`、照舊公式）與 `speedRefWhy`（`speedRef` 沒算出來的原因，例如「量到速度的節點只有 2 個（要 3 個）」「被限流」）；`sample` 多 `headSecs`（收到第 1 MiB 的秒數）與 `status`（HTTP 狀態碼，0＝沒連上或沒收到標頭）。遇到 HTTP 429／503 時這一輪對那一家停止測速，沒量到的節點 `speed` 是 `null`（不再記成 0），上一輪有速度的沿用並記 `speedAge`（沿用了幾輪，1～3；這一輪量的沒有這個欄位）：先找同一個 IP，沒有就找同一個 /24（節點池每輪在每個 /24 裡隨機抽一個位址，只比 IP 幾乎沿用不到）。Fastly 這類最近節點型被限流時只停測、不沿用（它的速度只影響品質分數裡的「慢」，沒量到就不罰）。`speedRef` 在被限流那一輪、量到＋沿用的不到 3 個時用上一輪的，`speedRefWhy` 是「被限流（HTTP 429），沿用上一輪」；上一輪也沒有時 `speedRef` 是 `null`、`speedRefWhy` 是「被限流（HTTP 429）」。`quickRef` 要前 4 個完整測的樣本裡至少 3 個量到 `headSecs` 才算，不夠就照舊的公式。`pool.relativeSpeed` 關掉時沒有 `quickRef`，「沒量到留 `null`」兩種規則都套用。
   - 3.4.x 讀到這些欄位會原樣保留。
+- **上游擋掉的查詢**（3.6.9）：上游回封鎖位址（`0.0.0.0` 這類）或停止解析名單（RPZ）的封鎖頁時，改看其他上游的答案，都沒有再問備援，全部都擋才照上游的回。RPZ 的認法是附加區段有 SOA（答案是內網位址的不算），或已知的封鎖頁位址。`/api/status` 的 `upstreamBlocked` 是累計次數（重新啟動歸零）。
+- **擋掉整個 CDN 的清單規則**（3.6.9）：訂閱清單裡擋掉整個 CDN 後綴的規則不採用（跟著 `filter.protectComm`；改這個設定會重建清單層），`filter.sources[].cdnSpared` 列出哪幾個後綴。自訂規則不受限。
 - **通訊類網域**（3.5.0）：推播服務的網域（內建 Apple 推播、Firebase 雲端訊息；`resolver.keepNames` 自己加，最多 64 個後綴）不被訂閱清單誤擋（`filter.protectComm`，預設開；自訂規則照樣優先，`/api/filter/check` 的 `rule` 是 `builtin-comm`）、快到期就預取（同時最多 16 個）、記憶體控制縮快取時優先留下、不換到別家 CDN。`/api/status` 的 `comm` 有內建與自己加的數量、預取中的數量；`filter.commSpared` 是清單本來要擋、照樣放行的次數（每天第一次會記一行 INFO，寫明是哪份清單，方便回報給清單維護者）。
   - 3.5.0 F11：內建表多五類——時間同步（`ntp`）、連線偵測（`netcheck`）、憑證撤銷（`revocation`）、系統與安全更新（`update`）、地震速報（`quake`）。五類都不被訂閱清單擋（`/api/filter/check` 的 `rule` 是 `builtin-<類別>`，推播照舊 `builtin-comm`）；`ntp`、`netcheck`、`revocation`、`quake` 也不改寫 CDN 答案（不排驗證、不做 ECS 與跨 CDN，`cdn.stats.essentialKept` 加 1，`/api/cdn/explain` 的決定代碼是 `essential`）；`update` 照常換台灣節點。快到期就預取的只有推播、地震速報、自己加的；記憶體吃緊時先留的是推播、`ntp`、`netcheck`、`quake`、自己加的。`/api/status` 的 `comm` 多 `kinds`（每一類內建表的筆數，例如 `{ "apns": 1, "fcm": 3, "ntp": 17, … }`），`essential`（新加的五類有沒有在比對，就是 `filter.protectComm`），`filter` 多 `commSparedByKind`（每一類放行的次數，沒有放行過的類別不列；`commSpared` 照舊是合計）。每一類每天第一次放行寫一行 INFO：「過濾：清單「X」擋到時間同步網域 `<name>`，照樣放行（filter.protectComm；可以回報給清單維護者）」（類別：推播、自己加的通訊類、時間同步、連線偵測、憑證撤銷、系統與安全更新、地震速報）。`filter.protectComm` 關掉＝新的五類一律不比對、推播回到 B6 原本的規則。`resolver.keepNames`（自己加的）只有不擋＋快取優先，不影響 CDN 改寫。內建表是編譯進執行檔的資料（`crates/kuroshio-net/src/comm.rs`）。
 

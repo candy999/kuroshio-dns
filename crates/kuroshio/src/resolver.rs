@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// 過濾判定（由過濾引擎提供）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +279,10 @@ pub struct Resolver {
     jobs_running: AtomicU32,
     /// 寬裕時的工作數上限（`Params::job_max`；[`Resolver::set_job_max`] 可以改）
     job_max: AtomicU32,
+    /// 上游回封鎖位址、停止解析名單的封鎖頁，改看其他上游的累計（3.6.9）
+    upstream_blocked: AtomicU32,
+    /// 上一次寫「上游擋了」日誌的時間（`now_ds`）
+    upstream_blocked_logged: AtomicU32,
     /// 因為工作數到了上限而直接回 SERVFAIL 的累計（3.6.6）
     jobs_rejected: AtomicU32,
     /// 上一次寫「工作數到了上限」日誌的時間（`now_ds`）
@@ -368,6 +372,8 @@ impl Resolver {
             picks: AtomicU32::new(0),
             sample_tick: AtomicU32::new(0),
             backfills,
+            upstream_blocked: AtomicU32::new(0),
+            upstream_blocked_logged: AtomicU32::new(0),
             jobs_running: AtomicU32::new(0),
             job_max: AtomicU32::new(job_max),
             jobs_rejected: AtomicU32::new(0),
@@ -1000,6 +1006,26 @@ impl Resolver {
         })
     }
 
+    /// 上游擋掉、改看其他上游的次數（`/api/status` 的 `upstreamBlocked`，3.6.9）
+    pub fn upstream_blocked(&self) -> u32 {
+        self.upstream_blocked.load(Ordering::Relaxed)
+    }
+
+    /// 上游擋掉這個名稱（封鎖位址、停止解析名單的封鎖頁）：計數；日誌每小時最多一行（3.6.9）
+    fn note_upstream_blocked(&self, id: &str) {
+        self.upstream_blocked.fetch_add(1, Ordering::Relaxed);
+        let now = self.now_ds().max(1);
+        let last = self.upstream_blocked_logged.load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= 36_000)
+            && self
+                .upstream_blocked_logged
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            info!("上游 {id} 擋了一筆查詢（封鎖頁或封鎖位址），改看其他上游的答案；要不要擋由這台的清單決定（累計見 /api/status 的 upstreamBlocked）");
+        }
+    }
+
     /// 工作數到了上限：計數；日誌每分鐘最多一行
     fn note_jobs_full(&self, cap: u32) {
         // SERVFAIL 的統計由呼叫的地方算（跟其他失敗一樣）
@@ -1441,6 +1467,9 @@ impl Resolver {
                             // 由下游自己的過濾決定要不要擋（3.4.3；以前當成 NODATA 直接回給裝置）
                             if up.role == Role::Chain && class == Class::NoData && blocked_by_ede(&msg) {
                                 class = Class::Blocked;
+                            }
+                            if class == Class::Blocked && up.role != Role::Chain {
+                                self.note_upstream_blocked(&up.up.id);
                             }
                             if class == Class::ServFail {
                                 up.note_servfail();
