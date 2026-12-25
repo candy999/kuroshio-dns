@@ -530,7 +530,8 @@ function ubus(obj, method, a) {
             Object.assign(cfg[a.section], a.values);
             return [0];
         case 'delete':
-            if (!cfg) return [4];
+            // 跟 rpcd 一樣：已經刪掉的再刪一次回「找不到」
+            if (!cfg || !cfg[a.section]) return [4];
             if (a.options || a.option) [].concat(a.options || a.option).forEach(o => { if (cfg[a.section]) delete cfg[a.section][o]; });
             else delete cfg[a.section];
             return [0];

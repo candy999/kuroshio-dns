@@ -1032,7 +1032,10 @@ const XSS_TEXT = '<img src=x onerror=';
             const rwGot = [await rwGet('enabled'), await rwGet('domain'), await rwGet('answer')].join(' ');
             rwGot === '1 *.lab.example.com 192.168.1.2' ? ok('自訂網域對應：存進 UCI') : bad(`自訂網域對應：UCI 不對（${rwGot}）`);
             await filterPage();
-            await page.locator('#cbi-kuroshio-rewrite .cbi-button-remove').first().click();
+            // LuCI 按刪除時自己會先存一次、存完才重畫；等那一列消失再套用，不然同一筆會刪兩次
+            const rwDel = '#cbi-kuroshio-rewrite .cbi-button-remove', rwRows = await page.locator(rwDel).count();
+            await page.locator(rwDel).first().click();
+            await page.waitForFunction(([q, n]) => document.querySelectorAll(q).length < n, [rwDel, rwRows], { timeout: 10000 });
             await saveApply();
             !(await rwGet('domain')) ? ok('自訂網域對應：刪除') : bad('自訂網域對應：刪除後還在');
 
