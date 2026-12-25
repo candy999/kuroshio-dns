@@ -135,7 +135,13 @@ impl Community {
                 Ok(r) => {
                     let mut st = self.lock();
                     if let Some(p) = st.store.get_mut(domain) {
-                        p.channel = Some(ep.scheme.as_str().to_string());
+                        let ch = ep.scheme.as_str();
+                        if p.rel == Rel::Friend {
+                            // 3.6.11：連線品質用平常跟好友連線的時間算，不另外送查詢；換管道就重新累積
+                            let same = p.channel.as_deref() == Some(ch);
+                            p.info.note_connect(r.connect_ms, same);
+                        }
+                        p.channel = Some(ch.to_string());
                     }
                     return Ok(r);
                 }

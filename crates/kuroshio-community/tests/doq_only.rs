@@ -107,6 +107,9 @@ async fn add_by_domain_over_doq_only() {
         b.data.received.lock().unwrap().iter().any(|x| x.from == "qa.test")
     })
     .await;
+    // 3.6.11：主動加好友的那一方也有連線品質（以前只有收到請求的那一方有）
+    assert!(a.peer("qb.test").info.rtt_ms.is_some(), "主動加的那一方");
+    assert!(b.peer("qa.test").info.rtt_ms.is_some(), "收到請求的那一方");
     // 拿到身分文件之後不再試 HTTPS / DoT（對方只公告 DoQ）
     assert_eq!(seen.lock().unwrap().len(), 2);
 

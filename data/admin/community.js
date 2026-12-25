@@ -174,6 +174,14 @@
 	}
 	var ADDR_HELP = '對方黑潮對外的位址：只填埠號 = HTTPS（例如 8443）；DoT、DoQ 用別的埠時一起填，用空白分開（例如 8443 dot://網域:8853 doq://網域:8853）。' +
 		'會先連過去確認是對方的黑潮才儲存。留空 = 用對方身分文件寫的位址。';
+	/** 連線品質：抖動要連線兩次以上才有；掉包只有收到好友請求時量（3.6.11：沒量到的不寫成 0） */
+	function qualityLine(info) {
+		if (info.rttMs == null) return '-';
+		var more = [];
+		if (info.jitterMs != null) more.push('抖動 ' + info.jitterMs);
+		if (info.lossPct != null) more.push('掉包 ' + info.lossPct + '%');
+		return info.rttMs + ' ms' + (more.length ? '（' + more.join('、') + '）' : '');
+	}
 	/** 3.6.7：通訊位址（對方身分文件寫的 + 我手動指定的） */
 	function addrLine(p) {
 		var list = (p.endpoints || []).slice();
@@ -235,7 +243,7 @@
 			// 3.6.7：對方在同步回應裡給的版本；同步成功過卻沒給的是 3.6.6 以前的版本
 			['版本', info.ver || (p.lastSyncOk ? '3.6.6 或更舊' : '')],
 			['位址', addrLine(p)],
-			['連線品質', info.rttMs != null ? info.rttMs + ' ms（抖動 ' + (info.jitterMs || 0) + '、掉包 ' + (info.lossPct || 0) + '%）' : '-'],
+			['連線品質', qualityLine(info)],
 			// 3.6.8：「提供筆數」其實是上次同步收到幾筆，改成「上次同步」與「保存筆數」
 			['上次同步', p.lastSyncOk ? fmtTime(p.lastSyncOk) + '，收到 ' + (st.offered || 0) + ' 筆' + (st.invalid ? '（違規 ' + st.invalid + '）' : '') : '-'],
 			['保存筆數', st.stored != null ? st.stored + ' 筆' : ''],

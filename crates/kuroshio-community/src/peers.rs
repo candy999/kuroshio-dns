@@ -90,8 +90,36 @@ pub struct PeerInfo {
     /// 對方的黑潮版本（3.6.7：對方在同步回應裡給的；3.6.6 以前的版本不給，是 `None`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ver: Option<String>,
+    /// 最近幾次跟好友連線花的時間（毫秒，最新的在最後；3.6.11）：[`PeerInfo::note_connect`] 用它算連線品質
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rtt_recent: Vec<u32>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// 連線品質看最近幾次連線
+const RTT_KEEP: usize = 8;
+
+impl PeerInfo {
+    /// 跟好友連線成功一次（3.6.11）：`rtt_ms` 是最近幾次的中位數、`jitter_ms` 是相鄰兩次差的平均（兩次以上才有）。
+    ///
+    /// 3.6.10 以前只有「收到好友請求」的那一方在當下量一次，主動加好友的那一方一直沒有數字。
+    /// `same_channel` 是 false（換了管道，握手次數不同）時重新累積。掉包沒有量，不留加好友當時的舊數字
+    pub fn note_connect(&mut self, ms: u32, same_channel: bool) {
+        if !same_channel {
+            self.rtt_recent.clear();
+        }
+        self.rtt_recent.push(ms);
+        let extra = self.rtt_recent.len().saturating_sub(RTT_KEEP);
+        self.rtt_recent.drain(..extra);
+        let v = &self.rtt_recent;
+        let mut sorted = v.clone();
+        sorted.sort_unstable();
+        self.rtt_ms = Some(sorted[sorted.len() / 2]);
+        let gaps = v.len() as u64 - 1;
+        self.jitter_ms = (gaps > 0).then(|| (v.windows(2).map(|w| w[0].abs_diff(w[1]) as u64).sum::<u64>() / gaps) as u32);
+        self.loss_pct = None;
+    }
 }
 
 /// 對方的公鑰（輪替期間可能兩把；舊的到 `until` 為止）
@@ -956,6 +984,28 @@ mod tests {
 
     fn store() -> PeerStore {
         PeerStore::new(7)
+    }
+
+    /// 3.6.11：連線品質用平常的連線時間算
+    #[test]
+    fn link_quality_from_recent_connects() {
+        let mut i = PeerInfo {
+            loss_pct: Some(33),
+            ..Default::default()
+        };
+        i.note_connect(20, true);
+        assert_eq!((i.rtt_ms, i.jitter_ms, i.loss_pct), (Some(20), None, None), "一次：還沒有抖動");
+        i.note_connect(30, true);
+        i.note_connect(24, true);
+        assert_eq!((i.rtt_ms, i.jitter_ms), (Some(24), Some(8)));
+        (0..20).for_each(|_| i.note_connect(50, true));
+        assert_eq!(
+            (i.rtt_recent.len(), i.rtt_ms, i.jitter_ms),
+            (RTT_KEEP, Some(50), Some(0)),
+            "只看最近幾次"
+        );
+        i.note_connect(9, false);
+        assert_eq!((i.rtt_recent.len(), i.rtt_ms, i.jitter_ms), (1, Some(9), None), "換管道重新累積");
     }
 
     #[test]

@@ -41,6 +41,14 @@ var ISP_NAME = { cht: '中華電信', twm: '台灣大哥大', tstar: '台灣之�
 var ISP_ASNS = { cht: [3462, 17421, 17419, 131598], twm: [24158, 131614, 131647, 131648, 131649, 131650, 9924, 4636, 4747], tstar: [24157], fet: [9674, 18412, 4780, 9919, 24161], aptg: [17709, 24154, 24155, 7482, 131142], kbro: [38841], cns: [9416, 18042], tbc: [131596], cable: [24159, 131602, 131607, 131611, 131625, 131627, 132738, 18413, 9922, 17809, 18419, 24163, 24164, 24165, 18182], tanet: [1659, 17713, 17717, 131150, 18043, 7539, 18414, 9264, 18217, 24167, 9916, 17711, 17712, 17716, 18047, 18177, 18420, 38844, 38847, 38848, 63899], gsn: [4782] };
 var ASN_ISP = {};
 Object.keys(ISP_ASNS).forEach(function (g) { ISP_ASNS[g].forEach(function (a) { ASN_ISP[a] = g; }); });
+/** 連線品質：抖動要連線兩次以上才有；掉包只有收到好友請求時量（3.6.11：沒量到的不寫成 0） */
+function qualityLine(info) {
+	if (info.rttMs == null) return '-';
+	var more = [];
+	if (info.jitterMs != null) more.push(_('抖動 %d').format(info.jitterMs));
+	if (info.lossPct != null) more.push(_('掉包 %d%%').format(info.lossPct));
+	return _('%d ms').format(info.rttMs) + (more.length ? '（' + more.join('、') + '）' : '');
+}
 /** 3.6.7：通訊位址（對方身分文件寫的 + 我手動指定的） */
 function addrLine(p) {
 	var list = (p.endpoints || []).slice();
@@ -68,7 +76,7 @@ function quality(p) {
 
 // 瀏覽器快取：LuCI 用固定的 ?v=（LuCI 本身的版本）載入外掛的檔案，升級黑潮之後瀏覽器可能還拿到舊的 common.js，
 // 新功能就會按了沒反應。版本對不上時重新下載本外掛的所有檔案（更新瀏覽器快取）再重新整理一次；還是對不上就提示
-var BUILD = '3.6.10';
+var BUILD = '3.6.11';
 if (common.build !== BUILD) (function() {
 	var key = 'kuroshio-ui-refresh-' + BUILD;
 	var v = L.env.resource_version ? '?v=' + L.env.resource_version : '';
@@ -225,7 +233,7 @@ return view.extend({
 			// 3.6.7：對方在同步回應裡給的版本；同步成功過卻沒給的是 3.6.6 以前的版本
 			[_('版本'), info.ver || (p.lastSyncOk ? _('3.6.6 或更舊') : '')],
 			[_('位址'), addrLine(p)],
-			[_('連線品質'), info.rttMs != null ? _('%d ms（抖動 %d、掉包 %d%%）').format(info.rttMs, info.jitterMs || 0, info.lossPct || 0) : '-'],
+			[_('連線品質'), qualityLine(info)],
 			// 3.6.8：「提供筆數」其實是上次同步收到幾筆，改成「上次同步」與「保存筆數」
 			[_('上次同步'), p.lastSyncOk ? fmtTime(p.lastSyncOk) + _('，收到 %d 筆').format(st.offered || 0) + (st.invalid ? _('（違規 %d）').format(st.invalid) : '') : '-'],
 			[_('保存筆數'), st.stored != null ? _('%d 筆').format(st.stored) : ''],
