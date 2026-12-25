@@ -11,6 +11,9 @@ var RULES = '/etc/kuroshio/custom-rules.txt';
 // 這個版本的預設自訂規則（套件附帶，升級時更新）
 var DEFAULT_RULES = '/usr/share/kuroshio/default-custom-rules.txt';
 var CONF = 'kuroshio';
+// 自訂網域對應兩欄的格式（跟設定頁 data/admin/fields.json 的 rewrites 同一套；核心載入時會再檢查一次）
+var REWRITE_DOMAIN = /^(?:\*\.)?(?!.*\.\d+\.?$)(?!\d+$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\.?$/;
+var REWRITE_ANSWER = /^(?:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*|(?!.*\.\d+\.?$)(?!\d+$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\.?)$/;
 
 /** 換行統一、去掉結尾空白再比較（記事本存成 CRLF 也算一樣） */
 function sameText(a, b) {
@@ -134,6 +137,32 @@ return view.extend({
 			o.value('1', _('抽'));
 			o.value('0', _('不抽'));
 			o.optional = true;
+		}
+
+		// ---------------- 自訂網域對應（3.7.0）----------------
+		s = m.section(form.GridSection, 'rewrite', _('自訂網域對應'), _('內網服務用名字開：例如 nas.example.com 對應到 192.168.1.2。預設只回答區網的裝置，先於過濾、快取與上游。DNS 只能對應 IP，不能指定埠號；要用不同埠號的服務，請對應到反向代理那一台。*.lab.example.com 涵蓋所有子網域，不含 lab.example.com 本身；同一個網域可以寫好幾列（多個 IP）。最多 256 筆。'));
+		s.anonymous = true;
+		s.addremove = true;
+		s.sortable = true;
+		s.nodescriptions = true;
+		o = s.option(form.Flag, 'enabled', _('啟用'));
+		o.default = '1';
+		o.rmempty = false;
+		o.editable = true;
+		o = s.option(form.Value, 'domain', _('網域'));
+		o.rmempty = false;
+		o.placeholder = 'nas.example.com';
+		o.validate = function(id, v) { return REWRITE_DOMAIN.test(v) || _('網域欄只填網域，例如 nas.example.com 或 *.lab.example.com（中文網域請填 xn-- 開頭的寫法）'); };
+		o = s.option(form.Value, 'answer', _('對應到（IP 或另一個網域）'), _('IPv4、IPv6 或另一個網域。DNS 只能對應 IP，不能指定埠號。'));
+		o.rmempty = false;
+		o.placeholder = '192.168.1.2';
+		o.validate = function(id, v) { return REWRITE_ANSWER.test(v) || _('只填 IPv4、IPv6 或另一個網域；DNS 只能對應 IP，不能指定埠號'); };
+		if (pro) {
+			s = m.section(form.NamedSection, 'main', 'kuroshio', _('自訂網域對應的對象'));
+			o = s.option(form.Flag, 'rewrites_public', _('也開放給外面'),
+				_('預設關閉：從外面用 DoH／DoT 連進來的，當作沒有這些對應、照一般流程解析。打開後外面也會拿到這裡設的答案（包括區網的 IP）。前面有反向代理時，要先打開「信任 X-Forwarded-For」才分得出是不是從外面來的。'));
+			o.default = '0';
+			o.rmempty = false;
 		}
 
 		// ---------------- 自訂規則 ----------------

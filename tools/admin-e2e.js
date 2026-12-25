@@ -416,6 +416,27 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             check(await page.isDisabled('#restore-confirm') && /已經跟這個版本的預設一樣/.test(await page.textContent('#restore-summary')), '恢復預設清單：已經是預設時不能按確定');
             await page.click('#restore-cancel');
 
+            // 自訂網域對應（3.7.0）：新增、欄位檢查、儲存後真的照對應回答、停用
+            const rw = '[data-key="rewrites"]';
+            check(/不能指定埠號/.test(await page.textContent('#cfg-group')) && !(await page.locator(`${rw} button:has-text("恢復預設清單")`).count()),
+                '自訂網域對應：寫明不能指定埠號，沒有「恢復預設清單」');
+            await page.click(`${rw} button:has-text("新增一列")`);
+            await page.fill(`${rw} tbody tr:last-child input[aria-label="網域"]`, 'nas.example.com');
+            await page.fill(`${rw} tbody tr:last-child input[aria-label^="對應到"]`, '192.168.1.2:8080');
+            check(/不能指定埠號/.test(await page.textContent(`${rw} .err-text`)), '自訂網域對應：帶埠號時說明原因', await page.textContent(`${rw} .err-text`));
+            await page.fill(`${rw} tbody tr:last-child input[aria-label^="對應到"]`, '192.168.1.2');
+            const askNas = () => page.evaluate(() => fetch('/api/trace?name=nas.example.com&type=A').then(r => r.json())).then(r => JSON.stringify(r.rewrite));
+            let got = await saveWait();
+            check(got.rewrites.length === 1 && got.rewrites[0].domain === 'nas.example.com' && got.rewrites[0].answer === '192.168.1.2' && got.rewrites[0].enabled !== false,
+                '自訂網域對應：寫進設定檔', JSON.stringify(got.rewrites));
+            check(await askNas() === '{"answers":["192.168.1.2"],"cname":null}', '自訂網域對應：儲存後生效', await askNas());
+            const out = execFileSync(BIN, ['query', 'nas.example.com', '-s', `127.0.0.1:${dnsPort}`], { encoding: 'utf-8' });
+            check(/192\.168\.1\.2/.test(out), '自訂網域對應：實際查詢拿到設定的 IP', out);
+            await shot('05c-rewrites');
+            await page.uncheck(`${rw} tbody tr:last-child input[aria-label="啟用"]`);
+            got = await saveWait();
+            check(got.rewrites.length === 1 && got.rewrites[0].enabled === false && await askNas() === 'null', '自訂網域對應：停用', JSON.stringify(got.rewrites));
+
             // 恢復預設自訂規則：先備份成 custom-rules.txt.bak，換成這個版本的預設規則
             const rulesFile = path.join(dir, 'custom-rules.txt');
             fs.writeFileSync(rulesFile, '||e2e-before-reset.example^\n');

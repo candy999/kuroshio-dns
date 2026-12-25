@@ -2148,7 +2148,7 @@
 							commit();
 						});
 					} else {
-						inp = el('input', { type: 'text', class: c.key === 'url' ? 'url' : '', placeholder: c.placeholder || '', 'aria-label': c.label, spellcheck: 'false' });
+						inp = el('input', { type: 'text', class: c.key === 'url' || c.wide ? 'url' : '', placeholder: c.placeholder || '', 'aria-label': c.label, spellcheck: 'false' });
 						inp.value = cur == null ? '' : String(cur);
 						inp.addEventListener('input', function () { r[c.key] = inp.value.trim(); commit(); });
 					}
@@ -2161,7 +2161,7 @@
 				})));
 				tbody.appendChild(tr);
 			});
-			if (!rows.length) tbody.appendChild(el('tr', {}, el('td', { class: 'empty', colspan: cols.length + 1, text: '沒有任何清單' })));
+			if (!rows.length) tbody.appendChild(el('tr', {}, el('td', { class: 'empty', colspan: cols.length + 1, text: f.empty || '沒有任何清單' })));
 		};
 		draw();
 		var head = el('tr', {}, cols.map(function (c) { return el('th', { text: c.label }); }).concat([el('th')]));
@@ -2170,6 +2170,7 @@
 			el('button', {
 				type: 'button', class: 'btn small', text: '新增一列',
 				onclick: function () {
+					if (f.max && rows.length >= f.max) { toast('最多 ' + f.max + ' 筆', true); return; }
 					var r = {};
 					cols.forEach(function (c) { if (c.type !== 'bool' && c.default !== undefined) r[c.key] = c.default; else if (c.type !== 'bool') r[c.key] = ''; });
 					rows.push(r);
@@ -2179,7 +2180,7 @@
 					if (last) last.focus();
 				}
 			}),
-			el('button', {
+			f.key !== 'filter.lists' ? null : el('button', {
 				type: 'button', class: 'btn small', id: 'restore-lists', text: '恢復預設清單',
 				title: '把訂閱清單改回這個版本的預設；自己加的清單會保留',
 				onclick: function () { showRestore(); }
@@ -2576,7 +2577,8 @@
 				var ups = (r.data && r.data.upstreams) || [];
 				var good = ups.filter(function (u) { return !u.error; });
 				var fastest = good[0];
-				tc.show(good.length + ' / ' + ups.length + ' 個上游有回應' + (fastest ? '，最快 ' + fastest.ms + ' ms（' + fastest.id + '）' : ''), good.length ? 'ok' : 'warn', r.data);
+				var rw = r.data && r.data.rewrite;
+				tc.show((rw ? '有自訂網域對應：區網的裝置拿到 ' + [].concat(rw.cname || rw.answers || []).join('、') + '；下面是沒有對應時的結果。' : '') + good.length + ' / ' + ups.length + ' 個上游有回應' + (fastest ? '，最快 ' + fastest.ms + ' ms（' + fastest.id + '）' : ''), good.length ? 'ok' : 'warn', r.data);
 			});
 		};
 		tn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') doTrace(); });
@@ -2799,7 +2801,7 @@
 			showLog();
 		});
 	}
-	var QLOG_RESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料' };
+	var QLOG_RESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', rewrite: '自訂對應' };
 	var QLOG_TYPE = { 1: 'A', 5: 'CNAME', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
 	var qlogBusy = false, qlogLast = null, qlogMarks = [];
 	function p2(n) { return (n < 10 ? '0' : '') + n; }

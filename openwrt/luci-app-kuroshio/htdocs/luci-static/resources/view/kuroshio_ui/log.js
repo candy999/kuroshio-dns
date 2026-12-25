@@ -37,7 +37,7 @@ return view.extend({
 		};
 		show(lines);
 		// 查詢紀錄（3.5.0；3.6.8 一律保留、時間區間、結果篩選、完整答案、標記、除錯網址、一鍵複製）
-		var RESULT = { hit: _('快取'), miss: _('上游'), blocked: _('擋掉'), stale: _('過期資料') };
+		var RESULT = { hit: _('快取'), miss: _('上游'), blocked: _('擋掉'), stale: _('過期資料'), rewrite: _('自訂對應') };
 		var QTYPE = { 1: 'A', 5: 'CNAME', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
 		var p2 = function(n) { return (n < 10 ? '0' : '') + n; };
 		var ts = function(ms, sec) {
@@ -57,7 +57,7 @@ return view.extend({
 		var qState = E('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-qlog-state' });
 		var qName = E('input', { 'type': 'search', 'placeholder': _('網域（包含這段文字）') });
 		var qClient = E('input', { 'type': 'search', 'placeholder': _('來源 IP') });
-		var qResult = E('select', {}, [['', _('全部結果')], ['blocked', _('擋掉')], ['fail', _('失敗（rcode 不是 0）')], ['swap', _('CDN 換過節點')], ['miss', _('上游')], ['hit', _('快取')], ['stale', _('過期資料')]]
+		var qResult = E('select', {}, [['', _('全部結果')], ['blocked', _('擋掉')], ['fail', _('失敗（rcode 不是 0）')], ['swap', _('CDN 換過節點')], ['miss', _('上游')], ['hit', _('快取')], ['stale', _('過期資料')], ['rewrite', _('自訂對應')]]
 			.map(function(o) { return E('option', { 'value': o[0] }, o[1]); }));
 		var qSince = E('input', { 'type': 'datetime-local', 'step': '1' });
 		var qUntil = E('input', { 'type': 'datetime-local', 'step': '1' });

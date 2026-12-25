@@ -313,6 +313,18 @@
           ]
         },
         {
+          "title": "自訂網域對應",
+          "desc": "內網服務用名字開：例如 nas.example.com 對應到 192.168.1.2。預設只回答區網的裝置，先於過濾、快取與上游。DNS 只能對應 IP，不能指定埠號；要用不同埠號的服務，請對應到反向代理那一台。",
+          "fields": [
+            { "key": "rewrites", "type": "table", "label": "對應", "max": 256, "empty": "還沒有任何對應", "columns": [
+              { "key": "enabled", "type": "bool", "label": "啟用", "default": true },
+              { "key": "domain", "type": "text", "label": "網域", "required": true, "wide": true, "pattern": "^(?:\\*\\.)?(?!.*\\.\\d+\\.?$)(?!\\d+$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\\.?$", "patternMsg": "網域欄只填網域，例如 nas.example.com 或 *.lab.example.com（中文網域請填 xn-- 開頭的寫法）", "placeholder": "nas.example.com" },
+              { "key": "answer", "type": "text", "label": "對應到（IP 或另一個網域）", "required": true, "wide": true, "pattern": "^(?:(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*|(?!.*\\.\\d+\\.?$)(?!\\d+$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\\.?)$", "patternMsg": "對應到：只填 IPv4、IPv6 或另一個網域；DNS 只能對應 IP，不能指定埠號", "placeholder": "192.168.1.2" }
+            ], "help": "*.lab.example.com 涵蓋所有子網域，不含 lab.example.com 本身。同一個網域可以寫好幾列（多個 IP）。精確的名稱優先於 *.，比較長的 *. 優先。只設了 IPv4 時，IPv6 回空答案，不拿去問上游。最多 256 筆。" },
+            { "key": "rewritesPublic", "type": "bool", "label": "也開放給外面", "pro": true, "help": "預設關閉：從外面用 DoH／DoT 連進來的，當作沒有這些對應、照一般流程解析。打開後外面也會拿到這裡設的答案（包括區網的 IP）。前面有反向代理時，要先打開「信任 X-Forwarded-For」才分得出是不是從外面來的。" }
+          ]
+        },
+        {
           "title": "自訂規則",
           "desc": "最高原則：自訂規則永遠優先於所有訂閱清單。例：||ads.example.com^ 封鎖、@@||good.example.com^ 白名單、! 或 # 開頭是註解。",
           "widget": "customRules"

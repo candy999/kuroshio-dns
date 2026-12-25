@@ -439,9 +439,132 @@ impl Resolver {
         f.and_then(|f| f.check_client(name, qtype, &who.as_filter()))
     }
 
-    /// 回改寫後的答案（3.7.0）：自訂網域對應與 `$dnsrewrite` 共用，不進共用快取
+    /// 回改寫後的答案（3.7.0）：自訂網域對應與 `$dnsrewrite` 共用，不進共用快取。
+    /// 不知道是哪一台裝置問的時候用：目標當成從外面問的（不套用只給區網的對應）；知道時用 [`Resolver::answer_rewrite_for`]
+    #[allow(dead_code)]
     async fn answer_rewrite(self: &Arc<Self>, query: &Message, rw: &kuroshio_proto::rewrite::Rewrite, ttl: u32) -> Message {
-        rw.respond(query, ttl)
+        let outside = crate::clients::Who::ip_only(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        self.answer_rewrite_for(query, rw, ttl, &outside).await
+    }
+
+    /// 同 [`Resolver::answer_rewrite`]，指定是哪一台裝置問的。改成另一個網域時往下查目標（自訂對應、本機轉發、過濾、
+    /// 快取、上游都照平常的規矩），接上目標的答案；最多跟 [`crate::rewrites::MAX_DEPTH`] 層，繞圈時回 SERVFAIL（全程在本機，不問上游）
+    async fn answer_rewrite_for(
+        self: &Arc<Self>,
+        query: &Message,
+        rw: &kuroshio_proto::rewrite::Rewrite,
+        ttl: u32,
+        who: &crate::clients::Who,
+    ) -> Message {
+        let mut out = rw.respond(query, ttl);
+        let Some(q) = query.question() else { return out };
+        let (qname, qtype) = (normalize(&q.name), q.qtype);
+        // 只問 CNAME（或 ANY）：不用往下查
+        let Some(mut target) = rw.follow(qtype).map(normalize) else {
+            return out;
+        };
+        // 指到自己（例如 `||example.com^$dnsrewrite=www.example.com` 問的就是 www）：當作沒有改寫，照平常的方式解析
+        let plain = target == qname;
+        if plain {
+            out = Message::response_to(query, 0);
+        }
+        let mut sub = query.clone();
+        for _ in 0..crate::rewrites::MAX_DEPTH {
+            sub.questions[0].name = target.clone();
+            let next = if plain { None } else { self.mapped(&target, who.ip) };
+            let verdict = match (&next, plain || self.is_local_name(&target)) {
+                (None, false) => self.filter_check_for(&target, qtype, who),
+                _ => None,
+            };
+            let next = next.or_else(|| verdict.as_ref().and_then(|v| v.rewrite.clone()));
+            let part = match &next {
+                Some(n) if n.follow(qtype).is_some_and(|c| normalize(c) == target) => self.resolve_plain(&sub, &target, who).await,
+                Some(n) => n.respond(&sub, ttl),
+                None => match verdict.filter(|v| v.block) {
+                    Some(v) if !(v.bypass && self.bypass_exempt(who.ip, &target)) && !self.temp_allowed(&target) => {
+                        let code = if v.category == "malware" { ede::BLOCKED } else { ede::FILTERED };
+                        logic::blocked_response(&sub, self.params.blocked_ttl, code, &format!("{}：{}", v.category, v.rule))
+                    }
+                    _ => self.resolve_plain(&sub, &target, who).await,
+                },
+            };
+            if part.rcode != 0 && part.rcode != 3 {
+                // 目標查不到（上游都失敗、被拒絕）：整筆照目標的結果回，不留半截的 CNAME
+                return Message {
+                    questions: query.questions.clone(),
+                    answers: vec![],
+                    authorities: vec![],
+                    ..part
+                };
+            }
+            out.rcode = part.rcode;
+            out.opt = part.opt;
+            out.authorities = part.authorities;
+            let empty = part.answers.is_empty();
+            out.answers.extend(part.answers);
+            if let Some(c) = next.as_ref().and_then(|n| n.follow(qtype)).map(normalize).filter(|c| *c != target) {
+                target = c;
+                continue;
+            }
+            // 目標不存在、沒有這種記錄：一定要有 SOA，不然裝置會一直重問
+            if empty && out.authorities.is_empty() {
+                out.authorities.push(kuroshio_proto::rewrite::negative_soa(&target, ttl));
+            }
+            return out;
+        }
+        debug!("{qname} 的對應超過 {} 層或繞圈，回 SERVFAIL", crate::rewrites::MAX_DEPTH);
+        Message::response_to(query, 2)
+    }
+
+    /// 改寫的目標照平常的方式查（過濾由呼叫端判斷過了）：本機轉發 → 特殊用途網域 → 快取 → 上游
+    async fn resolve_plain(self: &Arc<Self>, query: &Message, name: &str, who: &crate::clients::Who) -> Message {
+        if let Some(l) = self.local.as_ref().filter(|l| l.matches(name)) {
+            let r = l.up.exchange(&query.encode(), self.params.timeout).await.ok();
+            return match r.and_then(|b| Message::parse(&b).ok()) {
+                Some(m) => Message {
+                    opt: Message::response_to(query, 0).opt,
+                    ..m
+                },
+                None => logic::servfail(query),
+            };
+        }
+        let q = &query.questions[0];
+        if self.params.special_use {
+            if let Some(kind) = special_use(name) {
+                return special_use_response(query, kind);
+            }
+        }
+        let cd = query.flags & kuroshio_proto::message::FLAG_CD != 0;
+        let key = Cache::key_for(q.qtype, q.qclass, name, query.dnssec_ok(), cd);
+        let now = Instant::now();
+        let cached = self.cache.lock().unwrap().get(&key, now).map(|(e, _)| e).filter(|e| {
+            let remain = e.remaining(now);
+            e.class != Class::ServFail
+                && (remain > -(self.params.serve_stale as f64) || (remain > -(self.params.stale_if_error as f64) && self.in_outage()))
+        });
+        let e = match cached {
+            Some(e) => {
+                if e.remaining(now) <= 0.0 {
+                    self.refresh(key, query.clone());
+                }
+                e
+            }
+            None => self.fetch(key, query.clone()).await,
+        };
+        let stale = e.remaining(Instant::now()) <= 0.0 && e.class != Class::ServFail;
+        self.serve(query, &e, stale.then_some(10), Some(who.ip)).0
+    }
+
+    /// 自訂網域對應裡有沒有這個名稱；預設只回答區網與本機（`rewritesPublic` 開著才也給外面）
+    fn mapped(&self, name: &str, client: IpAddr) -> Option<Arc<kuroshio_proto::rewrite::Rewrite>> {
+        let t = self.rewrites.get()?;
+        let r = t.lookup(name)?;
+        (t.public || is_private_client(client) || self.access.get().is_some_and(|a| a.is_local_v6(client))).then_some(r)
+    }
+
+    /// 交給本機 dnsmasq 的名稱、特殊用途網域：不過濾（跟一般查詢的順序一樣）
+    fn is_local_name(&self, name: &str) -> bool {
+        self.local.as_ref().is_some_and(|l| l.matches(name)) || (self.params.special_use && special_use(name).is_some())
     }
 
     /// 串接模式（3.4.0）：這個來源查這個名稱時，「繞過防護」清單的命中豁免（登記中的下游、名稱在它登記的
@@ -684,9 +807,31 @@ impl Resolver {
             None => crate::clients::Who::ip_only(ctx.client),
         };
         // 自訂網域對應（3.7.0）：先於本機轉發、特殊用途網域、過濾、快取
-        if let Some(rw) = self.rewrites.get().filter(|_| qclass == 1).and_then(|t| t.lookup(&qname)) {
+        if let Some(rw) = self
+            .rewrites
+            .get()
+            .filter(|_| qclass == 1 && ctx.proto != "internal")
+            .and_then(|_| self.mapped(&qname, who.ip))
+        {
             self.stats.count(StatKind::Local);
-            return msg(self.answer_rewrite(&query, &rw, self.params.blocked_ttl).await);
+            if let Some(p) = self.presence.get() {
+                p.record(ctx.proto, ctx.client, &qname);
+            }
+            // 放到堆積：一般查詢的 future 不會因為這條少走的路變大
+            let out = Box::pin(self.answer_rewrite_for(&query, &rw, self.params.blocked_ttl, &who)).await;
+            self.qlog(
+                &qname,
+                qtype,
+                ctx,
+                crate::querylog::Kind::Rewrite,
+                &out,
+                t0,
+                "自訂對應",
+                rw.cname.as_deref().unwrap_or(""),
+                &[],
+                Check::None,
+            );
+            return msg(out);
         }
         if let Some(l) = &self.local {
             if l.matches(&qname) {
@@ -713,7 +858,7 @@ impl Resolver {
         // 1. 過濾
         if let Some(v) = self.filter_check_for(&qname, qtype, &who) {
             if let Some(rw) = &v.rewrite {
-                return msg(self.answer_rewrite(&query, rw, self.params.blocked_ttl).await);
+                return msg(Box::pin(self.answer_rewrite_for(&query, rw, self.params.blocked_ttl, &who)).await);
             }
             // 串接模式（3.4.0）：只有「繞過防護」清單擋的、而且來源是登記了這個名稱的下游黑潮時不擋（照一般查詢往下走）
             if v.block && !(v.bypass && self.bypass_exempt(ctx.client, &qname)) && !self.temp_allowed(&qname) {
@@ -1285,11 +1430,7 @@ impl Resolver {
         }
         // 不限 CDN 的答案、也不看這台有沒有開 CDN 置換（3.4.3）：以前只查 CDN 答案，下游關掉 CDN 時
         // 對上游完全沒有查核。抽樣、間隔、同時一個的上限照舊
-        let msg = Message {
-            answers: e.answers.clone(),
-            ..Default::default()
-        };
-        let Some(ip) = logic::ips_of(&msg, qtype).into_iter().next() else {
+        let Some(ip) = audit_ip(&e.answers, qtype) else {
             return;
         };
         let Some(slot) = crate::chain::audit::AUDIT.claim(crate::memgov::steady_secs()) else {
@@ -1794,6 +1935,14 @@ impl Resolver {
     }
 }
 
+/// 串接的答案抽查要連哪個 IP：第一個。內網位址不抽查（3.7.0）：上游的使用者用自訂網域對應把名稱指到
+/// 自己的 NAS，憑證跟公開網站的本來就不一樣，抽查會冤枉上游、1 小時 3 次就暫停串接
+fn audit_ip(answers: &[Record], qtype: u16) -> Option<IpAddr> {
+    let want = |r: &&Record| r.rtype == qtype;
+    let ip = answers.iter().filter(want).find_map(logic::ip_of)?;
+    (!is_private_client(ip)).then_some(ip)
+}
+
 /// singleflight 的保險：工作沒有走到最後的 notify 就結束時，把鍵從進行中的名單拿掉
 struct InflightGuard<'a>(&'a Mutex<HashMap<String, Waiters>>, &'a str);
 
@@ -2193,6 +2342,21 @@ fn decide(results: &[Arc<Answer>], accept_blocked: bool, cdn: Option<&kuroshio_c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.7.0：上游用自訂網域對應把名稱指到內網位址時，下游不抽查憑證（一定不符，會冤枉上游、暫停串接）
+    #[test]
+    fn audit_skips_private_answers() {
+        let a = |ip: &str| Record::a("nas.example.com", 60, ip.parse().unwrap());
+        assert_eq!(audit_ip(&[a("192.168.1.2")], rtype::A), None);
+        assert_eq!(
+            audit_ip(&[a("192.0.2.1"), a("192.168.1.2")], rtype::A),
+            Some("192.0.2.1".parse().unwrap())
+        );
+        let v6 = |ip: &str| Record::aaaa("nas.example.com", 60, ip.parse().unwrap());
+        assert_eq!(audit_ip(&[v6("fd00::2")], rtype::AAAA), None);
+        assert_eq!(audit_ip(&[v6("2001:db8::2")], rtype::AAAA), Some("2001:db8::2".parse().unwrap()));
+        assert_eq!(audit_ip(&[], rtype::A), None);
+    }
 
     /// 3.5.0 F7：串接中的機房抽查量 CDN 那一層挑的節點（`pop_audit_pick()`），不是答案的 IP；
     /// 量到的機房交給 `note_local_pop()`（待確認的前幾名少一個）。名額照舊（10 分鐘 1 個），`cdn.popAudit` 關就不量

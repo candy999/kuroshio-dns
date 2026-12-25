@@ -565,6 +565,7 @@
     "nearestKeepPops": 5
   },
   "rewrites": [],
+  "rewritesPublic": false,
   "clients": [],
   "ddns": {
     "enabled": false,

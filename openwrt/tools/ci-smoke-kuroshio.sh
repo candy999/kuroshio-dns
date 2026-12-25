@@ -120,6 +120,24 @@ $T apply
 eq "upstream：dnsmasq 轉給 127.0.0.1#5335" "$(uci -q get dhcp.@dnsmasq[0].server)" "127.0.0.1#5335"
 eq "upstream：noresolv" "$(uci -q get dhcp.@dnsmasq[0].noresolv)" "1"
 eq "upstream：dnsmasq 不快取" "$(uci -q get dhcp.@dnsmasq[0].cachesize)" "0"
+# 自訂網域對應（3.7.0）：dnsmasq 放行回內網 IP 的網域；dnsmasq 自己管的網域（.lan）底下的指定轉給本程式
+cp /etc/config/kuroshio /tmp/kuroshio.before-rewrite
+uci -q get dhcp.@dnsmasq[0].local >/tmp/dnsmasq.local || true
+uci set dhcp.@dnsmasq[0].local='/lan/'
+for d in nas.example.com '*.lab.example.com' nas.lan; do
+	s=$(uci add kuroshio rewrite)
+	uci set "kuroshio.$s.domain=$d"
+	uci set "kuroshio.$s.answer=192.168.1.2"
+done
+uci commit kuroshio
+$T apply
+eq "自訂網域對應：dnsmasq 放行內網 IP" "$(uci -q get dhcp.@dnsmasq[0].rebind_domain)" "nas.example.com lab.example.com nas.lan"
+eq "自訂網域對應：.lan 底下的轉給本程式" "$(uci -q get dhcp.@dnsmasq[0].server)" "127.0.0.1#5335 /nas.lan/127.0.0.1#5335"
+cp /tmp/kuroshio.before-rewrite /etc/config/kuroshio
+$T apply
+eq "自訂網域對應：刪掉之後移除" "$(uci -q get dhcp.@dnsmasq[0].rebind_domain)|$(uci -q get dhcp.@dnsmasq[0].server)" "|127.0.0.1#5335"
+if [ -s /tmp/dnsmasq.local ]; then uci set "dhcp.@dnsmasq[0].local=$(cat /tmp/dnsmasq.local)"; else uci -q delete dhcp.@dnsmasq[0].local; fi
+uci commit dhcp
 eq "WAN DoH：443 → 8443" "$(uci -q get firewall.kuroshio_doh.src_dport)>$(uci -q get firewall.kuroshio_doh.dest_port)" "443>8443"
 eq "WAN DoT：開放 853" "$(uci -q get firewall.kuroshio_dot.dest_port)" "853"
 eq "WAN DoT / DoQ 同埠：TCP + UDP" "$(uci -q get firewall.kuroshio_dot.proto)" "tcp udp"
@@ -236,6 +254,9 @@ uci set kuroshio.filter.enabled='0'
 uci set kuroshio.system.profile='small'
 # 測試憑證的網域是 localhost：DNR 需要網域與涵蓋它的有效憑證
 uci set kuroshio.tls.domain='localhost'
+RW=$(uci add kuroshio rewrite)
+uci set "kuroshio.$RW.domain=nas.example.com"
+uci set "kuroshio.$RW.answer=192.168.1.2"
 uci commit kuroshio
 mkdir -p /var/run/kuroshio
 ubus call uci get '{"config":"kuroshio"}' > /var/run/kuroshio/uci.json
@@ -254,6 +275,7 @@ check "DoH3 8443（UDP）" $Q -s h3://127.0.0.1:8443/dns-query
 check "DoT 853" $Q -s tls://127.0.0.1:853
 check "DoQ 853（UDP）" $Q -s quic://127.0.0.1:853
 check "快取命中" $Q -s 127.0.0.1:5335
+check "自訂網域對應" sh -c '/usr/bin/kuroshio query nas.example.com -s 127.0.0.1:5335 | grep -q "192\.168\.1\.2"'
 ubus call kuroshio api '{"path":"/api/upstreams"}' | grep -q '"ok": true' && ok "rpcd → 管理 API" || bad "rpcd → 管理 API"
 ubus call kuroshio api '{"path":"/api/trace","query":"name=example.com&type=A"}' | grep -q '"ok": true' && ok "網域追蹤" || bad "網域追蹤"
 ubus call kuroshio api '{"path":"/api/sysinfo"}' | grep -q '"reserveKB"' && ok "記憶體保留量（狀態）" || bad "記憶體保留量（狀態）"

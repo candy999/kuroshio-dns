@@ -600,6 +600,22 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     }
     out.insert("filter".into(), Value::Object(filter));
 
+    // ---------------- 自訂網域對應（3.7.0） ----------------
+    // `config rewrite`：option domain／answer／enabled（沒寫 = 啟用）。沒有這種區段就不輸出；寫錯的由核心略過並說明是第幾筆
+    let rewrites: Vec<Value> = of_type("rewrite")
+        .iter()
+        .map(|r| {
+            let text = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            json!({ "domain": text("domain"), "answer": text("answer"), "enabled": r.get("enabled").map(truthy).unwrap_or(true) })
+        })
+        .collect();
+    if !rewrites.is_empty() {
+        out.insert("rewrites".into(), Value::Array(rewrites));
+    }
+    if flag("main", "rewrites_public", false) {
+        out.insert("rewritesPublic".into(), json!(true));
+    }
+
     // ---------------- CDN ----------------
     let mut cdn = Map::new();
     let mut cross_src = Map::new();

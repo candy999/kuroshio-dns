@@ -518,6 +518,13 @@ impl Access {
         *self.rules.write().unwrap() = Arc::new(r);
     }
 
+    /// 用公網 IPv6 位址的區網裝置（在這台某張網卡的網段裡；3.7.0 自訂網域對應用）。背景讀好網卡之前一律 false。
+    /// 公網 IPv4 不算：直接插在數據機後面時，同一個網段裡的是同業者的其他用戶
+    pub fn is_local_v6(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        ip.is_ipv6() && self.local.read().unwrap().contains(ip)
+    }
+
     /// 在另一條執行緒讀本機網段，不擋住啟動（伺服器啟動時用）
     pub fn refresh_local_in_background(self: &Arc<Self>) {
         let a = self.clone();

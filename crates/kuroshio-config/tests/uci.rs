@@ -742,6 +742,30 @@ fn uci_filter_list_bypass() {
     assert_eq!(sec["bypass"], json!("1"));
 }
 
+/// 自訂網域對應（3.7.0）：`config rewrite` 依序轉成 `rewrites`（沒寫 enabled = 啟用）；沒有這種區段就不輸出
+#[test]
+fn uci_rewrites_convert() {
+    let raw = |t: &str| overrides(&parse_text(t).unwrap(), &env());
+    let none = raw(&shipped_text());
+    assert!(none.get("rewrites").is_none() && none.get("rewritesPublic").is_none());
+
+    let text = shipped_text().replace("option rewrites_public '0'", "option rewrites_public '1'")
+        + "\nconfig rewrite\n\toption domain ' nas.example.com '\n\toption answer '192.168.1.2'\n"
+        + "\nconfig rewrite\n\toption enabled '0'\n\toption domain '*.lab.example.com'\n\toption answer 'nas.example.com'\n"
+        + "\nconfig rewrite\n\toption enabled '1'\n\toption domain 'half.example.com'\n";
+    let c = raw(&text);
+    assert_eq!(
+        c["rewrites"],
+        json!([
+            { "domain": "nas.example.com", "answer": "192.168.1.2", "enabled": true },
+            { "domain": "*.lab.example.com", "answer": "nas.example.com", "enabled": false },
+            // 沒填完的照樣交給核心：由核心說明是第幾筆寫錯
+            { "domain": "half.example.com", "answer": "", "enabled": true },
+        ])
+    );
+    assert_eq!(c["rewritesPublic"], json!(true));
+}
+
 /// 附帶的 OpenWrt 預設設定檔：轉換後串接相關的值跟 defaults.json 一樣（防止兩邊不同步）
 #[test]
 fn shipped_uci_config_matches_defaults() {
@@ -758,6 +782,8 @@ fn shipped_uci_config_matches_defaults() {
         "benchmark.nearMaxMs",
         "benchmark.tiers",
         "benchmark.malwareProbe",
+        "rewrites",
+        "rewritesPublic",
     ] {
         assert!(get(&d, k).is_some(), "defaults.json 沒有 {k}");
         assert_eq!(g(&c, k), g(&d, k), "{k}");

@@ -979,6 +979,7 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             // 路徑檢查（3.3.6）：一般 DNS 被接走、協定被擋之類的狀況（串接中不列「被接走」那一條）
             warnings.extend(crate::pathcheck::warnings());
             warnings.extend(crate::app::ddns_v6_listen_warning(&st.cfg));
+            warnings.extend(r.rewrites.get().and_then(|t| t.warning()));
             warnings.extend(crate::sysinfo::cgroup_warning());
             warnings.extend(crate::allocator::return_warning().map(String::from));
             // 串接（3.4.0）：上游節點的金鑰換過（24 小時內）
@@ -1507,6 +1508,12 @@ const INTERCEPTED_NOTE: &str = "被閘道接走：一般 DNS 在路上被路由�
 
 async fn trace(st: &Arc<AppState>, name: &str, qtype: u16) -> Value {
     let r = &st.resolver;
+    // 自訂網域對應（3.7.0）先於下面這些：區網的裝置拿到的是這個
+    let rewrite = r
+        .rewrites
+        .get()
+        .and_then(|t| t.lookup(name))
+        .map(|w| json!({ "answers": w.records.iter().map(|(_, d)| rdata_text(d)).collect::<Vec<_>>(), "cname": w.cname }));
     let filter = r.filter.read().unwrap().clone().and_then(|f| f.check(name, qtype));
     let query = Message::parse(&kuroshio_proto::build_query(0, name, qtype)).unwrap_or_default();
     let upq = kuroshio_proto::logic::upstream_query(&query, 0, None).encode();
@@ -1566,7 +1573,7 @@ async fn trace(st: &Arc<AppState>, name: &str, qtype: u16) -> Value {
         })
     });
     json!({
-        "name": name, "type": qtype,
+        "name": name, "type": qtype, "rewrite": rewrite,
         "filter": filter.map(|v| json!({ "action": if v.block { "block" } else if v.allow { "allow" } else { "none" }, "rule": v.rule, "cat": v.category })),
         "upstreams": ups, "ranking": ranking, "cache": cache,
         "cdn": r.cdn().map(|c| ips.iter().map(|ip| json!({ "ip": ip, "cls": c.classify(*ip).map(|k| json!({ "provider": k.provider, "cls": k.cls.as_str() })) })).collect::<Vec<_>>()),

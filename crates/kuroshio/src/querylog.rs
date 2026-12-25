@@ -62,6 +62,8 @@ pub enum Kind {
     Blocked = 2,
     /// 快取過期的舊資料（serve-stale）
     Stale = 3,
+    /// 自訂對應（3.7.0）：自訂網域對應（`rewrites`）與自訂規則的 `$dnsrewrite`
+    Rewrite = 4,
 }
 
 impl Kind {
@@ -71,6 +73,7 @@ impl Kind {
             Kind::Miss => "miss",
             Kind::Blocked => "blocked",
             Kind::Stale => "stale",
+            Kind::Rewrite => "rewrite",
         }
     }
     fn from_u8(v: u8) -> Kind {
@@ -78,6 +81,7 @@ impl Kind {
             0 => Kind::Hit,
             2 => Kind::Blocked,
             3 => Kind::Stale,
+            4 => Kind::Rewrite,
             _ => Kind::Miss,
         }
     }
@@ -529,7 +533,8 @@ impl Filter {
         match self.result.as_deref() {
             None | Some("") | Some("all") => true,
             Some("swap") => r.flags & F_SWAP != 0 && r.check != Check::V6Slow as u8,
-            Some("fail") => r.rcode != 0 && r.kind != Kind::Blocked as u8,
+            // 自訂對應回「不存在」是使用者自己設的，不算失敗；目標查不到（SERVFAIL）才算
+            Some("fail") => r.rcode != 0 && r.kind != Kind::Blocked as u8 && (r.kind != Kind::Rewrite as u8 || r.rcode == 2),
             Some(k) => Kind::from_u8(r.kind).name() == k,
         }
     }
@@ -1160,6 +1165,48 @@ mod tests {
         push(&q, 100, "www.example.com", ip(2), Kind::Miss);
         assert!(all(&q, 100).is_empty());
         assert_eq!(q.status(100)["bytes"], 0, "關閉時沒有配置緩衝");
+    }
+
+    /// 3.7.0：自訂對應的結果叫 `rewrite`，可以單獨篩選；自己設的「不存在」不算失敗
+    #[test]
+    fn rewrite_kind_is_named_and_filtered() {
+        let q = QueryLog::default();
+        q.configure(cfg(10, true));
+        for (name, rcode, kind) in [
+            ("nas.example.com", 0, Kind::Rewrite),
+            ("gone.example.com", 3, Kind::Rewrite),
+            ("broken.example.com", 2, Kind::Rewrite),
+            ("www.example.com", 3, Kind::Miss),
+        ] {
+            q.push(
+                100,
+                &Item {
+                    name,
+                    qtype: 1,
+                    client: ip(2),
+                    kind,
+                    rcode,
+                    ms: 0.1,
+                    source: "自訂對應",
+                    detail: "",
+                    answers: &[],
+                    original: &[],
+                    check: Check::None,
+                },
+            );
+        }
+        let names = |f: &str| -> Vec<String> {
+            let filter = Filter {
+                limit: READ_MAX,
+                result: Some(f.to_string()),
+                ..Default::default()
+            };
+            let v = q.read(100, filter);
+            let e = v["entries"].as_array().unwrap();
+            e.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(names("rewrite"), ["broken.example.com", "gone.example.com", "nas.example.com"]);
+        assert_eq!(names("fail"), ["www.example.com", "broken.example.com"]);
     }
 
     #[test]

@@ -865,8 +865,8 @@
 	}
 
 	var QTYPE = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
-	var QRESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料' };
-	var QFILTER = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', swap: 'CDN 換過', fail: '失敗' };
+	var QRESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', rewrite: '自訂對應' };
+	var QFILTER = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', rewrite: '自訂對應', swap: 'CDN 換過', fail: '失敗' };
 	var RCODE = { 0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
 
 	var QCHECK = {
@@ -914,19 +914,19 @@
 		L.push('');
 		L.push('欄位說明：');
 		L.push('- 時間：查詢時間；次數 ×N = 2 秒內同樣的查詢（同來源、網域、類型、結果、答案）重複 N 次，已合併成一筆，「至」是最後一次');
-		L.push('- 結果：快取＝黑潮快取直接回答；上游＝問了上游；擋掉＝過濾擋掉；過期資料＝上游失敗或更新中，先回舊資料');
+		L.push('- 結果：快取＝黑潮快取直接回答；上游＝問了上游；擋掉＝過濾擋掉；過期資料＝上游失敗或更新中，先回舊資料；自訂對應＝使用者自己設的網域對應或 $dnsrewrite 規則，不是上游給的');
 		L.push('- rcode：NOERROR 正常、SERVFAIL 失敗、NXDOMAIN 網域不存在、REFUSED 拒絕');
 		L.push('- 答案：回給裝置的 IP（最多 4 個，「+N」表示還有 N 個）；「原 IP」＝CDN 換節點之前上游給的 IP；CNAME＝經過別名');
 		L.push('- 〔CDN …〕：CDN 換節點的依據。「換過，已驗證」＝這個網域在換上的節點實際連過、可以用；「沒換，還沒驗證完」「沒換，驗證失敗」＝回的是上游原本的答案；沒寫＝不是 CDN、設定不換，或本來就在台灣');
-		L.push('- 上游：答案從哪裡來（上游網址、cache）；擋掉時是「分類：規則」');
+		L.push('- 上游：答案從哪裡來（上游網址、cache）；擋掉時是「分類：規則」；自訂對應時是對應到的網域（對應到 IP 就看答案）');
 		L.push('');
-		var cnt = { hit: 0, miss: 0, blocked: 0, stale: 0 }, fail = 0, swap = 0, top = {}, blocked = {}, failed = {};
+		var cnt = { hit: 0, miss: 0, blocked: 0, stale: 0, rewrite: 0 }, fail = 0, swap = 0, top = {}, blocked = {}, failed = {};
 		es.forEach(function (e) {
 			var n = e.count || 1;
 			cnt[e.result] = (cnt[e.result] || 0) + n;
 			top[e.name] = (top[e.name] || 0) + n;
 			if (e.result === 'blocked') blocked[e.name] = (blocked[e.name] || 0) + n;
-			else if (e.rcode) { fail += n; var k = e.name + '（' + (RCODE[e.rcode] || 'rcode ' + e.rcode) + '）'; failed[k] = (failed[k] || 0) + n; }
+			else if (e.rcode && !(e.result === 'rewrite' && e.rcode !== 2)) { fail += n; var k = e.name + '（' + (RCODE[e.rcode] || 'rcode ' + e.rcode) + '）'; failed[k] = (failed[k] || 0) + n; }
 			if (e.original && e.cdnCheck !== 'v6-slow') swap += n;
 		});
 		var rank = function (o, max) {
@@ -934,7 +934,7 @@
 				.map(function (k) { return k + ' ×' + o[k]; }).join('、') || '無';
 		};
 		L.push('摘要：');
-		L.push('- 快取 ' + cnt.hit + '、上游 ' + cnt.miss + '、擋掉 ' + cnt.blocked + '、過期資料 ' + cnt.stale + '；失敗（rcode 不是 NOERROR）' + fail + '；CDN 換過節點 ' + swap);
+		L.push('- 快取 ' + cnt.hit + '、上游 ' + cnt.miss + '、擋掉 ' + cnt.blocked + '、過期資料 ' + cnt.stale + (cnt.rewrite ? '、自訂對應 ' + cnt.rewrite : '') + '；失敗（rcode 不是 NOERROR）' + fail + '；CDN 換過節點 ' + swap);
 		L.push('- 被擋：' + rank(blocked, 20));
 		L.push('- 失敗：' + rank(failed, 20));
 		L.push('- 最常查：' + rank(top, 10));

@@ -111,7 +111,7 @@
 		if (id) q.id = id;
 		return api(id ? 'querylog/mark' : 'querylog', q).then(function (r) { r.filters = f; return r; });
 	}
-	var RESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料' };
+	var RESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', rewrite: '自訂對應' };
 	var QTYPE = { 1: 'A', 5: 'CNAME', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
 	function entryItem(e) {
 		var ans = [].concat(e.answers || []).join(' ');
