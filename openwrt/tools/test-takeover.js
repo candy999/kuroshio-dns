@@ -56,6 +56,8 @@ function setup(uci, files) {
             assert.strictEqual(p.status, 0, p.stderr);
             assert.strictEqual(p.stderr, '');
         },
+        root: r,
+        greps: () => fs.readFileSync(db + '.grep', 'utf-8'),
         why: () => ((fs.existsSync(path.join(r, 'etc/kuroshio/.applied')) && fs.readFileSync(path.join(r, 'etc/kuroshio/.applied'), 'utf-8').match(/^client_info=(.*)$/m)) || [])[1],
         done: () => fs.rmSync(r, { recursive: true, force: true })
     };
@@ -129,6 +131,16 @@ t('設定檔裡寫的上游也看得到', {}, { 'etc/dnsmasq.conf': 'server=/ads
     x.run('apply');
     assert.strictEqual(x.why(), 'other-dns');
     assert.deepStrictEqual(picked(x.get()), {});
+});
+t('只看 dnsmasq 的設定檔：沒設 confdir 時不翻根目錄', {}, { 'bin/grep': '#!/bin/sh\necho "$*" >> "$FAKE_UCI.grep"\nPATH=${PATH#*:} exec grep "$@"\n' }, x => {
+    x.run('apply');
+    assert.strictEqual(x.why(), '1');
+    assert.ok(!/ \/[^/ ]+$/m.test(x.greps()), x.greps());
+});
+t('有設 confdir：裡面寫的上游看得到', {}, { 'etc/my.d/a.conf': 'server=192.0.2.1\n' }, x => {
+    x.set({ [D + 'confdir']: x.root + '/etc/my.d,*.conf' });
+    x.run('apply');
+    assert.strictEqual(x.why(), 'other-dns');
 });
 t('關掉 client_info：不附', { 'kuroshio.main.client_info': '0' }, {}, x => {
     x.run('apply');

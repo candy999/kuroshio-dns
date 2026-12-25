@@ -84,7 +84,10 @@ other_upstream() { # other_upstream <本程式的位址>
 		case "${s##*/}" in '' | '#' | "$1") ;; *) echo "$s"; return 0 ;; esac
 	done
 	d=$(uci -q get "$DNSMASQ".confdir)
-	for f in /etc/dnsmasq.conf "$(uci -q get "$DNSMASQ".serversfile)" "${d%%,*}"/* /etc/dnsmasq.d/* /tmp/dnsmasq.d/* /tmp/dnsmasq.cfg*.d/*; do
+	d=${d%%,*}
+	# 沒設 confdir 時用預設的位置（空的會變成翻根目錄底下的檔案）
+	: "${d:=/tmp/dnsmasq.d}"
+	for f in /etc/dnsmasq.conf "$(uci -q get "$DNSMASQ".serversfile)" "$d"/* /etc/dnsmasq.d/* /tmp/dnsmasq.d/* /tmp/dnsmasq.cfg*.d/*; do
 		[ -f "$f" ] || continue
 		# server=/網域/（沒有位址）是在本機擋掉，不是轉送
 		if grep -E '^[[:space:]]*(server|rev-server|servers-file)[[:space:]]*=' "$f" | grep -qvE '/#?[[:space:]]*$'; then echo "$f"; return 0; fi
