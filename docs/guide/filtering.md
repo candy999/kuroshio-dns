@@ -46,6 +46,8 @@
 - 可以用 `! @begin 分類` / `! @end` 把規則分段歸類。
 - 存檔 3 秒內生效。
 
+要讓某個網域固定回自己指定的 IP（例如內網的 NAS），用[自訂網域對應](rewrites.md)，它先於這裡的所有規則。
+
 ## 內建一定通過的服務
 
 下面六類的網域就算被訂閱清單擋到也放行（`filter.protectComm`）。自訂規則照樣優先：自己明確要擋的照擋；`/api/filter/check` 的 `rule` 寫是哪一類放行的，例如 `builtin-ntp`。表是編譯進執行檔的固定資料（`crates/kuroshio-net/src/comm.rs`），只收官方文件或實測確認過的主機，不確定的不列。

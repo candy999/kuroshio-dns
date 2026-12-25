@@ -993,6 +993,29 @@ const XSS_TEXT = '<img src=x onerror=';
             await saveApply();
             same(await lists(defs.length), defs) ? ok('恢復預設清單：一併移除自己加的清單') : bad(`恢復預設清單：自己加的沒有移除\n     ${JSON.stringify(await lists(defs.length))}`);
 
+            // 自訂網域對應（3.7.0）：新增一筆、帶埠號時說明原因、存進 UCI、刪除
+            await filterPage();
+            const rwSec = page.locator('#cbi-kuroshio-rewrite');
+            /不能指定埠號/.test(await rwSec.innerText()) ? ok('自訂網域對應：寫明不能指定埠號') : bad('自訂網域對應：沒有寫不能指定埠號');
+            await rwSec.locator('.cbi-button-add').first().click();
+            await page.waitForSelector('.modal [data-name="answer"] input', { timeout: 10000 });
+            await page.fill('.modal [data-name="domain"] input', '*.lab.example.com');
+            await page.fill('.modal [data-name="answer"] input', '192.168.1.2:8080');
+            await page.locator('.modal [data-name="answer"] input').blur();
+            await page.locator('.modal [data-name="answer"] .cbi-input-invalid').count() ? ok('自訂網域對應：帶埠號不收') : bad('自訂網域對應：帶埠號沒有擋下來');
+            await page.fill('.modal [data-name="answer"] input', '192.168.1.2');
+            await page.locator('.modal .cbi-button-positive').first().click();
+            await page.waitForSelector('.modal [data-name="answer"]', { state: 'detached', timeout: 10000 });
+            await page.screenshot({ path: `${SHOTS}/filter-rewrites.png`, fullPage: true });
+            await saveApply();
+            const rwGet = async k => { try { return await uciGet(`${NAME}.@rewrite[0].${k}`); } catch (e) { return null; } };
+            const rwGot = [await rwGet('enabled'), await rwGet('domain'), await rwGet('answer')].join(' ');
+            rwGot === '1 *.lab.example.com 192.168.1.2' ? ok('自訂網域對應：存進 UCI') : bad(`自訂網域對應：UCI 不對（${rwGot}）`);
+            await filterPage();
+            await page.locator('#cbi-kuroshio-rewrite .cbi-button-remove').first().click();
+            await saveApply();
+            !(await rwGet('domain')) ? ok('自訂網域對應：刪除') : bad('自訂網域對應：刪除後還在');
+
             // 恢復預設自訂規則：目前內容備份成 .bak，編輯框與檔案換成套件附帶的預設規則
             await filterPage();
             const ta0 = page.locator('textarea').first();

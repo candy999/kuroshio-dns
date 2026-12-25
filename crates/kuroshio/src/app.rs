@@ -102,6 +102,16 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
     kuroshio_net::comm::set_enabled(get(cfg, "filter.protectComm").and_then(Value::as_bool) != Some(false));
     let r = Resolver::new(Params::from_cfg(cfg), ups, cache_max, iprank, local);
     adopt_cache(cfg, &r);
+    // 自訂網域對應（3.7.0）：沒設定就不放，查詢路徑只多一次原子讀取。放在頂層，不在答案的指紋裡：改了照樣沿用快取
+    if let Some(t) = crate::rewrites::Table::from_cfg(cfg) {
+        for p in t.problems() {
+            warn!("自訂網域對應：{p}");
+        }
+        if !t.is_empty() {
+            info!("自訂網域對應：{} 個名稱{}", t.len(), if t.public { "（也開放給外面）" } else { "" });
+        }
+        let _ = r.rewrites.set(Arc::new(t));
+    }
     // 查詢紀錄（3.5.0）：筆數上限依設定與實體記憶體；`log.queryLog` 是一律保留（3.6.8：保留 `log.queryLogMinutes` 分鐘），
     // 否則預設關閉、從管理介面暫時開啟。重新載入時接手上一輪的紀錄與標記（3.6.8）
     let ring = get(cfg, "system.queryLogRing").and_then(Value::as_u64).unwrap_or(20_000);
@@ -3377,6 +3387,16 @@ mod tests {
         ] {
             assert_eq!(answer_fingerprint(&kuroshio_config::build(&user)), a0, "{user}");
         }
+    }
+
+    /// 3.7.0：自訂網域對應不進快取，改了不清 DNS 快取、不重新預熱，也不算過濾設定變了
+    #[test]
+    fn rewrites_change_keeps_cache() {
+        let base = kuroshio_config::build(&json!({}));
+        let user = json!({ "rewrites": [{ "domain": "nas.example.com", "answer": "192.168.1.2" }], "rewritesPublic": true });
+        let c = kuroshio_config::build(&user);
+        assert_eq!(answer_fingerprint(&c), answer_fingerprint(&base));
+        assert_eq!(filter_fingerprint(&c), filter_fingerprint(&base));
     }
 
     /// 3.5.0 F5：只影響背景或觀測的 `cdn.*` 不清 DNS 快取

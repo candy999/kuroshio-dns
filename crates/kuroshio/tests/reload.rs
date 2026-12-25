@@ -716,6 +716,56 @@ fn reload_with_adopted_cache_skips_warmup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 3.7.0：改了自訂網域對應重新載入，馬上照新的回；DNS 快取照樣接手、不重跑開機預熱
+#[test]
+fn reload_applies_rewrites_and_keeps_cache() {
+    use kuroshio_proto::message::{Message, RData};
+    let _g = serial();
+    let dir = tmp("rewrites");
+    std::fs::write(dir.join("state").join("hot-names.json"), r#"["1|w1.example.com"]"#).unwrap();
+    let (up, asked) = counting_upstream(Duration::ZERO);
+    let round = |rewrites: Value| {
+        let cfg = plain_config(&dir, 0, up, json!({ "rewrites": rewrites, "resolver": { "warmRate": 20 } }));
+        let rt = runtime();
+        let out = rt.block_on(async {
+            let s = kuroshio::app::start(&cfg).await.unwrap();
+            let ctx = kuroshio::resolver::Ctx {
+                proto: "udp",
+                client: "192.168.1.50".parse().unwrap(),
+            };
+            let mut got = Vec::new();
+            for name in ["nas.example.com", "www.example.com"] {
+                let b = s.resolver.handle(&kuroshio_proto::build_query(1, name, 1), &ctx).await.unwrap();
+                match Message::parse(&b).unwrap().answers[0].data {
+                    RData::A(a) => got.push(a.to_string()),
+                    _ => panic!("{name}"),
+                }
+            }
+            // 預熱 3 秒後開始
+            tokio::time::sleep(Duration::from_millis(3600)).await;
+            let adopted = s.resolver.cache_adopted.load(Ordering::SeqCst);
+            s.shutdown_reload().await;
+            (adopted, got)
+        });
+        rt.shutdown_timeout(Duration::from_secs(3));
+        out
+    };
+    let real = answer_ip().to_string();
+    assert_eq!(round(json!([])), (false, vec![real.clone(), real.clone()]));
+    let n = asked.load(Ordering::SeqCst);
+    let nas = json!([{ "domain": "nas.example.com", "answer": "192.168.1.2" }]);
+    assert_eq!(
+        round(nas),
+        (true, vec!["192.168.1.2".to_string(), real.clone()]),
+        "快取裡有舊答案也照新的對應回"
+    );
+    // 停用之後恢復成平常的答案（還在快取裡）
+    let off = json!([{ "domain": "nas.example.com", "answer": "192.168.1.2", "enabled": false }]);
+    assert_eq!(round(off), (true, vec![real.clone(), real]));
+    assert_eq!(asked.load(Ordering::SeqCst), n, "兩次重新載入都沒有問上游、沒有預熱");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------- 重新載入的 RSS（3.5.1 測試版 D3 第二次回報）----------------
 
 /// 一般 DNS 的 TCP 查詢（2 bytes 長度 + 訊息），回傳回應

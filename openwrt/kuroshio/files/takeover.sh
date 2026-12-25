@@ -31,6 +31,40 @@ add_list_once() { # add_list_once <uci 路徑> <值> <記錄名稱>
 	echo "$3=$2" >> "$APPLIED"
 }
 
+# 自訂網域對應（config rewrite，3.7.0）經過 dnsmasq 時要多做的事，只有 dnsmasq-upstream 模式需要：
+#   rebind_domain：dnsmasq 的 rebind_protection（預設開）會丟掉上游回的內網 IP，對應的網域要放行
+#   server=/網域/：dnsmasq 自己管的網域（local，預設 /lan/）不會往上游問，底下有對應的名稱要指定轉給本程式
+# 最多 256 個（跟核心一樣）；用一次 uci batch 寫入，筆數多也不會叫起一堆程序
+add_rewrites() { # add_rewrites <本程式的埠號>
+	local names have
+	names=$(uci -q show kuroshio | awk -v q="'" '
+		/^kuroshio\.[^.=]+=rewrite$/ { k = $0; sub(/=rewrite$/, "", k); id[++n] = k; next }
+		/^kuroshio\.[^.=]+\.(domain|enabled)=/ {
+			i = index($0, "="); k = substr($0, 1, i - 1); v = tolower(substr($0, i + 1)); gsub(q, "", v)
+			if (sub(/\.domain$/, "", k)) dom[k] = v; else { sub(/\.enabled$/, "", k); en[k] = v }
+		}
+		END {
+			for (i = 1; i <= n && c < 256; i++) {
+				d = dom[id[i]]; e = en[id[i]]
+				if (e == "0" || e == "off" || e == "no" || e == "false" || e == "disabled") continue
+				sub(/^\*\./, "", d); sub(/\.$/, "", d)
+				if (d ~ /^[a-z0-9_-][a-z0-9_.-]*$/ && !(d in seen)) { seen[d] = 1; c++; print d }
+			}
+		}')
+	[ -n "$names" ] || return 0
+	have=$(uci -q get "$DNSMASQ.rebind_domain" | tr ' ' '\n')
+	echo "$names" | awk -v dm="$DNSMASQ" -v port="$1" -v lcl="$(uci -q get "$DNSMASQ.local")" -v have="$have" -v out="$APPLIED" '
+		BEGIN { n = split(have, a, "\n"); for (i = 1; i <= n; i++) old[a[i]] = 1; gsub(/\//, "", lcl) }
+		{
+			if (!($0 in old)) { print "add_list " dm ".rebind_domain=" $0; print "rebind_domain=" $0 >> out }
+			l = length($0) - length(lcl)
+			if (lcl != "" && l > 1 && substr($0, l) == "." lcl) {
+				s = "/" $0 "/127.0.0.1#" port
+				print "add_list " dm ".server=" s; print "server=" s >> out
+			}
+		}' | uci -q batch
+}
+
 save_backup() {
 	[ -f "$BACKUP" ] && return
 	mkdir -p "${BACKUP%/*}"
@@ -51,6 +85,8 @@ restore_opt() { # restore_opt <uci 路徑> <備份欄位>
 # 回到安裝前的 dnsmasq 設定（只改 uci，還沒 commit）
 reset_dnsmasq() {
 	local k v
+	# 自訂網域對應可能有上百筆：一次刪完
+	[ -f "$APPLIED" ] && grep '^rebind_domain=' "$APPLIED" | sed "s/^/del_list $DNSMASQ./" | uci -q batch
 	[ -f "$APPLIED" ] && while IFS='=' read -r k v; do
 		case "$k" in
 		server) uci -q del_list "$DNSMASQ.server=$v" ;;
@@ -122,6 +158,7 @@ apply() {
 		uci set "$DNSMASQ".noresolv='1'
 		# 快取與預取交給本程式；dnsmasq 再快取一層會讓 TTL 10 的「先回快速答案」失效、統計也不準
 		uci set "$DNSMASQ".cachesize='0'
+		add_rewrites "$port"
 		;;
 	redirect)
 		# 基本版：原本的單一規則，交給防火牆自己決定導向路由器的哪個位址
