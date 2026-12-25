@@ -7,8 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
-# 只用標準函式庫；不含網路、非同步。下載由整合端負責，把位元組餵進 FilterBuilder。
+# 不用外部套件；不含網路、非同步。下載由整合端負責，把位元組餵進 FilterBuilder。
+# kuroshio-proto 只用它的記錄型別（`$dnsrewrite` 的答案，3.7.0），它自己也沒有外部相依
 [dependencies]
+kuroshio-proto = { path = "../kuroshio-proto" }
 
 [dev-dependencies]
 serde_json.workspace = true

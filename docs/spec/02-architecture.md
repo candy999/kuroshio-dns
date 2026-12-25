@@ -75,6 +75,7 @@ kuroshio check-config <file>                     檢查設定檔
   | `resolver.cookies` | `false` | DNS Cookies |
   | `resolver.specialUse` | `true` | 特殊用途網域（RFC 6761：`.invalid`、`.test`、`.localhost`、`.onion`、`.example`）在本機回答，不問上游（3.5.1，見 01 第 3 節） |
   | `filter.blockedTtl` | `60` | 被擋的答案的 TTL（秒，0～3600；3.5.0 以前固定 10 秒）。解除封鎖時黑潮立刻生效，裝置最多等這麼久（見 01 第 4 節） |
+  | `filter.blockingMode`、`blockingIpv4`、`blockingIpv6` | `default`、空、空 | 擋掉時怎麼回答（3.7.0）：`default`、`nxdomain`、`refused`、`custom_ip`。都帶 EDE 15／17，下游黑潮認得是「上游擋」（公共 DNS 回「不存在」照舊當成不存在）；登記中的下游一律用 `default` |
   | `upstream.autoTypes` | `['udp','doh','doh3','dot','doq']` | 評測類型 |
   | `acme` | `{ enabled:false, provider:'cloudflare', … }` | Windows 內建 ACME；OpenWrt 預設仍用 acme.sh |
   | `domain` | `''` | 綁定網域（固定網域或 DDNS 名稱）。`site.hostname`、`community.domain`、`acme.domains` 空白時自動帶入；`ddns.records` 只有 `ddns.enabled` 而且沒寫記錄時才帶入（固定網域不需要 DDNS） |
@@ -151,6 +152,8 @@ kuroshio check-config <file>                     檢查設定檔
 | `/api/backup/import?mode=share\|restore`（POST，內容 = 檔案本身，最多 64 MB） | `mode`（3.5.3）是使用者選的入口：`share`（預設，沒帶也是）只收分享檔，`restore` 只收完整備份，種類不合回 400（不照檔案自己宣告的 `kind` 決定合併方式）；`restore` 的回應 `preview.restore` 列出會改到的部分（`{ count, items, text }`：上游評測結果、汙染黑名單、自訂規則、社群身分）。檢查後存成 `<state>/import-pending.kuroshio`，在程式內重新啟動；回 `{ok, reloading:true, preview}`。新的一輪在讀取任何狀態之前合併（舊的一輪先把記憶體寫出，不會蓋掉合併結果） |
 | `/api/backup/last-import` | 上一次匯入的合併結果（`<state>/import-last.json`；沒有時 `{none:true}`） |
 | `/api/persist/flush`（POST） | 立即儲存學習資料：有變動的快照全部寫進快照目錄（同 SIGUSR1、`kuroshio notify save`）；回 `{ok, files, bytes, at（Unix 毫秒）, dir}` |
+| `/api/filter/check?name=&type=&client=` | 規則檢查。3.7.0 起可以帶 `client`（IP、裝置清單裡的名稱或 MAC），回應多 `answer`（會回什麼，白話）、`client`（`ip`、`name`）；`action` 多 `rewrite`（自訂規則的 `$dnsrewrite`）。有要看裝置的規則、又沒帶 `client` 時附 `deviceRules: true`。公開的詳細數據頁不接受 `client` |
+| `/api/filter/rules-check` | 逐行檢查磁碟上的自訂規則檔（3.7.0，唯讀）：`rules`（有採用的）、`errors`、`warnings`、`files[]`（`file`、`issues[]`：`line`、`level` = `error`／`warn`、`text`、`message`）。最多列 200 筆 |
 | `/api/filter/reset-rules`（POST） | 恢復預設自訂規則：`filter.customRules` 的第一個檔案先複製成 `<檔名>.bak`，再寫入這個版本的預設規則（`<shareDir>/default-custom-rules.txt`，沒有就用執行檔內建的），立刻重新載入；已經是預設時不動檔案。回 `{ok, changed, file, backup, source（檔案路徑或 builtin）, bytes, reloaded}` |
 | `/api/stats/exclude`（`?date=YYYY-MM-DD` 是 POST，`&on=0` 取消；不帶 `date` 是 GET） | 3.5.1：把某一天標成「異常、不計入期間統計」（例如壓測那天）。公開頁與儀表板的 7 天、30 天統計（計數、命中率、CDN、網站排行）跳過這一天，`days` 少一天、`excludedDays` 列出被跳過的日子；只看今天時照常。每日紀錄照樣保留（`stats.json` 的那一天多 `"excluded": true`，備份一起帶走）。只能標還保留著的日子（最多 31 天，跟著每日紀錄到期），沒有這一天回 404；回 `{excluded:[日期…], date, changed}`。沒有設定頁的按鈕，OpenWrt 的 rpcd 也不開放（在路由器上用 `curl` 呼叫本機的管理 API） |
 

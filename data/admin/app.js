@@ -2018,10 +2018,41 @@
 			var msg = el('p', { class: 'msg', id: 'rules-reset-msg', hidden: true });
 			api('/api/paths').then(function (r) { file.textContent = (r.ok && r.data && r.data.customRules) || '（設定裡沒有自訂規則檔）'; });
 			var say = function (text, kind) { msg.textContent = text; msg.className = 'msg ' + kind; msg.hidden = false; };
+			// 逐行檢查（3.7.0）：哪一行寫錯、不支援、或不會生效；開這一頁時先檢查一次
+			var chk = el('div', { id: 'rules-check', hidden: true });
+			var checkRules = function (quiet) {
+				return api('/api/filter/rules-check').then(function (r) {
+					if (!r.ok) { if (!quiet) { chk.hidden = false; chk.replaceChildren(el('p', { class: 'msg err', text: '檢查失敗：' + errText(r) })); } return; }
+					var x = r.data || {}, bad = x.errors || 0, warn = x.warnings || 0;
+					var kids = [];
+					if (!bad && !warn) {
+						if (quiet) return;
+						kids.push(el('p', { class: 'msg ok', text: '沒有發現問題：' + fmtNum(x.rules || 0) + ' 條規則都有採用。' }));
+					} else {
+						kids.push(el('p', { class: 'msg ' + (bad ? 'err' : 'warn'), text: (bad ? fmtNum(bad) + ' 行沒有採用' : '') + (bad && warn ? '、' : '') + (warn ? fmtNum(warn) + ' 行要留意' : '') + '；其他 ' + fmtNum(x.rules || 0) + ' 條照常生效。' }));
+					}
+					(x.files || []).forEach(function (f) {
+						if (f.error) kids.push(el('p', { class: 'msg err', text: f.file + '：' + f.error }));
+						if (f.truncated) kids.push(el('p', { class: 'msg warn', text: f.file + ' 太大，只檢查前面的部分。' }));
+						if (!(f.issues || []).length) return;
+						kids.push(el('table', { class: 'tbl' }, [
+							el('thead', {}, [el('tr', {}, ['行', '規則', '原因'].map(function (h) { return el('th', { text: h }); }))]),
+							el('tbody', {}, f.issues.map(function (i) {
+								return el('tr', {}, [el('td', { text: String(i.line) }), el('td', { class: 'mono', text: i.text }), el('td', { text: (i.level === 'error' ? '沒有採用：' : '') + i.message })]);
+							}))
+						]));
+						var more = (f.errors || 0) + (f.warnings || 0) - f.issues.length;
+						if (more > 0) kids.push(el('p', { class: 'muted', text: '還有 ' + fmtNum(more) + ' 筆沒有列出，先修正上面的再檢查一次。' }));
+					});
+					chk.hidden = false;
+					chk.replaceChildren.apply(chk, kids);
+				});
+			};
+			checkRules(true);
 			return el('div', { id: 'custom-rules' }, [
 				el('p', {}, ['自訂規則檔：', file]),
 				el('p', { class: 'muted', text: '用記事本編輯，存檔後 3 秒內生效。想從頭來過時，可以換回這個版本附帶的預設規則。' }),
-				el('div', { class: 'tbl-actions' }, [actBtn('恢復預設自訂規則', 'small danger', function () {
+				el('div', { class: 'tbl-actions' }, [actBtn('檢查規則', 'small', function () { return checkRules(false); }), actBtn('恢復預設自訂規則', 'small danger', function () {
 					if (!window.confirm('把自訂規則檔換成這個版本的預設規則？\n目前的內容會先備份成同一個資料夾的 custom-rules.txt.bak（只保留最近一次）。')) return;
 					return api('/api/filter/reset-rules', { method: 'POST' }).then(function (r) {
 						if (!r.ok) { say('失敗：' + errText(r), 'err'); return; }
@@ -2029,9 +2060,10 @@
 						if (x.changed === false) { say('自訂規則已經是這個版本的預設，不需要變更。', 'info'); return; }
 						say('已恢復預設自訂規則' + (x.reloaded ? '，已經生效' : '（過濾沒有啟用，啟用後才會套用）') + '。'
 							+ (x.backup ? '原本的內容備份在 ' + x.backup : '原本沒有自訂規則檔，不需要備份。'), 'ok');
+						chk.hidden = true;
 					});
 				})]),
-				msg
+				msg, chk
 			]);
 		},
 
@@ -2525,21 +2557,25 @@
 		box.appendChild(pc);
 
 		// 規則檢查
-		var fc = toolCard('filter', '過濾規則檢查', '看一個網域會不會被擋、是哪一條規則。');
+		var fc = toolCard('filter', '過濾規則檢查', '看一個網域會不會被擋、是哪一條規則、會回什麼。填裝置時看那一台的結果（$client、$ctag 規則）。');
 		var fn = nameInput('ads.example.com', '要檢查的網域'), ft = typeSelect();
+		var fd = nameInput('裝置（選填：IP 或名稱）', '用哪一台裝置問');
 		var doCheck = function () {
 			var n = fn.value.trim();
 			if (!n) { fc.show('請輸入網域', 'warn'); return; }
-			return api('/api/filter/check?' + qs({ name: n, type: ft.value })).then(function (r) {
+			var ask = { name: n, type: ft.value };
+			if (fd.value.trim()) ask.client = fd.value.trim();
+			return api('/api/filter/check?' + qs(ask)).then(function (r) {
 				if (!r.ok) return fc.show('失敗：' + errText(r), 'err');
 				var x = r.data || {};
-				var v = x.enabled === false ? '過濾沒有啟用' : x.action === 'block' ? '會被封鎖' : x.action === 'allow' ? '白名單放行' : '沒有命中任何規則';
+				var v = x.enabled === false ? '過濾沒有啟用' : x.action === 'block' ? '會被封鎖' : x.action === 'allow' ? '白名單放行' : x.action === 'rewrite' ? '會被改寫' : '沒有命中任何規則';
 				var tier = x.tier ? '（' + (x.tier === 'custom' ? '自訂規則' : '訂閱清單') + '）' : '';
-				fc.show(v + (x.rule ? ' — ' + x.rule : '') + tier, x.action === 'block' ? 'err' : x.action === 'allow' ? 'ok' : '', x);
+				var who = x.client ? '（裝置：' + (x.client.name ? x.client.name + ' ' : '') + x.client.ip + '）' : x.deviceRules ? '（有只套用在某些裝置的規則，這裡沒有算進去；要看某一台的結果請填裝置）' : '';
+				fc.show(v + (x.answer ? '，回「' + x.answer + '」' : '') + (x.rule ? ' — ' + x.rule : '') + tier + who, x.action === 'block' ? 'err' : x.action === 'allow' ? 'ok' : x.action === 'rewrite' ? 'warn' : '', x);
 			});
 		};
-		fn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') doCheck(); });
-		append(fc.body, [fn, ft, actBtn('檢查', 'primary', doCheck), actBtn('立即更新清單', '', function () {
+		[fn, fd].forEach(function (i) { i.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') doCheck(); }); });
+		append(fc.body, [fn, ft, fd, actBtn('檢查', 'primary', doCheck), actBtn('立即更新清單', '', function () {
 			fc.show('下載訂閱清單中…', '');
 			// API 2：背景執行，開始後每 2 秒看一次狀態，等到這一次（runId）結束（最多 5 分鐘）
 			var shown = function (x) {

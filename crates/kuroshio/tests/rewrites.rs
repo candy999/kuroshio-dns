@@ -32,7 +32,7 @@ async fn upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
             if rcode == 0 && q.questions[0].qtype == rtype::A {
                 r.answers.push(Record::a(&name, 300, Ipv4Addr::new(198, 51, 100, 10)));
             } else if rcode != 2 {
-                r.authorities.push(kuroshio_proto::rewrite::negative_soa("example.net", 120));
+                r.authorities.push(kuroshio_proto::logic::negative_soa("example.net", 120));
             }
             s.send_to(&r.encode(), peer).await.unwrap();
         }

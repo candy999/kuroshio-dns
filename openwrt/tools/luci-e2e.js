@@ -1023,6 +1023,12 @@ const XSS_TEXT = '<img src=x onerror=';
             await page.locator('.cbi-page-actions .cbi-button-save, .cbi-page-actions button:has-text("Save")').first().click();
             await page.waitForTimeout(2000);
             await filterPage();
+            // 檢查規則（3.7.0）：開頁時先檢查一次，逐行列出原因（mock 固定回兩筆）
+            if (MOCK) {
+                const rc = await page.locator('#kuroshio-rules-check').innerText().catch(() => '');
+                /1 行沒有採用、1 行要留意/.test(rc) && /隱藏網頁元素/.test(rc) ? ok('檢查規則：列出行號與原因') : bad(`檢查規則：沒有顯示\n     ${rc.slice(0, 200)}`);
+                await page.screenshot({ path: `${SHOTS}/filter-rules-check.png`, fullPage: true });
+            }
             await page.click('button:has-text("恢復預設自訂規則")');
             /custom-rules\.txt\.bak/.test(await page.locator('.modal').innerText()) ? ok('恢復預設自訂規則：先確認，說明備份位置') : bad('恢復預設自訂規則：確認視窗沒有說明備份');
             await page.click('#kuroshio-rules-confirm');

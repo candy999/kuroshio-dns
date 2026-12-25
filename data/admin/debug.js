@@ -243,7 +243,7 @@
 		]).then(function (rs) {
 			var L = ['黑潮 DNS 網域檢查（給 AI 除錯用）：' + n, '版本：' + S.version + '｜時間：' + fmt(now), ''];
 			var f = rs[0].data || {};
-			L.push('過濾：' + (!rs[0].ok ? '讀取失敗（' + err(rs[0]) + '）' : f.action === 'block' ? '擋掉（分類 ' + f.cat + '，規則 ' + f.rule + '）' : f.action === 'allow' ? '白名單放行（' + f.rule + '）' : f.enabled === false ? '過濾沒有開' : '沒有擋'));
+			L.push('過濾：' + (!rs[0].ok ? '讀取失敗（' + err(rs[0]) + '）' : f.action === 'block' ? '擋掉（分類 ' + f.cat + '，規則 ' + f.rule + '）' : f.action === 'allow' ? '白名單放行（' + f.rule + '）' : f.action === 'rewrite' ? '自訂規則改寫（回「' + f.answer + '」，規則 ' + f.rule + '）' : f.enabled === false ? '過濾沒有開' : '沒有擋') + (f.deviceRules ? '；另外有只套用在某些裝置的規則，這裡沒有算進去' : ''));
 			var allow = ((rs[2].data || {}).allow || []).filter(function (a) { return n === a.name || n.slice(-a.name.length - 1) === '.' + a.name; });
 			L.push('暫時放行：' + (allow.length ? '到 ' + fmt(allow[0].until) + '（' + allow[0].name + '）' : '沒有'));
 			var c = rs[1].data || {};

@@ -44,6 +44,14 @@ pub trait FilterCheck: Send + Sync {
     fn check_client(&self, name: &str, qtype: u16, _client: &kuroshio_filter::ClientRef<'_>) -> Option<Verdict> {
         self.check(name, qtype)
     }
+    /// 有要看裝置的規則（`$client`、`$ctag`，3.7.0）。沒有的時候 CNAME 目標用快取裡算好的結果，不重新比對
+    fn device_rules(&self) -> bool {
+        false
+    }
+    /// 判定答案裡的 CNAME 目標（3.7.0）：不看 `$dnsrewrite`；`client` 是 None（寫共用快取）時不套用要看裝置的規則
+    fn check_target(&self, name: &str, qtype: u16, _client: Option<&kuroshio_filter::ClientRef<'_>>) -> Option<Verdict> {
+        self.check(name, qtype)
+    }
     fn stats(&self) -> Value {
         Value::Null
     }
@@ -85,6 +93,43 @@ pub struct Params {
     pub special_use: bool,
     /// 被封鎖的答案的 TTL（秒，`filter.blockedTtl`，預設 60、最多 3600；3.5.0 以前固定 10 秒）
     pub blocked_ttl: u32,
+    /// 擋掉時怎麼回答（`filter.blockingMode`、`blockingIpv4`、`blockingIpv6`，3.7.0）
+    pub block_mode: logic::BlockMode,
+}
+
+/// `filter.blockingMode`：填錯時用預設的回答方式，並在紀錄檔說明
+fn block_mode_of(cfg: &Value) -> logic::BlockMode {
+    let s = |k: &str| {
+        kuroshio_config::get(cfg, &format!("filter.{k}"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+    };
+    match s("blockingMode") {
+        "" | "default" => logic::BlockMode::Default,
+        "nxdomain" => logic::BlockMode::NxDomain,
+        "refused" => logic::BlockMode::Refused,
+        "custom_ip" => {
+            let bad = |k: &str| warn!("filter.{k} 的「{}」不是正確的位址：當作沒有填", s(k));
+            let v4 = s("blockingIpv4").parse().ok();
+            let v6 = s("blockingIpv6").parse().ok();
+            if v4.is_none() && !s("blockingIpv4").is_empty() {
+                bad("blockingIpv4");
+            }
+            if v6.is_none() && !s("blockingIpv6").is_empty() {
+                bad("blockingIpv6");
+            }
+            if v4.is_none() && v6.is_none() {
+                warn!("filter.blockingMode 是 custom_ip，但沒有填 blockingIpv4／blockingIpv6：照預設回 0.0.0.0／::");
+                return logic::BlockMode::Default;
+            }
+            logic::BlockMode::CustomIp { v4, v6 }
+        }
+        x => {
+            warn!("filter.blockingMode 不認得「{x}」：照預設回 0.0.0.0／::（可以用 default、nxdomain、refused、custom_ip）");
+            logic::BlockMode::Default
+        }
+    }
 }
 
 impl Params {
@@ -127,6 +172,7 @@ impl Params {
                 .and_then(Value::as_u64)
                 .unwrap_or(logic::BLOCKED_TTL as u64)
                 .min(3600) as u32,
+            block_mode: block_mode_of(cfg),
         }
     }
 }
@@ -439,15 +485,7 @@ impl Resolver {
         f.and_then(|f| f.check_client(name, qtype, &who.as_filter()))
     }
 
-    /// 回改寫後的答案（3.7.0）：自訂網域對應與 `$dnsrewrite` 共用，不進共用快取。
-    /// 不知道是哪一台裝置問的時候用：目標當成從外面問的（不套用只給區網的對應）；知道時用 [`Resolver::answer_rewrite_for`]
-    #[allow(dead_code)]
-    async fn answer_rewrite(self: &Arc<Self>, query: &Message, rw: &kuroshio_proto::rewrite::Rewrite, ttl: u32) -> Message {
-        let outside = crate::clients::Who::ip_only(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        self.answer_rewrite_for(query, rw, ttl, &outside).await
-    }
-
-    /// 同 [`Resolver::answer_rewrite`]，指定是哪一台裝置問的。改成另一個網域時往下查目標（自訂對應、本機轉發、過濾、
+    /// 回改寫後的答案（3.7.0）：自訂網域對應與 `$dnsrewrite` 共用，不進共用快取。改成另一個網域時往下查目標（自訂對應、本機轉發、過濾、
     /// 快取、上游都照平常的規矩），接上目標的答案；最多跟 [`crate::rewrites::MAX_DEPTH`] 層，繞圈時回 SERVFAIL（全程在本機，不問上游）
     async fn answer_rewrite_for(
         self: &Arc<Self>,
@@ -482,8 +520,7 @@ impl Resolver {
                 Some(n) => n.respond(&sub, ttl),
                 None => match verdict.filter(|v| v.block) {
                     Some(v) if !(v.bypass && self.bypass_exempt(who.ip, &target)) && !self.temp_allowed(&target) => {
-                        let code = if v.category == "malware" { ede::BLOCKED } else { ede::FILTERED };
-                        logic::blocked_response(&sub, self.params.blocked_ttl, code, &format!("{}：{}", v.category, v.rule))
+                        self.blocked_reply(&sub, Some(who.ip), v.category, &format!("{}：{}", v.category, v.rule))
                     }
                     _ => self.resolve_plain(&sub, &target, who).await,
                 },
@@ -508,7 +545,7 @@ impl Resolver {
             }
             // 目標不存在、沒有這種記錄：一定要有 SOA，不然裝置會一直重問
             if empty && out.authorities.is_empty() {
-                out.authorities.push(kuroshio_proto::rewrite::negative_soa(&target, ttl));
+                out.authorities.push(logic::negative_soa(&target, ttl));
             }
             return out;
         }
@@ -552,7 +589,8 @@ impl Resolver {
             None => self.fetch(key, query.clone()).await,
         };
         let stale = e.remaining(Instant::now()) <= 0.0 && e.class != Class::ServFail;
-        self.serve(query, &e, stale.then_some(10), Some(who.ip)).0
+        let blocked = self.entry_blocked_for(&e, name, q.qtype, who.ip, who);
+        self.serve(query, &e, stale.then_some(10), blocked, Some(who.ip)).0
     }
 
     /// 自訂網域對應裡有沒有這個名稱；預設只回答區網與本機（`rewritesPublic` 開著才也給外面）
@@ -580,6 +618,41 @@ impl Resolver {
             (Some(t), Some(c)) if self.bypass_exempt(c, t) => None,
             _ => Some(cat),
         }
+    }
+
+    /// 同 `entry_blocked`，另外看裝置（3.7.0）。共用快取裡只有不看裝置的結果；有 `$client`／`$ctag` 規則時，
+    /// 帶 CNAME 的答案在回答這一刻依裝置重新判斷，結果不寫回快取，不影響別台
+    fn entry_blocked_for(&self, e: &Entry, qname: &str, qtype: u16, client: IpAddr, who: &crate::clients::Who) -> Option<&'static str> {
+        let f = self.filter.read().unwrap().clone().filter(|f| f.device_rules());
+        let Some(f) = f.filter(|_| e.class == Class::Ok) else {
+            return self.entry_blocked(e, Some(client));
+        };
+        let mut targets = logic::cname_targets_of(&e.answers).peekable();
+        targets.peek()?;
+        let who = who.as_filter();
+        if f.check_client(qname, qtype, &who).is_some_and(|v| v.allow) {
+            return None;
+        }
+        targets.find_map(|t| {
+            f.check_target(&t, qtype, Some(&who))
+                .filter(|v| v.block && !(v.bypass && self.bypass_exempt(client, &t)))
+                .map(|v| v.category)
+        })
+    }
+
+    /// 被擋的回應：照 `filter.blockingMode`。登記中的下游黑潮一律用預設的回答方式，3.6 以前的版本才認得是
+    /// 「上游擋」（回 REFUSED 會被它當成串接失敗）；預設的方式不查登記表
+    fn blocked_reply(&self, query: &Message, client: Option<IpAddr>, category: &str, why: &str) -> Message {
+        let code = if category == "malware" { ede::BLOCKED } else { ede::FILTERED };
+        let mut mode = self.params.block_mode;
+        if mode != logic::BlockMode::Default && client.is_some_and(|c| self.is_downstream(c)) {
+            mode = logic::BlockMode::Default;
+        }
+        logic::blocked_response_as(query, mode, self.params.blocked_ttl, code, why)
+    }
+
+    fn is_downstream(&self, client: IpAddr) -> bool {
+        self.chain.get().is_some_and(|c| c.is_downstream(client))
     }
 
     /// 每分鐘呼叫：清快取（保留到 stale-if-error 的期限）
@@ -858,15 +931,41 @@ impl Resolver {
         // 1. 過濾
         if let Some(v) = self.filter_check_for(&qname, qtype, &who) {
             if let Some(rw) = &v.rewrite {
-                return msg(Box::pin(self.answer_rewrite_for(&query, rw, self.params.blocked_ttl, &who)).await);
+                // 沒有答案的改寫（NXDOMAIN、REFUSED、空答案）是用來擋的：算進擋掉的統計、附 EDE 讓下游認得，也可以暫時放行
+                let block = rw.rcode != 0 || (rw.records.is_empty() && rw.cname.is_none());
+                if !(block && self.temp_allowed(&qname)) {
+                    let mut out = if block {
+                        self.stats.blocked(v.category);
+                        self.stats.blocked_name(&qname, ctx.client, v.category);
+                        let why = format!("{}：{}", v.category, v.rule);
+                        if self.is_downstream(ctx.client) {
+                            self.blocked_reply(&query, Some(ctx.client), v.category, &why)
+                        } else {
+                            let mut out = Box::pin(self.answer_rewrite_for(&query, rw, self.params.blocked_ttl, &who)).await;
+                            logic::add_ede(&mut out, ede::FILTERED, &why);
+                            out
+                        }
+                    } else {
+                        self.stats.count(StatKind::Local);
+                        Box::pin(self.answer_rewrite_for(&query, rw, self.params.blocked_ttl, &who)).await
+                    };
+                    logic::cacheable_negative(&mut out, self.params.blocked_ttl);
+                    let kind = if block {
+                        crate::querylog::Kind::Blocked
+                    } else {
+                        crate::querylog::Kind::Rewrite
+                    };
+                    let source = if block { v.category } else { "自訂規則" };
+                    self.qlog(&qname, qtype, ctx, kind, &out, t0, source, &v.rule, &[], Check::None);
+                    return msg(out);
+                }
             }
             // 串接模式（3.4.0）：只有「繞過防護」清單擋的、而且來源是登記了這個名稱的下游黑潮時不擋（照一般查詢往下走）
             if v.block && !(v.bypass && self.bypass_exempt(ctx.client, &qname)) && !self.temp_allowed(&qname) {
                 self.stats.blocked(v.category);
                 self.stats.blocked_name(&qname, ctx.client, v.category);
-                let code = if v.category == "malware" { ede::BLOCKED } else { ede::FILTERED };
                 debug!("{} {qname} 攔截（{}）{}", ctx.proto, v.category, v.rule);
-                let out = logic::blocked_response(&query, self.params.blocked_ttl, code, &format!("{}：{}", v.category, v.rule));
+                let out = self.blocked_reply(&query, Some(ctx.client), v.category, &format!("{}：{}", v.category, v.rule));
                 self.qlog(
                     &qname,
                     qtype,
@@ -920,11 +1019,12 @@ impl Resolver {
                 if stale {
                     self.stats.count(StatKind::Stale);
                 }
-                if let Some(cat) = self.entry_blocked(&e, Some(ctx.client)) {
+                let blocked = self.entry_blocked_for(&e, &qname, qtype, ctx.client, &who);
+                if let Some(cat) = blocked {
                     self.stats.blocked(cat);
                     self.stats.blocked_name(&qname, ctx.client, cat);
                 }
-                let (out, check) = self.serve(&query, &e, if stale { Some(10) } else { None }, Some(ctx.client));
+                let (out, check) = self.serve(&query, &e, if stale { Some(10) } else { None }, blocked, Some(ctx.client));
                 self.stats.hit(t0.elapsed().as_secs_f64() * 1000.0);
                 let k = if stale {
                     crate::querylog::Kind::Stale
@@ -946,7 +1046,8 @@ impl Resolver {
             // 3.5.0 F3：上游全部失敗、直接回舊資料（本來就失敗的慢路徑）
             self.stats.note_stale_refresh_fail();
         }
-        if let Some(cat) = self.entry_blocked(&e, Some(ctx.client)) {
+        let blocked = self.entry_blocked_for(&e, &qname, qtype, ctx.client, &who);
+        if let Some(cat) = blocked {
             self.stats.blocked(cat);
             self.stats.blocked_name(&qname, ctx.client, cat);
         }
@@ -958,7 +1059,7 @@ impl Resolver {
             }
             self.stats.count(StatKind::ServFail);
         }
-        let (out, check) = self.serve(&query, &e, stale.then_some(10), Some(ctx.client));
+        let (out, check) = self.serve(&query, &e, stale.then_some(10), blocked, Some(ctx.client));
         self.stats.latency(false, t0.elapsed().as_secs_f64() * 1000.0);
         let k = if stale {
             crate::querylog::Kind::Stale
@@ -1008,13 +1109,18 @@ impl Resolver {
     }
 
     /// 由快取項目產生回應，附上 CDN 換不換的依據（查詢紀錄用，3.6.9）：答案 TTL 統一成剩餘秒數（過期回舊資料時用 10 秒）。
-    /// `client`：查詢的來源（CNAME 目標命中「繞過防護」清單時，依來源判斷要不要豁免）
-    fn serve(&self, query: &Message, e: &Entry, force_ttl: Option<u32>, client: Option<IpAddr>) -> (Message, Check) {
+    /// `blocked`：CNAME 目標對這個來源是不是被擋（[`Resolver::entry_blocked_for`] 的結果）；`client`：查詢的來源
+    fn serve(
+        &self,
+        query: &Message,
+        e: &Entry,
+        force_ttl: Option<u32>,
+        blocked: Option<&'static str>,
+        client: Option<IpAddr>,
+    ) -> (Message, Check) {
         let mut check = Check::None;
-        if let Some(cat) = self.entry_blocked(e, client) {
-            let code = if cat == "malware" { ede::BLOCKED } else { ede::FILTERED };
-            let r = logic::blocked_response(query, self.params.blocked_ttl, code, &format!("{cat}：CNAME"));
-            return (r, check);
+        if let Some(cat) = blocked {
+            return (self.blocked_reply(query, client, cat, &format!("{cat}：CNAME")), check);
         }
         if e.class == Class::ServFail {
             return (logic::servfail(query), check);
@@ -1661,12 +1767,14 @@ impl Resolver {
                     }
                     match r.ok().and_then(|b| Message::parse(&b).ok()) {
                         Some(msg) => {
-                            let mut class = logic::classify(&msg, qtype);
-                            // 上游黑潮擋掉非 A／AAAA 的查詢時回空答案＋EDE（被擋／被過濾）：當成「上游擋」，
-                            // 由下游自己的過濾決定要不要擋（3.4.3；以前當成 NODATA 直接回給裝置）
-                            if up.role == Role::Chain && class == Class::NoData && blocked_by_ede(&msg) {
-                                class = Class::Blocked;
-                            }
+                            // 上游黑潮的過濾擋掉的（EDE 15／17）：不論回答方式，都當成「上游擋」，由下游自己的過濾決定
+                            // 要不要擋（3.4.3；3.7.0 起「不存在」「拒絕」也認得）。公共 DNS 照舊：防惡意網站的服務
+                            // 回「不存在」時不改用別家的答案
+                            let class = if up.role == Role::Chain && logic::blocked_by_ede(&msg) {
+                                Class::Blocked
+                            } else {
+                                logic::classify(&msg, qtype)
+                            };
                             if class == Class::Blocked && up.role != Role::Chain {
                                 self.note_upstream_blocked(&up.up.id);
                             }
@@ -1877,10 +1985,12 @@ impl Resolver {
         // 串接模式（3.4.0）：擋下的 CNAME 目標是「繞過防護」清單命中的（只記名稱；放不放行在 serve() 依來源判斷）
         let mut blocked_bypass = None;
         if class == Class::Ok {
+            // 這裡的結果大家共用：要看裝置的規則（`$client`、`$ctag`）不套用，回答時才依裝置判斷（`entry_blocked_for`，3.7.0）
             let me = self.filter_check(qname, qtype);
             if !me.map(|v| v.allow).unwrap_or(false) {
+                let f = self.filter.read().unwrap().clone();
                 for t in logic::cname_targets(msg) {
-                    if let Some(v) = self.filter_check(&t, qtype) {
+                    if let Some(v) = f.as_ref().and_then(|f| f.check_target(&t, qtype, None)) {
                         if !v.block {
                             continue;
                         }
@@ -2118,17 +2228,6 @@ fn with_v6_prefs(q: &[u8], tw_first: bool, v6_slow: bool) -> Option<Vec<u8>> {
     o.options
         .push((kuroshio_proto::message::opt_code::KUROSHIO_V6_SLOW, vec![v6_slow as u8]));
     Some(m.encode())
-}
-
-/// 回應帶著 EDE 15（被擋）或 17（被過濾）：上游的過濾擋掉的（RFC 8914）
-fn blocked_by_ede(msg: &Message) -> bool {
-    msg.opt.as_ref().is_some_and(|o| {
-        o.options.iter().any(|(code, d)| {
-            *code == kuroshio_proto::message::opt_code::EDE
-                && d.len() >= 2
-                && matches!(u16::from_be_bytes([d[0], d[1]]), logic::ede::BLOCKED | logic::ede::FILTERED)
-        })
-    })
 }
 
 /// 這個回答算不算上游「有回應」（健康紀錄用）。串接上游回 SERVFAIL 是它自己解析不到（例如權威伺服器太慢），

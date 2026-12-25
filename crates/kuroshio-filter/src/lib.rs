@@ -60,13 +60,19 @@ pub struct ClientRef<'a> {
 
 mod builder;
 mod cdn;
+mod custom;
+mod dnsrewrite;
 mod filter;
 mod js;
+mod lint;
 mod parse;
 mod regex;
 
 pub use builder::{BuildError, BuildOptions, FilterBuilder, ListSpec, SourceWriter};
+pub use custom::{MAX_CUSTOM_EXTRA, MAX_CUSTOM_SCAN};
+pub use dnsrewrite::rcode_name;
 pub use filter::{Filter, Verdict};
+pub use lint::{lint, Devices, Issue, Level, Report, MAX_ISSUES};
 
 /// 規則分類。數值就是傷害性排名（自訂 0 < 廣告 1 < 遙測 2 < 惡意 3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -122,6 +128,8 @@ impl Category {
 pub enum Action {
     Allow,
     Block,
+    /// 自訂規則的 `$dnsrewrite`（3.7.0）：回 [`Verdict::rewrite`] 的內容
+    Rewrite,
 }
 
 /// 命中的是哪一層
@@ -238,6 +246,12 @@ pub struct FilterStats {
     pub unindexed: u64,
     pub max_unindexed: u64,
     pub unindexed_dropped: u64,
+    /// 自訂規則裡帶 `$client`、`$ctag`、`$denyallow`、`$dnsrewrite` 或對象是全部網域的（3.7.0；含在 `custom` 裡）
+    pub custom_extra: u64,
+    /// 其中要看是哪一台裝置的
+    pub custom_device: u64,
+    /// 超過 [`MAX_CUSTOM_SCAN`]／[`MAX_CUSTOM_EXTRA`] 而丟掉的自訂規則
+    pub custom_dropped: u64,
     /// 各來源（依加入順序；自訂規則檔也在內）
     pub sources: Vec<SourceStats>,
 }

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::custom::{self, ExtRule, Extra, Line, MAX_CUSTOM_EXTRA, MAX_CUSTOM_SCAN};
 use crate::filter::{class_of, lit_trigrams, meta_of, Filter, KeyedRule, PatternRule, TierData, F_ALLOW, F_EXACT, F_IMPORTANT};
 use crate::parse::{badfilter_target, parse_rule, Body, Parsed, Rule};
 use crate::{domain_hash, js, text_hash, Category, CategoryCounts, FilterStats, SourceStats, SourceStatus};
@@ -11,7 +12,7 @@ use crate::{domain_hash, js, text_hash, Category, CategoryCounts, FilterStats, S
 pub struct BuildOptions {
     /// 網域規則總數上限（設定 `filter.maxDomains`）。依清單順序累計，超過的清單整份不載入；自訂規則永遠載入（但會佔額度）。
     pub max_domains: u64,
-    /// 複雜規則（正規表示式、萬用字元、`$dnstype`）上限；超過的清單規則丟掉並計數。自訂規則不受限（但會佔額度）。
+    /// 複雜規則（正規表示式、萬用字元、`$dnstype`）上限；超過的清單規則丟掉並計數。自訂規則另有上限（[`MAX_CUSTOM_SCAN`]），但會佔額度。
     /// 預設 20,000（安全上限；記憶體由記憶體控制在載入前估計）。
     pub max_complex: u64,
     /// 其中「沒有可用固定字串」（三字元索引用不上、每次查詢都要跑一次）的正規表示式 / 萬用字元規則上限
@@ -144,6 +145,18 @@ pub struct FilterBuilder {
     complex_dropped: u64,
     unindexed: u64,
     unindexed_dropped: u64,
+    ext: ExtBuild,
+}
+
+/// 自訂層的擴充規則（3.7.0）
+#[derive(Default)]
+struct ExtBuild {
+    rules: Vec<ExtRule>,
+    /// `$badfilter` 要取消的（標準化文字）
+    bad: Vec<String>,
+    /// 每次查詢都要逐條比對的自訂規則（含原本那一層沒有固定字串的）
+    scan: usize,
+    dropped: u64,
 }
 
 impl FilterBuilder {
@@ -160,6 +173,7 @@ impl FilterBuilder {
             complex_dropped: 0,
             unindexed: 0,
             unindexed_dropped: 0,
+            ext: ExtBuild::default(),
         }
     }
 
@@ -248,6 +262,7 @@ impl FilterBuilder {
             complex_dropped,
             unindexed,
             unindexed_dropped,
+            ext,
             ..
         } = self;
         let mut stats = FilterStats {
@@ -276,9 +291,12 @@ impl FilterBuilder {
         // `$badfilter` 取消之後實際留下、每次查詢都要跑的（索引裡的 `always`）
         stats.unindexed = (custom.always.len() + lists.always.len()) as u64;
         stats.sources = sources;
+        stats.custom_dropped = ext.dropped;
+        let extra = finish_ext(ext, &mut stats);
         Filter {
             custom,
             lists,
+            extra,
             list_sources,
             stats,
         }
@@ -309,6 +327,8 @@ pub struct SourceWriter<'b> {
     start_dropped: u64,
     start_unindexed: u64,
     start_unindexed_dropped: u64,
+    /// （擴充規則、擴充的 `$badfilter`、逐條比對的、丟掉的）
+    start_ext: (usize, usize, usize, u64),
 }
 
 /// 單行最長保留多少位元組（超過的部分丟掉，避免異常檔案吃光記憶體）
@@ -327,6 +347,7 @@ impl<'b> SourceWriter<'b> {
             start_dropped: b.complex_dropped,
             start_unindexed: b.unindexed,
             start_unindexed_dropped: b.unindexed_dropped,
+            start_ext: (b.ext.rules.len(), b.ext.bad.len(), b.ext.scan, b.ext.dropped),
             b,
             source,
             custom,
@@ -382,6 +403,12 @@ impl<'b> SourceWriter<'b> {
         self.b.complex_dropped = self.start_dropped;
         self.b.unindexed = self.start_unindexed;
         self.b.unindexed_dropped = self.start_unindexed_dropped;
+        if self.custom {
+            let e = &mut self.b.ext;
+            e.rules.truncate(self.start_ext.0);
+            e.bad.truncate(self.start_ext.1);
+            (e.scan, e.dropped) = (self.start_ext.2, self.start_ext.3);
+        }
         self.carry.clear();
         self.bom_pending = self.custom;
         let st = &mut self.b.sources[self.source];
@@ -449,6 +476,21 @@ impl<'b> SourceWriter<'b> {
         } else {
             self.cat
         };
+        if self.custom {
+            // `$client`、`$dnsrewrite` 等只在自訂規則有效（3.7.0）；清單照原本的解析整條略過
+            text = custom::strip_comment(text);
+            match custom::parse(text, meta_of(cat, 0)) {
+                Line::Plain => {}
+                Line::Bad(_) => {
+                    self.b.sources[self.source].unsupported += 1;
+                    return;
+                }
+                Line::Rule { rule, badfilter } => {
+                    self.add_ext(rule, badfilter, text);
+                    return;
+                }
+            }
+        }
         match parse_rule(text, self.b.opts.relaxed_modifiers && !self.custom) {
             Parsed::Skip => {}
             Parsed::Unsupported { regex_feature } => {
@@ -458,6 +500,27 @@ impl<'b> SourceWriter<'b> {
             }
             Parsed::Rule(rule) => self.add(rule, text, cat),
         }
+    }
+
+    fn add_ext(&mut self, rule: ExtRule, badfilter: bool, text: &str) {
+        let st = &mut self.b.sources[self.source];
+        let e = &mut self.b.ext;
+        if badfilter {
+            st.badfilter += 1;
+            e.bad.push(custom::canonical(text));
+            return;
+        }
+        if e.rules.len() >= MAX_CUSTOM_EXTRA || (rule.scan() && e.scan >= MAX_CUSTOM_SCAN) {
+            e.dropped += 1;
+            return;
+        }
+        if rule.scan() {
+            e.scan += 1;
+            st.complex_rules += 1;
+        } else {
+            st.domain_rules += 1;
+        }
+        e.rules.push(rule);
     }
 
     fn add(&mut self, rule: Rule, text: &str, cat: Category) {
@@ -515,6 +578,14 @@ impl<'b> SourceWriter<'b> {
                 let tri = lit.as_deref().and_then(lit_trigrams);
                 // 沒有可用固定字串：三字元索引用不上，每次查詢都要跑一次正規表示式
                 if tri.is_none() {
+                    if custom {
+                        // 自訂規則也有上限（3.7.0）：每次查詢都要逐條跑，太多會拖慢全部的查詢
+                        if self.b.ext.scan >= MAX_CUSTOM_SCAN {
+                            self.b.ext.dropped += 1;
+                            return;
+                        }
+                        self.b.ext.scan += 1;
+                    }
                     if !custom && self.b.unindexed >= self.b.opts.max_unindexed {
                         self.b.unindexed_dropped += 1;
                         self.b.sources[self.source].unindexed_dropped += 1;
@@ -647,6 +718,30 @@ struct TierStats {
     by_cat: CategoryCounts,
     duplicates: u64,
     bad_removed: u64,
+}
+
+/// 完成擴充規則：套用 `$badfilter`、算統計；沒有規則就是 None
+fn finish_ext(mut e: ExtBuild, stats: &mut FilterStats) -> Option<Box<Extra>> {
+    if !e.bad.is_empty() {
+        let bad: HashSet<String> = e.bad.into_iter().collect();
+        let before = e.rules.len();
+        e.rules.retain(|r| !bad.contains(&custom::canonical(&r.text)));
+        stats.badfilter_removed += (before - e.rules.len()) as u64;
+    }
+    if e.rules.is_empty() {
+        return None;
+    }
+    e.rules.shrink_to_fit();
+    stats.custom += e.rules.len() as u64;
+    stats.custom_extra = e.rules.len() as u64;
+    for r in &e.rules {
+        stats.custom_by_category.add(Category::from_bits(r.meta >> 6), 1);
+        stats.custom_device += u64::from(r.device());
+    }
+    let x = Extra::new(e.rules);
+    stats.complex += x.scan_count() as u64;
+    stats.unindexed += x.scan_count() as u64;
+    Some(Box::new(x))
 }
 
 /// 完成一層：套用 `$badfilter`、依網域分組模擬 node 版 `_put` 的去重與陣列順序，產生緊湊結構。

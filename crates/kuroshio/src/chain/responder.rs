@@ -446,6 +446,11 @@ impl Responder {
         self.grants.exempt(client, qname, Instant::now())
     }
 
+    /// 這個來源是登記中的下游
+    pub fn is_downstream(&self, client: IpAddr) -> bool {
+        self.grants.contains(client, Instant::now())
+    }
+
     /// 登記表（`app.rs` 用它更新存取控制）
     pub fn grants(&self) -> &Arc<Grants> {
         &self.grants

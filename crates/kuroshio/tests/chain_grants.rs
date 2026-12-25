@@ -663,6 +663,38 @@ async fn bypass_exemption_expires() {
     assert_eq!(grants.count(), 0);
 }
 
+/// 3.7.0：改了擋掉時的回答方式（`filter.blockingMode`），登記中的下游仍然拿到預設的回答：3.6 以前的下游
+/// 才認得是「上游擋」（回 REFUSED 會被當成串接失敗）。其他裝置照設定
+#[tokio::test]
+async fn registered_downstream_always_gets_the_default_block_answer() {
+    let dir = test_dir("blockmode");
+    let up = fake_upstream().await;
+    let mut c = cfg(&dir, up, None, true);
+    c["filter"]["blockingMode"] = json!("refused");
+    let r = kuroshio::app::build_resolver(&c).unwrap();
+    r.set_filter(Some(Arc::new(FakeFilter)));
+    let settings = ChainSettings::from_cfg(&c);
+    let grants = Grants::with_ttl(&settings, Duration::from_secs(1));
+    let _ = r
+        .chain
+        .set(Responder::with_grants(&settings, Arc::new(NodeKey::new(dir.join("keys"))), grants));
+    let ask = |client: &'static str| {
+        let r = r.clone();
+        async move {
+            let q = kuroshio_proto::build_query(1, "ads.example.net", 1);
+            Message::parse(&r.handle(&q, &ctx(ip(client))).await.unwrap()).unwrap()
+        }
+    };
+    assert_eq!(ask(DOWN).await.rcode, 5, "還沒登記：照設定");
+    let key = KeyPair::generate();
+    assert_eq!(register(&r, ip(DOWN), &key, &["dns.example.net"]).await.0, 0);
+    let m = ask(DOWN).await;
+    assert_eq!((m.rcode, &m.answers[0].data), (0, &RData::A(Ipv4Addr::UNSPECIFIED)));
+    assert_eq!(ask(OTHER).await.rcode, 5);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(ask(DOWN).await.rcode, 5, "登記到期");
+}
+
 #[tokio::test]
 async fn cname_target_on_bypass_list() {
     let u = start("cname", true, true).await;

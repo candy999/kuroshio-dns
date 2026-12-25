@@ -841,6 +841,18 @@ impl Site {
         let Some(state) = self.state.upgrade() else {
             return json_resp(503, &json!({ "error": "重新載入中，請稍後再試" }), "no-store");
         };
+        // 規則檢查不接受指定裝置（3.7.0）：會回那台的 IP 與名稱，外面的人不能拿來查區網有哪些裝置
+        let no_client;
+        let q = if q.contains_key("client") {
+            no_client = q
+                .iter()
+                .filter(|(k, _)| *k != "client")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            &no_client
+        } else {
+            q
+        };
         let r = crate::admin::route(&state, sub, q).await;
         if let Some((ctype, name, text)) = r.raw {
             return send(

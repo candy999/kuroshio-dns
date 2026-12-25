@@ -1330,15 +1330,63 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             let Some(t) = qtype_num(q.get("type").map(String::as_str).unwrap_or("A")) else {
                 return bad("不認識的類型", 400);
             };
+            // `client`（3.7.0）：用哪一台裝置問（IP、裝置清單裡的名稱或 MAC）；不帶就是不看裝置的結果
+            let who = match q.get("client").map(|c| c.trim()).filter(|c| !c.is_empty()) {
+                None => None,
+                Some(c) => match device_of(st, c) {
+                    Some(w) => Some(w),
+                    None => return bad(&format!("裝置清單裡沒有「{c}」：可以填 IP，或裝置清單裡的名稱、MAC"), 400),
+                },
+            };
             let f = r.filter.read().unwrap().clone();
-            match f {
-                None => ok(json!({ "action": "none", "enabled": false })),
-                Some(f) => ok(match f.check(&normalize(name), t) {
-                    Some(v) => {
-                        json!({ "action": if v.block { "block" } else if v.allow { "allow" } else { "none" }, "rule": v.rule, "cat": v.category, "tier": if v.category == "custom" { "custom" } else { "list" } })
-                    }
-                    None => json!({ "action": "none" }),
-                }),
+            let Some(f) = f else {
+                return ok(json!({ "action": "none", "enabled": false }));
+            };
+            let v = match &who {
+                Some(w) => f.check_client(&normalize(name), t, &w.as_filter()),
+                None => f.check(&normalize(name), t),
+            };
+            let mut out = match v {
+                Some(v) => {
+                    let action = match () {
+                        _ if v.rewrite.is_some() => "rewrite",
+                        _ if v.block => "block",
+                        _ if v.allow => "allow",
+                        _ => "none",
+                    };
+                    let answer = match &v.rewrite {
+                        Some(rw) => Some(rewrite_text(rw, t)),
+                        None => v.block.then(|| block_text(r.params.block_mode, t)),
+                    };
+                    json!({ "action": action, "rule": v.rule, "cat": v.category, "tier": if v.category == "custom" { "custom" } else { "list" }, "answer": answer })
+                }
+                None => json!({ "action": "none" }),
+            };
+            match &who {
+                Some(w) => out["client"] = json!({ "ip": w.ip, "name": w.known.as_ref().map(|k| k.name.as_str()) }),
+                // 有規則要看裝置、又沒指定裝置：提醒結果可能不是那一台的
+                None if f.device_rules() => out["deviceRules"] = json!(true),
+                None => {}
+            }
+            ok(out)
+        }
+        // 逐行檢查自訂規則檔（3.7.0，唯讀）
+        "/api/filter/rules-check" => {
+            let paths = match &st.filter {
+                Some(f) => f.custom_paths().to_vec(),
+                None => crate::backup::Locations::from_cfg(&st.cfg).custom_rules.into_iter().collect(),
+            };
+            let (names, tags) = device_names(&st.cfg);
+            let run = move || {
+                let devices = kuroshio_filter::Devices {
+                    names: &names,
+                    tags: &tags,
+                };
+                crate::filtering::check_rules_files(&paths, Some(devices))
+            };
+            match tokio::task::spawn_blocking(run).await {
+                Ok(v) => ok(v),
+                Err(e) => bad(&format!("檢查自訂規則失敗：{e}"), 500),
             }
         }
         "/api/trace" => {
@@ -1505,6 +1553,105 @@ async fn cdn_route(c: &Arc<kuroshio_cdn::Cdn>, path: &str, q: &HashMap<String, S
 /// 除錯用：完整追蹤一個網域（過濾、每個上游的回答、IP 測速、快取）
 /// 追蹤結果裡，被攔截的一般 DNS 的說明
 const INTERCEPTED_NOTE: &str = "被閘道接走：一般 DNS 在路上被路由器（或更上游的設備）攔下，回答的其實是攔截者，不是這個位址";
+
+/// 設定裡的裝置清單（`clients`）：名稱、標籤
+fn device_names(cfg: &Value) -> (Vec<String>, Vec<String>) {
+    let rows = cfg["clients"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let names = rows
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .map(|n| n.trim().to_string())
+        .collect();
+    let tags = rows.iter().flat_map(|c| strings(&c["tags"])).collect();
+    (names, tags)
+}
+
+/// 字串陣列；單一字串用逗號或換行分開
+fn strings(v: &Value) -> Vec<String> {
+    let clean = |s: &str| s.trim().to_string();
+    match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(clean).filter(|s| !s.is_empty()).collect(),
+        Value::String(s) => s.split([',', '\n']).map(clean).filter(|s| !s.is_empty()).collect(),
+        _ => vec![],
+    }
+}
+
+/// 規則檢查指定的裝置：IP 照一般查詢的方式辨識；名稱或 MAC 從設定的裝置清單找
+fn device_of(st: &Arc<AppState>, s: &str) -> Option<crate::clients::Who> {
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        let ctx = crate::resolver::Ctx {
+            proto: "internal",
+            client: ip,
+        };
+        return Some(match st.resolver.clients.get() {
+            Some(c) => c.identify(&ctx, &Message::default()),
+            None => crate::clients::Who::ip_only(ip),
+        });
+    }
+    let mac = |s: &str| -> Option<[u8; 6]> {
+        let p: Vec<u8> = s
+            .split([':', '-'])
+            .map(|x| u8::from_str_radix(x, 16).ok().filter(|_| x.len() == 2))
+            .collect::<Option<_>>()?;
+        p.try_into().ok()
+    };
+    let want = mac(s);
+    let row = st.cfg["clients"]
+        .as_array()?
+        .iter()
+        .find(|c| c["name"].as_str().map(str::trim) == Some(s) || (want.is_some() && strings(&c["ids"]).iter().any(|i| mac(i) == want)))?;
+    let ids = strings(&row["ids"]);
+    Some(crate::clients::Who {
+        ip: ids
+            .iter()
+            .find_map(|i| i.split('/').next()?.parse().ok())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        mac: want.or_else(|| ids.iter().find_map(|i| mac(i))),
+        known: Some(Arc::new(crate::clients::Known {
+            name: row["name"].as_str().unwrap_or("").trim().to_string(),
+            tags: strings(&row["tags"]),
+        })),
+    })
+}
+
+/// 擋掉時會回什麼（規則檢查顯示用）
+fn block_text(mode: kuroshio_proto::logic::BlockMode, qtype: u16) -> String {
+    use kuroshio_proto::logic::BlockMode;
+    let ip = |v: Option<String>| v.unwrap_or_else(|| "空答案".into());
+    match (mode, qtype) {
+        (BlockMode::NxDomain, _) => "不存在（NXDOMAIN）".into(),
+        (BlockMode::Refused, _) => "拒絕（REFUSED）".into(),
+        (BlockMode::Default, 1) => "0.0.0.0".into(),
+        (BlockMode::Default, 28) => "::".into(),
+        (BlockMode::CustomIp { v4, .. }, 1) => ip(v4.map(|x| x.to_string())),
+        (BlockMode::CustomIp { v6, .. }, 28) => ip(v6.map(|x| x.to_string())),
+        _ => "空答案".into(),
+    }
+}
+
+/// `$dnsrewrite` 會回什麼（規則檢查顯示用）
+fn rewrite_text(rw: &kuroshio_proto::rewrite::Rewrite, qtype: u16) -> String {
+    match rw.rcode {
+        0 => {}
+        3 => return "不存在（NXDOMAIN）".into(),
+        5 => return "拒絕（REFUSED）".into(),
+        n => return kuroshio_filter::rcode_name(n).map_or_else(|| format!("回應碼 {n}"), String::from),
+    }
+    if let Some(c) = &rw.cname {
+        return format!("改成 {c}（CNAME）");
+    }
+    let v: Vec<String> = rw
+        .records
+        .iter()
+        .filter(|(t, _)| *t == qtype || qtype == 255)
+        .map(|(_, d)| rdata_text(d))
+        .collect();
+    match (v.is_empty(), rw.records.is_empty()) {
+        (true, true) => "空答案".into(),
+        (true, false) => "空答案（規則沒有這種類型的記錄）".into(),
+        _ => v.join("、"),
+    }
+}
 
 async fn trace(st: &Arc<AppState>, name: &str, qtype: u16) -> Value {
     let r = &st.resolver;
@@ -1811,6 +1958,7 @@ mod tests {
             "/api/cdn/explain",
             "/api/trace",
             "/api/filter/check",
+            "/api/filter/rules-check",
             "/api/cdn/domains",
             "/api/jobs",
             "/api/ddns",

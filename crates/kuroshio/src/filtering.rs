@@ -879,6 +879,8 @@ pub struct FilterService {
     custom_paths: Vec<PathBuf>,
     sources: Vec<ListSource>,
     custom: RwLock<Arc<Filter>>,
+    /// 自訂規則裡有要看裝置的（`$client`、`$ctag`，3.7.0）：回答時先看這個，沒有就不多花時間
+    device_rules: AtomicBool,
     lists: RwLock<Arc<Filter>>,
     custom_mtime: Mutex<Vec<Option<SystemTime>>>,
     validators: Mutex<Vec<Validators>>,
@@ -1105,6 +1107,7 @@ impl FilterService {
             custom_paths,
             sources,
             custom: RwLock::new(Arc::new(Filter::empty())),
+            device_rules: AtomicBool::new(false),
             lists: RwLock::new(Arc::new(Filter::empty())),
             validators: Mutex::new(vec![Validators::default(); n]),
             status: Mutex::new(json!({ "updatedAt": null, "errors": [] })),
@@ -1652,8 +1655,26 @@ impl FilterService {
         }
         let f = b.finish();
         info!("自訂規則已載入：{} 條", f.stats().custom);
+        if f.stats().skipped + f.stats().custom_dropped > 0 {
+            warn!(
+                "自訂規則有 {} 條寫錯或不支援、{} 條超過上限，沒有採用：設定頁「自訂規則」的「檢查規則」會列出是哪幾行",
+                f.stats().skipped,
+                f.stats().custom_dropped
+            );
+        }
+        self.device_rules.store(f.has_device_rules(), Ordering::Relaxed);
         *self.custom.write().unwrap() = Arc::new(f);
         true
+    }
+
+    /// 自訂規則檔的路徑（檢查規則用）
+    pub fn custom_paths(&self) -> &[PathBuf] {
+        &self.custom_paths
+    }
+
+    /// 自訂規則有用 MAC 指定裝置的（3.7.0）：要先取得裝置的 MAC 才比對得到
+    pub fn needs_mac(&self) -> bool {
+        self.custom.read().unwrap().needs_mac()
     }
 
     fn excluded(&self) -> Vec<bool> {
@@ -2746,16 +2767,13 @@ fn verdict(v: kuroshio_filter::Verdict<'_>, bypass: bool) -> Verdict {
         category: v.category.as_str(),
         rule: v.rule().into_owned(),
         bypass,
-        rewrite: None,
+        rewrite: v.rewrite,
     }
 }
 
-impl FilterCheck for FilterService {
-    fn check(&self, name: &str, qtype: u16) -> Option<Verdict> {
-        let custom = self.custom.read().unwrap().clone();
-        if let Some(v) = custom.check(name, qtype) {
-            return Some(verdict(v, false));
-        }
+impl FilterService {
+    /// 清單層的判定（自訂規則沒有命中時）
+    fn check_lists(&self, name: &str, qtype: u16) -> Option<Verdict> {
         let lists = self.lists.read().unwrap().clone();
         let v = lists.check(name, qtype)?;
         // 通訊類網域（推播）與內建一定通過的服務（3.5.0 F11：時間同步、連線偵測、憑證撤銷、系統更新、地震速報）：
@@ -2789,6 +2807,68 @@ impl FilterCheck for FilterService {
         }
         let bypass = v.list.and_then(|i| self.sources.get(i)).is_some_and(|s| s.bypass);
         Some(verdict(v, bypass))
+    }
+}
+
+/// 自訂規則檔檢查時最多讀多少（超過的部分不檢查，結果會註明）
+const CHECK_MAX_BYTES: u64 = 4 << 20;
+
+/// 逐行檢查自訂規則檔（3.7.0，`GET /api/filter/rules-check`）：哪一行寫錯、不支援、或不會生效，附白話原因。
+/// 讀的是磁碟上存好的內容，不改任何東西
+pub fn check_rules_files(paths: &[PathBuf], devices: Option<kuroshio_filter::Devices<'_>>) -> Value {
+    use std::io::Read;
+    let files: Vec<Value> = paths
+        .iter()
+        .map(|p| {
+            let mut buf = Vec::new();
+            let read = std::fs::File::open(p).and_then(|f| f.take(CHECK_MAX_BYTES + 1).read_to_end(&mut buf));
+            if let Err(e) = read {
+                return json!({ "file": p, "error": format!("讀不到：{e}"), "rules": 0, "errors": 0, "warnings": 0, "issues": [] });
+            }
+            let truncated = buf.len() as u64 > CHECK_MAX_BYTES;
+            if truncated {
+                buf.truncate(CHECK_MAX_BYTES as usize);
+            }
+            let r = kuroshio_filter::lint(&String::from_utf8_lossy(&buf), devices);
+            json!({
+                "file": p, "rules": r.rules, "errors": r.errors, "warnings": r.warnings, "truncated": truncated,
+                "issues": r.issues.iter().map(|i| json!({
+                    "line": i.line, "level": i.level.as_str(), "text": i.text, "message": i.message,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let sum = |k: &str| files.iter().filter_map(|f| f[k].as_u64()).sum::<u64>();
+    json!({ "rules": sum("rules"), "errors": sum("errors"), "warnings": sum("warnings"), "maxIssues": kuroshio_filter::MAX_ISSUES, "files": files })
+}
+
+impl FilterCheck for FilterService {
+    fn check(&self, name: &str, qtype: u16) -> Option<Verdict> {
+        let custom = self.custom.read().unwrap().clone();
+        if let Some(v) = custom.check(name, qtype) {
+            return Some(verdict(v, false));
+        }
+        self.check_lists(name, qtype)
+    }
+
+    fn check_client(&self, name: &str, qtype: u16, client: &kuroshio_filter::ClientRef<'_>) -> Option<Verdict> {
+        let custom = self.custom.read().unwrap().clone();
+        if let Some(v) = custom.check_client(name, qtype, client) {
+            return Some(verdict(v, false));
+        }
+        self.check_lists(name, qtype)
+    }
+
+    fn device_rules(&self) -> bool {
+        self.device_rules.load(Ordering::Relaxed)
+    }
+
+    fn check_target(&self, name: &str, qtype: u16, client: Option<&kuroshio_filter::ClientRef<'_>>) -> Option<Verdict> {
+        let custom = self.custom.read().unwrap().clone();
+        if let Some(v) = custom.check_target(name, qtype, client) {
+            return Some(verdict(v, false));
+        }
+        self.check_lists(name, qtype)
     }
 
     /// 對齊 2.x `filter.stats`（LuCI 狀態頁用 lists / custom），另外附上來源明細與記憶體
@@ -2840,6 +2920,8 @@ impl FilterCheck for FilterService {
             "byCategory": { "ads": ls.by_category.get(Category::Ads), "telemetry": ls.by_category.get(Category::Telemetry), "malware": ls.by_category.get(Category::Malware) },
             "customByCategory": { "custom": cs.custom_by_category.get(Category::Custom), "ads": cs.custom_by_category.get(Category::Ads), "telemetry": cs.custom_by_category.get(Category::Telemetry), "malware": cs.custom_by_category.get(Category::Malware) },
             "skipped": cs.skipped + ls.skipped,
+            // 自訂規則（3.7.0）：帶 $client 等修飾詞的、要看裝置的、寫錯或不支援的、超過上限沒採用的
+            "customRules": { "extra": cs.custom_extra, "device": cs.custom_device, "skipped": cs.skipped, "dropped": cs.custom_dropped },
             // 超過上限沒載入的複雜規則（不會默默丟掉：這裡與紀錄檔都看得到）
             "complex": cs.complex + ls.complex, "maxComplex": self.opts.max_complex,
             "complexDropped": ls.complex_dropped,

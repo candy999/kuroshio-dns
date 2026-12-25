@@ -442,6 +442,7 @@ function DESEC_ACTION(path, query) {
 }
 const API = { '/api/ddns/desec/signup': () => desec, '/api/access': ACCESS, '/api/community/status': COMMUNITY_STATUS, '/api/community/peers': () => community.peers, '/api/community/events': COMMUNITY_EVENTS, '/api/community/invite': INVITE, '/api/status': () => STATUS, '/api/interfaces': () => IFACES, '/api/paths': () => PATHS, '/api/ddns': DDNS,
     '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/domains': DOMAINS_API,
+    '/api/filter/rules-check': () => ({ rules: 2, errors: 1, warnings: 1, maxIssues: 200, files: [{ file: '/etc/kuroshio/custom-rules.txt', rules: 2, errors: 1, warnings: 1, truncated: false, issues: [{ line: 3, level: 'error', text: 'example.com##' + XSS, message: '這是隱藏網頁元素的規則，瀏覽器外掛才用得到，DNS 沒辦法套用' }, { line: 5, level: 'warn', text: '||*^', message: '這會擋掉每一台裝置的每一個網域（等於全部斷網）；只要擋某一台請加 $client=' }] }] }),
     '/api/filter/check': query => (/ads\./.test(new URLSearchParams(query || '').get('name') || '') ? { action: 'block', rule: '||ads.example.com^', cat: 'ads', tier: 'list' } : { action: 'none' }),
     '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80', 'www.example.com 300 IN TXT "' + XSS + '"'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };
 // 「出問題了」標記（3.6.8）：記在記憶體，新增、刪除照核心的回應格式

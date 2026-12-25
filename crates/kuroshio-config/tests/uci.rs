@@ -1249,3 +1249,20 @@ fn dot_doq_wan_port() {
     );
     assert_eq!(g(&load(&same, &env()), "listen.dot.publicPort"), &json!(0));
 }
+
+/// 3.7.0：擋掉時的回答方式
+#[test]
+fn filter_blocking_mode() {
+    let base = default_text();
+    let d = load(&base, &env());
+    assert_eq!(g(&d, "filter.blockingMode"), &json!("default"));
+    let text = base.replace(
+        "config filter 'filter'\n",
+        "config filter 'filter'\n\toption blocking_mode 'custom_ip'\n\toption blocking_ipv4 '192.168.1.2'\n\toption blocking_ipv6 ''\n",
+    );
+    assert_ne!(text, base);
+    let d = load(&text, &env());
+    assert_eq!(g(&d, "filter.blockingMode"), &json!("custom_ip"));
+    assert_eq!(g(&d, "filter.blockingIpv4"), &json!("192.168.1.2"));
+    assert_eq!(g(&d, "filter.blockingIpv6"), &json!(""));
+}

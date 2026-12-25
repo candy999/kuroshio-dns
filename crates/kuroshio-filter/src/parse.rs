@@ -11,7 +11,7 @@ pub(crate) struct DnsType {
 }
 
 impl DnsType {
-    fn parse(spec: &str) -> DnsType {
+    pub fn parse(spec: &str) -> DnsType {
         let mut d = DnsType {
             include: Vec::new(),
             exclude: Vec::new(),
@@ -30,6 +30,11 @@ impl DnsType {
             return false;
         }
         !self.exclude.iter().any(|t| &**t == qtype)
+    }
+
+    /// 有沒有提到 CNAME（查 CNAME 目標時，提到的才用 CNAME 這個類型比對）
+    pub fn mentions_cname(&self) -> bool {
+        self.include.iter().chain(&self.exclude).any(|t| &**t == "CNAME")
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -102,12 +107,12 @@ const RELAXABLE: [&str; 21] = [
 ];
 
 /// 化妝品 / 頁面規則：`/#[@?$%]?#|#@\$#|\$\$/`
-fn is_cosmetic(s: &str) -> bool {
+pub(crate) fn is_cosmetic(s: &str) -> bool {
     ["##", "#@#", "#?#", "#$#", "#%#", "#@$#", "$$"].iter().any(|p| s.contains(p))
 }
 
 /// hosts 格式：`^((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]*:[0-9a-fA-F:.]*)\s+([^\s#]+)`，回傳第二個群組
-fn hosts_domain(s: &str) -> Option<&str> {
+pub(crate) fn hosts_domain(s: &str) -> Option<&str> {
     let b = s.as_bytes();
     let ipv4_end = || -> Option<usize> {
         let mut i = 0;

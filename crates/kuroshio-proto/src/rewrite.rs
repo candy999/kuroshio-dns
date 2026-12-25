@@ -1,27 +1,9 @@
 //! 改寫後的答案（3.7.0）：自訂網域對應（`rewrites`）與自訂規則的 `$dnsrewrite` 共用。
 //!
-//! 只描述「要回什麼」與組回應；CNAME 目標要往下查的部分在主程式（`Resolver::answer_rewrite`）。
+//! 只描述「要回什麼」與組回應；CNAME 目標要往下查的部分在主程式（`Resolver::answer_rewrite_for`）。
 
+use crate::logic::negative_soa;
 use crate::message::{rtype, Message, RData, Record};
-
-/// 否定回答附的 SOA：讓裝置把「不存在」「沒有這種記錄」記 `ttl` 秒（RFC 2308），否則會一直重問
-pub fn negative_soa(owner: &str, ttl: u32) -> Record {
-    Record {
-        name: owner.to_string(),
-        rtype: rtype::SOA,
-        class: 1,
-        ttl,
-        data: RData::Soa {
-            mname: "kuroshio.invalid".into(),
-            rname: "nobody.invalid".into(),
-            serial: 1,
-            refresh: 3600,
-            retry: 1200,
-            expire: 604_800,
-            minimum: ttl,
-        },
-    }
-}
 
 /// 要回的答案
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
