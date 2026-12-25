@@ -75,7 +75,7 @@ return view.extend({
 
 		// IPv6 比較慢時先走 IPv4（3.7.0，預設開）
 		o = add(form.Flag, 'v6_slow_skip', _('IPv6 比較慢時先走 IPv4'),
-			_('黑潮認得的 CDN 網站，IPv4、IPv6 都有台灣節點，但 IPv6 明顯比較慢（或一半以上連不上）時，先不回 IPv6 的位址，讓裝置走 IPv4；手機、電腦有 IPv6 時會先走 IPv6，不這樣做會一直走比較差的那條。用每 30 分鐘一次的節點健檢判斷，連續兩次都慢才開始，IPv6 恢復後自動照常回，不會多發測試。偏好 IPv6 優先的話關掉。'));
+			_('同一個網站（不限 CDN）的 IPv6 明顯比 IPv4 慢，或 IPv6 連不上、IPv4 可以時，先不回 IPv6 的位址，讓裝置走 IPv4；手機、電腦有 IPv6 時會先走 IPv6，不這樣做會一直走比較慢的那條。用黑潮本來就會量的延遲判斷，不多發測試；IPv6 恢復後自動照常回，沒把握時也照常回。偏好 IPv6 優先，或家裡有只用 IPv6 的裝置時關掉。'));
 		o.default = common.def('cdn.v6SlowSkip') === false ? '0' : '1';
 		o.rmempty = false;
 

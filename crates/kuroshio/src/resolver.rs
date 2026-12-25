@@ -301,6 +301,9 @@ pub struct Resolver {
     errors: Mutex<(u64, Vec<(u64, String)>)>,
 }
 
+/// IPv4、IPv6 互比（3.7.0）只用這段時間內量到的延遲（答案最多快取 10 分鐘、量測也快取 10 分鐘）
+const V6_COMPARE_MAX_AGE: Duration = Duration::from_secs(1800);
+
 /// 區網 / 本機的用戶端（`version.kuroshio` 只回答這些）
 fn is_private_client(ip: IpAddr) -> bool {
     match ip.to_canonical() {
@@ -901,6 +904,20 @@ impl Resolver {
             };
             let res = cdn.apply_with(&mut r, qname, qtype, prefs);
             check = res.check;
+            // 這個網站的 IPv6 明顯比 IPv4 差（3.7.0，寫進快取時就比好了，這裡只讀旗標）：先不回 IPv6。
+            // 換成別的節點的不看（旗標比的是上游給的位址）；手動「不換」的照原樣
+            if e.v6_slow.load(Ordering::Relaxed)
+                && (qtype == rtype::AAAA || qtype == rtype::HTTPS)
+                && res.rewritten.is_none()
+                && !res.manual_off
+                && cdn.cfg.enabled
+                && prefs.v6_slow.unwrap_or(cdn.cfg.v6_slow_skip)
+                && kuroshio_cdn::twfirst::strip_v6(&mut r, qtype)
+            {
+                ttl = ttl.min(kuroshio_cdn::twfirst::TW_FIRST_TTL);
+                check = Check::V6Slow;
+                cdn.note_aaaa_slow();
+            }
             if let Some(cap) = res.ttl_cap {
                 ttl = ttl.min(cap.max(1));
             }
@@ -1231,6 +1248,10 @@ impl Resolver {
                 self.store(&key, &d.msg, d.class, d.source, &qname, false, note, baseline, d.chained)
             }
         };
+        // 在 notify 之前：這一筆自己就用得到
+        if !verbatim {
+            self.compare_v6(&qname, qtype, &e);
+        }
         self.notify(&key, &e, true);
         // 正常結束：notify 已經把鍵拿掉；之後同一個鍵可能已經有新的工作，不能再刪一次
         std::mem::forget(guard);
@@ -1399,7 +1420,8 @@ impl Resolver {
                 }
             }
             let baseline = baseline_of(cdn.as_deref(), qtype, &all);
-            me.store(&key, &d.msg, d.class, d.source, &qname, false, note, baseline, d.chained);
+            let e = me.store(&key, &d.msg, d.class, d.source, &qname, false, note, baseline, d.chained);
+            me.compare_v6(&qname, qtype, &e);
         });
     }
 
@@ -1651,6 +1673,47 @@ impl Resolver {
         }
         let note = format!("{:.0}ms/{}IP", order.first().map(|r| r.1.ms).unwrap_or(0.0), same.len());
         Some((msg, base.up.up.id.clone(), note))
+    }
+
+    /// 同一個網站的 IPv4、IPv6 互比（3.7.0，`cdn.v6SlowSkip`）：剛寫進快取的是 A、AAAA 或 HTTPS 時，把快取裡的另一邊拿來比，
+    /// 結果記在 AAAA（與 HTTPS）項目的旗標上。延遲用排序時（[`Resolver::merge_rank`]）量過的，**不另外測**：
+    /// 沒量過（例如只有一個位址、只問一台上游）就是不知道，照常回 IPv6。只在問過上游之後做，命中快取的路徑不會走到
+    fn compare_v6(&self, qname: &str, qtype: u16, e: &Entry) {
+        if !matches!(qtype, rtype::A | rtype::AAAA | rtype::HTTPS) || e.class != Class::Ok || e.chained {
+            return;
+        }
+        // 時間同步、連線偵測這類內建服務不動（同 CDN 改寫）
+        if self.steer_cdn().is_none_or(|c| !c.cfg.enabled) || kuroshio_net::comm::no_rewrite(qname) {
+            return;
+        }
+        let (v4, v6, https) = {
+            let c = self.cache.lock().unwrap();
+            let Some(v6) = c.peek(&Cache::key(rtype::AAAA, qname)) else {
+                return;
+            };
+            (c.peek(&Cache::key(rtype::A, qname)), v6, c.peek(&Cache::key(rtype::HTTPS, qname)))
+        };
+        let slow = v4.is_some_and(|v4| self.v6_slower(&v4, &v6));
+        v6.v6_slow.store(slow, Ordering::Relaxed);
+        if let Some(h) = https {
+            h.v6_slow.store(slow, Ordering::Relaxed);
+        }
+    }
+
+    /// 這兩筆答案（A、AAAA）的 IPv6 是不是明顯比較差；有任何一邊過期、沒量過、或是區網位址都當成不是
+    fn v6_slower(&self, v4: &Entry, v6: &Entry) -> bool {
+        let now = Instant::now();
+        let ips = |e: &Entry| -> Option<Vec<IpAddr>> {
+            if e.class != Class::Ok || e.chained || e.blocked.is_some() || e.remaining(now) <= 0.0 {
+                return None;
+            }
+            let l: Vec<IpAddr> = e.answers.iter().filter_map(logic::ip_of).collect();
+            (!l.is_empty() && !l.iter().any(|ip| is_private_client(*ip))).then_some(l)
+        };
+        let (Some(a), Some(b)) = (ips(v4), ips(v6)) else { return false };
+        let ms = |l: &[IpAddr]| self.iprank.best_recent(l, V6_COMPARE_MAX_AGE);
+        let (Some(a), Some(b)) = (ms(&a), ms(&b)) else { return false };
+        kuroshio_cdn::twfirst::site_v6_slow(a, b, self.iprank.v6_usable() == Some(true))
     }
 
     /// 寫入快取（含 CNAME 鏈過濾、TTL 計算）

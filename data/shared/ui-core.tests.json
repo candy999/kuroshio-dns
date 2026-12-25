@@ -14,6 +14,7 @@
     {"name":"換過、驗證過","args":["verified"],"expect":"CDN 換過，已驗證"},
     {"name":"沒換、驗證失敗","args":["failed"],"expect":"CDN 沒換，驗證失敗"},
     {"name":"代碼有連字號","args":["no-node"],"expect":"CDN 沒換，沒有更好的節點"},
+    {"name":"IPv6 比較慢（3.7.0）：不限 CDN，不加「CDN」","args":["v6-slow"],"expect":"IPv6 比較慢，先走 IPv4"},
     {"name":"沒有這個欄位（舊核心）","args":[null],"expect":""},
     {"name":"不認得的代碼（新核心配舊介面）","args":["future"],"expect":"CDN future"}
   ],

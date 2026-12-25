@@ -1276,6 +1276,87 @@ async fn chained_queries_carry_tw_first_setting() {
     );
 }
 
+/// 兩個 A、兩個 AAAA（HTTPS 帶 ipv6hint）：文件用 IP，延遲由測試直接放進量測快取
+fn dual_stack(name: &str, t: u16) -> (u16, Vec<Record>, u32) {
+    let v6 = |n: u16| std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n);
+    let rec = |rtype: u16, data: RData| Record {
+        name: name.into(),
+        rtype,
+        class: 1,
+        ttl: 300,
+        data,
+    };
+    let answers = match t {
+        1 => vec![a(name, 300, [192, 0, 2, 1]), a(name, 300, [192, 0, 2, 2])],
+        rtype::AAAA => vec![rec(t, RData::Aaaa(v6(1))), rec(t, RData::Aaaa(v6(2)))],
+        rtype::HTTPS => {
+            let mut d = vec![0, 1, 0, 0, 6, 0, 16];
+            d.extend_from_slice(&v6(1).octets());
+            vec![rec(t, RData::Raw(d))]
+        }
+        _ => vec![],
+    };
+    (0, answers, 0)
+}
+
+/// 3.7.0：同一個網站（不限 CDN）的 IPv6 明顯比 IPv4 慢 → 先不回 IPv6；差不多、沒量過、關掉、下游說不要 → 照常
+#[tokio::test]
+async fn slow_ipv6_is_skipped_per_site() {
+    use kuroshio::iprank::Latency;
+    // （IPv6 延遲，v6SlowSkip，要不要先不回）
+    for (tag, v6_ms, on, skip) in [
+        ("slow", 151.0, true, true),
+        ("near", 20.0, true, false),
+        ("off", 151.0, false, false),
+    ] {
+        let (up, _) = upstream(0, dual_stack).await;
+        let c = cfg(
+            &[up],
+            json!({ "resolver": { "rankIps": true, "fastPath": false }, "cdn": { "v6SlowSkip": on } }),
+        );
+        let r = kuroshio::app::build_resolver(&c).unwrap();
+        let cdn = recording_cdn(&r, &c, &format!("v6slow-{tag}"));
+        for n in 1..=2 {
+            r.iprank
+                .insert(format!("192.0.2.{n}").parse().unwrap(), Latency { ok: true, ms: 1.0 });
+            r.iprank
+                .insert(format!("2001:db8::{n}").parse().unwrap(), Latency { ok: true, ms: v6_ms });
+        }
+        let ask = |id: u16, t: u16| {
+            let r = r.clone();
+            async move { Message::parse(&r.handle(&q(id, "www.example.com", t), &CTX).await.unwrap()).unwrap() }
+        };
+        // AAAA 先問、A 還沒有答案：不知道，照常回
+        assert_eq!(ask(1, rtype::AAAA).await.answers.len(), 2, "{tag}");
+        assert_eq!(ask(2, 1).await.answers.len(), 2, "{tag}：IPv4 不受影響");
+        let m = ask(3, rtype::AAAA).await;
+        assert_eq!((m.rcode, m.answers.is_empty()), (0, skip), "{tag}：{:?}", m.answers);
+        let m = ask(4, rtype::HTTPS).await;
+        let RData::Raw(d) = &m.answers[0].data else { panic!() };
+        assert_eq!(kuroshio_cdn::svcb::hints(d).1.is_empty(), skip, "{tag}：HTTPS 的 ipv6hint");
+        assert_eq!(cdn.stats().aaaa_slow, if skip { 2 } else { 0 }, "{tag}");
+        if !skip {
+            continue;
+        }
+        assert!(m.answers[0].ttl <= 60, "最多 60 秒");
+        // 要 DNSSEC 記錄的查詢照原樣
+        let raw = q_ext(
+            5,
+            "www.example.com",
+            rtype::AAAA,
+            kuroshio_proto::message::FLAG_RD,
+            Some((1232, true)),
+        );
+        let m = Message::parse(&r.handle(&raw, &CTX).await.unwrap()).unwrap();
+        assert_eq!(m.answers.len(), 2);
+        // 串接的下游黑潮偏好 IPv6：照下游的
+        let mut m = Message::parse(&q(6, "www.example.com", rtype::AAAA)).unwrap();
+        m.opt.get_or_insert_with(Default::default).options = vec![(kuroshio_proto::message::opt_code::KUROSHIO_V6_SLOW, vec![0])];
+        let m = Message::parse(&r.handle(&m.encode(), &CTX).await.unwrap()).unwrap();
+        assert_eq!(m.answers.len(), 2);
+    }
+}
+
 // ---------------------------------------------------------------- 串接上游的 SERVFAIL／擋掉：下游自己再解析一次（3.4.3）
 
 fn servfail(_name: &str, _t: u16) -> (u16, Vec<Record>, u32) {

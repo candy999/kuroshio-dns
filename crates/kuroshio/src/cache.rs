@@ -7,7 +7,7 @@
 use kuroshio_proto::logic::Class;
 use kuroshio_proto::message::Record;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,9 @@ pub struct Entry {
     pub baseline: Option<kuroshio_cdn::Baseline>,
     /// 答案來自串接上游（上游黑潮，3.4.1）：回應時不做 CDN 改寫與背景驗證（上游已經做過）
     pub chained: bool,
+    /// 同一個網站的 IPv6 明顯比 IPv4 差（3.7.0）：AAAA 與 HTTPS 的項目才有意義。寫進快取時互比算好（`Resolver::compare_v6`），
+    /// 命中快取時只讀這個旗標
+    pub v6_slow: AtomicBool,
     pub stored_at: Instant,
     pub expires_at: Instant,
     /// 寫入時的 TTL（自適應預取用）
@@ -128,6 +131,7 @@ impl Entry {
             source,
             blocked: None,
             blocked_bypass: None,
+            v6_slow: AtomicBool::new(false),
             fast,
             ranked,
             baseline: None,

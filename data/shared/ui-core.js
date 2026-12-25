@@ -881,7 +881,7 @@
 	};
 
 	/** 查詢紀錄的 cdnCheck → 「CDN 換過，已驗證」（3.6.9）；沒有這個欄位是空字串，不認得的代碼照原樣寫 */
-	function qlogCheck(code) { return code ? 'CDN ' + (QCHECK[code] || code) : ''; }
+	function qlogCheck(code) { return code === 'v6-slow' ? 'IPv6 比較慢，先走 IPv4' : code ? 'CDN ' + (QCHECK[code] || code) : ''; }
 
 	/**
 	 * 查詢紀錄 → 一鍵複製給 AI 看的純文字（3.6.8）。d = /api/querylog 或 /api/querylog/mark 的回應（entries 新的在前）；
@@ -927,7 +927,7 @@
 			top[e.name] = (top[e.name] || 0) + n;
 			if (e.result === 'blocked') blocked[e.name] = (blocked[e.name] || 0) + n;
 			else if (e.rcode) { fail += n; var k = e.name + '（' + (RCODE[e.rcode] || 'rcode ' + e.rcode) + '）'; failed[k] = (failed[k] || 0) + n; }
-			if (e.original) swap += n;
+			if (e.original && e.cdnCheck !== 'v6-slow') swap += n;
 		});
 		var rank = function (o, max) {
 			return Object.keys(o).sort(function (a, b) { return o[b] - o[a] || (a < b ? -1 : a > b ? 1 : 0); }).slice(0, max)

@@ -93,6 +93,22 @@ impl IpRank {
         self.cache.lock().unwrap().get(&ip).map(|(l, _)| *l)
     }
 
+    /// 這些 IP 最近（`max_age` 內）量到的延遲裡最好的（3.7.0，IPv4、IPv6 互比用）：有任何一個沒量過或太舊就回 `None`
+    /// （不知道，不要猜）；全部連不上是無限大。只看快取、不測速
+    pub fn best_recent(&self, ips: &[IpAddr], max_age: Duration) -> Option<f64> {
+        let now = Instant::now();
+        let c = self.cache.lock().unwrap();
+        let mut best: Option<f64> = None;
+        for ip in ips {
+            let (l, at) = c.get(ip)?;
+            if now.duration_since(*at) > max_age {
+                return None;
+            }
+            best = Some(best.unwrap_or(f64::INFINITY).min(if l.ok { l.ms } else { f64::INFINITY }));
+        }
+        best
+    }
+
     /// 測速用的埠（預設 443）
     pub fn port(&self) -> u16 {
         self.port

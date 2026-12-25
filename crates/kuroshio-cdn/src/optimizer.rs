@@ -60,6 +60,8 @@ pub enum Check {
     Failed = 7,
     /// 沒換：沒有可用或更好的節點
     NoNode = 8,
+    /// IPv6 明顯比 IPv4 差，先不回 IPv6（3.7.0，`cdn.v6SlowSkip`；不限 CDN 的網站）
+    V6Slow = 9,
 }
 
 impl Check {
@@ -75,11 +77,12 @@ impl Check {
             Check::Pending => "pending",
             Check::Failed => "failed",
             Check::NoNode => "no-node",
+            Check::V6Slow => "v6-slow",
         }
     }
     pub fn from_u8(v: u8) -> Check {
         use Check::*;
-        [None, Verified, Ecs, Cross, Trial, Forced, Pending, Failed, NoNode]
+        [None, Verified, Ecs, Cross, Trial, Forced, Pending, Failed, NoNode, V6Slow]
             .get(v as usize)
             .copied()
             .unwrap_or(None)
@@ -101,6 +104,8 @@ pub struct ApplyResult {
     pub gain_ms: Option<f64>,
     /// 跟驗證的關係（查詢紀錄用，3.6.9）
     pub check: Check,
+    /// 這個網域手動設成「不換」：答案完全照原樣（3.7.0：逐一網站的「IPv6 比較慢」也不動）
+    pub manual_off: bool,
 }
 
 /// 驗證狀態
@@ -447,6 +452,7 @@ impl Cdn {
         let Some(entry) = st.db.get(name) else { return false };
         let policy = entry.policy();
         if policy == Policy::Never {
+            res.manual_off = true;
             res.tags.push("CDN-略過".into());
             return false;
         }
@@ -1195,23 +1201,12 @@ impl Cdn {
             // 規則 3、5：IPv4 也換不到台灣、或還在驗證 → 照常回，捨棄了也沒有好處
             V4::Trial | V4::NotTw => return,
         }
-        if qtype == rtype::AAAA {
-            msg.answers.retain(|a| a.rtype != rtype::AAAA);
-        } else {
-            for a in msg.answers.iter_mut().filter(|a| is_svcb(a)) {
-                if let RData::Raw(d) = &a.data {
-                    if !svcb::hints(d).1.is_empty() {
-                        if let Some(n) = svcb::rewrite(d, &Hint::Keep, &Hint::Remove) {
-                            a.data = RData::Raw(n);
-                        }
-                    }
-                }
-            }
-        }
+        crate::twfirst::strip_v6(msg, qtype);
         res.ttl_cap = Some(res.ttl_cap.map_or(TW_FIRST_TTL, |c| c.min(TW_FIRST_TTL)));
         if slow {
             res.tags.push(format!("{label}:IPv6 比較慢→不回 IPv6"));
-            st.stats.aaaa_slow = st.stats.aaaa_slow.saturating_add(1);
+            res.check = Check::V6Slow;
+            self.note_aaaa_slow();
             return;
         }
         res.tags.push(format!("{label}:積極台灣→不回 IPv6"));

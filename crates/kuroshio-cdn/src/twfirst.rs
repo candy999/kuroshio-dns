@@ -16,16 +16,20 @@
 //! 空答案照黑潮其他自己產生的空答案（`v6Policy = drop`、HTTPS 擋掉）的慣例不另外造 SOA：沒有 SOA 的否定回應
 //! RFC 2308 第 5 節說不該快取，裝置很快會再問；串接的下游黑潮把它當 60 秒的否定答案（`logic::negative_ttl`）。
 //!
-//! **IPv6 比較慢時先走 IPv4**（3.7.0，`cdn.v6SlowSkip`，預設開，跟上面分開的開關）：兩邊都是台灣節點，但這家 CDN 的
-//! IPv6 台灣節點明顯比 IPv4 差（[`v6_worse_reason`]）時，一樣先不回 IPv6。用同一輪健檢的量測，不另外發探測；
-//! 連續 [`V6_WORSE_ROUNDS`] 輪都差才開始、一輪不差就恢復（不確定時照常回 IPv6）。
+//! **IPv6 比較慢時先走 IPv4**（3.7.0，`cdn.v6SlowSkip`，預設開，跟上面分開的開關）有兩層，都只用既有的量測、不另外發探測：
+//! - 逐一網站（不限 CDN）：上游給的 IPv4、IPv6 本來就會測連線延遲來排序，寫進快取時互比（[`site_v6_slow`]；在主程式的 `resolver.rs`）。
+//! - 黑潮換上的台灣節點：兩邊都是台灣節點，但這家 CDN 的 IPv6 台灣節點明顯比 IPv4 差（[`v6_worse_reason`]），用健檢的量測，
+//!   連續 [`V6_WORSE_ROUNDS`] 輪都差才開始、一輪不差就恢復（不確定時照常回 IPv6）。
 
 use crate::cdn::{Cdn, State};
 use crate::db::Domain;
 use crate::providers::{self, PROVIDERS};
 use crate::reach::{slower_than, POP_BAD_RATE};
+use crate::svcb::{self, Hint};
 use crate::util::{now_ms, HOUR_MS};
 use crate::Cls;
+use kuroshio_proto::message::{rtype, RData};
+use kuroshio_proto::Message;
 use serde_json::{json, Value};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -157,6 +161,42 @@ pub fn v6_worse_reason(r4: Option<&FamRound>, r6: Option<&FamRound>) -> Option<V
         return Some(V6Worse::Loss);
     }
     slower_than(r6.median_ms?, m4).then_some(V6Worse::Slower)
+}
+
+/// 逐一網站互比時，IPv6 要多慢至少幾毫秒才算（3.7.0）：每個 IP 只連過一次，比節點池的中位數容易受抖動影響，門檻放寬
+pub const SITE_SLOW_MIN_MS: f64 = 30.0;
+
+/// 同一個網站的 IPv6 比 IPv4 差很多嗎（純函式，3.7.0；不限 CDN）。`v4`、`v6` 是兩邊最快的位址的連線延遲（毫秒，連不上是無限大）。
+/// IPv4 連不上 → 不判；IPv6 全部連不上 → 這台確定有 IPv6（`v6_usable`）才算（不然是這台自己沒有 IPv6，裝置可能有）
+pub fn site_v6_slow(v4: f64, v6: f64, v6_usable: bool) -> bool {
+    if !v4.is_finite() {
+        return false;
+    }
+    if !v6.is_finite() {
+        return v6_usable;
+    }
+    v6 - v4 >= SITE_SLOW_MIN_MS && slower_than(v6, v4)
+}
+
+/// 從回應拿掉 IPv6：AAAA 查詢拿掉 AAAA（CNAME 留著，就是 NODATA）、HTTPS 記錄拿掉 `ipv6hint`。回傳有沒有拿掉東西
+pub fn strip_v6(msg: &mut Message, qtype: u16) -> bool {
+    if qtype == rtype::AAAA {
+        let n = msg.answers.len();
+        msg.answers.retain(|a| a.rtype != rtype::AAAA);
+        return msg.answers.len() != n;
+    }
+    let mut any = false;
+    for a in msg.answers.iter_mut().filter(|a| a.rtype == rtype::HTTPS || a.rtype == rtype::SVCB) {
+        if let RData::Raw(d) = &a.data {
+            if !svcb::hints(d).1.is_empty() {
+                if let Some(n) = svcb::rewrite(d, &Hint::Keep, &Hint::Remove) {
+                    a.data = RData::Raw(n);
+                    any = true;
+                }
+            }
+        }
+    }
+    any
 }
 
 /// 「平常」的延遲：每小時一格（固定大小），記那一小時量到的最低中位數
@@ -664,6 +704,22 @@ mod tests {
         assert_eq!(w.round("cloudflare", 0, None, None, t + 4), Some(Busy::Empty));
         assert_eq!(w.get("cloudflare").unwrap().since, t + 4);
         assert!(w.get("gcore").is_none());
+    }
+
+    #[test]
+    fn site_v6_slow_rules() {
+        let inf = f64::INFINITY;
+        assert!(site_v6_slow(1.0, 151.0, true), "IPv4 1 毫秒、IPv6 151 毫秒");
+        assert!(site_v6_slow(5.0, 40.0, true));
+        assert!(!site_v6_slow(5.0, 30.0, true), "只差 25 毫秒：不動");
+        assert!(!site_v6_slow(100.0, 135.0, true), "兩邊都遠，比例不夠：不動");
+        assert!(!site_v6_slow(151.0, 1.0, true), "IPv6 比較快");
+        assert!(site_v6_slow(5.0, inf, true), "IPv6 連不上、IPv4 可以");
+        assert!(!site_v6_slow(5.0, inf, false), "這台自己沒有 IPv6：不知道裝置怎樣");
+        assert!(
+            !site_v6_slow(inf, 150.0, true) && !site_v6_slow(inf, inf, true),
+            "IPv4 連不上：不能拿掉 IPv6"
+        );
     }
 
     #[test]

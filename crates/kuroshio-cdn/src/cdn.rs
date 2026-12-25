@@ -134,7 +134,7 @@ pub struct Stats {
     pub aaaa_suppressed: u32,
     /// 同上，但 IPv4 台灣節點很塞（或剛開機還沒量過）、照常回 IPv6 的次數
     pub aaaa_kept_busy: u32,
-    /// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`）：兩邊都是台灣節點、IPv6 明顯比較差，先不回 IPv6 的次數
+    /// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`）：先不回 IPv6 的次數（計數在 `Cdn` 的原子計數器，讀的時候才填進來）
     pub aaaa_slow: u32,
 }
 
@@ -335,6 +335,8 @@ pub struct Cdn {
     pace_waited: AtomicU32,
     /// 內建服務不改寫的次數（3.5.0 F11 的 `essentialKept`；查詢路徑不拿狀態鎖）
     essential_kept: AtomicU32,
+    /// 「IPv6 比較慢，先不回」的次數（3.7.0）
+    aaaa_slow: AtomicU32,
     /// 背景工作開始與完成的累計（3.5.0 F12 的 `cdn.bg`：驗證、ECS、跨 CDN、延遲量測）
     bg_started: [AtomicU32; 4],
     bg_done: [AtomicU32; 4],
@@ -578,6 +580,7 @@ impl Cdn {
             pace_tick: AtomicU32::new(0),
             pace_waited: AtomicU32::new(0),
             essential_kept: AtomicU32::new(0),
+            aaaa_slow: AtomicU32::new(0),
             tw_flags: Default::default(),
             bg_started: Default::default(),
             bg_done: Default::default(),
@@ -2103,10 +2106,15 @@ impl Cdn {
     fn stats_of(&self, st: &State) -> Stats {
         let mut s = st.stats;
         s.essential_kept = self.essential_kept.load(Ordering::Relaxed);
+        s.aaaa_slow = self.aaaa_slow.load(Ordering::Relaxed);
         s
     }
 
     /// 3.5.0 F11：內建服務照原本的答案回（`apply()` 在已經判斷是 CDN 之後呼叫；不配置、沒有鎖）
+    pub fn note_aaaa_slow(&self) {
+        self.aaaa_slow.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn note_essential_kept(&self) {
         self.essential_kept.fetch_add(1, Ordering::Relaxed);
     }

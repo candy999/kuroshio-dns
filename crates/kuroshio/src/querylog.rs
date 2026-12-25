@@ -302,9 +302,10 @@ impl Item<'_> {
         }
         rec.n_ans = total.min(u8::MAX as usize) as u8;
         // CDN 換過：原答案的第一個 IP 不在回給用戶端的答案裡
+        // （3.7.0：IPv6 比較慢、先不回 IPv6 的是空答案，也記原本的 IPv6）
         if let Some(o) = self.original.iter().find_map(rec_addr) {
             let kept = self.answers.iter().filter_map(rec_addr).any(|a| a == o);
-            if total > 0 && !kept {
+            if !kept && (total > 0 || self.check == Check::V6Slow) {
                 rec.flags |= F_SWAP;
                 if put_ip(&mut rec.orig, o) {
                     rec.flags |= F_ORIG6;
@@ -527,7 +528,7 @@ impl Filter {
         }
         match self.result.as_deref() {
             None | Some("") | Some("all") => true,
-            Some("swap") => r.flags & F_SWAP != 0,
+            Some("swap") => r.flags & F_SWAP != 0 && r.check != Check::V6Slow as u8,
             Some("fail") => r.rcode != 0 && r.kind != Kind::Blocked as u8,
             Some(k) => Kind::from_u8(r.kind).name() == k,
         }
@@ -1268,6 +1269,45 @@ mod tests {
         // 原答案有出現 → 沒換
         push_ans(&q, 110, "b.example.com", ip(2), Kind::Miss, &[a(1)], &[a(1)]);
         assert!(all(&q, 110)[0].get("original").is_none());
+        // 空答案：一般的不記原答案；「IPv6 比較慢，先不回」的記（3.7.0），但不算 CDN 換過
+        for (name, check, want) in [
+            ("c.example.com", Check::None, None),
+            ("d.example.com", Check::V6Slow, Some("2001:db8::9")),
+        ] {
+            let orig = [Record {
+                name: name.into(),
+                rtype: 28,
+                class: 1,
+                ttl: 60,
+                data: RData::Aaaa("2001:db8::9".parse().unwrap()),
+            }];
+            q.push(
+                110,
+                &Item {
+                    name,
+                    qtype: 28,
+                    client: ip(2),
+                    kind: Kind::Hit,
+                    rcode: 0,
+                    ms: 1.0,
+                    source: "",
+                    detail: "",
+                    answers: &[],
+                    original: &orig,
+                    check,
+                },
+            );
+            assert_eq!(all(&q, 110)[0].get("original").and_then(Value::as_str), want);
+        }
+        let swapped = q.read(
+            110,
+            Filter {
+                limit: READ_MAX,
+                result: Some("swap".into()),
+                ..Default::default()
+            },
+        );
+        assert!(swapped["entries"].as_array().unwrap().iter().all(|e| e["name"] != "d.example.com"));
         // IPv6 答案
         let v6 = [Record::aaaa("v6.example.com", 60, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2))];
         push_ans(&q, 120, "v6.example.com", ip(2), Kind::Miss, &v6, &[]);
