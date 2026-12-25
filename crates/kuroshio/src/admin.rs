@@ -1060,7 +1060,12 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 "stale": r.stats.stale_rates(),
                 // 3.5.3：公開頁（對外開放、詳細頁的網址；對外開放時預設路徑換成隨機路徑）。公開頁關著是 null
                 "site": r.site.get().map(|s| s.status_json()),
+                // 3.7.0：裝置清單、看不看得到個別裝置（`visibility`）
+                "clients": r.clients.get().map(|c| c.status_json()),
             });
+            if let Some(c) = r.clients.get() {
+                c.annotate(out.pointer_mut("/stats/topClients"), "name", "device");
+            }
             if lite {
                 if let Some(o) = out.as_object_mut() {
                     o.remove("perf");
@@ -1089,7 +1094,24 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
         "/api/chain" => ok(crate::chain::client::api_json()),
         // 查詢紀錄（3.5.0／3.6.8）：只在記憶體。`limit` 最多 5,000；`name`（包含這段）、`client`、`since`／`until`（毫秒）、
         // `result`（hit／miss／blocked／stale／swap／fail）可以篩選；`total` 是符合條件的總筆數
-        "/api/querylog" => ok(r.querylog.read(crate::querylog::now(), qlog_filter(q, 200))),
+        "/api/querylog" => {
+            let mut v = r.querylog.read(crate::querylog::now(), qlog_filter(q, 200));
+            if let Some(c) = r.clients.get() {
+                c.annotate(v.get_mut("entries"), "client", "device");
+            }
+            ok(v)
+        }
+        // 裝置清單（3.7.0）：狀態，以及今天查詢過的來源（IP、次數、MAC、DHCP 主機名稱、已經在清單裡的名稱）
+        "/api/clients" => match r.clients.get().cloned() {
+            Some(c) => {
+                let top = r.stats.top_clients(100);
+                match tokio::task::spawn_blocking(move || c.api_json(top)).await {
+                    Ok(v) => ok(v),
+                    Err(_) => bad("讀取失敗", 500),
+                }
+            }
+            None => ok(json!({ "configured": 0, "recent": [] })),
+        },
         // 暫時開啟 minutes 分鐘（1～60，預設 10）；minutes=0 關閉暫時開啟
         "/api/querylog/enable" => {
             let now = crate::querylog::now();
@@ -1111,7 +1133,12 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
         "/api/querylog/marks" => ok(r.querylog.marks(crate::querylog::now())),
         "/api/querylog/mark" => match q.get("id").and_then(|v| v.parse().ok()) {
             Some(id) => match r.querylog.mark_read(crate::querylog::now(), id, qlog_filter(q, 200)) {
-                Some(v) => ok(v),
+                Some(mut v) => {
+                    if let Some(c) = r.clients.get() {
+                        c.annotate(v.get_mut("entries"), "client", "device");
+                    }
+                    ok(v)
+                }
                 None => bad("找不到這個標記（可能已經到期刪除）", 404),
             },
             None => bad("缺少 id", 400),

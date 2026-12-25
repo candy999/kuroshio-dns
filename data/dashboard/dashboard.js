@@ -1260,7 +1260,7 @@
         if (sec.topDom) {
           table(sec.topDom, s.stats.topDomains || [], [{ h: '網域', v: r => r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
           table(sec.topBlk, s.stats.topBlocked || [], [{ h: '網域', v: r => r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
-          table(sec.topCli, s.stats.topClients || [], [{ h: '用戶端', v: r => r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
+          table(sec.topCli, s.stats.topClients || [], [{ h: '用戶端', v: r => r.device ? r.device + '（' + r.name + '）' : r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
         }
         const f = s.filter;
         if (f && sec.filterTable) table(sec.filterTable, [{ name: '自訂過濾規則.txt', category: 'custom', lines: f.custom, updated: f.loadedAt || f.updatedAt, url: '' }, ...(f.sources || []).map(x => ({ ...x, lines: x.lines ?? x.rules, updated: x.updated || f.updatedAt }))], [

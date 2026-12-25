@@ -191,6 +191,14 @@
     {"name":"沒有資料","args":[null],"expect":""},
     {"name":"翻譯函式","args":[{"servfail":1},"bracket"],"expect":"[SERVFAIL 1]"}
   ],
+  "clientsView": [
+    { "name": "舊版核心", "args": [null], "expect": null },
+    { "name": "看得到", "args": [{ "configured": 2, "problems": [], "mac": { "supported": true }, "visibility": { "state": "ok", "text": "" } }], "expect": { "text": "看得到個別裝置的位址。", "warn": false, "status": false, "problems": [], "mac": "" } },
+    { "name": "只有一台在用、沒設定裝置：狀態頁不寫", "args": [{ "configured": 0, "mac": { "supported": false }, "visibility": { "state": "maybe", "text": "全部來自這台" } }, "bracket"], "expect": { "text": "[全部來自這台]", "warn": false, "status": false, "problems": [], "mac": "[這個系統還不支援用 MAC 認裝置，請填 IP 或網段。]" } },
+    { "name": "有設定裝置：可能看不到也寫", "args": [{ "configured": 1, "problems": ["第 2 台：沒有名稱，這一台略過"], "visibility": { "state": "maybe", "text": "全部來自這台" } }], "expect": { "text": "全部來自這台", "warn": false, "status": true, "problems": ["第 2 台：沒有名稱，這一台略過"], "mac": "" } },
+    { "name": "確定看不到", "args": [{ "configured": 1, "visibility": { "state": "hidden", "text": "看不到" } }], "expect": { "text": "看不到", "warn": true, "status": true, "problems": [], "mac": "" } },
+    { "name": "查詢太少", "args": [{ "configured": 0, "visibility": { "state": "unknown", "text": "" } }], "expect": { "text": "查詢還太少，還看不出能不能分辨個別裝置。", "warn": false, "status": false, "problems": [], "mac": "" } }
+  ],
   "paceView": [
     {"name":"舊版沒有 pace","args":[null],"expect":null},
     {"name":"骨架的空物件","args":[{}],"expect":null},

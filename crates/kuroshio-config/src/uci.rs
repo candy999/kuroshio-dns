@@ -19,6 +19,8 @@ pub struct Env {
     pub lan4: String,
     /// 區網 ULA
     pub ula: String,
+    /// dnsmasq 有沒有附上裝置資訊（takeover.sh 決定）：`1` = 有；`off`／`other-dns`／`unsupported` = 沒有附上的原因
+    pub client_info: String,
 }
 
 impl Env {
@@ -29,6 +31,7 @@ impl Env {
             etc: if etc.is_empty() { "/etc/kuroshio".into() } else { etc },
             lan4: v("KUROSHIO_LAN_IP4"),
             ula: v("KUROSHIO_LAN_ULA"),
+            client_info: v("KUROSHIO_CLIENT_INFO"),
         }
     }
 }
@@ -458,6 +461,14 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     if has("main", "allow_from") {
         plain["allowFrom"] = json!(list(vals["main"].get("allow_from")));
     }
+    // dnsmasq 在前面：它有附上裝置資訊（而且會拿掉裝置自己帶的）才相信；沒有附上時把原因帶給介面（3.7.0）
+    if mode == "dnsmasq-upstream" {
+        match env.client_info.as_str() {
+            "" => {}
+            "1" => plain["clientInfo"] = json!(true),
+            why => plain["clientInfoNote"] = json!(why),
+        }
+    }
     listen.insert("plain".into(), plain);
     listen.insert("ddr".into(), json!(flag("main", "ddr", false)));
     out.insert("listen".into(), Value::Object(listen));
@@ -599,6 +610,18 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         filter.insert("lists".into(), Value::Array(ls));
     }
     out.insert("filter".into(), Value::Object(filter));
+
+    // 裝置清單（3.7.0）：格式的檢查在主程式（寫錯的那一筆略過並說明）
+    let clients: Vec<Value> = of_type("client")
+        .iter()
+        .map(|c| {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+            json!({ "name": name, "ids": list(c.get("id")), "tags": list(c.get("tag")) })
+        })
+        .collect();
+    if !clients.is_empty() {
+        out.insert("clients".into(), Value::Array(clients));
+    }
 
     // ---------------- CDN ----------------
     let mut cdn = Map::new();

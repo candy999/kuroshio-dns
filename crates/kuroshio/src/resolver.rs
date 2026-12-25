@@ -680,6 +680,11 @@ impl Resolver {
             Some(c) => c.identify(ctx, &query),
             None => crate::clients::Who::ip_only(ctx.client),
         };
+        // 統計、「有沒有在用」、查詢紀錄用認出來的裝置；安全判斷（存取控制、串接的身分與豁免）用 `ctx.client`
+        let dev = Ctx {
+            proto: ctx.proto,
+            client: who.ip,
+        };
         // 自訂網域對應（3.7.0）：先於本機轉發、特殊用途網域、過濾、快取
         if let Some(rw) = self.rewrites.get().filter(|_| qclass == 1).and_then(|t| t.lookup(&qname)) {
             self.stats.count(StatKind::Local);
@@ -688,7 +693,9 @@ impl Resolver {
         if let Some(l) = &self.local {
             if l.matches(&qname) {
                 self.stats.count(StatKind::Local);
-                return match l.up.exchange(buf, self.params.timeout).await {
+                // 前面的 dnsmasq 附上的裝置 IP、MAC（或裝置自己帶的 ECS）不往外轉（3.7.0）
+                let clean = logic::without_client_info(&query).map(|m| m.encode());
+                return match l.up.exchange(clean.as_deref().unwrap_or(buf), self.params.timeout).await {
                     Ok(r) => Some((Out::Raw(r), false)),
                     Err(_) => msg(logic::servfail(&query)),
                 };
@@ -702,9 +709,9 @@ impl Resolver {
                 return msg(special_use_response(&query, kind));
             }
         }
-        self.stats.query(&qname, ctx.client);
+        self.stats.query(&qname, who.ip);
         if let Some(p) = self.presence.get() {
-            p.record(ctx.proto, ctx.client, &qname);
+            p.record(ctx.proto, who.ip, &qname);
         }
 
         // 1. 過濾
@@ -715,14 +722,14 @@ impl Resolver {
             // 串接模式（3.4.0）：只有「繞過防護」清單擋的、而且來源是登記了這個名稱的下游黑潮時不擋（照一般查詢往下走）
             if v.block && !(v.bypass && self.bypass_exempt(ctx.client, &qname)) && !self.temp_allowed(&qname) {
                 self.stats.blocked(v.category);
-                self.stats.blocked_name(&qname, ctx.client, v.category);
+                self.stats.blocked_name(&qname, who.ip, v.category);
                 let code = if v.category == "malware" { ede::BLOCKED } else { ede::FILTERED };
                 debug!("{} {qname} 攔截（{}）{}", ctx.proto, v.category, v.rule);
                 let out = logic::blocked_response(&query, self.params.blocked_ttl, code, &format!("{}：{}", v.category, v.rule));
                 self.qlog(
                     &qname,
                     qtype,
-                    ctx,
+                    &dev,
                     crate::querylog::Kind::Blocked,
                     &out,
                     t0,
@@ -736,7 +743,7 @@ impl Resolver {
         }
 
         if qtype == rtype::A {
-            self.stats.site(&qname, ctx.client);
+            self.stats.site(&qname, who.ip);
         }
 
         // 2. 快取（鍵含類別與 DO / CD：要 DNSSEC 記錄的查詢不能拿沒有簽章的快取，反過來也一樣）
@@ -774,7 +781,7 @@ impl Resolver {
                 }
                 if let Some(cat) = self.entry_blocked(&e, Some(ctx.client)) {
                     self.stats.blocked(cat);
-                    self.stats.blocked_name(&qname, ctx.client, cat);
+                    self.stats.blocked_name(&qname, who.ip, cat);
                 }
                 let (out, check) = self.serve(&query, &e, if stale { Some(10) } else { None }, Some(ctx.client));
                 self.stats.hit(t0.elapsed().as_secs_f64() * 1000.0);
@@ -783,7 +790,7 @@ impl Resolver {
                 } else {
                     crate::querylog::Kind::Hit
                 };
-                self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers, check);
+                self.qlog(&qname, qtype, &dev, k, &out, t0, &e.source, "", &e.answers, check);
                 return msg(out);
             }
         }
@@ -800,7 +807,7 @@ impl Resolver {
         }
         if let Some(cat) = self.entry_blocked(&e, Some(ctx.client)) {
             self.stats.blocked(cat);
-            self.stats.blocked_name(&qname, ctx.client, cat);
+            self.stats.blocked_name(&qname, who.ip, cat);
         }
         if e.class == Class::ServFail {
             // 快取已經交給下一輪、這一輪正在結束（重新載入）：問上游的工作可能是因為執行環境關閉才失敗的，
@@ -817,7 +824,7 @@ impl Resolver {
         } else {
             crate::querylog::Kind::Miss
         };
-        self.qlog(&qname, qtype, ctx, k, &out, t0, &e.source, "", &e.answers, check);
+        self.qlog(&qname, qtype, &dev, k, &out, t0, &e.source, "", &e.answers, check);
         msg(out)
     }
 

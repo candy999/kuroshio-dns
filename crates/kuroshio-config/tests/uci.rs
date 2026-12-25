@@ -119,6 +119,7 @@ fn takeover_modes() {
         etc: "/etc/kuroshio".into(),
         lan4: "10.0.0.1".into(),
         ula: "fd00::1".into(),
+        ..Default::default()
     };
     let h = load(
         &default_text().replace("option redirect 'dnsmasq-upstream'", "option redirect 'hijack'"),
@@ -1217,4 +1218,41 @@ fn dot_doq_wan_port() {
         "config dot 'dot'\n\toption enabled '1'\n\toption wan_port '853'",
     );
     assert_eq!(g(&load(&same, &env()), "listen.dot.publicPort"), &json!(0));
+}
+
+/// 裝置清單（3.7.0）
+#[test]
+fn uci_clients() {
+    let text = default_text()
+        + "\nconfig client\n\toption name '客廳電視'\n\tlist id '192.168.1.50'\n\tlist id 'aa:bb:cc:dd:ee:ff'\n\tlist tag 'device_tv'\n\
+           \nconfig client\n\toption name '手機'\n\toption id '192.168.1.64/28'\n";
+    let c = load(&text, &env());
+    assert_eq!(
+        c["clients"],
+        json!([
+            { "name": "客廳電視", "ids": ["192.168.1.50", "aa:bb:cc:dd:ee:ff"], "tags": ["device_tv"] },
+            { "name": "手機", "ids": ["192.168.1.64/28"], "tags": [] },
+        ])
+    );
+    assert_eq!(load(&default_text(), &env())["clients"], json!([]));
+}
+
+/// dnsmasq 附上的裝置資訊：接管腳本說有附上（同時會拿掉裝置自己帶的）才相信，其他模式一律不信
+#[test]
+fn client_info_follows_the_takeover_script() {
+    let e = |v: &str| Env {
+        client_info: v.into(),
+        ..env()
+    };
+    let plain = |text: &str, v: &str| load(text, &e(v))["listen"]["plain"].clone();
+    let text = default_text();
+    assert_eq!(plain(&text, "")["clientInfo"], false);
+    assert_eq!(plain(&text, "1")["clientInfo"], true);
+    for why in ["off", "other-dns", "unsupported"] {
+        let p = plain(&text, why);
+        assert_eq!((p["clientInfo"].clone(), p["clientInfoNote"].clone()), (json!(false), json!(why)));
+    }
+    let redirect = text.replace("option redirect 'dnsmasq-upstream'", "option redirect 'redirect'");
+    let p = plain(&redirect, "1");
+    assert_eq!((p["clientInfo"].clone(), p.get("clientInfoNote")), (json!(false), None));
 }

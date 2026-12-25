@@ -79,7 +79,7 @@ call)
 	api)
 		read_input
 		case "$P_PATH" in
-		/api/status|/api/access|/api/sysinfo|/api/upstreams|/api/benchmark|/api/cdn/pools|/api/cdn/v6nodes|/api/cdn/summary|/api/cdn/domains|/api/jobs|/api/trace|/api/filter/check|/api/routing|/api/ddns|/api/paths|/api/interfaces) ;;
+		/api/status|/api/access|/api/sysinfo|/api/upstreams|/api/benchmark|/api/cdn/pools|/api/cdn/v6nodes|/api/cdn/summary|/api/cdn/domains|/api/jobs|/api/trace|/api/filter/check|/api/routing|/api/ddns|/api/paths|/api/interfaces|/api/clients) ;;
 		/api/dashboard) ;;
 		/api/chain|/api/cdn/domain|/api/cdn/cross|/api/cdn/explain|/api/querylog) ;;
 		/api/querylog/marks|/api/querylog/mark|/api/filter/allow-temp|/api/debug/keys) ;;

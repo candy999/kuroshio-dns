@@ -444,6 +444,12 @@ const API = { '/api/ddns/desec/signup': () => desec, '/api/access': ACCESS, '/ap
     '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/domains': DOMAINS_API,
     '/api/filter/check': query => (/ads\./.test(new URLSearchParams(query || '').get('name') || '') ? { action: 'block', rule: '||ads.example.com^', cat: 'ads', tier: 'list' } : { action: 'none' }),
     '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80', 'www.example.com 300 IN TXT "' + XSS + '"'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };
+// 裝置（3.7.0）：看不到個別裝置的提示、最近查詢過的來源
+STATUS.clients = { configured: 1, max: 256, problems: ['第 2 台：名稱「' + XSS + '」重複，這一台略過'], clientInfo: false, mac: { supported: true, active: false, entries: 0 },
+    visibility: { state: 'hidden', reason: 'dnsmasq-other-dns', source: null, text: '目前看不到個別裝置：dnsmasq 在黑潮前面，而且還設了別的 DNS 伺服器。' } };
+API['/api/clients'] = () => Object.assign({}, STATUS.clients, { recent: [
+    { ip: '192.168.1.50', count: 1200, mac: 'aa:bb:cc:dd:ee:ff', host: 'tv', name: null },
+    { ip: '192.168.1.51', count: 30, mac: null, host: XSS, name: null }] });
 // 「出問題了」標記（3.6.8）：記在記憶體，新增、刪除照核心的回應格式
 const MARKS = [];
 let markId = 0;

@@ -1238,6 +1238,14 @@ impl Stats {
         self.with(|i| i.hist.stale_window(3))
     }
 
+    /// 今天查詢最多的來源（3.7.0；設定頁挑裝置用）
+    pub fn top_clients(&self, n: usize) -> Vec<(IpAddr, u64)> {
+        let mut v: Vec<(IpAddr, u64)> = self.with(|i| i.top_clients.iter().map(|(k, c)| (*k, *c)).collect());
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+
     /// 對齊 2.x `/api/status` 的 `stats`（`today` 的欄位維持不變，LuCI 會讀）
     pub fn summary(&self) -> Value {
         let (d, dom, blk, cli) = self.with(|i| {

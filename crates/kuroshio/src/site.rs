@@ -1599,7 +1599,14 @@ pub fn mask_clients(body: &mut Value) {
             if let Some(name) = c.get("name").and_then(Value::as_str).map(mask_ip) {
                 c["name"] = json!(name);
             }
+            // 裝置名稱、裝置清單的狀態（含位址）只給管理介面（3.7.0）
+            if let Some(o) = c.as_object_mut() {
+                o.remove("device");
+            }
         }
+    }
+    if let Some(o) = body.as_object_mut() {
+        o.remove("clients");
     }
 }
 
@@ -1649,9 +1656,13 @@ mod tests {
         assert_eq!(mask_ip("192.168.1.23"), "192.168.x.x");
         assert_eq!(mask_ip("2001:db8:1::5"), "2001:db8:…");
         assert_eq!(mask_ip("nonsense"), "…");
-        let mut v = json!({ "stats": { "topClients": [{ "name": "10.1.2.3", "count": 5 }] } });
+        let mut v = json!({
+            "stats": { "topClients": [{ "name": "10.1.2.3", "count": 5, "device": "客廳電視" }] },
+            "clients": { "visibility": { "source": "192.168.1.2" } },
+        });
         mask_clients(&mut v);
         assert_eq!(v["stats"]["topClients"][0], json!({ "name": "10.1.x.x", "count": 5 }));
+        assert!(v.get("clients").is_none());
     }
 
     #[test]

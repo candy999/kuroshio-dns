@@ -47,11 +47,14 @@ start_service() {
 	. "$LIBEXEC/lan.sh"
 	lan4=$(lan_ip4)
 	ula=$(lan_ula6)
+	# dnsmasq 有沒有附上裝置的 IP／MAC（takeover.sh 剛寫的；1 = 有，其他是沒有附上的原因）
+	local client_info
+	client_info=$(sed -n 's/^client_info=//p' "$ETC/.applied" 2>/dev/null)
 
 	procd_open_instance kuroshio
 	procd_set_param command "$BIN" run --uci
 	procd_set_param env KUROSHIO_UCI_JSON="$RUN/uci.json" KUROSHIO_ETC="$ETC" KUROSHIO_SHARE="$SHARE" \
-		KUROSHIO_LAN_IP4="$lan4" KUROSHIO_LAN_ULA="$ula" KUROSHIO_ACCESS_HOOK="$LIBEXEC/access.sh" NO_COLOR=1
+		KUROSHIO_LAN_IP4="$lan4" KUROSHIO_LAN_ULA="$ula" KUROSHIO_CLIENT_INFO="$client_info" KUROSHIO_ACCESS_HOOK="$LIBEXEC/access.sh" NO_COLOR=1
 	# 背景工作（網段掃描）同時開很多連線
 	procd_set_param limits nofile="65535 65535"
 	# 當掉立刻重新啟動（DNS 停了等於斷網）：1 秒後重啟、永不放棄（第三個參數 0 = 不限次數）。

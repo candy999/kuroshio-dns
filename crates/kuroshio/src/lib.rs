@@ -36,6 +36,7 @@ pub mod logring;
 pub mod manifest;
 pub mod memgov;
 pub mod memplan;
+pub mod neigh;
 pub mod netif;
 pub mod observe;
 pub mod pathcheck;

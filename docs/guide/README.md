@@ -21,6 +21,7 @@
 | [自動挑上游](upstreams.md) | 每日評測、預設名單與分級、惡意網站探測、汙染判斷、執行時的並行與暫停 |
 | [路徑檢查](path-check.md) | 一般 DNS 被接走、「不存在」被改寫、協定被擋、TLS 攔截 |
 | [串接模式](chain.md) | 兩台黑潮前後接著：自動認出、共用結果、直系血親 |
+| [裝置](clients.md) | 裝置清單、標籤、MAC；看不看得到個別裝置、前面有 dnsmasq 或 AdGuard Home 時怎麼辦 |
 | [過濾](filtering.md) | 訂閱清單、自訂規則、內建一定通過的服務 |
 | [快取與本機回答](cache.md) | 快取上限、預熱、斷線回舊資料、特殊用途網域 |
 | [加密 DNS 與現代協議](protocols.md) | DoT / DoH / DoQ / DoH3、DDR / DNR、任何埠號、過載保護 |

@@ -403,6 +403,35 @@ if (common.build !== BUILD) (function() {
 		ui.addNotification(null, E('p', {}, _('瀏覽器還在用舊版黑潮 DNS 的介面檔案（快取），部分功能可能沒有反應。請清除這個網站的瀏覽資料，或改用無痕視窗開啟。')), 'warning');
 })();
 
+// 裝置標籤（3.7.0）：沿用 AdGuard Home 的名稱
+var CLIENT_TAGS = ['device_audio', 'device_camera', 'device_gameconsole', 'device_laptop', 'device_nas', 'device_pc', 'device_phone', 'device_printer', 'device_tablet', 'device_tv', 'device_other', 'os_android', 'os_ios', 'os_linux', 'os_macos', 'os_windows', 'os_other', 'user_admin', 'user_regular', 'user_child'];
+
+/** 從今天查詢過的來源挑一台加進裝置清單（還沒有儲存） */
+function pickClient(m) {
+	return common.fetch('/api/clients').then(function(d) {
+		var v = d ? common.clientsView(d) : null;
+		var add = function(x) {
+			var used = uci.sections('kuroshio', 'client'), base = x.host || _('裝置 %s').format(x.ip.replace(/^.*[.:]/, '')), name = base;
+			for (var n = 2; used.some(function(c) { return c.name === name; }); n++) name = base + ' ' + n;
+			var sid = uci.add('kuroshio', 'client');
+			uci.set('kuroshio', sid, 'name', name);
+			uci.set('kuroshio', sid, 'id', x.mac ? [x.ip, x.mac] : [x.ip]);
+			ui.hideModal();
+			return m.save(null, true);
+		};
+		var rows = [].concat((d && d.recent) || []).map(function(x) {
+			return [x.ip, x.mac || '-', x.name || x.host || '-', fmtNumber(x.count), x.name ? common.badge(_('已在清單'), 'ok') :
+				T('button', { 'class': 'btn cbi-button cbi-button-add', 'data-ip': x.ip, 'click': function(ev) { ev.preventDefault(); add(x); } }, _('加入'))];
+		});
+		ui.showModal(_('從查詢過的來源加入'), [
+			v && v.text ? T('p', {}, v.text) : '',
+			common.scroll(common.table([_('IP'), _('MAC'), _('名稱'), _('查詢'), ''], rows, d ? _('今天還沒有其他裝置來查詢') : _('服務沒有執行，無法讀取。'))),
+			E('div', { 'class': 'right' }, T('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, _('關閉')))
+		]);
+	});
+}
+function fmtNumber(n) { return Number(n || 0).toLocaleString('zh-TW'); }
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -528,6 +557,44 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 		common.panel(s, '_dnr_status', _('DNR 目前狀態'), function() { return dnrPanel(paths, dnr); });
+
+		o = s.option(form.Flag, 'client_info', _('dnsmasq 附上裝置資訊'),
+			_('dnsmasq 在前面時，黑潮只看得到 dnsmasq。打開後 dnsmasq 會附上裝置的 IP 與 MAC，黑潮才認得出是哪一台（查詢紀錄、裝置清單、用裝置寫的規則）。只給這台路由器上的黑潮，不會轉給上游；dnsmasq 另外設了別的 DNS 伺服器時自動不附。'));
+		o.default = '1';
+		o.rmempty = false;
+		o.depends('redirect', 'dnsmasq-upstream');
+
+		// ---------------- 裝置清單（3.7.0；下面還會用 s 加服務的欄位，這裡用自己的變數）----------------
+		var cs = m.section(form.GridSection, 'client', _('裝置'),
+			_('幫家裡的裝置取名字、貼標籤（最多 256 台）。查詢紀錄與熱門用戶端會顯示名稱，自訂規則可以用 $client（名稱、IP、網段）與 $ctag（標籤）只套用在某幾台。手機的「私人 Wi-Fi 位址」會換 MAC，IPv6 位址也會換，建議在路由器把 IP 固定下來。'));
+		cs.anonymous = true;
+		cs.addremove = true;
+		cs.sortable = true;
+		cs.nodescriptions = true;
+		var addClientButtons = cs.renderSectionAdd;
+		cs.renderSectionAdd = function() {
+			var node = addClientButtons.apply(this, arguments);
+			node.appendChild(T('button', {
+				'class': 'cbi-button cbi-button-neutral', 'id': 'kuroshio-client-pick', 'style': 'margin-left:.5em',
+				'click': ui.createHandlerFn(this, pickClient, m)
+			}, _('從查詢過的來源加入')));
+			return node;
+		};
+		o = cs.option(form.Value, 'name', _('名稱'));
+		o.rmempty = false;
+		o.placeholder = _('客廳電視');
+		o.validate = function(sid, v) {
+			if (!v) return _('請輸入名稱');
+			var self = this, same = this.section.cfgsections().some(function(x) { return x !== sid && self.formvalue(x) === v; });
+			return !same || _('名稱不能重複');
+		};
+		o = cs.option(form.DynamicList, 'id', _('IP／網段／MAC'), _('可以寫好幾個；比對順序是 IP、MAC、範圍最小的網段。'));
+		o.datatype = 'or(ipaddr, cidr, macaddr)';
+		o.rmempty = false;
+		o.placeholder = '192.168.1.50';
+		o = cs.option(form.DynamicList, 'tag', _('標籤'), _('沿用 AdGuard Home 的標籤，也可以自己取（小寫英文、數字、底線）。'));
+		o.validate = function(sid, v) { return !v || /^[a-z0-9_]+$/.test(v) || _('只能用小寫英文、數字與底線'); };
+		CLIENT_TAGS.forEach(function(t) { o.value(t); });
 
 		// ---------------- 記憶體與儲存（沒有硬體等級，規格 09）----------------
 		var ss = m.section(form.NamedSection, 'system', 'system', _('記憶體與儲存'),

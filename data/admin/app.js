@@ -771,6 +771,13 @@
 
 		// 憑證、最近的錯誤
 		var ex = clear($('st-extra'));
+		// 看不到個別裝置（3.7.0；ui-core.js 的 clientsView 決定要不要寫）
+		var cv = typeof core.clientsView === 'function' ? core.clientsView(st.clients) : null;
+		if (cv && (cv.status || cv.problems.length)) {
+			ex.appendChild(el('h3', { text: '裝置' }));
+			if (cv.status) ex.appendChild(el('p', { class: 'msg ' + (cv.warn ? 'warn' : 'info'), id: 'st-clients', text: cv.text }));
+			cv.problems.forEach(function (p) { ex.appendChild(el('p', { class: 'msg warn', text: '裝置清單：' + p })); });
+		}
 		// 發現與資料新鮮度（3.5.0 E1、E2；ui-core.js 的 findingsView、freshnessView）：舊版核心沒有欄位時不顯示
 		var finds = Array.isArray(st.findings) && typeof core.findingsView === 'function' ? core.findingsView(st.findings) : null;
 		if (finds && finds.length) {
@@ -1763,6 +1770,23 @@
 		toast('已把 ' + net + ' 加到' + (key === 'access.deny' ? '封鎖' : '允許') + '名單（按「儲存並套用」才會生效）');
 	}
 
+	/** 從最近查詢過的來源加一台裝置（3.7.0；編輯中的設定，還沒有儲存），重畫清單 */
+	function addClient(x) {
+		var f = null;
+		(S.fields.groups || []).forEach(function (g) { groupFields(g).forEach(function (y) { if (y.key === 'clients') f = y; }); });
+		if (!f) return;
+		var cur = clone(userOf('clients') || []), ids = x.mac ? [x.ip, x.mac] : [x.ip];
+		if (cur.some(function (c) { return [].concat(c.ids || []).some(function (i) { return ids.indexOf(i) >= 0; }); })) { toast(x.ip + ' 已經在裝置清單裡'); return; }
+		var base = x.host || '裝置 ' + x.ip.replace(/^.*[.:]/, ''), name = base;
+		for (var n = 2; cur.some(function (c) { return c.name === name; }); n++) name = base + ' ' + n;
+		cur.push({ name: name, ids: ids });
+		setValue(f, cur);
+		var row = fieldRow('clients'), nr = row && renderField(f);
+		if (row) row.parentNode.replaceChild(nr, row);
+		changed(f, nr);
+		toast('已把 ' + x.ip + ' 加到裝置清單，名稱可以再改（按「儲存並套用」才會生效）');
+	}
+
 	/** 「目前狀態」：模式、資料日期、資料讀不到時不擋的警告、拒絕次數、被拒絕最多的網段 */
 	function accessPanel(box, a) {
 		var dn = a.denied || {}, by = dn.byListener || {};
@@ -1881,6 +1905,23 @@
 
 	var DDNS_ACTION = { created: '已新增', updated: '已更新', unchanged: '沒有變', deleted: '已移除', kept: '暫時保留', skip: '略過', error: '失敗' };
 	var WIDGETS = {
+		// 裝置（3.7.0）：看不看得到個別裝置、清單寫錯的地方、從今天查詢過的來源挑一台加入
+		clients: function () {
+			return panel('clients', function () { return api('/api/clients'); }, function (box, d) {
+				var v = typeof core.clientsView === 'function' ? core.clientsView(d) : null;
+				if (v) {
+					box.appendChild(el('p', { class: 'msg ' + (v.warn ? 'warn' : 'info'), id: 'clients-visibility', text: v.text }));
+					if (v.mac) box.appendChild(el('p', { class: 'msg info', text: v.mac }));
+					v.problems.forEach(function (p) { box.appendChild(el('p', { class: 'msg warn', text: p })); });
+				}
+				box.appendChild(el('h4', { text: '今天查詢過的來源' }));
+				box.appendChild(simpleTable(['IP', 'MAC', '名稱', '查詢', ''], [].concat(d.recent || []).map(function (x) {
+					return [{ text: x.ip, cls: 'mono' }, { text: x.mac || '-', cls: 'mono' }, x.name || x.host || '-', { text: fmtNum(x.count), cls: 'num' },
+						x.name ? badge('已在清單', 'ok') : el('button', { type: 'button', class: 'btn small', text: '加入清單', 'aria-label': '把 ' + x.ip + ' 加入裝置清單', onclick: function () { addClient(x); } })];
+				}), '今天還沒有其他裝置來查詢'));
+			});
+		},
+
 		// 每個加密協議實際綁定的位址
 		listeners: function () {
 			return panel('listeners', function () { return api('/api/status?lite=1'); }, function (box, st) {
@@ -2113,7 +2154,13 @@
 				cols.forEach(function (c) {
 					var v = r[c.key];
 					if (c.required && (v == null || v === '')) errs.push('第 ' + (i + 1) + ' 列「' + c.label + '」不能空白');
-					else if (c.pattern && v && !new RegExp(c.pattern).test(v)) errs.push('第 ' + (i + 1) + ' 列：' + (c.patternMsg || '格式不正確'));
+					else if (c.type === 'list') {
+						// 陣列欄位（3.7.0）：一項一項檢查
+						if (c.required && !v.length) errs.push('第 ' + (i + 1) + ' 列「' + c.label + '」不能空白');
+						[].concat(v || []).forEach(function (x) {
+							if (c.pattern && !new RegExp(c.pattern).test(x)) errs.push('第 ' + (i + 1) + ' 列「' + x + '」：' + (c.patternMsg || '格式不正確'));
+						});
+					} else if (c.pattern && v && !new RegExp(c.pattern).test(v)) errs.push('第 ' + (i + 1) + ' 列：' + (c.patternMsg || '格式不正確'));
 				});
 			});
 			if (deepEqual(rows, d)) setValue(f, undefined);
@@ -2147,6 +2194,14 @@
 							if (v === '') delete r[c.key]; else r[c.key] = v;
 							commit();
 						});
+					} else if (c.type === 'list') {
+						inp = el('input', { type: 'text', class: 'url', placeholder: c.placeholder || '', 'aria-label': c.label, spellcheck: 'false' });
+						inp.value = [].concat(cur || []).join(', ');
+						inp.addEventListener('input', function () {
+							var xs = inp.value.split(/[,，、\s]+/).filter(Boolean);
+							if (xs.length || c.required) r[c.key] = xs; else delete r[c.key];
+							commit();
+						});
 					} else {
 						inp = el('input', { type: 'text', class: c.key === 'url' ? 'url' : '', placeholder: c.placeholder || '', 'aria-label': c.label, spellcheck: 'false' });
 						inp.value = cur == null ? '' : String(cur);
@@ -2161,7 +2216,7 @@
 				})));
 				tbody.appendChild(tr);
 			});
-			if (!rows.length) tbody.appendChild(el('tr', {}, el('td', { class: 'empty', colspan: cols.length + 1, text: '沒有任何清單' })));
+			if (!rows.length) tbody.appendChild(el('tr', {}, el('td', { class: 'empty', colspan: cols.length + 1, text: f.emptyText || '沒有任何清單' })));
 		};
 		draw();
 		var head = el('tr', {}, cols.map(function (c) { return el('th', { text: c.label }); }).concat([el('th')]));
@@ -2171,7 +2226,7 @@
 				type: 'button', class: 'btn small', text: '新增一列',
 				onclick: function () {
 					var r = {};
-					cols.forEach(function (c) { if (c.type !== 'bool' && c.default !== undefined) r[c.key] = c.default; else if (c.type !== 'bool') r[c.key] = ''; });
+					cols.forEach(function (c) { if (c.type !== 'bool' && c.default !== undefined) r[c.key] = c.default; else if (c.type === 'list') { if (c.required) r[c.key] = []; } else if (c.type !== 'bool') r[c.key] = ''; });
 					rows.push(r);
 					draw();
 					commit();
@@ -2179,7 +2234,7 @@
 					if (last) last.focus();
 				}
 			}),
-			el('button', {
+			f.restore === false ? null : el('button', {
 				type: 'button', class: 'btn small', id: 'restore-lists', text: '恢復預設清單',
 				title: '把訂閱清單改回這個版本的預設；自己加的清單會保留',
 				onclick: function () { showRestore(); }
@@ -2878,7 +2933,7 @@
 				if (e.cname) ans += ' CNAME';
 				if (e.cdnCheck && core.qlogCheck) ans += '〔' + core.qlogCheck(e.cdnCheck) + '〕';
 				body.appendChild(el('tr', {}, [
-					fmtTime(e.at, 'sec'), e.count ? '×' + e.count : '', e.client, e.name, QLOG_TYPE[e.type] || String(e.type),
+					fmtTime(e.at, 'sec'), e.count ? '×' + e.count : '', e.client + (e.device ? '（' + e.device + '）' : ''), e.name, QLOG_TYPE[e.type] || String(e.type),
 					(QLOG_RESULT[e.result] || e.result) + (e.rcode ? '（rcode ' + e.rcode + '）' : ''), e.ms + ' ms', ans || '-', e.source || ''
 				].map(function (v) { return el('td', { text: v }); })));
 			});

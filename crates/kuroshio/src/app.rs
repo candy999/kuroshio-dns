@@ -101,6 +101,8 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
     // 3.5.0 F11：內建一定通過的服務（新加的五類）跟著 filter.protectComm；關掉時照清單擋、CDN 照常改寫
     kuroshio_net::comm::set_enabled(get(cfg, "filter.protectComm").and_then(Value::as_bool) != Some(false));
     let r = Resolver::new(Params::from_cfg(cfg), ups, cache_max, iprank, local);
+    // 裝置清單與辨識（3.7.0）
+    let _ = r.clients.set(crate::clients::Clients::from_cfg(cfg));
     adopt_cache(cfg, &r);
     // 查詢紀錄（3.5.0）：筆數上限依設定與實體記憶體；`log.queryLog` 是一律保留（3.6.8：保留 `log.queryLogMinutes` 分鐘），
     // 否則預設關閉、從管理介面暫時開啟。重新載入時接手上一輪的紀錄與標記（3.6.8）
