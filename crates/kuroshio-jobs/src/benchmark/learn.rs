@@ -224,7 +224,7 @@ pub fn control_overall_drop<'a>(hists: impl Iterator<Item = &'a str> + Clone) ->
                 _ => {}
             }
         }
-        (n >= CONTROL_MIN_TESTED).then(|| d as f64 / n as f64)
+        (n >= CONTROL_MIN_TESTED).then_some(d as f64 / n as f64)
     };
     let today = ratio(0)?;
     let mut past: Vec<f64> = (1..=CONTROL_RECENT).filter_map(ratio).collect();

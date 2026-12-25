@@ -77,7 +77,7 @@ pub fn tw_rates(servers: &mut [Scored], is_tw: impl Fn(u32) -> bool) -> usize {
         .collect();
     let denom = tw_domains.len();
     for (s, n) in servers.iter_mut().zip(per) {
-        s.tw_rate = (denom >= TW_RATE_MIN_DOMAINS).then(|| n as f32 / denom as f32);
+        s.tw_rate = (denom >= TW_RATE_MIN_DOMAINS).then_some(n as f32 / denom as f32);
     }
     denom
 }
