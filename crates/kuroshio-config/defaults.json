@@ -72,7 +72,8 @@
         "::1/128",
         "fc00::/7",
         "fe80::/10"
-      ]
+      ],
+      "clientInfo": false
     },
     "doq": {
       "enabled": false,
@@ -195,6 +196,7 @@
     "failTtlSec": 120,
     "concurrency": "auto"
   },
+  "clients": [],
   "filter": {
     "enabled": true,
     "protectComm": true,

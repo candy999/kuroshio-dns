@@ -406,7 +406,7 @@ mod tests {
             let env = kuroshio_config::uci::Env {
                 etc: "/etc/kuroshio".into(),
                 lan4: lan4.into(),
-                ula: String::new(),
+                ..Default::default()
             };
             let c = kuroshio_config::build(&kuroshio_config::uci::overrides(&raw, &env));
             assert_eq!(

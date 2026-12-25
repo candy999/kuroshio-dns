@@ -230,6 +230,12 @@ return view.extend({
 			] : (np.enabled === false ? _('路徑檢查已關閉') : _('還沒檢查（啟動後幾秒內完成）')))
 		]), { 'id': 'kuroshio-path' }) : '';
 
+		// 看不到個別裝置（3.7.0）：什麼時候寫由 ui-core.js 的 clientsView 決定
+		var dv = common.clientsView(api.clients);
+		var devSec = dv && (dv.status || dv.problems.length) ? common.section(_('裝置'), [
+			dv.status ? T('div', { 'class': dv.warn ? 'alert-message warning' : 'cbi-section-descr', 'id': 'kuroshio-clients-text' }, dv.text) : ''
+		].concat(dv.problems.map(function(p) { return T('div', { 'class': 'alert-message warning' }, _('裝置清單：') + p); })), { 'id': 'kuroshio-clients' }) : '';
+
 		// 資料新鮮度與發現（3.5.0 E1、E2）：舊版核心沒有這兩個欄位時不顯示；跟上面的提醒（warnings）分開
 		var fresh = Array.isArray(api.freshness) ? common.freshnessView(api.freshness) : null;
 		var freshSec = fresh && fresh.length ? common.section(_('資料新鮮度'), [
@@ -390,7 +396,7 @@ return view.extend({
 			common.pre(errs.slice(0, 10).map(function(e) { return fmtTime(e.at, 'sec') + '  ' + e.msg; }).join('\n'))
 		]) : '';
 
-		return E([], [head, tiles, findSec, freshSec, hw, memSec, accSec, lsSec, pathSec, reachSec, cdnSec, chainSec, siteSec, upSec, jobSec, infoSec, actions, errSec]);
+		return E([], [head, tiles, findSec, freshSec, hw, memSec, accSec, lsSec, pathSec, devSec, reachSec, cdnSec, chainSec, siteSec, upSec, jobSec, infoSec, actions, errSec]);
 	},
 
 	render: function(data) {

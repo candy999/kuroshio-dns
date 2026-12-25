@@ -1672,11 +1672,6 @@ impl FilterService {
         &self.custom_paths
     }
 
-    /// 自訂規則有用 MAC 指定裝置的（3.7.0）：要先取得裝置的 MAC 才比對得到
-    pub fn needs_mac(&self) -> bool {
-        self.custom.read().unwrap().needs_mac()
-    }
-
     fn excluded(&self) -> Vec<bool> {
         let mut ex = vec![false; self.sources.len()];
         for u in self.unloaded.lock().unwrap().iter() {
@@ -2861,6 +2856,10 @@ impl FilterCheck for FilterService {
 
     fn device_rules(&self) -> bool {
         self.device_rules.load(Ordering::Relaxed)
+    }
+
+    fn needs_mac(&self) -> bool {
+        self.custom.read().unwrap().needs_mac()
     }
 
     fn check_target(&self, name: &str, qtype: u16, client: Option<&kuroshio_filter::ClientRef<'_>>) -> Option<Verdict> {

@@ -855,6 +855,37 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.uncheck(`${field('ddns.enabled')} input[type=checkbox]`);
         await page.click('#btn-save');
         await page.waitForFunction(() => /已儲存並套用|失敗|沒有在 30 秒/.test(document.getElementById('save-msg').textContent), null, { timeout: 40000 });
+        console.log('裝置');
+        const readCfg = () => JSON.parse(fs.readFileSync(cfgFile, 'utf-8'));
+        await page.route('**/api/clients', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({
+            configured: 0, max: 256, problems: [], clientInfo: false, mac: { supported: false, active: false, entries: 0 },
+            visibility: { state: 'maybe', reason: 'self', source: '127.0.0.1', text: '最近的查詢全部來自這台機器自己（127.0.0.1）。' },
+            recent: [{ ip: '192.168.1.50', count: 12, mac: 'aa:bb:cc:dd:ee:ff', host: XSS, name: null }, { ip: '192.168.1.51', count: 3, mac: null, host: null, name: '手機' }] }) }));
+        await page.click('#cfg-groups button[data-group=clients]');
+        await page.waitForSelector('#clients-visibility');
+        const devText = await page.textContent('#panel-clients');
+        check(/全部來自這台/.test(devText) && /不支援用 MAC/.test(devText) && /已在清單/.test(devText) && devText.includes(XSS_TEXT), '裝置：看不看得到、MAC 不支援、最近的來源（主機名稱當純文字）', devText);
+        await page.click('#panel-clients button[aria-label*="192.168.1.50"]');
+        const devRow = `${field('clients')} tbody tr`;
+        const devIn = i => page.locator(`${devRow} input[type=text]`).nth(i);
+        check(await devIn(1).inputValue() === '192.168.1.50, aa:bb:cc:dd:ee:ff', '裝置：從最近的來源加入，帶出 IP 與 MAC');
+        await devIn(0).fill('客廳電視');
+        await devIn(1).fill('192.168.1.x');
+        check(await page.isDisabled('#btn-save') && /不是 IP、網段或 MAC/.test(await page.textContent(`${field('clients')} .err-text`)), '裝置：寫錯的 IP 不能儲存');
+        await devIn(1).fill('192.168.1.50，192.168.1.64/28');
+        await devIn(2).fill('device_tv, my_tag');
+        await shot('06d-clients');
+        await page.click('#btn-save');
+        await page.waitForFunction(() => /已儲存並套用|失敗|沒有在 30 秒/.test(document.getElementById('save-msg').textContent), null, { timeout: 40000 });
+        const dev0 = (readCfg().clients || [{}])[0];
+        check(dev0.name === '客廳電視' && String(dev0.ids) === '192.168.1.50,192.168.1.64/28' && String(dev0.tags) === 'device_tv,my_tag', '裝置：存進設定檔的格式正確', JSON.stringify(readCfg().clients));
+        await page.click(`${field('clients')} button.danger`);
+        check(await page.locator(devRow).textContent() === '還沒有裝置', '裝置：刪除');
+        await page.click('#btn-save');
+        await page.waitForFunction(() => /已儲存並套用|失敗|沒有在 30 秒/.test(document.getElementById('save-msg').textContent), null, { timeout: 40000 });
+        check(readCfg().clients === undefined, '裝置：清空後設定檔不留這一欄');
+        await page.unroute('**/api/clients');
+
         console.log('連線來源');
         await page.click('#cfg-groups button[data-group=access]');
         await page.waitForSelector('#panel-access[data-ready]');
@@ -946,7 +977,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
         // 390 px：新面板不能把頁面撐寬
         await page.setViewportSize({ width: 390, height: 800 });
-        for (const g of ['domain', 'ddns', 'listen', 'access']) {
+        for (const g of ['domain', 'ddns', 'listen', 'clients', 'access']) {
             await page.click(`#cfg-groups button[data-group=${g}]`);
             await page.waitForTimeout(600);
             const w = await page.evaluate(() => document.documentElement.scrollWidth);

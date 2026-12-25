@@ -204,6 +204,39 @@ pub fn upstream_query(client: &Message, id: u16, ecs: Option<(IpAddr, u8)>) -> M
     }
 }
 
+/// 查詢附帶的裝置資訊（3.7.0）：前面的 dnsmasq 用 `add-subnet=32,128`、`add-mac` 加上的。
+/// 只取完整的位址（/32、/128）與 6 個位元組的 MAC；要不要相信由呼叫的地方決定
+pub fn attached_client(q: &Message) -> (Option<IpAddr>, Option<[u8; 6]>) {
+    let (mut ip, mut mac) = (None, None);
+    for (c, d) in q.opt.iter().flat_map(|o| &o.options) {
+        match *c {
+            opt_code::ECS => {
+                ip = match (d.get(..3), d.len()) {
+                    (Some([0, 1, 32]), 8) => d[4..].first_chunk::<4>().map(|a| IpAddr::from(*a)),
+                    (Some([0, 2, 128]), 20) => d[4..].first_chunk::<16>().map(|a| IpAddr::from(*a).to_canonical()),
+                    _ => None,
+                }
+                .filter(|i| !i.is_unspecified())
+            }
+            opt_code::DNSMASQ_MAC => mac = <[u8; 6]>::try_from(d.as_slice()).ok().filter(|m| *m != [0; 6]),
+            _ => {}
+        }
+    }
+    (ip, mac)
+}
+
+/// 拿掉查詢附帶的裝置資訊（ECS、MAC）；沒有帶就回 None（照原樣送，不重新編碼）。
+/// 問上游的查詢由 [`upstream_query`] 重新產生，本來就不含用戶端的選項；這個給「照原封包轉送」的路用（`resolver.localForward`）
+pub fn without_client_info(q: &Message) -> Option<Message> {
+    let private = |c: u16| matches!(c, opt_code::ECS | opt_code::DNSMASQ_MAC | opt_code::DNSMASQ_MAC_TEXT);
+    if !q.opt.as_ref()?.options.iter().any(|(c, _)| private(*c)) {
+        return None;
+    }
+    let mut m = q.clone();
+    m.opt.as_mut()?.options.retain(|(c, _)| !private(*c));
+    Some(m)
+}
+
 /// Extended DNS Errors（RFC 8914）的資訊代碼
 pub mod ede {
     pub const STALE_ANSWER: u16 = 3;
@@ -492,6 +525,56 @@ mod tests {
         let u = upstream_query(&c, 77, None);
         assert_eq!((u.id, u.opt.as_ref().unwrap().udp_size), (77, 1232));
         assert!(u.dnssec_ok());
+    }
+
+    #[test]
+    fn attached_client_info_is_read_and_removed() {
+        let with = |options: Vec<(u16, Vec<u8>)>| {
+            let mut q = Message::parse(&build_query(9, "x.test", 1)).unwrap();
+            q.opt = Some(Opt {
+                udp_size: 1232,
+                options,
+                ..Default::default()
+            });
+            q
+        };
+        let ip4: IpAddr = "192.168.1.50".parse().unwrap();
+        let ip6: IpAddr = "2001:db8::50".parse().unwrap();
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let q = with(vec![(opt_code::ECS, ecs_option(ip4, 32)), (opt_code::DNSMASQ_MAC, mac.to_vec())]);
+        assert_eq!(attached_client(&q), (Some(ip4), Some(mac)));
+        assert_eq!(
+            attached_client(&with(vec![(opt_code::ECS, ecs_option(ip6, 128))])),
+            (Some(ip6), None)
+        );
+        // 不完整、長度不對、全 0 的都不採用
+        for bad in [
+            (opt_code::ECS, ecs_option(ip4, 24)),
+            (opt_code::ECS, ecs_option(ip4, 0)),
+            (opt_code::ECS, vec![0, 1, 32, 0, 192]),
+            (opt_code::ECS, vec![0, 1, 32, 0, 0, 0, 0, 0]),
+            (opt_code::ECS, vec![]),
+            (opt_code::DNSMASQ_MAC, vec![1, 2, 3]),
+            (opt_code::DNSMASQ_MAC, vec![0; 6]),
+        ] {
+            assert_eq!(attached_client(&with(vec![bad.clone()])), (None, None), "{bad:?}");
+        }
+        // 問上游的查詢：用戶端帶來的選項一個都不留
+        let u = upstream_query(&q, 1, None);
+        assert!(u.opt.unwrap().options.is_empty());
+        // 照原封包轉送的路：只拿掉裝置資訊，其他選項留著；沒帶就不重新編碼
+        let mut q2 = q.clone();
+        q2.opt.as_mut().unwrap().options.push((opt_code::COOKIE, vec![7; 8]));
+        q2.opt
+            .as_mut()
+            .unwrap()
+            .options
+            .push((opt_code::DNSMASQ_MAC_TEXT, b"aa:bb:cc:dd:ee:ff".to_vec()));
+        let m = without_client_info(&q2).unwrap();
+        assert_eq!(m.opt.unwrap().options, vec![(opt_code::COOKIE, vec![7; 8])]);
+        assert_eq!((m.id, m.questions), (q2.id, q2.questions));
+        assert!(without_client_info(&with(vec![(opt_code::COOKIE, vec![7; 8])])).is_none());
+        assert!(without_client_info(&Message::parse(&build_query(9, "x.test", 1)).unwrap()).is_none());
     }
 }
 

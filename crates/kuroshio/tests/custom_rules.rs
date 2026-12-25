@@ -2,7 +2,7 @@
 //! 上游是本機的假伺服器，不連外。
 
 use kuroshio::filtering::FilterService;
-use kuroshio::resolver::{Ctx, Resolver};
+use kuroshio::resolver::{Ctx, FilterCheck, Resolver};
 use kuroshio_proto::logic;
 use kuroshio_proto::message::{rtype, Message, Opt, RData, Record};
 use serde_json::{json, Value};
@@ -370,6 +370,8 @@ async fn check_apis() {
         .collect();
     assert_eq!(lines, [5, 6]);
     assert!(s.state.filter.as_ref().unwrap().needs_mac());
+    let mac = s.state.resolver.clients.get().unwrap().status_json()["mac"].clone();
+    assert_eq!(mac["active"], mac["supported"], "規則用到 MAC：開始讀鄰居表");
     let st = kuroshio::admin::route(&s.state, "/api/status", &q(&[])).await.body;
     assert_eq!(
         st["filter"]["customRules"],

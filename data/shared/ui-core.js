@@ -14,6 +14,7 @@
  *   controlSummary(list, tr)        /api/benchmark 的 protected[]（對照組）→ 一行摘要
  *   regionLabel(u, tr)              上游的地區（region、regionSource、near）→「台灣」「鄰近（註冊地 GB）」「註冊地 GB」「鄰近」
  *   upstreamExtra(u, tr)            上游的 servfail、late（3.5.0 F4）→「SERVFAIL 3、來不及 5」（都沒有回 ''）
+ *   clientsView(clients, tr)        /api/status 的 clients（3.7.0）→ 看不看得到個別裝置、裝置清單寫錯的地方
  *   paceView(pace, tr)              /api/status 的 cdn.pace（3.5.0 F12）→ CDN 驗證節流的一句話
  *   cdnStoreText(cdn, tr)           /api/status 的 cdn（dbEntries、dbDiskKB、dbFileKB、dbBudgetKB、cdnDirKB；3.5.0 F8）→ 一行摘要
  *   agoText(t, now, tr)             多久以前（剛剛／5 分鐘前／3 小時前／2 天前；未來的是「…後」）
@@ -413,6 +414,24 @@
 		if (typeof u.servfail === 'number' && u.servfail > 0) out.push(format(t('SERVFAIL %d'), [u.servfail]));
 		if (typeof u.late === 'number' && u.late > 0) out.push(format(t('來不及 %d'), [u.late]));
 		return out.join('、');
+	}
+
+	/**
+	 * /api/status 的 clients（3.7.0）→ { text（給裝置清單頁）, warn, status（狀態頁要不要也寫）, problems, mac（這個系統不能用 MAC 時的說明，否則空白）}；舊版 null。
+	 * 狀態頁：確定看不到才寫；「可能看不到」（來源全部是這台自己，只有一台在用也會這樣）要有設定裝置清單才寫，免得誤報
+	 */
+	function clientsView(c, tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		var v = c && c.visibility;
+		if (!v || typeof v.state !== 'string') return null;
+		var some = c.configured > 0, hidden = v.state === 'hidden';
+		return {
+			text: v.text ? t(v.text) : v.state === 'unknown' ? t('查詢還太少，還看不出能不能分辨個別裝置。') : t('看得到個別裝置的位址。'),
+			warn: some && hidden,
+			status: hidden || (some && v.state === 'maybe'),
+			problems: [].concat(c.problems || []),
+			mac: c.mac && c.mac.supported === false ? t('這個系統還不支援用 MAC 認裝置，請填 IP 或網段。') : ''
+		};
 	}
 
 	/**
@@ -951,7 +970,7 @@
 			L.push([
 				t(e.at),
 				e.count ? '×' + e.count + ' 至 ' + t(e.last, 'timesec') : '1',
-				e.client || '',
+				e.client ? e.client + (e.device ? '（' + e.device + '）' : '') : '',
 				e.name || '',
 				QTYPE[e.type] || String(e.type),
 				QRESULT[e.result] || e.result || '',
@@ -980,6 +999,7 @@
 		benchScope: benchScope,
 		regionLabel: regionLabel,
 		upstreamExtra: upstreamExtra,
+		clientsView: clientsView,
 		paceView: paceView,
 		cdnStoreText: cdnStoreText,
 		agoText: agoText,

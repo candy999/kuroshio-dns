@@ -102,7 +102,7 @@ return view.extend({
 					if (e.original) ans += _('（原 %s）').format(e.original);
 					if (e.cname) ans += ' CNAME';
 					if (e.cdnCheck) ans += '〔' + common.qlogCheck(e.cdnCheck) + '〕';
-					return [ts(e.at, true), e.count ? '×' + e.count : '', e.client, e.name, QTYPE[e.type] || String(e.type),
+					return [ts(e.at, true), e.count ? '×' + e.count : '', e.client + (e.device ? '（' + e.device + '）' : ''), e.name, QTYPE[e.type] || String(e.type),
 						(RESULT[e.result] || e.result) + (e.rcode ? ' (rcode ' + e.rcode + ')' : ''), e.ms + ' ms', ans || '-', e.source || ''];
 				});
 				qBody.textContent = '';

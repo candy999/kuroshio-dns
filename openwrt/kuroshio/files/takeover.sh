@@ -65,6 +65,55 @@ add_rewrites() { # add_rewrites <本程式的埠號>
 		}' | uci -q batch
 }
 
+# dnsmasq 的單一選項改成我們要的值，並記下原本的；還原時只有「現在還是我們寫的值」才改回去
+set_opt_once() { # set_opt_once <選項> <值>
+	local old
+	old=$(uci -q get "$DNSMASQ.$1")
+	[ "$old" = "$2" ] && return 0
+	uci set "$DNSMASQ.$1=$2"
+	echo "opt_$1=$2|$old" >> "$APPLIED"
+}
+
+# dnsmasq 除了本程式還會把查詢轉給誰（3.7.0）：有就印出第一個，沒有就回 1。
+# 附上的裝置 IP／MAC 會跟著查詢送給 dnsmasq 的每一個上游，所以有別的上游時一律不附
+other_upstream() { # other_upstream <本程式的位址>
+	local s f d
+	for s in $(uci -q get "$DNSMASQ".server) $(uci -q get "$DNSMASQ".rev_server); do
+		# /網域/位址：只看位址；沒有位址（只在本機回答）或 #（用一般上游）不算
+		case "${s##*/}" in '' | '#' | "$1") ;; *) echo "$s"; return 0 ;; esac
+	done
+	d=$(uci -q get "$DNSMASQ".confdir)
+	for f in /etc/dnsmasq.conf "$(uci -q get "$DNSMASQ".serversfile)" "${d%%,*}"/* /etc/dnsmasq.d/* /tmp/dnsmasq.d/* /tmp/dnsmasq.cfg*.d/*; do
+		[ -f "$f" ] || continue
+		# server=/網域/（沒有位址）是在本機擋掉，不是轉送
+		if grep -E '^[[:space:]]*(server|rev-server|servers-file)[[:space:]]*=' "$f" | grep -qvE '/#?[[:space:]]*$'; then echo "$f"; return 0; fi
+	done
+	return 1
+}
+
+# 讓 dnsmasq 把裝置的 IP 與 MAC 附在查詢裡給本程式（3.7.0；只有 dnsmasq-upstream 模式需要）。
+# strip* 一定要一起設：沒有的話，裝置自己在查詢裡帶的位址會原樣通過，就能冒充別台。
+# 結果寫在 $APPLIED 的 client_info，init 腳本交給本程式：1 = 有附上、off／other-dns／unsupported = 沒有附上的原因
+attach_client_info() { # attach_client_info <本程式的位址>
+	local why other
+	if ! bool "$(get main.client_info || echo 1)"; then
+		why=off
+	elif ! grep -q stripsubnet /etc/init.d/dnsmasq 2>/dev/null; then
+		why=unsupported
+		logger -t kuroshio "這個韌體的 dnsmasq 沒有 stripsubnet 設定，沒有附上裝置資訊"
+	elif other=$(other_upstream "$1"); then
+		why='other-dns'
+		logger -t kuroshio "dnsmasq 還有其他上游（$other）：為了不讓裝置的 IP 與 MAC 外流，沒有附上裝置資訊"
+	else
+		why=1
+		set_opt_once addsubnet '32,128'
+		set_opt_once stripsubnet 1
+		set_opt_once addmac 1
+		set_opt_once stripmac 1
+	fi
+	echo "client_info=$why" >> "$APPLIED"
+}
+
 save_backup() {
 	[ -f "$BACKUP" ] && return
 	mkdir -p "${BACKUP%/*}"
@@ -93,6 +142,13 @@ reset_dnsmasq() {
 		dhcp_option) uci -q del_list "dhcp.lan.dhcp_option=$v" ;;
 		dhcp_dns) uci -q del_list "dhcp.lan.dns=$v" ;;
 		dnr) uci -q del_list "dhcp.lan.dnr=$v" ;;
+		opt_addsubnet | opt_stripsubnet | opt_addmac | opt_stripmac)
+			k=${k#opt_}
+			# 使用者後來自己改過的不動
+			if [ "$(uci -q get "$DNSMASQ.$k")" = "${v%%|*}" ]; then
+				if [ -n "${v#*|}" ]; then uci set "$DNSMASQ.$k=${v#*|}"; else uci -q delete "$DNSMASQ.$k"; fi
+			fi
+			;;
 		esac
 	done < "$APPLIED"
 	rm -f "$APPLIED"
@@ -159,6 +215,7 @@ apply() {
 		# 快取與預取交給本程式；dnsmasq 再快取一層會讓 TTL 10 的「先回快速答案」失效、統計也不準
 		uci set "$DNSMASQ".cachesize='0'
 		add_rewrites "$port"
+		attach_client_info "127.0.0.1#$port"
 		;;
 	redirect)
 		# 基本版：原本的單一規則，交給防火牆自己決定導向路由器的哪個位址

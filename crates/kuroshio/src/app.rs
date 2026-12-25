@@ -101,6 +101,8 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
     // 3.5.0 F11：內建一定通過的服務（新加的五類）跟著 filter.protectComm；關掉時照清單擋、CDN 照常改寫
     kuroshio_net::comm::set_enabled(get(cfg, "filter.protectComm").and_then(Value::as_bool) != Some(false));
     let r = Resolver::new(Params::from_cfg(cfg), ups, cache_max, iprank, local);
+    // 裝置清單與辨識（3.7.0）
+    let _ = r.clients.set(crate::clients::Clients::from_cfg(cfg));
     adopt_cache(cfg, &r);
     // 自訂網域對應（3.7.0）：沒設定就不放，查詢路徑只多一次原子讀取。放在頂層，不在答案的指紋裡：改了照樣沿用快取
     if let Some(t) = crate::rewrites::Table::from_cfg(cfg) {
@@ -1731,12 +1733,21 @@ fn spawn_hot_names(r: Arc<Resolver>, p: Arc<Mutex<Persister>>, n: usize) {
     });
 }
 
+/// 自訂規則用 MAC 指定裝置（`$client=aa:bb:…`，3.7.0）時，請裝置辨識開始讀鄰居表。每 30 秒看一次，規則改了也跟得上
+fn want_mac_for_rules(r: &Resolver) {
+    let needs = r.filter.read().unwrap().as_ref().is_some_and(|f| f.needs_mac());
+    if let Some(c) = r.clients.get().filter(|_| needs) {
+        c.want_mac();
+    }
+}
+
 /// `legacy` = 沒有記憶體控制（`system.memoryGovernor: false`）時，照舊在記憶體偏低時縮快取、刪 CDN 網域
 fn spawn_maintenance(r: Arc<Resolver>, legacy: bool) {
     tokio::spawn(async move {
         let mut tick = 0u64;
         let mut was_critical = false;
         loop {
+            want_mac_for_rules(&r);
             tokio::time::sleep(Duration::from_secs(30)).await;
             tick += 1;
             r.upstreams.reload_auto();
@@ -2899,6 +2910,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         f.adopt_lists(&persist_dir(cfg));
         f.spawn();
         resolver.set_filter(Some(f.clone()));
+        want_mac_for_rules(&resolver);
     }
     // 串接模式的上游回應器（規格 1.9）：在明文監聽之前接上；金鑰等第一次有下游來問才讀／建立
     {

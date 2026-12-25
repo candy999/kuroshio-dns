@@ -799,6 +799,26 @@ const XSS_TEXT = '<img src=x onerror=';
         await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/access`);
         await page.waitForLoadState('networkidle');
         const field = opt => page.locator(`[id="cbi-${NAME}-access-${opt}"]`);
+        // 裝置清單（3.7.0）：從查詢過的來源加入一台（只有 mock 有固定的來源），儲存後 UCI 有名稱、IP 與 MAC
+        if (MOCK) try {
+            await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/settings`);
+            await page.click('#kuroshio-client-pick');
+            await page.waitForSelector('.modal button[data-ip]');
+            (await page.locator('.modal img').count()) ? bad('裝置：來源的主機名稱被當成 HTML') : ok('裝置：來源的主機名稱當純文字');
+            await page.click('.modal button[data-ip="192.168.1.50"]');
+            await page.waitForSelector(`[id="cbi-${NAME}-client"] tr.cbi-section-table-row`);
+            const got = [await uciGet(`${NAME}.@client[0].name`), await uciGet(`${NAME}.@client[0].id`)].join('|');
+            got === 'tv|192.168.1.50 aa:bb:cc:dd:ee:ff' ? ok('裝置：從查詢過的來源加入，帶出名稱、IP、MAC') : bad(`裝置：加入後的設定不對（${got}）`);
+            const heads = (await page.locator(`[id="cbi-${NAME}-client"] tr.cbi-section-table-titles th`).allTextContents()).map(x => x.trim()).filter(Boolean).join('、');
+            heads === '名稱、IP／網段／MAC、標籤' ? ok('裝置：表格只有名稱、位址、標籤') : bad('裝置：表格的欄位不對：' + heads);
+            await page.screenshot({ path: `${SHOTS}/${NAME}-clients.png`, fullPage: true });
+            await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/status`);
+            await page.waitForSelector('#kuroshio-clients-text', { timeout: 15000 });
+            const t = await page.textContent('#kuroshio-clients');
+            /看不到個別裝置/.test(t) && t.includes(XSS_TEXT) ? ok('狀態頁：寫出看不到個別裝置的原因與裝置清單的錯誤（純文字）') : bad('狀態頁：裝置的提示不對：' + t);
+        } catch (e) { bad('裝置清單：' + e.message); }
+        await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/access`);
+        await page.waitForLoadState('networkidle');
         const addItem = async (opt, value) => {
             const input = page.locator(`[id="cbid.${NAME}.access.${opt}"] .add-item input[type=text]`).first();
             await input.fill(value);

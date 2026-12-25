@@ -242,6 +242,7 @@ CDN 網域資料庫（3.6.0 起）在重新載入時直接交給新的設定繼�
 | `KUROSHIO_UCI_FILE` | `--uci`：UCI 設定檔的位置，預設 `/etc/config/kuroshio`。`notify`、`status`、`chain`、`health`、`check-path`、`memory-plan` 沒帶 `--uci`、預設的 `config.json` 又不存在時，有這個（或 `KUROSHIO_UCI_JSON`）就照 UCI 讀（3.5.0 起） |
 | `KUROSHIO_ETC` | `--uci`：UCI 轉換時預設檔案放的目錄（憑證 `cert.pem` / `key.pem`、`custom-rules.txt`、社群金鑰 `community/`、評測名單 `benchmark/`），預設 `/etc/kuroshio` |
 | `KUROSHIO_LAN_IP4`、`KUROSHIO_LAN_ULA` | `--uci`：區網 IPv4 與 ULA（積極劫持、取代 dnsmasq 模式下綁定用；OpenWrt 的 init 腳本會給） |
+| `KUROSHIO_CLIENT_INFO` | `--uci`、接管方式是 `dnsmasq-upstream` 時（3.7.0 起）：`1` = 前面的本機 dnsmasq 有附上裝置資訊，而且設了 strip-subnet、strip-mac，黑潮才相信；`off`、`other-dns`、`unsupported` = 沒有附上的原因，給介面顯示。沒給 = 不相信。見下面「裝置（3.7.0 起）」 |
 | `KUROSHIO_LOG` | 日誌等級，優先於設定的 `log.level`；寫法同 `tracing` 的 EnvFilter（例如 `info`、`debug`、`warn,kuroshio=debug`） |
 | `KUROSHIO_ACCESS_HOOK` | 每月的台灣 IP 清單更新換上之後執行這個程式，參數是 `apply`（OpenWrt 用它重新產生 nftables 規則） |
 | `KUROSHIO_ON_CONFIG_WRITE` | 黑潮 DNS 寫入**設定目錄**之後執行的指令（`sh -c`；Windows 是 `cmd /C`），見下面「寫入設定後的外部指令」 |
@@ -1118,6 +1119,30 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 | `system.oomScoreAdj` | 預設 -500；設 0 就跟一般程式一樣讓核心挑 |
 | `filter.lists` | 少開幾份訂閱清單（每份的大小在 `filter.sources`） |
 
+## 裝置（3.7.0 起）
+
+使用說明與 dnsmasq 的設定方法在[裝置](guide/clients.md)。
+
+設定：頂層的 `clients`（`[{name, ids[], tags[]}]`，UCI 是 `config client` 的 `name`、`list id`、`list tag`），以及 `listen.plain.clientInfo`（預設 `false`：相信**本機** dnsmasq 用一般 DNS 送來的 EDNS Client Subnet〔/32、/128〕與 65001 號選項〔MAC〕）。
+
+- `clientInfo` 只對從 loopback 進來的一般 DNS 有效，沒有「可信來源」清單可以設。打開之前，前面的 dnsmasq 一定要有 `strip-subnet` 與 `strip-mac`。
+- 不管有沒有打開，轉給上游（含 `resolver.localForward`）之前都會拿掉用戶端帶來的 ECS 與 MAC 選項。
+- 認出來的裝置 IP 只用在過濾規則、統計與查詢紀錄；存取控制、串接與 `version.kuroshio` 看實際連進來的位址。
+
+`/api/status` 的 `clients`：
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `configured`、`max` | number | 採用了幾台、上限 |
+| `problems` | string[] | 寫錯而略過的項目（白話） |
+| `clientInfo` | bool | 相信本機 dnsmasq 附上的裝置資訊 |
+| `mac` | object | `supported`（這個系統能不能用 MAC）、`active`（正在讀鄰居表）、`entries`（記了幾筆） |
+| `visibility.state` | string | `ok` 看得到、`single` 最近只有一個來源（不算問題）、`unknown` 查詢還太少、`maybe` 來源全部是這台自己或路由器（只有一台在用時是正常的）、`hidden` 確定看不到 |
+| `visibility.reason` | string | `dnsmasq-off`、`dnsmasq-other-dns`、`dnsmasq-unsupported`、`not-attached`、`container-gateway`、`self`、`gateway`，其他是空字串 |
+| `visibility.source`、`visibility.text` | string \| null、string | 那個來源的 IP；給人看的說明與解法 |
+
+`GET /api/clients`：上面的欄位，另有 `recent[]`（今天查詢過的來源，最多 100 筆）：`{ip, count, mac, host（DHCP 主機名稱）, name（已經在清單裡的名稱）}`，沒有的是 `null`。`/api/status` 的 `stats.topClients[]` 在清單裡的另有 `device`。
+
 ## 給整合者的建議
 
 - **健康檢查**用 `kuroshio health`（不需要管理 API、不需要 token，成本很低，可以每幾秒跑一次）；要細節才用 `kuroshio status --json`。
@@ -1144,6 +1169,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   | `/api/querylog/enable` | 動作（POST） | 3.5.0 | 日誌頁「暫時開啟 60 分鐘」「取消暫時開啟」 |
   | `/api/querylog/marks`、`/api/querylog/mark` | 唯讀 | 3.6.8 | 日誌頁「出問題了」標記 |
   | `/api/querylog/mark/add`、`/update`、`/delete` | 動作（POST） | 3.6.8 | 日誌頁「出問題了」、改標記、刪除 |
+  | `/api/clients` | 唯讀 | 3.7.0 | 基本設定「從查詢過的來源加入」 |
   | `/api/filter/allow-temp` | 唯讀（帶 `name` 時是動作） | 3.6.8 | 沒有（除錯網址用） |
   | `/api/debug/keys` | 唯讀 | 3.6.8 | 日誌頁「帶金鑰的除錯網址」 |
   | `/api/debug/keys/add`、`/api/debug/keys/revoke` | 動作（POST） | 3.6.8 | 日誌頁新增、作廢除錯網址 |
@@ -1154,6 +1180,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   `kuroshio` 套件裡有一個測試確認 rpcd 的唯讀白名單沒有會改變狀態的路徑、動作白名單都是會改變狀態的路徑。
 - **查詢紀錄**（3.5.0；3.6.8 擴充，使用說明在[除錯](guide/debugging.md)）：
   - `GET /api/querylog?limit=200&name=&client=&since=&until=&result=` 讀紀錄（新的在前）。`limit` 最多 5,000；`name` 是「包含這段文字」、`client` 是來源 IP、`since`／`until` 是毫秒時間戳、`result` 是 `hit`／`miss`／`blocked`／`stale`／`rewrite`（自訂對應，3.7.0）／`swap`（CDN 換過節點）／`fail`（rcode 不是 0；自訂對應只有 SERVFAIL 算）。回應另有 `total`（符合條件的總筆數）與狀態欄位：`enabled`、`permanent`（一律保留）、`keepMinutes`、`until`（暫時開啟到幾點）、`capacity`、`configuredCapacity`、`shrunk`（記憶體不足縮小中）、`size`、`oldest`（最早一筆的毫秒時間，「實際可回看到」）、`dropped`、`bytes`、`marks`。
+  - 3.7.0 起來源在裝置清單裡的另有 `device`（名稱）；本機 dnsmasq 有附上裝置資訊時，`client` 是裝置的 IP。
   - 每一筆：`{at, name, type, client, result, rcode, ms, source, answers[]（最多 4 個 IP）, answerCount, ttl, cname}`；2 秒內合併的另有 `count`、`last`；CDN 換過節點的另有 `original`（上游給的第一個 IP）。3.6.9 起 CDN 網域另有 `cdnCheck`（換節點的依據）：換了的是 `verified`（這個網域驗證過）、`ecs`（ECS 找到、驗證過）、`cross`（別家 CDN、驗證過）、`trial`（還沒驗證先試用，`cdn.trialMode` 不是 `original` 時才有）、`forced`（手動設成一定換，不看驗證）；沒換的是 `pending`（還沒驗證完）、`failed`（驗證失敗）、`no-node`（沒有可用或更好的節點）。3.7.0 起另有 `v6-slow`（IPv6 比較慢，先不回 IPv6；不限 CDN 的網站，`answers` 是空的、`original` 是原本的 IPv6）。不是 CDN、設定不換、本來就在台灣時沒有這個欄位；介面遇到不認得的代碼請照原樣顯示。擋掉的 `source` 是「分類：規則」；自訂對應的是對應到的網域，對應到 IP 時是「自訂對應」。
   - `POST /api/querylog/enable?minutes=60` 暫時開啟（1～60 分鐘；`minutes=0` 取消暫時開啟，一律保留時照樣記錄）。
   - 一律保留：`log.queryLog: true` ＋ `log.queryLogMinutes`（1～1440，預設 120；OpenWrt `main.query_log`、`main.query_log_minutes`）。筆數上限：實體記憶體（在上限更小的 cgroup 裡用 cgroup 的上限）160 MB 以下 8,000、512 MB 以下 30,000、更大 100,000；暫時開啟用 `system.queryLogRing`（160 MB 以下最多 1,000、512 MB 以下最多 5,000）。每筆約 270 bytes，固定大小、寫入不配置記憶體；查詢不等紀錄的鎖，拿不到就丟掉那一筆（`dropped`）。
