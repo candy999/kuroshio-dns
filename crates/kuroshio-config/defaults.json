@@ -168,6 +168,7 @@
     "minTtl": 0,
     "negativeMaxTtl": 300,
     "serveStaleSec": 3600,
+    "prefetch": true,
     "prefetchThresholdSec": 5,
     "prefetchRecentSec": 600,
     "cacheMax": "auto",
@@ -562,6 +563,8 @@
     "nearestPops": 6,
     "nearestKeepPops": 5
   },
+  "rewrites": [],
+  "clients": [],
   "ddns": {
     "enabled": false,
     "provider": "cloudflare",

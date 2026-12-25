@@ -2746,6 +2746,7 @@ fn verdict(v: kuroshio_filter::Verdict<'_>, bypass: bool) -> Verdict {
         category: v.category.as_str(),
         rule: v.rule().into_owned(),
         bypass,
+        rewrite: None,
     }
 }
 
@@ -2777,6 +2778,7 @@ impl FilterCheck for FilterService {
                     category: v.category.as_str(),
                     rule: k.rule(),
                     bypass: false,
+                    rewrite: None,
                 });
             }
         }

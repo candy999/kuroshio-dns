@@ -145,6 +145,7 @@ impl FilterCheck for Block {
             category: "ads",
             rule: format!("||{name}^"),
             bypass: false,
+            rewrite: None,
         })
     }
 }

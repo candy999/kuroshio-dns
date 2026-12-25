@@ -631,6 +631,7 @@ impl FilterCheck for FakeFilter {
             category: "ads",
             rule: format!("||{name}^"),
             bypass,
+            rewrite: None,
         })
     }
 }

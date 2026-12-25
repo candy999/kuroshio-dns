@@ -5,6 +5,7 @@
 
 pub mod logic;
 pub mod message;
+pub mod rewrite;
 pub use message::{Message, RData};
 
 pub const HEADER_LEN: usize = 12;

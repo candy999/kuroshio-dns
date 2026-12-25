@@ -47,6 +47,17 @@
 //! assert!(f.check("x.tracker.test", 1).is_none());
 //! ```
 
+/// 問這一筆的裝置（3.7.0）：`$client`、`$ctag` 比對用
+#[derive(Debug, Clone, Copy)]
+pub struct ClientRef<'a> {
+    pub ip: std::net::IpAddr,
+    pub mac: Option<[u8; 6]>,
+    /// 裝置清單裡的名稱
+    pub name: Option<&'a str>,
+    /// 裝置清單裡的標籤
+    pub tags: &'a [String],
+}
+
 mod builder;
 mod cdn;
 mod filter;

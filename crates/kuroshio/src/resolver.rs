@@ -34,10 +34,16 @@ pub struct Verdict {
     /// 命中的是「繞過防護」清單（`filter.lists[].bypass`；自訂規則一律 false）。
     /// 串接模式（3.4.0）：登記中的下游查它登記的名稱時不擋（規格 10 的 4.4）
     pub bypass: bool,
+    /// 自訂規則的 `$dnsrewrite`（3.7.0）：有值時不管 `block`，回這個答案
+    pub rewrite: Option<Arc<kuroshio_proto::rewrite::Rewrite>>,
 }
 
 pub trait FilterCheck: Send + Sync {
     fn check(&self, name: &str, qtype: u16) -> Option<Verdict>;
+    /// 同 `check`，另外比對裝置（3.7.0，自訂規則的 `$client`、`$ctag`）。結果只對這台裝置有效，不能寫進共用快取
+    fn check_client(&self, name: &str, qtype: u16, _client: &kuroshio_filter::ClientRef<'_>) -> Option<Verdict> {
+        self.check(name, qtype)
+    }
     fn stats(&self) -> Value {
         Value::Null
     }
@@ -256,6 +262,10 @@ pub struct Resolver {
     temp_allow_on: std::sync::atomic::AtomicBool,
     /// 除錯網址（3.6.8）：DoH 監聽上的 `/debug/<金鑰>`；設定頁啟動後才有
     pub debug: std::sync::OnceLock<std::sync::Weak<crate::app::AppState>>,
+    /// 裝置清單與辨識（3.7.0）；沒設定 = 只看連進來的位址
+    pub clients: std::sync::OnceLock<Arc<crate::clients::Clients>>,
+    /// 自訂網域對應（3.7.0）；沒設定 = 沒有
+    pub rewrites: std::sync::OnceLock<Arc<crate::rewrites::Table>>,
     /// 這一輪的監聽迴圈與處理中的查詢（重新載入時先停下來、等做完才交出快取，3.5.1）
     pub serving: crate::server::Serving,
     /// 這一輪接手了上一輪的 DNS 快取（重新載入；接手了就不重跑開機預熱，3.5.1）
@@ -362,6 +372,8 @@ impl Resolver {
             temp_allow: Mutex::new(Vec::new()),
             temp_allow_on: Default::default(),
             debug: std::sync::OnceLock::new(),
+            clients: std::sync::OnceLock::new(),
+            rewrites: std::sync::OnceLock::new(),
             serving: Default::default(),
             cache_adopted: Default::default(),
             hot_prev: Default::default(),
@@ -416,6 +428,17 @@ impl Resolver {
     fn filter_check(&self, name: &str, qtype: u16) -> Option<Verdict> {
         let f = self.filter.read().unwrap().clone();
         f.and_then(|f| f.check(name, qtype))
+    }
+
+    /// 同 `filter_check`，另外比對裝置（3.7.0）
+    fn filter_check_for(&self, name: &str, qtype: u16, who: &crate::clients::Who) -> Option<Verdict> {
+        let f = self.filter.read().unwrap().clone();
+        f.and_then(|f| f.check_client(name, qtype, &who.as_filter()))
+    }
+
+    /// 回改寫後的答案（3.7.0）：自訂網域對應與 `$dnsrewrite` 共用，不進共用快取
+    async fn answer_rewrite(self: &Arc<Self>, query: &Message, rw: &kuroshio_proto::rewrite::Rewrite, ttl: u32) -> Message {
+        rw.respond(query, ttl)
     }
 
     /// 串接模式（3.4.0）：這個來源查這個名稱時，「繞過防護」清單的命中豁免（登記中的下游、名稱在它登記的
@@ -652,6 +675,16 @@ impl Resolver {
                 Message::response_to(&query, 0)
             });
         }
+        // 是哪一台裝置問的（3.7.0）
+        let who = match self.clients.get() {
+            Some(c) => c.identify(ctx, &query),
+            None => crate::clients::Who::ip_only(ctx.client),
+        };
+        // 自訂網域對應（3.7.0）：先於本機轉發、特殊用途網域、過濾、快取
+        if let Some(rw) = self.rewrites.get().filter(|_| qclass == 1).and_then(|t| t.lookup(&qname)) {
+            self.stats.count(StatKind::Local);
+            return msg(self.answer_rewrite(&query, &rw, self.params.blocked_ttl).await);
+        }
         if let Some(l) = &self.local {
             if l.matches(&qname) {
                 self.stats.count(StatKind::Local);
@@ -675,7 +708,10 @@ impl Resolver {
         }
 
         // 1. 過濾
-        if let Some(v) = self.filter_check(&qname, qtype) {
+        if let Some(v) = self.filter_check_for(&qname, qtype, &who) {
+            if let Some(rw) = &v.rewrite {
+                return msg(self.answer_rewrite(&query, rw, self.params.blocked_ttl).await);
+            }
             // 串接模式（3.4.0）：只有「繞過防護」清單擋的、而且來源是登記了這個名稱的下游黑潮時不擋（照一般查詢往下走）
             if v.block && !(v.bypass && self.bypass_exempt(ctx.client, &qname)) && !self.temp_allowed(&qname) {
                 self.stats.blocked(v.category);
