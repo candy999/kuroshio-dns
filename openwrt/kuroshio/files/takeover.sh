@@ -53,14 +53,15 @@ add_rewrites() { # add_rewrites <本程式的埠號>
 		}')
 	[ -n "$names" ] || return 0
 	have=$(uci -q get "$DNSMASQ.rebind_domain" | tr ' ' '\n')
-	echo "$names" | awk -v dm="$DNSMASQ" -v port="$1" -v lcl="$(uci -q get "$DNSMASQ.local")" -v have="$have" -v out="$APPLIED" '
+	# 值要用引號包起來：uci batch 把沒有引號的 # 當成註解，後面的埠號會不見
+	echo "$names" | awk -v q="'" -v dm="$DNSMASQ" -v port="$1" -v lcl="$(uci -q get "$DNSMASQ.local")" -v have="$have" -v out="$APPLIED" '
 		BEGIN { n = split(have, a, "\n"); for (i = 1; i <= n; i++) old[a[i]] = 1; gsub(/\//, "", lcl) }
 		{
-			if (!($0 in old)) { print "add_list " dm ".rebind_domain=" $0; print "rebind_domain=" $0 >> out }
+			if (!($0 in old)) { print "add_list " dm ".rebind_domain=" q $0 q; print "rebind_domain=" $0 >> out }
 			l = length($0) - length(lcl)
 			if (lcl != "" && l > 1 && substr($0, l) == "." lcl) {
 				s = "/" $0 "/127.0.0.1#" port
-				print "add_list " dm ".server=" s; print "server=" s >> out
+				print "add_list " dm ".server=" q s q; print "server=" s >> out
 			}
 		}' | uci -q batch
 }

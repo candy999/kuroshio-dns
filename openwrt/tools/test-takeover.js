@@ -17,6 +17,15 @@ const OURS = { addsubnet: '32,128', addmac: '1', stripsubnet: '1', stripmac: '1'
 const FAKE_UCI = `#!/usr/bin/env node
 const fs = require('fs'), f = process.env.FAKE_UCI, s = JSON.parse(fs.readFileSync(f, 'utf-8'));
 let a = process.argv.slice(2); if (a[0] === '-q') a = a.slice(1);
+// 跟真的一樣：batch 一行一個指令，沒有引號的 # 之後是註解
+if (a[0] === 'batch') {
+    for (const l of fs.readFileSync(0, 'utf-8').split('\\n')) {
+        const w = (l.match(/^(?:'[^']*'|[^'#])*/) || [''])[0].trim().replace(/'/g, ''), n = w.indexOf(' ');
+        if (w) require('child_process').spawnSync(process.execPath, [__filename, w.slice(0, n), w.slice(n + 1)]);
+    }
+    process.exit(0);
+}
+if (a[0] === 'show') { for (const [k, v] of Object.entries(s)) if (k.startsWith(a[1] + '.')) console.log(k + '=' + (k.split('.').length === 2 ? v : "'" + [].concat(v).join("' '") + "'")); process.exit(0); }
 const [cmd, x = ''] = a, i = x.indexOf('='), k = i < 0 ? x : x.slice(0, i), v = i < 0 ? '' : x.slice(i + 1);
 const save = () => fs.writeFileSync(f, JSON.stringify(s));
 if (cmd === 'get') { if (s[x] === undefined) process.exit(1); console.log([].concat(s[x]).join(' ')); }
@@ -68,6 +77,19 @@ t('附上裝置資訊；重複套用不變；停用後回到原樣', {}, {}, x =
     const first = x.get();
     x.run('apply');
     assert.deepStrictEqual(x.get(), first);
+    x.run('revert');
+    assert.deepStrictEqual(x.get(), before);
+});
+t('自訂網域對應：放行內網 IP，dnsmasq 自己管的網域底下的轉給本程式（含埠號）；停用後拿掉', {
+    [D + 'local']: '/lan/', [D + 'rebind_domain']: ['old.example.com'],
+    'kuroshio.a': 'rewrite', 'kuroshio.a.domain': 'nas.example.com', 'kuroshio.b': 'rewrite', 'kuroshio.b.domain': '*.lab.example.com',
+    'kuroshio.c': 'rewrite', 'kuroshio.c.domain': 'nas.lan', 'kuroshio.d': 'rewrite', 'kuroshio.d.domain': 'off.lan', 'kuroshio.d.enabled': '0',
+}, {}, x => {
+    const before = x.get();
+    x.run('apply');
+    assert.deepStrictEqual(x.get()[D + 'rebind_domain'], ['old.example.com', 'nas.example.com', 'lab.example.com', 'nas.lan']);
+    assert.deepStrictEqual(x.get()[D + 'server'], ['127.0.0.1#5335', '/nas.lan/127.0.0.1#5335']);
+    assert.strictEqual(x.why(), '1', '轉給本程式的不算別的上游');
     x.run('revert');
     assert.deepStrictEqual(x.get(), before);
 });
