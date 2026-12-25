@@ -654,7 +654,7 @@ c = CPU 核心數（`available_parallelism`）：
 | 設定 | 公式 | 單核 | 雙核 | 四核 | 八核以上 |
 |---|---|---|---|---|---|
 | `resolver.parallel`（同時問幾個上游） | 1 核 2、2 核 3、更多 0（全部） | 2 | 3 | 0 | 0 |
-| `resolver.warmRate`（開機預熱每秒幾筆） | clamp(5c, 5, 20) | 5 | 10 | 20 | 20 |
+| `resolver.warmRate`（開機預熱每秒最多幾筆；3.7.0 起從 2 筆開始照上游的狀況調整） | clamp(5c, 5, 20) | 5 | 10 | 20 | 20 |
 | `iprank.concurrency` | clamp(8c, 8, 64) | 8 | 16 | 32 | 64 |
 | `cdn.verifyConcurrency`（每個都是 TLS 握手） | clamp(2c, 2, 8) | 2 | 4 | 8 | 8 |
 | `cdn.verifyPerMin`（CDN 驗證每分鐘上限，3.5.0 F12；也看 AES，在 `derive_auto()` 另外換算） | `cdn.lite` 30；沒有 AES 30c；有 AES min(60c, 480) | 30／60 | 60／120 | 120／240 | 240／480 |

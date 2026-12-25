@@ -347,6 +347,15 @@ return baseclass.extend({
 		var x = core();
 		return x && typeof x.paceView === 'function' ? x.paceView(pace, function(s) { return _(s); }) : null;
 	},
+	// 預取與開機預熱（3.7.0）：文字在共用的 ui-core.js；舊版沒有時回 null
+	prefetchText: function(p) {
+		var x = core();
+		return x && typeof x.prefetchText === 'function' ? x.prefetchText(p, function(s) { return _(s); }) : null;
+	},
+	warmupView: function(w) {
+		var x = core();
+		return x && typeof x.warmupView === 'function' ? x.warmupView(w, function(s) { return _(s); }) : null;
+	},
 	cdnStoreText: function(cdn) {
 		var x = core();
 		return x && typeof x.cdnStoreText === 'function' ? x.cdnStoreText(cdn, function(s) { return _(s); }) : null;

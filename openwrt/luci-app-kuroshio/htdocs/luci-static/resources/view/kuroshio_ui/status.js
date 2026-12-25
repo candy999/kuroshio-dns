@@ -165,7 +165,8 @@ return view.extend({
 					(mem.psi ? ' · PSI ' + mem.psi.someAvg10 + '%' : '')),
 				// system.rssKB 讀不到時退回 memory.rssKB（3.5.0 F6）
 				tile(_('本程式記憶體'), (sys.rssKB || mem.rssKB) ? ((sys.rssKB || mem.rssKB) / 1024).toFixed(1) + ' MB' : '-', memSizes(mem.sizes)),
-				tile(_('快取命中率'), d.hitRate != null ? d.hitRate + '%' : '-', _('預取 %s · 斷線回舊資料 %s').format(fmtNum(d.prefetch), fmtNum(d.stale))),
+				tile(_('快取命中率'), d.hitRate != null ? d.hitRate + '%' : '-', _('預取 %s · 斷線回舊資料 %s').format(fmtNum(d.prefetch), fmtNum(d.stale)) +
+					(common.prefetchText(api.prefetch) ? ' · ' + common.prefetchText(api.prefetch) : '')),
 				tile(_('回應時間 p50 / p95'), ms(lat.hit), _('問上游 ') + ms(lat.miss)),
 				tile(_('Flash 寫入（今天）'), per.busy ? _('寫入中…') : per.bytesToday != null ? (per.bytesToday / 1024).toFixed(0) + ' KB' : '-', (per.storage || '') + _(' · 間隔 ') + (per.effectiveIntervalMin != null ? per.effectiveIntervalMin : (per.intervalMin || '-')) + _(' 分') +
 					(per.estimatedDailyBytes != null ? _(' · 預估每天 ') + (per.estimatedDailyBytes / 1024).toFixed(0) + ' KB' : '')),
@@ -278,6 +279,12 @@ return view.extend({
 			pv ? T('div', { 'class': pv.warn ? 'alert-message warning' : 'cbi-section-descr', 'id': 'kuroshio-cdn-pace' }, pv.text) : '',
 			store ? T('p', { 'class': 'cbi-section-descr', 'id': 'kuroshio-cdn-store' }, store) : ''
 		], { 'id': 'kuroshio-cdn-info' }) : '';
+
+		// 開機預熱（3.7.0）：進度、速度、因為丟包／拒絕而放慢的上游
+		var wv = common.warmupView(api.warmup);
+		var warmSec = wv ? common.section(_('開機預熱'), [wv.text].concat(wv.slowed).map(function(l) {
+			return T('p', { 'class': 'cbi-section-descr' }, l);
+		}), { 'id': 'kuroshio-warmup' }) : '';
 
 		// 串接模式（3.4.0）：下游角色（這台向上游黑潮拿資料）與上游角色（提供資料給下游）兩個區塊都一定顯示。
 		// 主要的句子直接用 API 給的 text / serving.text / serving.note；沒有同意、核准這類按鈕（上游黑潮的金鑰換了時的「接受新的金鑰」除外，3.5.3）。
@@ -396,7 +403,7 @@ return view.extend({
 			common.pre(errs.slice(0, 10).map(function(e) { return fmtTime(e.at, 'sec') + '  ' + e.msg; }).join('\n'))
 		]) : '';
 
-		return E([], [head, tiles, findSec, freshSec, hw, memSec, accSec, lsSec, pathSec, devSec, reachSec, cdnSec, chainSec, siteSec, upSec, jobSec, infoSec, actions, errSec]);
+		return E([], [head, tiles, findSec, freshSec, hw, memSec, accSec, lsSec, pathSec, devSec, reachSec, cdnSec, warmSec, chainSec, siteSec, upSec, jobSec, infoSec, actions, errSec]);
 	},
 
 	render: function(data) {
