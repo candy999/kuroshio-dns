@@ -1060,6 +1060,7 @@ dependencies = [
 name = "kuroshio-filter"
 version = "3.7.0"
 dependencies = [
+ "kuroshio-proto",
  "serde_json",
 ]
 

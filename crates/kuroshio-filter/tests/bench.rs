@@ -80,3 +80,39 @@ fn bench_check() {
     let (ns, _) = ns_per_check(&f, &q_small, 1);
     println!("＋ 200 條會大量回溯的正規表示式（惡意清單）     {ns:>10.0} ns/次");
 }
+
+/// 自訂規則的擴充（3.7.0）：沒有這類規則、幾條、以及到上限時每次查詢要多久
+#[test]
+#[ignore]
+fn bench_custom() {
+    let q = names(20_000);
+    let tv = kuroshio_filter::ClientRef {
+        ip: "192.168.1.50".parse().unwrap(),
+        mac: None,
+        name: None,
+        tags: &[],
+    };
+    let mut domains = String::new();
+    for i in 0..1000 {
+        domains.push_str(&format!("||host{i}.example.org^$client=192.168.1.{}\n", i % 250));
+    }
+    let all: String = (0..1000).map(|i| format!("||*^$client=198.51.100.{}\n", i % 250)).collect();
+    for (label, rules) in [
+        ("沒有自訂規則", ""),
+        ("一條一般規則", "||ads.example.org^\n"),
+        ("一條 ||*^$client（別台）", "||*^$client=192.168.1.9\n"),
+        ("1000 條指定網域的 $client", &*domains),
+        ("1000 條 ||*^$client（上限）", &*all),
+    ] {
+        let mut b = FilterBuilder::new(BuildOptions::default());
+        b.add_custom(rules.as_bytes());
+        let f = b.finish();
+        let t = Instant::now();
+        for _ in 0..20 {
+            for n in &q {
+                std::hint::black_box(f.check_client(n, 1, &tv));
+            }
+        }
+        println!("{label:<36} {:>8.0} ns/次", t.elapsed().as_nanos() as f64 / (20 * q.len()) as f64);
+    }
+}

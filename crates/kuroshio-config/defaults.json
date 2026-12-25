@@ -199,6 +199,9 @@
     "enabled": true,
     "protectComm": true,
     "blockedTtl": 60,
+    "blockingMode": "default",
+    "blockingIpv4": "",
+    "blockingIpv6": "",
     "customRules": [
       "./custom-rules.txt"
     ],

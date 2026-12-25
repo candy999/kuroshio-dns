@@ -1469,7 +1469,7 @@
         const n = sec.fcName.value.trim(); if (!n) return;
         try {
           const r = await A.filterCheck(n);
-          sec.fcOut.textContent = r.action === 'block' ? `會被擋（${r.tier === 'custom' ? '自訂規則' : r.cat === 'malware' ? '惡意清單' : '廣告清單'}）\n規則：${r.rule}` : r.action === 'allow' ? `白名單放行（${r.tier === 'custom' ? '自訂規則' : '清單'}）\n規則：${r.rule}` : '不會被擋';
+          sec.fcOut.textContent = r.action === 'block' ? `會被擋（${r.tier === 'custom' ? '自訂規則' : r.cat === 'malware' ? '惡意清單' : '廣告清單'}）\n規則：${r.rule}` : r.action === 'allow' ? `白名單放行（${r.tier === 'custom' ? '自訂規則' : '清單'}）\n規則：${r.rule}` : r.action === 'rewrite' ? `自訂規則改寫，回「${r.answer}」\n規則：${r.rule}` : '不會被擋';
         } catch (e) { sec.fcOut.textContent = '檢查失敗：' + (e && e.message ? e.message : e); }
       });
       sec.fcName.addEventListener('keydown', e => { if (e.key === 'Enter') sec.fcBtn.click(); });

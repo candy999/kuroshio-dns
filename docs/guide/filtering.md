@@ -20,11 +20,23 @@
 | `filter.lists` | 見下面 | 訂閱清單：網址、名稱、分類（`ads`／`telemetry`／`malware`）、是否啟用；`bypass`、`probe` 見下面 |
 | `filter.customRules` | `./custom-rules.txt` | 自訂規則檔 |
 | `filter.blockedTtl` | `60` | 被擋的答案給裝置的 TTL（秒，0～3600；OpenWrt：`blocked_ttl`） |
+| `filter.blockingMode` | `default` | 擋掉時怎麼回答（3.7.0；OpenWrt：`blocking_mode`），見下面 |
+| `filter.blockingIpv4`、`filter.blockingIpv6` | 空 | `blockingMode` 是 `custom_ip` 時回的位址（OpenWrt：`blocking_ipv4`、`blocking_ipv6`） |
 | `filter.updateIntervalHours` | `24` | 多久檢查一次清單更新 |
 | `filter.protectComm` | `true` | 內建一定通過的服務（見下面） |
 | `resolver.keepNames` | 空 | 自己加「一定通過」的網域後綴 |
 
 - **被擋的 TTL**：App 的遙測、廣告元件會一直重試，60 秒讓它們不會每幾秒就問一次。解除封鎖時黑潮這邊立刻生效，只是裝置已經記住的「被擋」答案最多要等這麼久；重新整理一下就好。
+- **擋掉時怎麼回答**（選項跟 AdGuard Home 一樣）：
+
+  | 值 | 回答 |
+  |---|---|
+  | `default` | IPv4 回 `0.0.0.0`、IPv6 回 `::`，其他類型回空答案 |
+  | `nxdomain` | 回「不存在」。有些裝置拿到 `0.0.0.0` 會一直重連，可以改成這個試試 |
+  | `refused` | 回「拒絕」。有些裝置會改問備用的 DNS，等於沒擋 |
+  | `custom_ip` | 回自己填的 IP；沒填的那一種回空答案 |
+
+  查詢的網域被擋、CNAME 目標被擋、快取命中都用同一種回答。「不存在」與空答案附 SOA，裝置會照 `blockedTtl` 記住，不會一直重問。登記中的下游黑潮一律用 `default` 的方式，舊版的下游才認得是「上游擋」。
 
 ## 清單
 
@@ -45,6 +57,93 @@
 - **永遠優先**：自己明確要擋或要放行的，蓋過所有訂閱清單。
 - 可以用 `! @begin 分類` / `! @end` 把規則分段歸類。
 - 存檔 3 秒內生效。
+- **從 AdGuard Home 複製過來的自訂規則可以直接用**（3.7.0），寫法與意思照 [AdGuard Home 的說明](https://adguard-dns.io/kb/general/dns-filtering-syntax/)。
+
+### 基本寫法
+
+| 寫法 | 意思 |
+|---|---|
+| `\|\|example.com^` | 擋 `example.com` 與所有子網域 |
+| `\|example.com^` | 只擋 `example.com` 本身 |
+| `@@\|\|example.com^` | 放行 |
+| `/^ads[0-9]+\./` | 正規表示式 |
+| `192.168.1.2 nas.example.com`（hosts） | **擋掉** `nas.example.com`，不會回那個 IP。要指到 IP 請用「自訂網域對應」或 `$dnsrewrite` |
+| `! 文字`、`# 文字` | 註解 |
+
+### 修飾詞
+
+寫在規則後面的 `$` 之後，用逗號分開。`$client`、`$ctag`、`$denyallow`、`$dnsrewrite` **只在自訂規則有效**；訂閱清單裡有這些的規則整條略過，別人的清單不能改寫你的答案。
+
+| 修飾詞 | 意思 |
+|---|---|
+| `$client=` | 只套用在某些裝置：IP、網段（`192.168.1.0/24`）、MAC、裝置清單裡的名稱。`~` 開頭是排除，多個用 `\|` 分開。名稱有空白或特殊字元時用引號包起來，裡面的引號、逗號、`\|` 前面加 `\` |
+| `$ctag=` | 只套用在有這個標籤的裝置（例如 `device_tv`），也可以用 `~` 與 `\|` |
+| `$denyallow=` | 除了這些網域與它們的子網域，其他都套用。多個用 `\|` 分開 |
+| `$dnstype=` | 只套用在某些查詢類型，例如 `AAAA`、`~A` |
+| `$dnsrewrite=` | 改寫答案，見下面 |
+| `$important` | 優先於沒有這個修飾詞的規則（包括 `@@`） |
+| `$badfilter` | 取消另一條自訂規則：除了 `badfilter` 其他寫得一樣 |
+
+規則的對象可以是全部網域：`||*^`，或 `*` 加上限制條件（例如 `*$denyallow=com|net`）。
+
+### 改寫答案（`$dnsrewrite`）
+
+| 寫法 | 回答 |
+|---|---|
+| `$dnsrewrite=192.168.1.2`、`$dnsrewrite=2001:db8::2` | 這個 IP。同一個網域寫好幾條會合併成多個 IP |
+| `$dnsrewrite=example.net` | 改成另一個網域（CNAME） |
+| `$dnsrewrite=NXDOMAIN`、`REFUSED`、`SERVFAIL` | 不存在、拒絕、伺服器失敗（要全大寫） |
+| `$dnsrewrite=NOERROR;;` | 空答案 |
+| `$dnsrewrite=NOERROR;TXT;hello` | 完整寫法「回應碼;類型;值」，類型可以是 A、AAAA、CNAME、PTR、MX、TXT、SRV、SVCB、HTTPS |
+
+- `$dnsrewrite` 優先於其他規則，一般的 `@@` 取消不了它。要取消請寫 `@@||example.com^$dnsrewrite`（全部）或 `@@||example.com^$dnsrewrite=192.168.1.2`（只取消那一個）。
+- 只設了 IPv4 時，IPv6 回空答案，不去問上游。
+- **要回內網 IP（例如 `192.168.1.2`）建議改用「自訂網域對應」**：OpenWrt 用「dnsmasq 上游」模式時，dnsmasq 的 `rebind_protection` 會把內網 IP 的答案丟掉，自訂網域對應會自動放行，`$dnsrewrite` 不會。要用 `$dnsrewrite` 的話，請自己把那個網域加進 dnsmasq 的 `rebind_domain`。
+
+### 常用的例子
+
+`192.168.1.50` 換成那台裝置的 IP、MAC 或裝置清單裡的名稱。
+
+```text
+! 整台擋掉
+||*^$client=192.168.1.50
+
+! 整台擋掉，但回「不存在」（有些裝置拿到 0.0.0.0 會一直重試）
+||*^$client=192.168.1.50,dnsrewrite=NXDOMAIN
+
+! 整台擋掉，只留一個網站
+||*^$client=192.168.1.50
+@@||example.com^$client=192.168.1.50
+
+! 整台回「不存在」，只留一個網站（例外也要寫 dnsrewrite）
+||*^$client=192.168.1.50,dnsrewrite=NXDOMAIN
+@@||example.com^$client=192.168.1.50,dnsrewrite
+
+! 只擋某一台的某個網站
+||video.example.com^$client=192.168.1.50
+```
+
+### 擋不到的情況
+
+DNS 只能管「問網域」這一步。下面兩種要在路由器的防火牆擋：
+
+- 裝置直接連寫死的 IP，不問 DNS。
+- 裝置用自己的加密 DNS，不經過黑潮。
+
+另外，`$client` 寫 IPv4 時，同一台用 IPv6 位址來問就不算那一台；裝置會用 IPv6 的話，請用 MAC 或裝置清單裡的名稱。黑潮看不到個別裝置的 IP 時（例如前面還有一台 DNS 轉送），`$client` 與 `$ctag` 也分不出是哪一台。
+
+### 跟 AdGuard Home 不同的地方
+
+- 自訂規則整層優先於訂閱清單：自訂規則命中就不看清單，清單裡的 `$important`、`@@` 蓋不過自訂規則。
+- 只寫 `example.com`（沒有 `||` 與 `^`）也包含子網域。
+- hosts 寫法的 IP 不採用，一律當成擋掉；一行只看第一個網域。
+- 只看查詢的網域與答案裡的 CNAME 目標，不比對答案裡的 IP。
+- 不支援 `$respgeo`。
+- 每次查詢都要逐條比對的規則（全部網域、萬用字元、正規表示式裡找不到固定文字可以先篩的）最多 1,000 條；帶上面這些修飾詞的規則最多 10,000 條。超過的不採用，檢查規則時會列出來。
+
+### 檢查規則
+
+設定頁「自訂規則」與 LuCI「廣告過濾 → 自訂規則」有「檢查規則」：逐行列出寫錯、不支援、或不會生效的規則與原因（`GET /api/filter/rules-check`）。沒有限制條件的 `||*^` 會擋掉每一台裝置的每一個網域，檢查時會提醒。
 
 ## 內建一定通過的服務
 
@@ -74,6 +173,6 @@
 
 ## 看得到
 
-- 儀表板「過濾規則」可以輸入網域，看會不會被擋、被哪一條擋（`/api/filter/check`）。
+- 儀表板「過濾規則」可以輸入網域，看會不會被擋、被哪一條擋（`/api/filter/check`）。設定頁與 LuCI 的規則檢查還可以指定裝置（`client=` IP、名稱或 MAC），看那一台的結果與會回什麼（3.7.0）。
 - 立刻更新清單：`POST /api/filter/update`，見[整合文件](../integration.md#立即更新過濾清單post-apifilterupdate)。
 - 記憶體不夠時怎麼暫停清單：[記憶體與可靠性](memory-and-reliability.md#記憶體不夠時依序讓出)。

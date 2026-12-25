@@ -421,6 +421,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             fs.writeFileSync(rulesFile, '||e2e-before-reset.example^\n');
             await page.waitForFunction(() => /custom-rules\.txt/.test(document.getElementById('rules-file').textContent), null, { timeout: 5000 }).catch(() => {});
             check(await page.textContent('#rules-file') === rulesFile, '自訂規則：顯示檔案位置', await page.textContent('#rules-file'));
+            // 檢查規則（3.7.0）：哪一行寫錯、為什麼；規則文字是外來的，要當純文字顯示
+            fs.writeFileSync(rulesFile, '||good.example.com^$client=192.168.1.50\nexample.com##' + XSS + '\n||*^\n');
+            await page.click('#custom-rules button:has-text("檢查規則")');
+            await page.waitForSelector('#rules-check tbody tr', { timeout: 10000 }).catch(() => {});
+            const rc = await page.textContent('#rules-check');
+            check(/1 行沒有採用、1 行要留意/.test(rc) && rc.includes(XSS_TEXT) && /全部斷網|每一台/.test(rc), '檢查規則：列出行號與原因', rc);
+            check(!(await page.evaluate(() => window.__xss)), '檢查規則：規則文字不會被當成 HTML 執行');
+            await shot('05b-custom-rules-check');
+            fs.writeFileSync(rulesFile, '||e2e-before-reset.example^\n');
             page.once('dialog', dl => dl.dismiss());
             await page.click('#custom-rules button:has-text("恢復預設自訂規則")');
             await sleep(500);

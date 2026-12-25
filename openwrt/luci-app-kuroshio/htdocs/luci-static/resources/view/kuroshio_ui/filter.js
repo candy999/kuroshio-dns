@@ -71,6 +71,21 @@ return view.extend({
 			common.num(s, null, 'update_interval_hours', _('清單更新間隔（小時）'), 'filter.updateIntervalHours');
 			common.num(s, null, 'blocked_ttl', _('被擋網域的 TTL（秒）'), 'filter.blockedTtl',
 				_('裝置收到「被擋」的答案後記多久（0～3600，預設 60）。越長裝置重複查被擋網域的次數越少；解除封鎖後，裝置最多要等這麼久才會重新查詢（黑潮這邊立刻生效）。'));
+			// 擋掉時怎麼回答（3.7.0）
+			o = s.option(form.ListValue, 'blocking_mode', _('擋掉時怎麼回答'),
+				_('選項跟 AdGuard Home 一樣。有些裝置拿到 0.0.0.0 會一直重連，可以改成「不存在」試試。回「拒絕」時，有些裝置會改問備用的 DNS，等於沒擋。登記中的下游黑潮一律用預設的回答方式。'));
+			o.value('default', _('0.0.0.0／::（預設）'));
+			o.value('nxdomain', _('不存在（NXDOMAIN）'));
+			o.value('refused', _('拒絕（REFUSED）'));
+			o.value('custom_ip', _('指定的 IP'));
+			o.default = 'default';
+			o = s.option(form.Value, 'blocking_ipv4', _('擋掉時回的 IPv4'), _('空白 = IPv4 查詢回空答案。'));
+			o.datatype = 'ip4addr("nomask")';
+			o.placeholder = '192.168.1.2';
+			o.depends('blocking_mode', 'custom_ip');
+			o = s.option(form.Value, 'blocking_ipv6', _('擋掉時回的 IPv6'), _('空白 = IPv6 查詢回空答案。'));
+			o.datatype = 'ip6addr("nomask")';
+			o.depends('blocking_mode', 'custom_ip');
 			o = common.flag(s, null, 'relaxed_modifiers', _('寬鬆套用瀏覽器規則'), 'filter.relaxedModifiers',
 				_('EasyList 這類瀏覽器清單有很多帶 $third-party、$script 修飾詞的規則。關閉（預設，同 AdGuard Home）= 略過這些規則；打開 = 整個網域封鎖，擋得更多但可能誤殺。'));
 			// 內建一定通過的服務（3.5.0 F11）
@@ -142,7 +157,9 @@ return view.extend({
 				_('最高原則：這裡的規則永遠優先於所有訂閱清單。一行一條，例：||ads.example.com^ 封鎖、@@||good.example.com^ 白名單、! 或 # 開頭是註解。存檔後 3 秒內生效，不用重啟。'),
 				E('br'),
 				_('分類段落：用「! @begin 分類」開頭、「! @end」結尾，把一段規則標成 廣告 / 遙測 / 惡意（也可以寫 ads / telemetry / malware），統計就會歸到該分類；段落外的規則算「自訂」。標記本身是註解，AdGuard Home 也能直接讀。'),
-				E('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '! @begin 遙測\n||telemetry.example.com^\n! @end')
+				E('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '! @begin 遙測\n||telemetry.example.com^\n! @end'),
+				_('從 AdGuard Home 複製過來的規則可以直接用，也支援 $client（指定裝置）、$ctag、$denyallow、$dnstype、$dnsrewrite（改寫答案）、$important、$badfilter；這幾個修飾詞只在這裡有效，訂閱清單不能用。例：'),
+				E('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '||*^$client=192.168.1.50\n@@||example.com^$client=192.168.1.50\n||nas.example.com^$dnsrewrite=192.168.1.2')
 			]));
 		o = s.option(form.TextValue, '_rules');
 		o.rows = 20;
@@ -153,10 +170,46 @@ return view.extend({
 			value = String(value || '').replace(/\r\n/g, '\n');
 			if (value === rules) return;
 			rules = value;
-			return fs.write(RULES, value.replace(/\n*$/, '\n'));
+			return fs.write(RULES, value.replace(/\n*$/, '\n')).then(function() { return checkRules(true); });
 		};
 		o.remove = function() { return this.write(null, ''); };
 		var rulesOpt = o;
+
+		// 逐行檢查（3.7.0）：哪一行寫錯、不支援、或不會生效。檢查的是已經存檔的內容；開這一頁與存檔後各檢查一次
+		var chk = E('div', { 'id': 'kuroshio-rules-check' });
+		var checkRules = function(quiet) {
+			return L.resolveDefault(common.api('/api/filter/rules-check'), null).then(function(r) {
+				var x = r && r.ok !== false && r.result;
+				if (!x) return quiet ? null : common.notify(r || { ok: false, error: _('服務沒有回應') });
+				var kids = [], bad = x.errors || 0, warn = x.warnings || 0;
+				if (!bad && !warn)
+					kids.push(E('p', {}, _('沒有發現問題：%d 條規則都有採用。').format(x.rules || 0)));
+				else
+					kids.push(E('p', { 'class': 'alert-message ' + (bad ? 'error' : 'warning') }, _('%d 行沒有採用、%d 行要留意；其他 %d 條照常生效。').format(bad, warn, x.rules || 0)));
+				(x.files || []).forEach(function(f) {
+					if (f.error) kids.push(common.T('p', {}, f.file + '：' + f.error));
+					if (f.truncated) kids.push(common.T('p', {}, _('%s 太大，只檢查前面的部分。').format(f.file)));
+					if (!(f.issues || []).length) return;
+					kids.push(E('table', { 'class': 'table' }, [E('tr', { 'class': 'tr table-titles' }, [_('行'), _('規則'), _('原因')].map(function(h) { return E('th', { 'class': 'th' }, h); }))].concat(f.issues.map(function(i) {
+						return E('tr', { 'class': 'tr' }, [
+							common.T('td', { 'class': 'td' }, String(i.line)),
+							common.T('td', { 'class': 'td', 'style': 'font-family:monospace;word-break:break-all' }, i.text),
+							common.T('td', { 'class': 'td' }, (i.level === 'error' ? _('沒有採用：') : '') + i.message)
+						]);
+					}))));
+					var more = (f.errors || 0) + (f.warnings || 0) - f.issues.length;
+					if (more > 0) kids.push(E('p', {}, _('還有 %d 筆沒有列出，先修正上面的再檢查一次。').format(more)));
+				});
+				if (quiet && !bad && !warn) kids = [];
+				dom.content(chk, kids);
+			});
+		};
+		o = s.option(form.Button, '_check_rules', ' ', _('檢查已經存檔的規則：哪一行寫錯、不支援、或不會生效。'));
+		o.inputtitle = _('檢查規則');
+		o.inputstyle = 'action';
+		o.cfgvalue = function() { return null; };
+		o.write = o.remove = function() {};
+		o.onclick = function() { return checkRules(false); };
 
 		o = s.option(form.Button, '_reset_rules', ' ');
 		o.inputtitle = _('恢復預設自訂規則');
@@ -182,6 +235,7 @@ return view.extend({
 			rules = String(text || '').replace(/\r\n/g, '\n');
 			var w = rulesOpt.getUIElement('filter');
 			if (w) w.setValue(rules);
+			checkRules(true);
 		};
 		// 預設規則從套件附帶的檔案讀；讀不到時改請服務處理（服務會用執行檔內建的預設規則）
 		var resetRules = function() {
@@ -217,15 +271,21 @@ return view.extend({
 		// ---------------- 檢查工具 ----------------
 		var out = E('div');
 		var input = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'ads.example.com', 'style': 'max-width:24em' });
+		var device = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': _('裝置（選填：IP 或名稱）'), 'style': 'max-width:16em' });
 		var check = function() {
 			var name = input.value.trim();
 			if (!name) return;
-			return common.api('/api/filter/check', { name: name }).then(function(r) {
+			var ask = { name: name };
+			if (device.value.trim()) ask.client = device.value.trim();
+			return common.api('/api/filter/check', ask).then(function(r) {
 				if (!r || r.ok === false) return common.notify(r);
 				var x = r.result || {};
-				var verdict = x.action === 'block' ? _('會被封鎖') : x.action === 'allow' ? _('白名單放行') : _('沒有命中任何規則');
+				var verdict = x.action === 'block' ? _('會被封鎖') : x.action === 'allow' ? _('白名單放行') : x.action === 'rewrite' ? _('會被改寫') : _('沒有命中任何規則');
+				if (x.answer) verdict += _('，回「%s」').format(x.answer);
+				if (x.client) verdict += _('（裝置：%s）').format((x.client.name ? x.client.name + ' ' : '') + x.client.ip);
+				else if (x.deviceRules) verdict += _('（有只套用在某些裝置的規則，這裡沒有算進去；要看某一台的結果請填裝置）');
 				out.innerHTML = '';
-				out.appendChild(E('p', {}, [E('strong', {}, verdict), x.rule ? ' — ' + x.rule : '', x.tier ? '（' + (x.tier === 'custom' ? _('自訂規則') : _('訂閱清單')) + '）' : '']));
+				out.appendChild(E('p', {}, [common.T('strong', {}, verdict), document.createTextNode(x.rule ? ' — ' + x.rule : ''), x.tier ? '（' + (x.tier === 'custom' ? _('自訂規則') : _('訂閱清單')) + '）' : '']));
 				out.appendChild(common.pre(JSON.stringify(x, null, 2)));
 				// 3.6.8：結果一鍵複製（給 AI）
 				out.appendChild(E('button', { 'class': 'btn cbi-button', 'click': function() {
@@ -233,12 +293,12 @@ return view.extend({
 				} }, _('複製結果（給 AI）')));
 			});
 		};
-		input.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); check(); } });
+		[input, device].forEach(function(i) { i.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); check(); } }); });
 
 		var tools = E('div', { 'class': 'cbi-section kuroshio-sec' }, [
 			E('h3', {}, _('規則檢查')),
 			E('div', { 'style': 'display:flex;gap:.5em;flex-wrap:wrap' }, [
-				input,
+				input, device,
 				E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': ui.createHandlerFn(this, check) }, _('檢查')),
 				E('button', {
 					'class': 'btn cbi-button',
@@ -250,7 +310,13 @@ return view.extend({
 			out
 		]);
 
-		return m.render().then(function(node) { return E([], [common.modeBar(), node, tools, common.footer()]); });
+		return m.render().then(function(node) {
+			// 檢查結果放在「檢查規則」按鈕那一列下面
+			var row = node.querySelector('[data-name="_check_rules"]');
+			(row ? row.parentNode : node).insertBefore(chk, row ? row.nextSibling : null);
+			checkRules(true);
+			return E([], [common.modeBar(), node, tools, common.footer()]);
+		});
 	},
 
 	/**

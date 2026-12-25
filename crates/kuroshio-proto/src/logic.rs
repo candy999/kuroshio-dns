@@ -60,10 +60,24 @@ fn rpz_rewritten(msg: &Message) -> bool {
     })
 }
 
+/// 回應帶著 EDE 15（被擋）或 17（被過濾）：上游的過濾擋掉的（RFC 8914）
+pub fn blocked_by_ede(msg: &Message) -> bool {
+    msg.opt.as_ref().is_some_and(|o| {
+        o.options.iter().any(|(code, d)| {
+            *code == opt_code::EDE && d.len() >= 2 && matches!(u16::from_be_bytes([d[0], d[1]]), ede::BLOCKED | ede::FILTERED)
+        })
+    })
+}
+
 pub fn classify(msg: &Message, qtype: u16) -> Class {
     // 停止解析名單擋的（封鎖頁、空答案、「不存在」都有）：當成「上游擋」，改用其他上游的答案，
     // 要不要擋由這台自己的清單決定（原則 3）
     if matches!(msg.rcode, 0 | 3) && rpz_rewritten(msg) {
+        return Class::Blocked;
+    }
+    // 上游自己說是它的過濾擋的（EDE 15／17）：回「不存在」、「拒絕」、空答案或攔截頁的 IP 都一樣（3.7.0）。
+    // 上游的黑潮改了擋掉時的回答方式（`filter.blockingMode`）也認得，不會當成真的不存在、也不會算上游失敗
+    if matches!(msg.rcode, 0 | 3 | 5) && blocked_by_ede(msg) {
         return Class::Blocked;
     }
     match msg.rcode {
@@ -125,12 +139,16 @@ pub fn terminal_name(msg: &Message, qname: &str) -> String {
 
 /// 回應裡所有 CNAME 的目標
 pub fn cname_targets(msg: &Message) -> Vec<String> {
-    msg.answers
+    cname_targets_of(&msg.answers).collect()
+}
+
+/// 同 [`cname_targets`]，直接給記錄（快取項目用）
+pub fn cname_targets_of(answers: &[Record]) -> impl Iterator<Item = String> + '_ {
+    answers
         .iter()
         .filter(|a| a.rtype == rtype::CNAME)
         .filter_map(|a| a.target())
         .map(normalize)
-        .collect()
 }
 
 /// A / AAAA 記錄的 IP
@@ -209,18 +227,72 @@ pub fn add_ede(resp: &mut Message, code: u16, text: &str) {
 /// 被封鎖的答案預設的 TTL（秒，`filter.blockedTtl`；3.5.0 以前固定 10 秒）
 pub const BLOCKED_TTL: u32 = 60;
 
+/// 擋掉時怎麼回答（`filter.blockingMode`，3.7.0；選項同 AdGuard Home）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlockMode {
+    /// A → 0.0.0.0、AAAA → ::、其他類型 → 空答案
+    #[default]
+    Default,
+    /// 回「不存在」（NXDOMAIN）
+    NxDomain,
+    /// 拒絕（REFUSED）
+    Refused,
+    /// 指定的 IP；沒有填的那一種與其他類型回空答案
+    CustomIp { v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr> },
+}
+
 /// 被封鎖的回應（同 2.x）：A → 0.0.0.0、AAAA → ::、其他 → 空回應；TTL `ttl` 秒（`filter.blockedTtl`，預設 [`BLOCKED_TTL`]）
 pub fn blocked_response(query: &Message, ttl: u32, ede_code: u16, why: &str) -> Message {
-    let mut r = Message::response_to(query, 0);
+    blocked_response_as(query, BlockMode::Default, ttl, ede_code, why)
+}
+
+/// 同 [`blocked_response`]，指定回答方式。每一種都帶 EDE（下游的黑潮靠它認出是「上游擋」），「不存在」與空答案附 SOA
+pub fn blocked_response_as(query: &Message, mode: BlockMode, ttl: u32, ede_code: u16, why: &str) -> Message {
+    let (rcode, v4, v6) = match mode {
+        BlockMode::Default => (0, Some(Ipv4Addr::UNSPECIFIED), Some(Ipv6Addr::UNSPECIFIED)),
+        BlockMode::NxDomain => (3, None, None),
+        BlockMode::Refused => (5, None, None),
+        BlockMode::CustomIp { v4, v6 } => (0, v4, v6),
+    };
+    let mut r = Message::response_to(query, rcode);
     if let Some(q) = query.question() {
-        match q.qtype {
-            rtype::A => r.answers.push(Record::a(&q.name, ttl, Ipv4Addr::UNSPECIFIED)),
-            rtype::AAAA => r.answers.push(Record::aaaa(&q.name, ttl, Ipv6Addr::UNSPECIFIED)),
+        match (q.qtype, v4, v6) {
+            (rtype::A, Some(ip), _) => r.answers.push(Record::a(&q.name, ttl, ip)),
+            (rtype::AAAA, _, Some(ip)) => r.answers.push(Record::aaaa(&q.name, ttl, ip)),
             _ => {}
         }
+        cacheable_negative(&mut r, ttl);
     }
     add_ede(&mut r, ede_code, why);
     r
+}
+
+/// 否定回答附的 SOA：讓裝置把「不存在」「沒有這種記錄」記 `ttl` 秒（RFC 2308），否則會一直重問
+pub fn negative_soa(owner: &str, ttl: u32) -> Record {
+    Record {
+        name: owner.to_string(),
+        rtype: rtype::SOA,
+        class: 1,
+        ttl,
+        data: RData::Soa {
+            mname: "kuroshio.invalid".into(),
+            rname: "nobody.invalid".into(),
+            serial: 1,
+            refresh: 3600,
+            retry: 1200,
+            expire: 604_800,
+            minimum: ttl,
+        },
+    }
+}
+
+/// 「不存在」與空答案沒有 SOA 時補上；其他回應不動
+pub fn cacheable_negative(r: &mut Message, ttl: u32) {
+    if matches!(r.rcode, 0 | 3) && r.answers.is_empty() && r.authorities.is_empty() {
+        if let Some(soa) = r.question().map(|q| negative_soa(&q.name, ttl)) {
+            r.authorities.push(soa);
+        }
+    }
 }
 
 pub fn servfail(query: &Message) -> Message {
@@ -239,6 +311,56 @@ mod tests {
         let mut m = Message::response_to(&q, rcode);
         m.answers = answers;
         m
+    }
+
+    #[test]
+    fn blocking_modes() {
+        let ask = |t| {
+            let mut q = Message::parse(&build_query(1, "Ads.example.com", t)).unwrap();
+            q.opt = Some(Opt {
+                udp_size: 1232,
+                ..Default::default()
+            });
+            q
+        };
+        let custom = BlockMode::CustomIp {
+            v4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            v6: None,
+        };
+        // （方式, 類型, 回應碼, 答案數, SOA 數）
+        for (mode, t, rcode, answers, soa) in [
+            (BlockMode::Default, 1, 0, 1, 0),
+            (BlockMode::Default, 28, 0, 1, 0),
+            (BlockMode::Default, 65, 0, 0, 1),
+            (BlockMode::NxDomain, 1, 3, 0, 1),
+            (BlockMode::NxDomain, 65, 3, 0, 1),
+            (BlockMode::Refused, 1, 5, 0, 0),
+            (custom, 1, 0, 1, 0),
+            (custom, 28, 0, 0, 1),
+            (custom, 65, 0, 0, 1),
+        ] {
+            let r = blocked_response_as(&ask(t), mode, 120, ede::FILTERED, "x");
+            let r = Message::parse(&r.encode()).unwrap();
+            assert_eq!(
+                (r.rcode, r.answers.len(), r.authorities.len()),
+                (rcode, answers, soa),
+                "{mode:?} {t}"
+            );
+            if soa == 1 {
+                assert_eq!(negative_ttl(&r), 120, "裝置可以記住");
+                assert_eq!(r.authorities[0].name, "Ads.example.com");
+            }
+            // 下游的黑潮都認得是「上游擋」
+            assert_eq!(classify(&r, t), Class::Blocked, "{mode:?} {t}");
+        }
+        // 沒有 EDE 的照舊
+        let mut nx = blocked_response_as(&ask(1), BlockMode::NxDomain, 60, ede::FILTERED, "x");
+        nx.opt = None;
+        assert_eq!(classify(&nx, 1), Class::NxDomain);
+        // 其他 EDE（例如舊資料）不算
+        let mut stale = Message::response_to(&ask(1), 3);
+        add_ede(&mut stale, ede::STALE_ANSWER, "x");
+        assert_eq!(classify(&stale, 1), Class::NxDomain);
     }
 
     #[test]

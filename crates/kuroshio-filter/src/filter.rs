@@ -2,10 +2,14 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::sync::Arc;
 
+use kuroshio_proto::rewrite::Rewrite;
+
+use crate::custom::{ExtBody, Extra};
 use crate::parse::DnsType;
 use crate::regex::Regex;
-use crate::{fnv_step, js, qtype_name, Action, Category, FilterStats, MatchKind, TierKind, FNV_OFFSET};
+use crate::{fnv_step, js, qtype_name, Action, Category, ClientRef, FilterStats, MatchKind, TierKind, FNV_OFFSET};
 
 /// 鍵的低 3 位元旗標
 pub(crate) const F_IMPORTANT: u64 = 1;
@@ -137,23 +141,46 @@ struct Hit {
 }
 
 /// 比對時共用的查詢資訊（依需要才計算）
-struct Query<'q> {
-    name: &'q str,
+pub(crate) struct Query<'q> {
+    pub name: &'q str,
     /// (起點, 雜湊)，由長到短
-    levels: &'q [(usize, u64)],
+    pub levels: &'q [(usize, u64)],
     qtype: u16,
+    /// 這個名稱是答案裡的 CNAME 目標：`$dnstype` 有提到 CNAME 的規則用 CNAME 比對
+    target: bool,
     qtype_name: OnceCell<Cow<'static, str>>,
     chars: OnceCell<Vec<char>>,
     trigrams: OnceCell<[u64; 64]>,
 }
 
 impl Query<'_> {
-    fn qtype_matches(&self, d: &DnsType) -> bool {
+    pub fn qtype_matches(&self, d: &DnsType) -> bool {
+        if self.target && d.mentions_cname() {
+            return d.matches("CNAME");
+        }
         d.matches(self.qtype_name.get_or_init(|| qtype_name(self.qtype)))
+    }
+    pub fn chars(&self) -> &[char] {
+        self.chars.get_or_init(|| self.name.chars().collect())
     }
 }
 
+/// 名稱裡有沒有這兩個三字元組（固定字串的快速排除）
+pub(crate) fn has_trigrams(q: &Query<'_>, (a, b): (u16, u16)) -> bool {
+    let set = q.trigrams.get_or_init(|| name_trigrams(q.name));
+    let has = |h: u16| set[usize::from(h >> 6)] & (1 << (h & 63)) != 0;
+    has(a) && has(b)
+}
+
 impl TierData {
+    fn flags(&self, h: &Hit) -> u64 {
+        match h.src {
+            Src::Hashed(i) => self.keys[i],
+            Src::Keyed(i) => self.keyed[i].key,
+            Src::Pattern(i) => self.patterns[i].flags(),
+        }
+    }
+
     fn find(&self, q: &Query<'_>) -> Option<Hit> {
         let mut hits: [Option<Hit>; 4] = [None; 4];
         let consider = |hits: &mut [Option<Hit>; 4], class: usize, hit: Hit| {
@@ -303,6 +330,8 @@ pub struct Verdict<'f> {
     /// 命中的網域（查詢名稱本身或它的上層網域）；正規表示式 / 萬用字元為 None
     pub domain: Option<String>,
     text: Option<&'f str>,
+    /// `action` 是 [`Action::Rewrite`] 時要回的答案（同一個網域的幾條已經合併）
+    pub rewrite: Option<Arc<Rewrite>>,
 }
 
 impl<'f> Verdict<'f> {
@@ -334,9 +363,50 @@ impl<'f> Verdict<'f> {
 pub struct Filter {
     pub(crate) custom: TierData,
     pub(crate) lists: TierData,
+    /// 自訂層的擴充規則（`$client`、`$dnsrewrite` 等，3.7.0）；沒有這類規則時是 None
+    pub(crate) extra: Option<Box<Extra>>,
     /// 清單編號 → 來源索引
     pub(crate) list_sources: Vec<usize>,
     pub(crate) stats: FilterStats,
+}
+
+/// 擴充規則的判定：改寫先於其他規則；一般的擴充規則跟原本那一層比優先等級（`plain`），同級算擴充的（條件比較明確）
+fn extra_verdict<'f>(
+    x: &'f Extra,
+    q: &Query<'_>,
+    client: Option<&ClientRef<'_>>,
+    rewrites: bool,
+    plain: Option<usize>,
+) -> Option<Verdict<'f>> {
+    let found = x.find(q, client, rewrites);
+    let (i, start, rewrite) = match (found.rewrite, found.basic) {
+        (Some((w, i)), _) => (i, None, Some(w)),
+        (None, Some((class, i, start))) if plain.is_none_or(|p| class <= p) => (i, Some(start), None),
+        _ => return None,
+    };
+    let r = &x.rules[i];
+    let kind = match r.body {
+        ExtBody::Exact(_) => MatchKind::Exact,
+        ExtBody::Suffix(_) => MatchKind::Suffix,
+        _ => MatchKind::Pattern,
+    };
+    Some(Verdict {
+        action: if rewrite.is_some() {
+            Action::Rewrite
+        } else if r.allow {
+            Action::Allow
+        } else {
+            Action::Block
+        },
+        tier: TierKind::Custom,
+        category: meta_cat(r.meta),
+        list: None,
+        kind,
+        important: r.important,
+        domain: start.filter(|_| !r.scan()).map(|s| q.name[s..].to_owned()),
+        text: Some(&r.text),
+        rewrite,
+    })
 }
 
 /// 查詢名稱正規化：轉小寫、去掉一個結尾的點（同 node 版 `check`）
@@ -360,7 +430,34 @@ impl Filter {
 
     /// 判定查詢（同 node 版 `check(name, qtype)`）。`qtype` 是 DNS 類型數值，只有 `$dnstype` 規則會用到。
     /// 回傳 None 表示不處理（node 版 `action: 'none'`）。
+    ///
+    /// 沒有指定裝置：帶 `$client`、`$ctag` 的規則一律不套用（結果可以放進大家共用的快取）。
     pub fn check(&self, name: &str, qtype: u16) -> Option<Verdict<'_>> {
+        self.run(name, qtype, None, false)
+    }
+
+    /// 同 [`Filter::check`]，另外比對裝置（3.7.0）
+    pub fn check_client(&self, name: &str, qtype: u16, client: &ClientRef<'_>) -> Option<Verdict<'_>> {
+        self.run(name, qtype, Some(client), false)
+    }
+
+    /// 判定答案裡的 CNAME 目標（3.7.0）：`$dnsrewrite` 不看（只改寫被問的名稱，跟 AdGuard Home 一樣）；
+    /// `client` 是 None 時不套用要看裝置的規則
+    pub fn check_target(&self, name: &str, qtype: u16, client: Option<&ClientRef<'_>>) -> Option<Verdict<'_>> {
+        self.run(name, qtype, client, true)
+    }
+
+    /// 有要看裝置的規則（`$client`、`$ctag`）
+    pub fn has_device_rules(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.device)
+    }
+
+    /// 有用 MAC 指定裝置的規則（整合端要先取得裝置的 MAC）
+    pub fn needs_mac(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.needs_mac())
+    }
+
+    fn run(&self, name: &str, qtype: u16, client: Option<&ClientRef<'_>>, target: bool) -> Option<Verdict<'_>> {
         let norm = normalize(name);
         let b = norm.as_bytes();
         // 每一層上層網域的雜湊（由右往左一次算完），整理成由長到短
@@ -384,17 +481,27 @@ impl Filter {
         }
         let levels: &mut [(usize, u64)] = if heap.is_empty() { &mut buf[..n] } else { &mut heap[..] };
         levels.reverse();
-        let q = Query {
+        let mut q = Query {
             name: &norm,
             levels,
             qtype,
+            target,
             qtype_name: OnceCell::new(),
             chars: OnceCell::new(),
             trigrams: OnceCell::new(),
         };
 
         for (tier, data) in [(TierKind::Custom, &self.custom), (TierKind::Lists, &self.lists)] {
-            let Some(hit) = data.find(&q) else { continue };
+            let hit = data.find(&q);
+            if tier == TierKind::Custom {
+                if let Some(x) = &self.extra {
+                    if let Some(v) = extra_verdict(x, &q, client, !target, hit.map(|h| class_of(data.flags(&h)))) {
+                        return Some(v);
+                    }
+                }
+                q.target = false;
+            }
+            let Some(hit) = hit else { continue };
             let (key_flags, meta, text) = match hit.src {
                 Src::Hashed(i) => (data.keys[i], data.meta[i], data.texts.get(i).map(|t| &**t)),
                 Src::Keyed(i) => {
@@ -425,6 +532,7 @@ impl Filter {
                 important: key_flags & F_IMPORTANT != 0,
                 domain: (!pattern).then(|| norm[hit.start..].to_owned()),
                 text,
+                rewrite: None,
             });
         }
         None
@@ -457,6 +565,7 @@ impl Filter {
         std::mem::size_of::<Filter>()
             + self.custom.heap_bytes()
             + self.lists.heap_bytes()
+            + self.extra.as_ref().map_or(0, |e| e.heap_bytes())
             + self.list_sources.capacity() * std::mem::size_of::<usize>()
             + self.stats.sources.capacity() * std::mem::size_of::<crate::SourceStats>()
             + self.stats.sources.iter().map(|s| s.name.capacity()).sum::<usize>()

@@ -195,6 +195,15 @@ impl Grants {
             .any(|d| d.addr == client && d.expires > now && d.names.iter().any(|n| n == qname))
     }
 
+    /// 這個來源是不是登記中的下游（擋掉時的回答方式用，3.7.0）；沒有任何登記時只看一個原子變數
+    pub fn contains(&self, client: IpAddr, now: Instant) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let client = client.to_canonical();
+        self.table.read().unwrap().iter().any(|d| d.addr == client && d.expires > now)
+    }
+
     /// 清掉過期的登記（每分鐘）
     pub fn sweep(&self, now: Instant) {
         if !self.any.load(Ordering::Acquire) {
