@@ -1721,3 +1721,178 @@ fn zone_restricted_listed_and_lift_logged() {
         assert_eq!(p.status()["cloudflare"]["restrictedTotal"], 0);
     });
 }
+
+// ---- 3.7.0：自己收集節點（`cdn.ecs.learn`）----
+
+/// 只認得的 CDN（CDN77）：台灣網段問到 `198.51.100.1`、鄰近網段問到 `198.51.100.2`，原本是 `198.51.100.9`（120 毫秒）
+fn learn_setup() -> (Arc<Cdn>, Arc<MockNet>) {
+    let (c, net) = setup(json!({ "ecs": {
+        "twSubnets": ["1.160.0.0/24"], "nearSubnets": ["192.0.2.0/24"], "resolvers": ["udp://8.8.8.8"]
+    } }));
+    net.on_dns(|_, name, qtype, ecs| {
+        let mut m = msg(name, qtype, &[], vec![]);
+        if qtype == rtype::A {
+            let near = ecs.is_some_and(|e| e.0 == ip("192.0.2.0"));
+            m.answers.push(Record::a(
+                name,
+                60,
+                if near { "198.51.100.2" } else { "198.51.100.1" }.parse().unwrap(),
+            ));
+        }
+        Some(m)
+    });
+    net.set_cached("198.51.100.9", 120.0);
+    net.on_https(|_, _| resp(200, &[], "<title>x</title>"));
+    for n in ["a.test", "b.test", "c.test"] {
+        c.with_state(|st| {
+            st.db.touch(n, "cdn77", "cname", &ips(&["198.51.100.9"]), &[], None);
+        });
+    }
+    (c, net)
+}
+
+fn ecs_of(c: &Cdn, name: &str) -> crate::db::Ecs {
+    *c.state().db.get(name).unwrap().ecs.clone().unwrap()
+}
+
+#[tokio::test]
+async fn taiwan_node_wins_and_neighbours_are_not_asked() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    net.set_cached("198.51.100.2", 25.0);
+    // 查詢路徑：原本慢 → 排進去試，先回原本的答案
+    let q = || {
+        msg(
+            "x.rsc.cdn77.org",
+            1,
+            &["198.51.100.9"],
+            vec![cname("a.test", "x.rsc.cdn77.org", 60)],
+        )
+    };
+    c.apply(&mut q(), "a.test", 1);
+    assert!(c
+        .take_tasks()
+        .iter()
+        .any(|t| matches!(t, Task::Ecs { name, .. } if name == "a.test")));
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    let e = ecs_of(&c, "a.test");
+    assert_eq!((e.ips4, e.near), (Some(ips(&["198.51.100.1"])), None));
+    assert_eq!(net.calls("dns").len(), 1, "台灣就有夠近的：不問鄰近國家 {:?}", net.calls("dns"));
+    let mut m = q();
+    let r = c.apply(&mut m, "a.test", 1);
+    assert_eq!(answer_ips(&m, 1), ["198.51.100.1"]);
+    assert!(c.route(None, &r, &m).unwrap().tw);
+}
+
+#[tokio::test]
+async fn no_taiwan_node_uses_the_fastest_neighbour() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 118.0);
+    net.set_cached("198.51.100.2", 25.0);
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    let e = ecs_of(&c, "a.test");
+    assert!(e.is("ok"));
+    assert_eq!((e.ips4, e.near), (Some(ips(&["198.51.100.2"])), Some(true)));
+    let mut m = msg(
+        "x.rsc.cdn77.org",
+        1,
+        &["198.51.100.9"],
+        vec![cname("a.test", "x.rsc.cdn77.org", 60)],
+    );
+    let r = c.apply(&mut m, "a.test", 1);
+    assert_eq!(answer_ips(&m, 1), ["198.51.100.2"]);
+    let route = c.route(None, &r, &m).unwrap();
+    assert!(route.abroad && !route.tw, "不算台灣節點");
+    let x = c.explain("a.test", Default::default());
+    assert_eq!(x["decision"], "nearest", "{x}");
+}
+
+#[tokio::test]
+async fn neighbour_with_other_content_or_bad_certificate_is_not_used() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 118.0);
+    net.set_cached("198.51.100.2", 25.0);
+    net.on_https(|i, _| {
+        resp(
+            200,
+            &[],
+            if i == ip("198.51.100.2") {
+                "<title>別的站</title>"
+            } else {
+                "<title>x</title>"
+            },
+        )
+    });
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "a.test").is("fail"));
+    net.on_https(|i, _| {
+        if i == ip("198.51.100.2") {
+            ProbeResult::failed("ERR_TLS_CERT_ALTNAME_INVALID", true)
+        } else {
+            resp(200, &[], "<title>x</title>")
+        }
+    });
+    c.ecs_probe("b.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "b.test").is("fail"));
+}
+
+#[tokio::test]
+async fn node_found_by_one_site_serves_another_after_its_own_check() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(c.state().nodes.providers["cdn77"].nodes.contains_key(&ip("198.51.100.1")));
+    // 之後 DNS 不再給台灣節點：用收集到的
+    net.on_dns(|_, name, _, _| Some(msg(name, 1, &["198.51.100.9"], vec![])));
+    c.ecs_probe("b.test", &ips(&["198.51.100.9"]), &[]).await;
+    let e = ecs_of(&c, "b.test");
+    assert_eq!((e.ips4.as_deref(), e.subnet.as_deref()), (Some(&ips(&["198.51.100.1"])[..]), None));
+    // 這個節點不服務 c.test（憑證不符）、或原本就不是正常頁面：照原本的，節點照留
+    net.on_https(|i, _| {
+        if i == ip("198.51.100.1") {
+            ProbeResult::failed("ERR_TLS_CERT_ALTNAME_INVALID", true)
+        } else {
+            resp(200, &[], "")
+        }
+    });
+    c.ecs_probe("c.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "c.test").is("fail"));
+    net.on_https(|_, _| resp(403, &[], ""));
+    c.ecs_probe("c.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "c.test").is("fail"), "4xx 分不出是不是同一個網站");
+    assert!(c.state().nodes.providers["cdn77"].nodes.contains_key(&ip("198.51.100.1")));
+    // 存檔再讀回來還在
+    let saved: HashMap<String, Vec<u8>> = c.snapshots_all().into_iter().collect();
+    let n = crate::nodes::Nodes::from_json(&saved[crate::nodes::FILE]).unwrap();
+    assert!(n.providers["cdn77"].nodes.contains_key(&ip("198.51.100.1")));
+}
+
+#[tokio::test]
+async fn name_only_cdn_is_left_alone_when_fast_paused_or_disabled() {
+    let q = || {
+        msg(
+            "x.rsc.cdn77.org",
+            1,
+            &["198.51.100.9"],
+            vec![cname("a.test", "x.rsc.cdn77.org", 60)],
+        )
+    };
+    let queued = |c: &Arc<Cdn>| {
+        c.apply(&mut q(), "a.test", 1);
+        c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. }))
+    };
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.9", 12.0);
+    assert!(!queued(&c), "原本就快");
+    net.set_cached("198.51.100.9", 120.0);
+    assert!(queued(&c));
+    // 連續試了都沒有用：停
+    let now = (now_ms() / 60_000) as u32;
+    c.with_state(|st| (0..12).for_each(|_| st.nodes.tried("cdn77", false, None, now)));
+    assert!(!queued(&c));
+    c.on_wan_changed();
+    assert!(queued(&c), "換線路就重來");
+    let (c, net) = setup(json!({ "ecs": { "learn": false } }));
+    net.set_cached("198.51.100.9", 120.0);
+    assert!(!queued(&c), "關掉就是 3.6.x 的行為");
+}

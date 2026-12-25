@@ -436,6 +436,9 @@ pub struct Ecs {
     pub orig_ms: Num,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
     pub ecs_ms: Num,
+    /// 換過去的節點不在台灣（3.7.0：量到的延遲不像台灣，是鄰近國家裡最快的）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_bool")]
+    pub near: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_u64")]
     pub until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_u64")]

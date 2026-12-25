@@ -9,6 +9,7 @@
 //! 與「這次回應有沒有拉回台灣」（`route`）。
 
 use crate::cdn::{normalize, Cdn, State, Task};
+use crate::config::EcsMode;
 use crate::db::{Domain, Policy, Strategy};
 use crate::pools::{Classifier, Cls, Pools};
 use crate::providers::{self, provider_by_cname};
@@ -106,6 +107,8 @@ pub struct ApplyResult {
     pub check: Check,
     /// 這個網域手動設成「不換」：答案完全照原樣（3.7.0：逐一網站的「IPv6 比較慢」也不動）
     pub manual_off: bool,
+    /// 換過去的節點不在台灣，是鄰近國家裡最快的（3.7.0）
+    pub near: bool,
 }
 
 /// 驗證狀態
@@ -552,8 +555,21 @@ impl Cdn {
         }
 
         // ---------- ECS 突破型（DNS 分流 CDN） ----------
-        if self.cfg.is_ecs(provider) && fam_q {
-            let now = now_ms();
+        let mode = if fam_q { self.cfg.ecs_mode(provider) } else { EcsMode::Off };
+        let now = now_ms();
+        // 只認得的 CDN（3.7.0）：有結果就照結果；沒有結果時，原本就慢、而且這一家沒有停著才排進去試
+        let ecs_go = match mode {
+            EcsMode::Off => false,
+            EcsMode::Always => true,
+            EcsMode::Trial => {
+                st.db
+                    .get(name)
+                    .and_then(|e| e.ecs.as_ref())
+                    .is_some_and(|e| e.until.unwrap_or(0) > now)
+                    || (qtype == rtype::A && self.ecs_trial_due(st, name, provider, &ips4, no_cross, now, tasks))
+            }
+        };
+        if ecs_go {
             let ecs = st.db.get(name).and_then(|e| e.ecs.clone());
             match ecs {
                 Some(e) if e.until.unwrap_or(0) > now => {
@@ -566,6 +582,7 @@ impl Cdn {
                         if !list.is_empty() {
                             replace(msg, qtype, &list, |_| true);
                             res.rewritten = Some(Rewrite::Ecs);
+                            res.near = e.near == Some(true);
                             res.check = Check::Ecs;
                             res.gain_ms = e.gain_ms.get().filter(|g| *g != 0.0 && g.is_finite());
                             res.tags.push(format!("{label}→ECS"));
@@ -594,6 +611,34 @@ impl Cdn {
             self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true);
         }
         true
+    }
+
+    /// 只認得的 CDN 這次要不要排進 ECS 探測（3.7.0）：沒有停著、不是推播這類長連線、原本的節點量過而且慢
+    #[allow(clippy::too_many_arguments)]
+    fn ecs_trial_due(
+        &self,
+        st: &State,
+        name: &str,
+        provider: &str,
+        ips4: &[IpAddr],
+        no_cross: bool,
+        now: u64,
+        tasks: &mut Vec<Task>,
+    ) -> bool {
+        let Some(&ip) = ips4.first() else { return false };
+        if st.nodes.paused(provider, (now / 60_000) as u32) || kuroshio_net::comm::is_comm(name) {
+            return false;
+        }
+        match self.net.cached(ip) {
+            Some(c) => c.ok && c.ms >= self.cfg.cross.min_orig_ms,
+            None => {
+                // 還沒量過：先量（會走跨 CDN 的，那邊本來就會排一次）
+                if no_cross || !self.cfg.cross.enabled {
+                    tasks.push(Task::Latency(ip));
+                }
+                false
+            }
+        }
     }
 
     /// 跨 CDN 的狀態：none / ok / ok-recheck / wait
@@ -1318,7 +1363,7 @@ impl Cdn {
             return Some(Route {
                 provider: res.provider.unwrap_or("").to_string(),
                 abroad: true,
-                tw: true,
+                tw: !res.near,
                 saved_ms: res.gain_ms,
                 cross: false,
             });

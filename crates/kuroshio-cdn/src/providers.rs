@@ -44,6 +44,8 @@ pub struct Provider {
     /// 台灣本地的 CDN（3.5.1）：節點本來就在台灣（中華電信 HiNet CDN）。只辨識、標成「已是台灣」，
     /// 不換、不 ECS、不跨 CDN（個別網域可以用 `/api/cdn/policy` 設成「一定換」）
     pub tw_native: bool,
+    /// 只認得的 CDN 裡，實測會依查詢來源給不同節點的（3.7.0，規格 06 第 3.18 節）：預設也試 ECS，見 [`crate::config::EcsMode::Trial`]
+    pub ecs_trial: bool,
 }
 
 const fn base(name: &'static str, label: &'static str, cname: &'static [&'static str]) -> Provider {
@@ -64,6 +66,7 @@ const fn base(name: &'static str, label: &'static str, cname: &'static [&'static
         extra_v6: &[],
         app_layer: false,
         tw_native: false,
+        ecs_trial: false,
     }
 }
 
@@ -74,6 +77,12 @@ const fn tw_native(mut p: Provider) -> Provider {
 
 const fn app_layer(mut p: Provider) -> Provider {
     p.app_layer = true;
+    p
+}
+
+const fn trial(mut p: Provider) -> Provider {
+    p.ecs_trial = true;
+    p.ecs_capable = true;
     p
 }
 
@@ -158,8 +167,8 @@ pub static PROVIDERS: &[Provider] = &[
         "Edgio / Edgecast / Limelight",
         &["edgecastcdn.net", "systemcdn.net", "edgio.net", "llnwd.net", "llnwi.net", "edgecastdns.net", "transactcdn.com"],
     )),
-    capable(base("cdn77", "CDN77", &["cdn77.org", "cdn77.net", "rsc.cdn77.org"])),
-    base("bunny", "BunnyCDN", &["b-cdn.net", "bunnycdn.ru", "bunny.net"]),
+    trial(base("cdn77", "CDN77", &["cdn77.org", "cdn77.net", "rsc.cdn77.org"])),
+    trial(base("bunny", "BunnyCDN", &["b-cdn.net", "bunnycdn.ru", "bunny.net"])),
     capable(base("cdnetworks", "CDNetworks", &["cdngc.net", "cdnetworks.net", "panthercdn.com", "gccdn.net", "cdnga.net"])),
     capable(base(
         "tencent",
@@ -181,6 +190,10 @@ pub static PROVIDERS: &[Provider] = &[
             "ovscdns.net",
             // SOA 跟 `tdnsv6.com` 完全一樣
             "apdcdn.com",
+            // 3.7.0：SOA 跟 `tdnsv6.com` 完全一樣；`edgeonedy1.com` 的權威 DNS 是 EdgeOne 的 `teodns.com`
+            "intlscdn.com",
+            "dcloudstc.com",
+            "edgeonedy1.com",
         ],
     )),
     capable(base(
@@ -201,6 +214,8 @@ pub static PROVIDERS: &[Provider] = &[
             "kunlunaq.com",
             "kunlunpi.com",
             // `queniuXX.com` 由 [`CNAME_PATTERNS`] 比對
+            // 3.7.0：阿里系網站（淘寶、飛豬…）自己的 CDN 調度網域，權威 DNS 是 `alibabadns`
+            "danuoyi.alicdn.com",
         ],
     )),
     capable(base(
@@ -225,6 +240,11 @@ pub static PROVIDERS: &[Provider] = &[
             "whecloud.com",
             // 3.6.8：權威 DNS 是自己的，依台灣各電信給電信網路裡的節點，跟網宿的其他後綴一樣
             "wtxcdn.com",
+            // 3.7.0：SOA 跟 `wscdns.com`、`wsglb0` 是同一組，帶台灣各電信網段時給電信網路裡的節點
+            "wscncdn.com",
+            "wscvip.cn",
+            "wnacloud.com",
+            "qtlgslb.com",
         ],
     )),
     capable(base(
@@ -232,7 +252,9 @@ pub static PROVIDERS: &[Provider] = &[
         "BytePlus / Volcengine",
         &["bytecdn.cn", "bytedns.net", "volcgslb.com", "bytegslb.com", "tiktokcdn.com", "byteeffecttos.com", "bytednsdoc.com",
           // 3.5.1：權威 DNS 是火山引擎（`volc-dns`）
-          "cdnbuild.net", "bytefcdn.com", "byteoversea.net"],
+          "cdnbuild.net", "bytefcdn.com", "byteoversea.net",
+          // 3.7.0：權威 DNS 是 `bpldns`／`volc-dns`，SOA 跟 `bytefcdn.com` 一樣
+          "bytefcdn-oversea.com", "bytefcdn-ttpeu.com", "bytefcdn-ttpus.com", "byteplusfcdn-oversea.com", "vedcdnlb.com", "vecdnlb.com"],
     )),
     // Google（影音、更新下載）與 Apple（系統更新、App Store）：節點由服務自己排程，標成 App 層（3.5.0 B3）
     app_layer(base(
@@ -267,29 +289,45 @@ pub static PROVIDERS: &[Provider] = &[
     // `vercel-dns-0NN.com` 這類有編號的由 [`CNAME_PATTERNS`] 比對
     base("vercel", "Vercel", &["vercel-dns.com", "vercel.app"]),
     base("netlify", "Netlify", &["netlify.app", "netlifyglobalcdn.com"]),
-    base("keycdn", "KeyCDN", &["kxcdn.com"]),
-    base("cachefly", "CacheFly", &["cachefly.net"]),
-    base("qwilt", "Qwilt", &["qwilted-cds.cqloud.com", "qwilt.com"]),
+    trial(base("keycdn", "KeyCDN", &["kxcdn.com"])),
+    trial(base("cachefly", "CacheFly", &["cachefly.net"])),
+    trial(base("qwilt", "Qwilt", &["qwilted-cds.cqloud.com", "qwilt.com"])),
     base("github", "GitHub Pages", &["github.io", "githubusercontent.com"]),
     base("shopify", "Shopify", &["myshopify.com", "shops.myshopify.com"]),
     base("line", "LINE CDN", &["line-scdn.net", "line-apps.com"]),
     // ---- 3.5.1 新增：只認得（CNAME 辨識），沒有官方公布的台灣節點範圍，黑潮不換（收或不收的理由見規格 06 第 3.13 節）----
     // 台灣本地的 CDN：節點本來就在台灣，標成「已是台灣」
     tw_native(base("hinet", "中華電信 HiNet CDN", &["cdn.hinet.net"])),
-    base("baishan", "白山雲 Baishan", &["bsclink.cn", "trpcdn.net", "bsgslb.cn", "bsgslb.com", "baishan-cloud.net"]),
-    base("jiashule", "知道創宇 加速樂", &["jiashule.com"]),
-    base("baidu", "百度智能雲 CDN", &["shifen.com", "jomodns.com"]),
+    trial(base(
+        "baishan",
+        "白山雲 Baishan",
+        // `bscedge.com`（3.7.0）：SOA 的聯絡人是 `gtm.baishan.com`
+        &["bsclink.cn", "trpcdn.net", "bsgslb.cn", "bsgslb.com", "baishan-cloud.net", "bscedge.com"],
+    )),
+    trial(base("jiashule", "知道創宇 加速樂", &["jiashule.com"])),
+    // `gshifen.com`、`bdydns.com`、`bcelive.com`（3.7.0）：SOA 的聯絡人是百度，或權威 DNS 是 `bdydns`
+    trial(base("baidu", "百度智能雲 CDN", &["shifen.com", "jomodns.com", "gshifen.com", "bdydns.com", "bcelive.com"])),
     // `cdnhwcN.com`、`cdnhwcxxxNNN.com`（權威 DNS 是華為雲）由 [`CNAME_PATTERNS`] 比對
-    base("huawei", "華為雲 CDN", &[]),
-    base("ksyun", "金山雲 CDN", &["ksyuncdn.com"]),
+    // `rocket-cdn.com`（3.7.0）：權威 DNS 是 `huaweicloud-dns`，主機名稱是 `hcdn*.gslb`
+    trial(base("huawei", "華為雲 CDN", &["rocket-cdn.com"])),
+    // `ksyunv5.com`（3.7.0）：權威 DNS 是 `ksyuncdn.com`
+    trial(base("ksyun", "金山雲 CDN", &["ksyuncdn.com", "ksyunv5.com"])),
     base("radware", "Radware Cloud WAF", &["radwarecloud.net"]),
     base("f5xc", "F5 Distributed Cloud", &["ves.io"]),
     // `yundunwafN.com`、`aliyunwafN.com` 由 [`CNAME_PATTERNS`] 比對
     base("aliwaf", "阿里雲 WAF", &[]),
     base("huaweiwaf", "華為雲 WAF", &["huaweicloudwaf.com"]),
     base("wpengine", "WP Engine", &["wpeproxy.com"]),
-    base("hostinger", "Hostinger CDN", &["cdn.hstgr.net"]),
-    base("jstream", "J-Stream", &["stream.ne.jp"]),
+    trial(base("hostinger", "Hostinger CDN", &["cdn.hstgr.net"])),
+    trial(base("jstream", "J-Stream", &["stream.ne.jp"])),
+    // ---- 3.7.0 新增（B11 重查，權威 DNS／SOA 查證；規格 06 第 3.18 節）：都會依查詢來源給不同節點 ----
+    trial(base("ctyun", "天翼雲 CDN（中國電信）", &["ctdns.cn", "ctadns.cn", "ctgcdn.com"])),
+    trial(base("jdcloud", "京東雲 CDN", &["jcloud-cdn.com", "jcloudimg.com"])),
+    trial(base("zenlayer", "Zenlayer CDN", &["fastecn.com"])),
+    trial(base("cdnvideo", "CDNvideo", &["trbcdn.net"])),
+    trial(base("kinx", "KINX CDN（韓國）", &["kinxcdn.com"])),
+    trial(base("lguplus", "LG U+ CDN（韓國）", &["lgucdn.com"])),
+    trial(base("reflected", "Reflected Networks", &["rncdn7.com"])),
 ];
 
 /// 有編號的 CNAME 後綴（3.5.1）：倒數第二段是「固定前綴＋數字或英文字母」，編號會一直增加，不逐一列舉。
@@ -360,6 +398,11 @@ static CNAME_PATTERNS: &[CnamePattern] = &[
     // 阿里系的 `queniuaa.com`、`queniuak.com`…（權威 DNS 是 `queniudns`，註冊商與 DNS 主機都在阿里雲；
     // 阿里巴巴、字節跳動的網域都指過去；第三方網域情資也歸為阿里雲 CDN 的調度網域）
     pat("queniu", (2, 2), Tail::Letters, "com", "alibaba"),
+    // 阿里雲 ESA（3.7.0）：`<網域>.a1.initaa.com`、`….a2.inittt.com`…（B11 有 30 個，權威 DNS 都是 `alibabadns`）
+    CnamePattern {
+        before: &["a1", "a2", "a3"],
+        ..pat("init", (2, 2), Tail::Letters, "com", "alibaba")
+    },
     // 阿里雲 WAF：`yundunwaf1.com`～`yundunwaf5.com`、`aliyunwaf1.com`～`aliyunwaf5.com`
     pat("yundunwaf", (1, 2), Tail::Digits, "com", "aliwaf"),
     pat("aliyunwaf", (1, 2), Tail::Digits, "com", "aliwaf"),
@@ -876,6 +919,44 @@ mod tests {
             .iter()
             .filter(|p| p.tw_native)
             .all(|p| !p.alias && !p.ecs && !p.ecs_capable));
+    }
+
+    /// 3.7.0：熱門網域調查補上的後綴與業者（規格 06 第 3.18 節）
+    #[test]
+    fn cname_suffixes_from_3_7_0_survey() {
+        for (host, p) in [
+            ("www.example.com.wscncdn.com", "wangsu"),
+            ("www.example.com.qtlgslb.com", "wangsu"),
+            ("www.example.com.wnacloud.com", "wangsu"),
+            ("www.example.com.wscvip.cn", "wangsu"),
+            ("x.intlscdn.com", "tencent"),
+            ("x.edgeonedy1.com", "tencent"),
+            ("x.bytefcdn-ttpeu.com", "bytedance"),
+            ("x.vedcdnlb.com", "bytedance"),
+            ("x.a.bdydns.com", "baidu"),
+            ("www.a.shifen.com", "baidu"),
+            ("x.ksyunv5.com", "ksyun"),
+            ("x.bscedge.com", "baishan"),
+            ("x.danuoyi.alicdn.com", "alibaba"),
+            ("x.ctdns.cn", "ctyun"),
+            ("x.jcloud-cdn.com", "jdcloud"),
+            ("x.fastecn.com", "zenlayer"),
+            ("x.trbcdn.net", "cdnvideo"),
+            ("x.kinxcdn.com", "kinx"),
+            ("x.lgucdn.com", "lguplus"),
+            ("x.rncdn7.com", "reflected"),
+        ] {
+            assert_eq!(provider_by_cname(host), Some(p), "{host}");
+        }
+        // 阿里雲的來源站網域、差一點的名字不算
+        for host in ["x.alicdn.com", "x.xwscncdn.com", "x.rncdn77.com"] {
+            assert_eq!(provider_by_cname(host), None, "{host}");
+        }
+        assert_eq!(PROVIDERS.len(), 47, "文件（README、guide）寫的家數要一起改");
+        // 用來源分流的才試；有官方範圍、本來就走 ECS、App 自己選、台灣本地的都不在這裡
+        for p in PROVIDERS.iter().filter(|p| p.ecs_trial) {
+            assert!(!p.alias && !p.ecs && !p.app_layer && !p.tw_native, "{}", p.name);
+        }
     }
 
     #[test]

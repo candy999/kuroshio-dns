@@ -4,6 +4,7 @@
 //! 被記憶體控制移到磁碟的冷資料會讀回來再回答（這是管理 API，不是查詢路徑）。
 
 use crate::cdn::Cdn;
+use crate::config::EcsMode;
 use crate::db::{Domain, Policy, Verdict};
 use crate::providers;
 use crate::util::now_ms;
@@ -103,7 +104,7 @@ pub fn text_of(decision: &str, label: &str, detail: &str) -> String {
         d::NO_POOL => format!("這個網域用 {label}，但這台還沒有 {label} 的台灣節點池（節點池工作還沒跑完），先用原本的答案。"),
         d::NEAREST => format!("這個網域用 {label}（在台灣沒有節點），已經換成驗證過、比原本快的最近節點{detail}。"),
         d::CROSS => format!("這個網域用 {label}，同一個網站也放在別家 CDN 上，已經換成那家的台灣節點{detail}。"),
-        d::ECS => format!("這個網域用 {label}（依查詢來源分流），已經帶台灣網段問到台灣節點{detail}。"),
+        d::ECS => format!("這個網域用 {label}（依查詢來源分流），已經換成驗證過的台灣節點{detail}。"),
         d::POLICY_NEVER => "這個網域被手動設成「不換」，照原本的答案。".into(),
         d::POLICY_ALWAYS => format!("這個網域被手動設成「一定換」，有 {label} 的台灣節點就換。"),
         d::MULTI_CDN => format!("這個網站自己在多家 CDN 之間分流（這次是 {label}）{detail}。黑潮不替它換到別家；回答來自驗證過的那一家時照常換成那一家的台灣節點。"),
@@ -284,7 +285,8 @@ impl Cdn {
         if let Some(x) = e.ecs.as_deref() {
             steps.push(
                 json!({ "what": "ecs", "result": x.verdict.as_deref().unwrap_or("none"), "reason": x.reason,
-                               "gainMs": x.gain_ms.get(), "at": x.at, "until": x.until }),
+                               "gainMs": x.gain_ms.get(), "ms": x.ecs_ms.get(), "origMs": x.orig_ms.get(),
+                               "subnet": x.subnet.as_deref(), "near": x.near == Some(true), "at": x.at, "until": x.until }),
             );
         }
         if let Some(x) = e.cross4.as_deref() {
@@ -583,12 +585,23 @@ impl Cdn {
         if self.cfg.is_ecs(provider) {
             if let Some(x) = e.ecs.as_deref().filter(|x| x.until.unwrap_or(0) > now) {
                 if x.is("ok") {
-                    let detail = x
+                    let mut detail = x
                         .gain_ms
                         .get()
                         .filter(|g| *g > 0.0)
                         .map(|g| format!("連線延遲快 {g:.0} ms"))
                         .unwrap_or_default();
+                    // 換到鄰近國家的節點（3.7.0）
+                    if x.near == Some(true) {
+                        return (d::NEAREST, detail);
+                    }
+                    if let Some(r) = x.reason.as_deref() {
+                        detail = if detail.is_empty() {
+                            r.to_string()
+                        } else {
+                            format!("{r}，{detail}")
+                        };
+                    }
                     return (d::ECS, detail);
                 }
                 if matches!(cross, "ok" | "ok-recheck") {
@@ -599,7 +612,10 @@ impl Cdn {
                 }
                 return (d::NO_TW_NODE, x.reason.clone().unwrap_or_default());
             }
-            return (d::TRIAL, String::new());
+            // 只認得的 CDN（3.7.0）：原本不慢、或這一家試了沒用停著，就照下面跨 CDN 的說明
+            if self.cfg.ecs_mode(provider) == EcsMode::Always {
+                return (d::TRIAL, String::new());
+            }
         }
         // 只能用 CNAME 認出來的 CDN：原本就慢才試跨 CDN
         if no_cross {

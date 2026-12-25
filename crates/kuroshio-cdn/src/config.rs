@@ -20,6 +20,11 @@ pub struct ProviderCfg {
 pub struct EcsCfg {
     pub resolvers: Vec<String>,
     pub tw_subnets: Vec<String>,
+    /// 台灣網段問不到夠近的節點時，接著問的鄰近國家網段（3.7.0，`cdn.ecs.nearSubnets`；空的 = 不問）
+    pub near_subnets: Vec<String>,
+    /// 自己收集節點（3.7.0，`cdn.ecs.learn`，預設開）：只認得的 CDN 也試、問鄰近國家、同一家的節點給其他網站試。
+    /// 關掉（false、UCI 的 "0"）＝3.6.x 的行為。見 `nodes.rs`、`ecs.rs`
+    pub learn: bool,
     pub min_gain_ms: f64,
     pub min_gain_ratio: f64,
     pub result_hours: f64,
@@ -136,6 +141,28 @@ pub struct CdnConfig {
     pub cross: CrossCfg,
 }
 
+/// 這家 CDN 怎麼走 ECS 突破
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcsMode {
+    Off,
+    /// 只認得的 CDN（3.7.0）：原本就慢才試；連續試很多個網站都沒有用就停一週
+    Trial,
+    Always,
+}
+
+/// 舊的預設網段 `35.229.0.0/24` 是 Google 雲端的位址，CDN 多半當成美國（2026-12-25 實測：台灣答案跟美國不同的 135 個網站，
+/// 有 72 個用它問會拿到美國那一組）。舊設定檔裡還寫著它的，換成台灣大哥大的網段
+fn tw_subnets(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for s in list {
+        let s = if s == "35.229.0.0/24" { "175.96.0.0/24".to_string() } else { s };
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 fn num(v: &Value, k: &str) -> Option<f64> {
     kuroshio_config::get(v, k).and_then(Value::as_f64)
 }
@@ -238,7 +265,9 @@ impl CdnConfig {
                 } else {
                     resolvers
                 },
-                tw_subnets: strs(kuroshio_config::get(c, "ecs.twSubnets")),
+                tw_subnets: tw_subnets(strs(kuroshio_config::get(c, "ecs.twSubnets"))),
+                near_subnets: strs(kuroshio_config::get(c, "ecs.nearSubnets")),
+                learn: lite_value(kuroshio_config::get(c, "ecs.learn")) != Some(false),
                 min_gain_ms: nn(c, "ecs.minGainMs", 8.0),
                 min_gain_ratio: nn(c, "ecs.minGainRatio", 0.3),
                 result_hours: or(c, "ecs.resultHours", 6.0),
@@ -276,7 +305,24 @@ impl CdnConfig {
 
     /// 這家走不走 ECS 突破（查詢路徑用，不配置記憶體）
     pub fn is_ecs(&self, name: &str) -> bool {
-        self.providers.iter().any(|p| p.name == name && Self::ecs_on(p))
+        self.ecs_mode(name) != EcsMode::Off
+    }
+
+    /// 這家怎麼走 ECS 突破（查詢路徑用，不配置記憶體）
+    pub fn ecs_mode(&self, name: &str) -> EcsMode {
+        if let Some(p) = self.provider(name) {
+            if Self::ecs_on(p) {
+                return EcsMode::Always;
+            }
+            if !p.enabled || p.ecs == Some(false) {
+                return EcsMode::Off;
+            }
+        }
+        if self.ecs.learn && providers::get(name).is_some_and(|p| p.ecs_trial) {
+            EcsMode::Trial
+        } else {
+            EcsMode::Off
+        }
     }
 
     fn ecs_on(p: &ProviderCfg) -> bool {
@@ -402,6 +448,27 @@ mod tests {
             (u.serve_count_of("fastly"), u.v6_policy_of("fastly"), u.v6_policy_of("x")),
             (2, "drop", "keep")
         );
+    }
+
+    /// 3.7.0 自己收集節點：只認得的 CDN 預設也試；`learn` 關掉、或那一家設成 `ecs: false` 就不試
+    #[test]
+    fn learn_opens_name_only_providers() {
+        let d = CdnConfig::from_value(&build_for(&Host { cores: 2, aes: false }, &json!({})));
+        assert_eq!(d.ecs_mode("akamai"), EcsMode::Always);
+        assert_eq!(d.ecs_mode("cdn77"), EcsMode::Trial);
+        assert_eq!(d.ecs_mode("vercel"), EcsMode::Off, "不管從哪裡問都一樣的不試");
+        assert_eq!(d.ecs_mode("cloudflare"), EcsMode::Off);
+        assert_eq!(d.ecs.near_subnets.len(), 8);
+        assert!(d.ecs.tw_subnets.contains(&"175.96.0.0/24".to_string()) && d.ecs.tw_subnets.len() == 5);
+        for v in [json!(false), json!("0")] {
+            let c = CdnConfig::from_value(&json!({ "cdn": { "ecs": { "learn": v } } }));
+            assert_eq!((c.ecs_mode("cdn77"), c.ecs_mode("akamai")), (EcsMode::Off, EcsMode::Off));
+        }
+        let c = CdnConfig::from_value(&json!({ "cdn": { "providers": { "cdn77": { "ecs": false }, "bunny": { "ecs": true } } } }));
+        assert_eq!((c.ecs_mode("cdn77"), c.ecs_mode("bunny")), (EcsMode::Off, EcsMode::Always));
+        // 舊設定檔裡的舊預設網段換掉，不重複
+        let c = CdnConfig::from_value(&json!({ "cdn": { "ecs": { "twSubnets": ["35.229.0.0/24", "175.96.0.0/24", "192.0.2.0/24"] } } }));
+        assert_eq!(c.ecs.tw_subnets, ["175.96.0.0/24", "192.0.2.0/24"]);
     }
 
     /// 3.5.0 E4～E7 的開關：預設（與沒寫）都開；false、UCI 的 "0" 都是關

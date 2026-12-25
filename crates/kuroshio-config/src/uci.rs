@@ -685,7 +685,11 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         &mut ecs,
         dcdn.and_then(|c| c.get("ecs")),
         sec("ecs"),
-        &[("resolver", Some("resolvers")), ("tw_subnet", Some("twSubnets"))],
+        &[
+            ("resolver", Some("resolvers")),
+            ("tw_subnet", Some("twSubnets")),
+            ("near_subnet", Some("nearSubnets")),
+        ],
         "ecs.",
         w,
     );

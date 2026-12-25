@@ -238,6 +238,7 @@ fn chunked_domains_snapshot_matches_single_pass() {
         st.pools.dirty = true;
         st.pools.zone_dirty = true;
         st.v6.dirty = true;
+        st.nodes.dirty = true;
     });
     let part = c.snapshots();
     let order: Vec<&str> = part.iter().map(|x| x.0.as_str()).collect();

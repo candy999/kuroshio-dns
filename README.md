@@ -98,7 +98,8 @@ docker compose up -d
 
 ### 把連線帶回台灣
 
-- 認得 40 家 CDN；有台灣節點的（Cloudflare、CloudFront、Fastly、Azure、Gcore…）換成這條線到得了的台灣機房。
+- 認得 47 家 CDN；有台灣節點的（Cloudflare、CloudFront、Fastly、Azure…）換成這條線到得了的台灣機房。
+- 沒有公布 IP 範圍的 CDN 也自己收集節點：能換台灣換台灣，沒有就換鄰近國家最快的，驗證過才換。
 - 換之前一定先用 HTTPS 實際連線驗證；台灣節點確定比較慢時，先用原本的答案。
 - 網站與 App 自己選節點的（Google、Apple、時間同步、地震速報）不改寫。
 - 積極台灣節點（預設開）：IPv6 換不到台灣節點時，先讓裝置走 IPv4 的台灣節點；IPv4 很塞時不這樣做。

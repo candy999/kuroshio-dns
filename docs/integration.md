@@ -1128,6 +1128,8 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 | `cdn.appLayer` | 3.5.0：App 自己選節點的服務（目前 Google、Apple）只辨識、不改寫（預設 `true`；UCI 是 `option app_layer`） |
 | `cdn.twFirst` | 3.5.2：積極台灣節點（預設 `true`；UCI 是 `config cdn` 的 `option tw_first '0'`／`'1'`，OpenWrt、Padavan 一樣，不寫＝開）。CDN 網域的 IPv6 換不到台灣、IPv4 是台灣節點而且不塞時，AAAA 回空答案、HTTPS 記錄拿掉 `ipv6hint`（TTL 最多 60 秒）。狀態：`cdn.stats.aaaaSuppressed`、`aaaaKeptBusy`、`cdn.twFirst`；見下面「積極台灣節點」 |
 | `cdn.v6SlowSkip` | 3.7.0：IPv6 比較慢時先走 IPv4（預設 `true`；UCI 是 `config cdn` 的 `option v6_slow_skip '0'`／`'1'`，不寫＝開）。同一個網站（不限 CDN）的 IPv6 明顯比 IPv4 慢，或黑潮換上的台灣節點裡這家 CDN 的 IPv6 連續兩輪健檢明顯比較差時，先不回 IPv6（做法同 `cdn.twFirst`）。跟 `cdn.twFirst` 是分開的開關；偏好 IPv6 優先的關掉 |
+| `cdn.ecs.learn` | 3.7.0：自己收集各家 CDN 的節點（預設 `true`；UCI 是 `config ecs 'ecs'` 的 `option learn '0'`／`'1'`，不寫＝開）。只認得的 CDN 裡會依查詢來源分流的也試 ECS（原本的節點 ≥ `cdn.cross.minOrigMs` 才試）；台灣問不到夠近的再問 `nearSubnets`；找到的節點收在 `state/cdn/ecs-nodes.json`（可以重建，空間不足時可刪）。關掉＝3.6.x 的行為 |
+| `cdn.ecs.nearSubnets` | 3.7.0：鄰近國家的網段，照順序問（預設 8 個：香港、沖繩、福岡、大阪、東京、首爾、馬尼拉、新加坡；UCI 是 `config ecs 'ecs'` 的 `list near_subnet`，不寫＝預設） |
 | `cdn.dbDiskBudgetKB` | 3.5.0：CDN 網域資料在磁碟上的預算。`auto`（預設：狀態目錄所在的檔案系統小於 64 MB 時用總容量的 30%，64 MB 以上或讀不到大小時不限）／數字（KB，下限 512）／`0`（不限）。UCI 是 `config cdn` 的 `option db_disk_budget_kb`。超過時在背景分批淘汰最久沒用的網域（一天內查過的、手動設定策略的不動），不會一次重寫全部分片。狀態：`cdn.dbBudgetKB`、`dbBudgetEntries`、`dbEntries`、`dbDiskKB`（實際）、`dbDiskEstKB`、`prunedForBudget`。3.5.0 F8：`dbDiskKB` 量的是網域分片**實際佔用的磁碟區塊**（Unix 是 `blocks × 512`；`blocks` 是 0 的檔案系統與 Windows 用檔案長度），預算比的就是它；`dbFileKB` 是檔案長度合計（F8 之前 `dbDiskKB` 的量法，小檔多時少算約兩成）；`cdnDirKB` 是整個 `cdn/` 目錄（含節點池、網段掃描等，往下量兩層）實際佔用，只顯示、不算進預算。三個值在每一輪預算時量（不在查詢路徑上）：有預算的機器載入時就量，沒有預算的機器要等第一輪預算（每次登記快照之前）才有值。升級後小 Flash 的網域筆數上限會變低一些，多出來的照既有的方式分批淘汰 |
 | `system.oomScoreAdj` | 預設 -500；設 0 就跟一般程式一樣讓核心挑 |
 | `filter.lists` | 少開幾份訂閱清單（每份的大小在 `filter.sources`） |
@@ -1227,7 +1229,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   | `no-pool` | 這家 CDN 的台灣節點池還沒建好；3.5.1 起也包括「建過了，但裡面沒有可用的節點」（查詢路徑直接回原本的答案，不縮短 TTL） |
   | `nearest` | 3.5.1：最近節點型（Fastly，在台灣沒有節點）已經換成驗證過、比原本快的最近節點。`text` 括號裡是 POP 與判斷用的兩個連線延遲（最近的節點、原本的答案），不是驗證的請求時間 |
   | `cross` | 換成同一個網站在別家 CDN 的台灣節點 |
-  | `ecs` | 帶台灣網段問到台灣節點（依查詢來源分流的 CDN） |
+  | `ecs` | 帶台灣網段問到台灣節點（依查詢來源分流的 CDN）；`steps.ecs` 3.7.0 起多 `subnet`（空的＝用同一家 CDN 其他網站找到的節點）、`near`（換到的在鄰近國家，代碼是 `nearest`）、`ms`、`origMs` |
   | `policy-never`／`policy-always` | 手動設成不換／一定換 |
   | `multi-cdn` | 3.5.0：網站自己在多家 CDN 之間分流，不替它換到別家（回答來自驗證過的那一家時照常換，那時是 `rewritten`） |
   | `app-layer` | 3.5.0：App 自己選節點的服務，只辨識、不改寫 |

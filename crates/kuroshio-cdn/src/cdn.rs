@@ -174,6 +174,8 @@ pub struct State {
     pub db: Db,
     pub pools: Pools,
     pub v6: V6Store,
+    /// 自己收集的 CDN 節點（3.7.0，`nodes.rs`）
+    pub nodes: crate::nodes::Nodes,
     pub stats: Stats,
     pub cross_explored: u32,
     pub cross_ok: u32,
@@ -424,7 +426,14 @@ pub struct DomainChanges {
 }
 
 /// 狀態檔（相對於狀態目錄）
-pub const STATE_FILES: [&str; 5] = [pools::FILE, v6store::FILE, db::FILE, db::HARVEST_FILE, pools::ZONE_FILE];
+pub const STATE_FILES: [&str; 6] = [
+    pools::FILE,
+    v6store::FILE,
+    db::FILE,
+    db::HARVEST_FILE,
+    pools::ZONE_FILE,
+    crate::nodes::FILE,
+];
 
 impl Cdn {
     /// 從狀態目錄載入（沒有或是空的就用種子資料）
@@ -506,6 +515,15 @@ impl Cdn {
                 warn!("{} 讀取失敗：{e}", pools::ZONE_FILE);
             }
         }
+
+        // 自己收集的節點（3.7.0）
+        let nodes = read(crate::nodes::FILE)
+            .and_then(|b| {
+                crate::nodes::Nodes::from_json(&b)
+                    .map_err(|e| warn!("{} 讀取失敗：{e}", crate::nodes::FILE))
+                    .ok()
+            })
+            .unwrap_or_default();
 
         // 重新載入：上一輪交出的網域資料庫（3.6.0 F2）
         let adopted = adopt.and_then(|mut db| {
@@ -591,6 +609,7 @@ impl Cdn {
                 db,
                 pools,
                 v6,
+                nodes,
                 stats: Stats::default(),
                 cross_explored: 0,
                 cross_ok: 0,
@@ -978,6 +997,10 @@ impl Cdn {
             if all || st.pools.zone_dirty {
                 st.pools.zone_dirty = false;
                 out.push((pools::ZONE_FILE.to_string(), st.pools.zone_json()));
+            }
+            if all || st.nodes.dirty {
+                st.nodes.dirty = false;
+                out.push((crate::nodes::FILE.to_string(), st.nodes.to_json()));
             }
         }
         if let Some((at, (mut buf, tail, keys))) = dump {
@@ -2169,6 +2192,7 @@ impl Cdn {
         let mut v = json!({
             "enabled": self.cfg.enabled, "stats": self.stats_of(&st), "pools": st.pools.status(), "domains": st.db.domains.len(),
             "cross": { "explored": st.cross_explored, "ok": st.cross_ok },
+            "ecsNodes": st.nodes.status((util::now_ms() / 60_000) as u32),
         });
         drop(st);
         // 3.5.1：筆數上限的淘汰統計（`/api/status` 的 `cdn` 也有）

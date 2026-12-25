@@ -158,9 +158,18 @@ return view.extend({
 
 		// ---------------- ECS ----------------
 		s = m.section(form.NamedSection, 'ecs', 'ecs', _('ECS 突破（DNS 分流型 CDN）'),
-			_('帶不同的台灣網段去問支援 ECS 的 DNS，找到明顯更近且 HTTPS 驗證通過的節點才換。本機對外 IP 的 /24 會自動放在最前面。'));
+			_('帶不同的台灣網段（沒有夠近的再帶鄰近國家的）去問支援 ECS 的 DNS，找到明顯更近且 HTTPS 驗證通過的節點才換。本機對外 IP 的 /24 會自動放在最前面。'));
 		o = s.option(form.DynamicList, 'tw_subnet', _('台灣網段'), _('放你用戶實際所在的 ISP 網段效果最好。'));
 		o.datatype = 'cidr4';
+		// 自己收集節點（3.7.0，預設開）
+		o = s.option(form.Flag, 'learn', _('自己收集各家 CDN 的節點'),
+			_('沒有公布 IP 範圍的 CDN 也找更近的節點：先用台灣網段問，沒有夠近的再問鄰近國家，挑最快的。找到的節點會留著給同一家 CDN 的其他網站試，每個網站都要用 HTTPS 驗證過才換；連不上或一直很慢的才淘汰。原本就快的網站不動。'));
+		o.default = common.def('cdn.ecs.learn') === false ? '0' : '1';
+		o.rmempty = false;
+		o = s.option(form.DynamicList, 'near_subnet', _('鄰近國家網段'),
+			_('台灣問不到夠近的節點時才問。預設依序是香港、沖繩、福岡、大阪、東京、首爾、馬尼拉、新加坡。'));
+		o.datatype = 'cidr4';
+		o.depends('learn', '1');
 		if (pro) {
 			o = s.option(form.DynamicList, 'resolver', _('支援 ECS 的 DNS'), _('Cloudflare 1.1.1.1 不支援 ECS。'));
 			num('min_gain_ms', _('至少快幾毫秒'), 'cdn.ecs.minGainMs');

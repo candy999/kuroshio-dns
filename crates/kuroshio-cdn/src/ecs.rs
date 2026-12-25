@@ -3,12 +3,17 @@
 //!
 //! 子網路順序（規格 06 第 3.1 節）：外層指定的優先網段（例如自己 ISP 的 /24）→ 偵測到的 WAN 網段 → 設定的台灣網段；
 //! 優先網段以外的依「成功找到更近節點的次數」排序。
+//!
+//! 3.7.0 起（`cdn.ecs.learn`，規格 06 第 3.18 節）：台灣問不到夠近的，再問鄰近國家；找到的節點收起來給同一家的其他網站試；
+//! 只認得的 CDN 也試（[`EcsMode::Trial`]）。
 
 use crate::cdn::Cdn;
+use crate::config::EcsMode;
+use crate::cross::{cross_broken, same_site};
 use crate::db::Ecs;
 use crate::net::parse_subnet;
 use crate::util::{self, intern, now_ms, Num, HOUR_MS};
-use kuroshio_net::probe::HttpsOpts;
+use kuroshio_net::probe::{HttpsOpts, ProbeResult};
 use kuroshio_proto::logic::ips_of;
 use kuroshio_proto::message::rtype;
 use std::collections::HashMap;
@@ -30,6 +35,50 @@ fn fmt_s(v: f64) -> String {
         "∞".into()
     } else {
         util::round(v, 1).to_string()
+    }
+}
+
+/// 一個網站最多拿幾個其他網站找到的節點來量
+const POOL_TRY: usize = 4;
+/// 每個鄰近網段最多量幾個節點
+const NEAR_IPS: usize = 2;
+
+/// 驗證用的選項；要比對內容時多收一點（標題）
+fn ecs_opts(body: bool) -> HttpsOpts {
+    let mut o = HttpsOpts {
+        timeout: Duration::from_millis(5000),
+        ..Default::default()
+    };
+    if body {
+        o.max_body = 65536;
+    }
+    o
+}
+
+/// 公開的 IPv4（內網、保留位址不收進節點）
+fn is_public4(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.is_multicast())
+                && !(o[0] == 100 && (64..128).contains(&o[1]))
+                && o[0] < 240
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn best(ms: &HashMap<IpAddr, f64>, ips: &[IpAddr]) -> f64 {
+    ips.iter()
+        .map(|ip| ms.get(ip).copied().unwrap_or(f64::INFINITY))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn push_new<'a>(all: &mut Vec<IpAddr>, ips: impl IntoIterator<Item = &'a IpAddr>) {
+    for ip in ips {
+        if !all.contains(ip) {
+            all.push(*ip);
+        }
     }
 }
 
@@ -78,146 +127,292 @@ impl Cdn {
         vec![]
     }
 
-    /// ECS 突破（同 2.x `EcsBreaker.probe`）
-    pub async fn ecs_probe(self: &Arc<Self>, name: &str, orig4: &[IpAddr], orig6: &[IpAddr]) {
-        let ttl = (self.cfg.ecs.result_hours * HOUR_MS as f64) as u64;
-        let set = |e: Ecs| self.with_state(|st| st.db.set_ecs(name, e));
-        let mut sets: Vec<(String, Vec<IpAddr>, f64)> = Vec::new();
-        for subnet in self.ecs_subnets() {
-            let ips = self.resolve_with_ecs(name, rtype::A, Some(&subnet)).await;
+    /// 問這幾個網段：每個網段一次 A 查詢，回（網段，IP）；沒有答案的不列
+    async fn ask_subnets(&self, name: &str, subnets: &[String]) -> Vec<(String, Vec<IpAddr>)> {
+        let mut out = Vec::new();
+        for subnet in subnets {
+            let ips = self.resolve_with_ecs(name, rtype::A, Some(subnet)).await;
             if !ips.is_empty() {
-                sets.push((subnet, ips, f64::INFINITY));
+                out.push((subnet.clone(), ips));
             }
         }
-        if sets.is_empty() {
-            set(Ecs {
+        out
+    }
+
+    /// 用這個網站的名稱驗證一個節點：憑證要對、狀態不能是 5xx。`base`（原本節點的回應）有給就再比是不是同一個網站
+    async fn ecs_check(&self, name: &str, provider: &str, ip: IpAddr, base: Option<&ProbeResult>) -> Result<(), String> {
+        let v = self.net.https_probe(ip, name, "/", ecs_opts(base.is_some())).await;
+        if !v.ok {
+            return Err(v.error.clone().unwrap_or_default());
+        }
+        if v.status >= 500 {
+            return Err(format!("HTTP {}", v.status));
+        }
+        match base {
+            Some(b) => cross_broken(provider, &v).or_else(|| same_site(b, &v)).map_or(Ok(()), Err),
+            None => Ok(()),
+        }
+    }
+
+    /// ECS 突破（同 2.x `EcsBreaker.probe`；3.7.0 起多了自己收集節點，規格 06 第 3.18 節）。候選依序：
+    ///
+    /// 1. 帶台灣各網段問到的節點。
+    /// 2. 這家 CDN 其他網站找到、收在 [`crate::nodes`] 的節點。
+    /// 3. 前兩種跟原本的都還不夠近（`cdn.cross.minOrigMs`）時，帶鄰近國家的網段再問一輪。
+    ///
+    /// 都用延遲比、都要明顯比原本快、都要用這個網站的名稱通過 HTTPS 驗證才換；一個都沒過就照原本的答案
+    pub async fn ecs_probe(self: &Arc<Self>, name: &str, orig4: &[IpAddr], orig6: &[IpAddr]) {
+        let cfg = &self.cfg.ecs;
+        let ttl = (cfg.result_hours * HOUR_MS as f64) as u64;
+        let now = (now_ms() / 60_000) as u32;
+        let (provider, used) = {
+            let st = self.state();
+            let e = st.db.get(name);
+            let p = e.and_then(|e| e.provider()).unwrap_or("").to_string();
+            (p, e.and_then(|e| e.ecs.as_ref()?.ips4.clone()).unwrap_or_default())
+        };
+        let learn = cfg.learn && !provider.is_empty();
+        let trial = self.cfg.ecs_mode(&provider) == EcsMode::Trial;
+        // 結論：記到網域上，也記「這一家試了有沒有用」
+        let set = |e: Ecs, near: Option<&str>| {
+            let ok = e.is("ok");
+            self.with_state(|st| {
+                st.db.set_ecs(name, e);
+                // 只認得的 CDN 才算「連續沒有用」（算夠了停一週）；本來就走 ECS 的不停
+                if learn && (ok || trial) {
+                    st.nodes.tried(&provider, ok, near, now);
+                }
+            })
+        };
+
+        // 1. 台灣網段
+        let mut sets = self.ask_subnets(name, &self.ecs_subnets()).await;
+        let mut all: Vec<IpAddr> = orig4.to_vec();
+        push_new(&mut all, sets.iter().flat_map(|s| &s.1));
+        // 2. 其他網站找到的節點
+        let pool = if learn && !orig4.is_empty() {
+            self.with_state(|st| st.nodes.pick(&provider, &used, &all, POOL_TRY))
+        } else {
+            vec![]
+        };
+        push_new(&mut all, &pool);
+        let mut ms: HashMap<IpAddr, f64> = HashMap::new();
+        if !sets.is_empty() || learn {
+            self.ecs_rank(&all, &mut ms).await;
+        }
+        let orig_best = best(&ms, orig4);
+        // 3. 鄰近國家：原本的連得上、而且到現在還沒有夠近的才問
+        let far = self.cfg.cross.min_orig_ms;
+        let so_far = ms.values().copied().fold(f64::INFINITY, f64::min);
+        let mut near_from = sets.len();
+        // 問過鄰近國家還是沒有更近的：隔久一點再問（多問的那幾次不要每 6 小時重複）
+        let mut idle_ttl = ttl;
+        if learn && !cfg.near_subnets.is_empty() && orig_best.is_finite() && so_far >= far {
+            let order = self.with_state(|st| st.nodes.near_order(&provider, &cfg.near_subnets));
+            let mut fresh: Vec<IpAddr> = Vec::new();
+            near_from = sets.len();
+            idle_ttl = ttl * 4;
+            for (subnet, mut ips) in self.ask_subnets(name, &order).await {
+                // 已經量過的不重量；每個網段最多量幾個
+                ips.retain(|ip| !all.contains(ip) && !fresh.contains(ip));
+                ips.truncate(NEAR_IPS);
+                if !ips.is_empty() {
+                    fresh.extend(&ips);
+                    sets.push((subnet, ips));
+                }
+            }
+            self.ecs_rank(&fresh, &mut ms).await;
+            all.extend(fresh);
+        }
+        if learn {
+            self.note_nodes(&provider, &all, &ms, now);
+        }
+        if sets.is_empty() && pool.is_empty() {
+            let e = Ecs {
                 verdict: Some(intern("none")),
                 reason: Some("ECS 查無結果".into()),
                 until: Some(now_ms() + ttl),
                 ..Default::default()
-            });
-            return;
+            };
+            return set(e, None);
         }
-        let mut all: Vec<IpAddr> = orig4.to_vec();
-        for (_, ips, _) in &sets {
-            for ip in ips {
-                if !all.contains(ip) {
-                    all.push(*ip);
+
+        // 每一種來源挑最快的一組：（毫秒，網段；None = 其他網站找到的節點，IP，要不要跟原本的比是不是同一個網站）
+        let mut picks: Vec<(f64, Option<String>, Vec<IpAddr>, bool)> = Vec::new();
+        let near_sets = sets.split_off(near_from.min(sets.len()));
+        for (group, compare) in [(sets, false), (near_sets, true)] {
+            let fastest = group
+                .into_iter()
+                .map(|(s, ips)| (best(&ms, &ips), s, ips))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((m, s, ips)) = fastest {
+                picks.push((m, Some(s), ips, compare));
+            }
+        }
+        if !pool.is_empty() {
+            picks.push((best(&ms, &pool), None, pool, true));
+        }
+        picks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let good_gain = |m: f64| {
+            let gain = orig_best - m;
+            m.is_finite() && gain >= cfg.min_gain_ms && (orig_best.is_infinite() || gain / orig_best >= cfg.min_gain_ratio)
+        };
+        if !good_gain(picks[0].0) {
+            let e = Ecs {
+                verdict: Some(intern("none")),
+                reason: Some(format!("無明顯改善 (原 {}ms / ECS {}ms)", fmt_s(orig_best), fmt_s(picks[0].0))),
+                subnet: picks[0].1.as_deref().map(intern),
+                until: Some(now_ms() + idle_ttl),
+                ..Default::default()
+            };
+            return set(e, None);
+        }
+
+        // 驗證：快的先試。每一種來源最快的那個不通過就換下一種（只有台灣網段時同 2.x：直接判失敗）；
+        // 其餘要回給用戶端的 IP 也逐一驗證，沒通過的不列入
+        let mut base: Option<ProbeResult> = None;
+        let mut failed: Option<(String, Option<Arc<str>>)> = None;
+        for (top, subnet, ips4, compare) in picks {
+            if !good_gain(top) {
+                break;
+            }
+            let mut ips: Vec<IpAddr> = ips4
+                .into_iter()
+                .filter(|ip| ms.get(ip).is_some_and(|m| m.is_finite() && (!compare || good_gain(*m))))
+                .collect();
+            ips.sort_by(|a, b| ms[a].total_cmp(&ms[b]));
+            ips.truncate(4);
+            if compare && base.is_none() {
+                let o = orig4.iter().copied().min_by(|a, b| {
+                    let m = |ip: &IpAddr| ms.get(ip).copied().unwrap_or(f64::INFINITY);
+                    m(a).total_cmp(&m(b))
+                });
+                if let Some(o) = o {
+                    base = Some(self.net.https_probe(o, name, "/", ecs_opts(true)).await);
                 }
             }
-        }
-        let ranked = self.net.rank(&all).await;
-        let ms: HashMap<IpAddr, f64> = ranked
-            .into_iter()
-            .map(|(ip, l)| (ip, if l.ok { l.ms } else { f64::INFINITY }))
-            .collect();
-        let best = |ips: &[IpAddr]| {
-            ips.iter()
-                .map(|ip| ms.get(ip).copied().unwrap_or(f64::INFINITY))
-                .fold(f64::INFINITY, f64::min)
-        };
-        let orig_best = if orig4.is_empty() { f64::INFINITY } else { best(orig4) };
-        for s in sets.iter_mut() {
-            s.2 = best(&s.1);
-        }
-        sets.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-        let (subnet, ips4, top) = sets.swap_remove(0);
-        let gain = orig_best - top;
-        let ok_gain = gain >= self.cfg.ecs.min_gain_ms && (orig_best.is_infinite() || gain / orig_best >= self.cfg.ecs.min_gain_ratio);
-        if !top.is_finite() || !ok_gain {
-            set(Ecs {
-                verdict: Some(intern("none")),
-                reason: Some(format!("無明顯改善 (原 {}ms / ECS {}ms)", fmt_s(orig_best), fmt_s(top))),
-                subnet: Some(intern(&subnet)),
-                until: Some(now_ms() + ttl),
-                ..Default::default()
-            });
-            return;
-        }
-        // 驗證：憑證要對、狀態不能是 5xx。最快的那個不通過就整個判失敗（同 2.x）；
-        // 其餘要回給用戶端的 IP 也逐一驗證，沒通過的不列入（以前只驗第一個，其餘 3 個與 IPv6 直接照回）
-        let mut ips: Vec<IpAddr> = ips4
-            .into_iter()
-            .filter(|ip| ms.get(ip).map(|m| m.is_finite()).unwrap_or(false))
-            .collect();
-        ips.sort_by(|a, b| ms[a].partial_cmp(&ms[b]).unwrap_or(std::cmp::Ordering::Equal));
-        ips.truncate(4);
-        let check = |ip: IpAddr| async move {
-            let v = self
-                .net
-                .https_probe(
-                    ip,
-                    name,
-                    "/",
-                    HttpsOpts {
-                        timeout: Duration::from_millis(5000),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            if v.ok && v.status < 500 {
-                Ok(())
-            } else if v.ok {
-                Err(format!("HTTP {}", v.status))
-            } else {
-                Err(v.error.clone().unwrap_or_default())
-            }
-        };
-        if let Err(reason) = check(ips[0]).await {
-            set(Ecs {
-                verdict: Some(intern("fail")),
-                reason: Some(reason),
-                subnet: Some(intern(&subnet)),
-                until: Some(now_ms() + ttl),
-                ..Default::default()
-            });
-            return;
-        }
-        let mut good = vec![ips[0]];
-        for &ip in &ips[1..] {
-            if check(ip).await.is_ok() {
-                good.push(ip);
-            }
-        }
-        let ips = good;
-        // IPv6：同一子網路再問一次 AAAA（取得的是 CDN 自己給台灣用戶的 v6），一樣要驗證過才回
-        let mut ips6 = Vec::new();
-        if !orig6.is_empty() && self.net.v6_usable() != Some(false) {
-            let c6 = self.resolve_with_ecs(name, rtype::AAAA, Some(&subnet)).await;
-            if !c6.is_empty() {
-                let cand: Vec<IpAddr> = self
-                    .net
-                    .rank(&c6)
-                    .await
-                    .into_iter()
-                    .filter(|x| x.1.ok)
-                    .take(2)
-                    .map(|x| x.0)
-                    .collect();
-                for ip in cand {
-                    if check(ip).await.is_ok() {
-                        ips6.push(ip);
+            // 沒有原本的回應可以比：其他來源的節點不採用。別的網站的節點另外要原本是正常的頁面（2xx／3xx）：
+            // 「沒有這個網站」跟「首頁本來就不給看」都是 4xx，分不出來
+            let base = match (compare, base.as_ref()) {
+                (false, _) => None,
+                (true, Some(b)) if b.ok && (subnet.is_some() || b.status < 400) => Some(b),
+                (true, _) => {
+                    failed.get_or_insert_with(|| ("原本的節點沒有正常的頁面可以比對".into(), subnet.as_deref().map(intern)));
+                    continue;
+                }
+            };
+            let mut good = Vec::new();
+            let mut why = String::new();
+            for (i, &ip) in ips.iter().enumerate() {
+                match self.ecs_check(name, &provider, ip, base).await {
+                    Ok(()) => good.push(ip),
+                    // DNS 給的：最快的那個不行就整組不用。別的網站找到的：各自獨立，最多試 2 個
+                    Err(e) => {
+                        why = e;
+                        if (subnet.is_some() && i == 0) || (subnet.is_none() && i >= 1) {
+                            break;
+                        }
                     }
                 }
             }
+            if learn && subnet.is_none() {
+                self.with_state(|st| st.nodes.borrowed(&provider, !good.is_empty()));
+            }
+            let Some(&first) = good.first() else {
+                failed.get_or_insert_with(|| (why, subnet.as_deref().map(intern)));
+                continue;
+            };
+            let ips6 = match subnet.as_deref() {
+                Some(s) if !orig6.is_empty() && self.net.v6_usable() != Some(false) => self.ecs_v6(name, &provider, s, base).await,
+                _ => vec![],
+            };
+            let top = ms[&first];
+            let near_net = subnet.as_deref().filter(|s| cfg.near_subnets.iter().any(|x| x == s));
+            // 換過去的不在台灣：鄰近網段問到的，或別的網站找到、延遲不像台灣的
+            let near = near_net.is_some() || (subnet.is_none() && top >= far);
+            let e = Ecs {
+                verdict: Some(intern("ok")),
+                reason: subnet.is_none().then(|| "同一家 CDN 其他網站找到的節點".to_string()),
+                subnet: subnet.as_deref().map(intern),
+                ips4: Some(good),
+                ips6: Some(ips6),
+                gain_ms: Num::of(util::round(orig_best - top, 1)),
+                orig_ms: fmt(orig_best),
+                ecs_ms: Num::of(util::round(top, 1)),
+                near: near.then_some(true),
+                until: Some(now_ms() + ttl),
+                ..Default::default()
+            };
+            set(e, near_net);
+            if let Some(s) = &subnet {
+                self.with_state(|st| *st.ecs_wins.entry(s.clone()).or_default() += 1);
+            }
+            info!(
+                "✔ {name} 透過 {} 找到更近節點 {first}（{}ms → {}ms）",
+                subnet.as_deref().unwrap_or("同一家 CDN 的其他網站"),
+                fmt_s(orig_best),
+                util::round(top, 1)
+            );
+            return;
         }
-        let first = ips[0];
-        set(Ecs {
-            verdict: Some(intern("ok")),
-            subnet: Some(intern(&subnet)),
-            ips4: Some(ips),
-            ips6: Some(ips6),
-            gain_ms: Num::of(util::round(gain, 1)),
-            orig_ms: fmt(orig_best),
-            ecs_ms: Num::of(util::round(top, 1)),
+        let (reason, subnet) = failed.unwrap_or_default();
+        let e = Ecs {
+            verdict: Some(intern("fail")),
+            reason: Some(reason),
+            subnet,
             until: Some(now_ms() + ttl),
             ..Default::default()
+        };
+        set(e, None);
+    }
+
+    /// IPv6：同一個網段再問一次 AAAA（取得的是 CDN 自己給那裡的用戶的 IPv6），一樣要驗證過才回
+    async fn ecs_v6(&self, name: &str, provider: &str, subnet: &str, base: Option<&ProbeResult>) -> Vec<IpAddr> {
+        let c6 = self.resolve_with_ecs(name, rtype::AAAA, Some(subnet)).await;
+        let mut out = Vec::new();
+        if c6.is_empty() {
+            return out;
+        }
+        let cand: Vec<IpAddr> = self
+            .net
+            .rank(&c6)
+            .await
+            .into_iter()
+            .filter(|x| x.1.ok)
+            .take(2)
+            .map(|x| x.0)
+            .collect();
+        for ip in cand {
+            if self.ecs_check(name, provider, ip, base).await.is_ok() {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
+    async fn ecs_rank(&self, ips: &[IpAddr], ms: &mut HashMap<IpAddr, f64>) {
+        if ips.is_empty() {
+            return;
+        }
+        for (ip, l) in self.net.rank(ips).await {
+            ms.insert(ip, if l.ok { l.ms } else { f64::INFINITY });
+        }
+    }
+
+    /// 這一輪量到的節點收起來（只收 IPv4）。一個都連不上（多半是本機網路）就不記；
+    /// 落在別家 CDN 官方範圍裡的不收
+    fn note_nodes(&self, provider: &str, ips: &[IpAddr], ms: &HashMap<IpAddr, f64>, now: u32) {
+        let fastest = ms.values().copied().fold(f64::INFINITY, f64::min);
+        if !fastest.is_finite() {
+            return;
+        }
+        self.with_state(|st| {
+            for ip in ips.iter().filter(|ip| is_public4(ip)) {
+                let Some(m) = ms.get(ip) else { continue };
+                if st.pools.classify(*ip).is_none_or(|c| c.provider == provider) {
+                    st.nodes.note(provider, *ip, m.is_finite().then_some(*m), fastest, now);
+                }
+            }
         });
-        self.with_state(|st| *st.ecs_wins.entry(subnet.clone()).or_default() += 1);
-        info!(
-            "✔ {name} 透過 {subnet} 找到更近節點 {first}（{}ms → {}ms）",
-            fmt_s(orig_best),
-            util::round(top, 1)
-        );
     }
 }

@@ -17,6 +17,7 @@ pub mod explain;
 mod health;
 pub mod jobs;
 pub mod net;
+pub mod nodes;
 pub mod optimizer;
 pub mod pace;
 pub mod pools;

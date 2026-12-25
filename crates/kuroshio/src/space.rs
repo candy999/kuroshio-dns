@@ -47,9 +47,11 @@ pub fn tier_of(rel: &str) -> Tier {
     if base.starts_with("filter-lists/") {
         return Tier::Optional;
     }
-    const REBUILDABLE: [&str; 7] = [
+    const REBUILDABLE: [&str; 8] = [
         "cdn/harvest.json",
         "cdn/ip-zone.json",
+        // 自己收集的 CDN 節點（3.7.0）：丟了只是重新收集
+        "cdn/ecs-nodes.json",
         "stats.json",
         "hot-names.json",
         "import-last.json",
@@ -311,6 +313,7 @@ mod tests {
         assert_eq!(tier_of("filter-lists/0a1b2c3d.txt.zst"), Tier::Optional);
         assert_eq!(tier_of("filter-lists/index.json"), Tier::Optional);
         assert_eq!(tier_of("cdn/ip-zone.json"), Tier::Rebuildable);
+        assert_eq!(tier_of("cdn/ecs-nodes.json.zst"), Tier::Rebuildable);
         assert_eq!(tier_of("stats.json"), Tier::Rebuildable);
         assert_eq!(tier_of("benchmark/2026-11-11/report.json"), Tier::Rebuildable);
         assert_eq!(tier_of("benchmark-learn.json.zst"), Tier::Rebuildable);

@@ -1,0 +1,397 @@
+//! 自己收集的 CDN 節點（3.7.0，`cdn.ecs.learn`）：`state/cdn/ecs-nodes.json`
+//!
+//! 依查詢來源分流的 CDN 多半沒有公布 IP 範圍。黑潮帶台灣與鄰近國家的網段去問時，順手把量得到、距離不差的節點
+//! 記在「這一家」底下；同一家的其他網站比較慢時，拿來當候選。節點只是候選：每個網站都要自己用 HTTPS 驗證過
+//! （憑證相符、跟原本是同一個網站）才會用，所以不需要 IP 範圍把關。
+//!
+//! - 盡量多留，**沒有時間到就丟**：用之前一定重新量、重新驗證，舊的留著沒有壞處。
+//! - 只淘汰品質不好的：間隔開來連續 3 次連不上，或連續 3 次明顯比同一家當時最快的慢。
+//! - 有上限（每家 [`MAX_PER_PROVIDER`]、總共 [`MAX_TOTAL`]）：滿了換掉最慢的。
+//!
+//! 另外記每一家「試了有沒有用」：只認得的 CDN 連續試很多個網站都沒有更近的節點，就停一週再試（不重複做沒有用的查詢）。
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+pub const FILE: &str = "cdn/ecs-nodes.json";
+/// 每家最多留幾個
+pub const MAX_PER_PROVIDER: usize = 2000;
+/// 全部最多留幾個（一個約 50 bytes，滿了約 400 KB）
+pub const MAX_TOTAL: usize = 8000;
+/// 連續幾次不好就淘汰
+const STRIKES: u8 = 3;
+/// 連不上：至少隔幾分鐘才算下一次（同一次斷線不會連算三次）
+const FAIL_GAP_MIN: u32 = 30;
+/// 太慢：至少隔幾分鐘才算下一次（一個晚上的尖峰不會連算三次）
+const SLOW_GAP_MIN: u32 = 360;
+/// 還沒有成功過的，連續試幾個網站沒有用就先停
+const TRIAL_FAILS: u16 = 12;
+/// 成功過的，連續幾個沒有用才停
+const PROVEN_FAILS: u16 = 60;
+/// 停多久（分鐘）
+const PAUSE_MIN: u32 = 7 * 24 * 60;
+/// 鄰近網段成功幾次之後，只問有用過的那幾個
+const NEAR_LEARNED: u32 = 6;
+/// 連續問了幾次都沒有用，也改成只問幾個
+const NEAR_IDLE: u16 = 12;
+/// 拿別的網站的節點來試，連續幾次都不行就改成每 8 次試一次
+const BORROW_FAILS: u16 = 12;
+
+/// 一個節點：（延遲毫秒，上次量的時間（分鐘），連續連不上，連續太慢）
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Node(pub f32, pub u32, pub u8, pub u8);
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Prov {
+    pub nodes: IndexMap<IpAddr, Node>,
+    /// 找到更近節點的次數
+    pub wins: u32,
+    /// 連續幾個網站沒有用
+    fails: u16,
+    /// 停到什麼時候（分鐘；0 = 沒有停）
+    pause_until: u32,
+    /// 鄰近網段各成功幾次
+    pub near: IndexMap<String, u32>,
+    /// 上次鄰近網段成功之後，又問了幾次鄰近網段
+    near_idle: u16,
+    /// 拿別的網站的節點來試，連續幾次不行
+    borrow_fails: u16,
+    /// 輪流用的計數
+    turn: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Nodes {
+    #[serde(default)]
+    pub providers: IndexMap<String, Prov>,
+    #[serde(skip)]
+    pub dirty: bool,
+}
+
+/// 記錄一次量測的結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Noted {
+    New,
+    Kept,
+    /// 品質不好，淘汰
+    Dropped,
+    /// 沒有收（太慢、滿了、或連不上的新節點）
+    Skipped,
+}
+
+/// 比當時同一家最快的慢多少算「明顯慢」：3 倍而且多 40 毫秒以上
+fn slow_limit(best: f64) -> f64 {
+    (best * 3.0).max(best + 40.0)
+}
+
+impl Nodes {
+    pub fn from_json(b: &[u8]) -> anyhow::Result<Nodes> {
+        let mut n: Nodes = serde_json::from_slice(b)?;
+        for p in n.providers.values_mut() {
+            p.nodes.retain(|_, x| x.0.is_finite() && x.0 >= 0.0);
+            p.nodes.truncate(MAX_PER_PROVIDER);
+        }
+        Ok(n)
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    pub fn total(&self) -> usize {
+        self.providers.values().map(|p| p.nodes.len()).sum()
+    }
+
+    fn prov(&mut self, provider: &str) -> &mut Prov {
+        if !self.providers.contains_key(provider) {
+            self.providers.insert(provider.to_string(), Prov::default());
+        }
+        self.providers.get_mut(provider).unwrap()
+    }
+
+    /// 量到一個節點（`ms` 是 `None` = 連不上）。`best`：這一輪同一家最快的延遲（毫秒）；`now`：分鐘
+    pub fn note(&mut self, provider: &str, ip: IpAddr, ms: Option<f64>, best: f64, now: u32) -> Noted {
+        let total = self.total();
+        let known = self.providers.get(provider).and_then(|p| p.nodes.get(&ip)).copied();
+        let Some(Node(old, at, fails, slow)) = known else {
+            // 新節點：連不上的、明顯慢的不收
+            let Some(ms) = ms.filter(|m| m.is_finite() && *m <= slow_limit(best)) else {
+                return Noted::Skipped;
+            };
+            let p = self.prov(provider);
+            if p.nodes.len() >= MAX_PER_PROVIDER || total >= MAX_TOTAL {
+                // 滿了：換掉這一家最慢的（新的要比較快才換）
+                let worst = p.nodes.iter().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|(k, v)| (*k, v.0));
+                match worst {
+                    Some((k, w)) if w > ms as f32 => p.nodes.swap_remove(&k),
+                    _ => return Noted::Skipped,
+                };
+            }
+            p.nodes.insert(ip, Node(ms as f32, now, 0, 0));
+            self.dirty = true;
+            return Noted::New;
+        };
+        let since = now.saturating_sub(at);
+        let next = match ms.filter(|m| m.is_finite()) {
+            None if fails == 0 || since >= FAIL_GAP_MIN => Node(old, now, fails + 1, slow),
+            None => return Noted::Kept,
+            Some(m) if m > slow_limit(best) => {
+                if slow != 0 && since < SLOW_GAP_MIN {
+                    return Noted::Kept;
+                }
+                Node(m as f32, now, 0, slow + 1)
+            }
+            Some(m) => Node(m as f32, now, 0, 0),
+        };
+        let p = self.prov(provider);
+        if next.2 >= STRIKES || next.3 >= STRIKES {
+            p.nodes.swap_remove(&ip);
+            self.dirty = true;
+            return Noted::Dropped;
+        }
+        p.nodes.insert(ip, next);
+        // 只有延遲小幅變動時不必寫檔（少寫 Flash）
+        if next.2 != fails || next.3 != slow || (next.0 - old).abs() > (old * 0.3).max(5.0) {
+            self.dirty = true;
+        }
+        Noted::Kept
+    }
+
+    /// 挑幾個候選給這個網站試：上次用的 → 最快的 → 最久沒量的一個（輪流重新量，全部都會輪到）
+    pub fn pick(&mut self, provider: &str, used: &[IpAddr], skip: &[IpAddr], n: usize) -> Vec<IpAddr> {
+        let Some(p) = self.providers.get_mut(provider).filter(|p| !p.nodes.is_empty()) else {
+            return vec![];
+        };
+        if p.borrow_fails >= BORROW_FAILS {
+            p.turn = p.turn.wrapping_add(1);
+            if !p.turn.is_multiple_of(8) {
+                return vec![];
+            }
+        }
+        let mut out: Vec<IpAddr> = used
+            .iter()
+            .copied()
+            .filter(|ip| p.nodes.contains_key(ip) && !skip.contains(ip))
+            .collect();
+        out.truncate(2);
+        let mut rest: Vec<(IpAddr, Node)> = p
+            .nodes
+            .iter()
+            .filter(|(ip, _)| !skip.contains(ip) && !out.contains(ip))
+            .map(|(ip, x)| (*ip, *x))
+            .collect();
+        rest.sort_by(|a, b| (a.1 .2, a.1 .0).partial_cmp(&(b.1 .2, b.1 .0)).unwrap_or(std::cmp::Ordering::Equal));
+        let fast = n.saturating_sub(out.len() + 1);
+        out.extend(rest.iter().take(fast).map(|x| x.0));
+        if let Some(x) = rest.iter().skip(fast).min_by_key(|x| x.1 .1) {
+            out.push(x.0);
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// 拿別的網站的節點來試的結果
+    pub fn borrowed(&mut self, provider: &str, ok: bool) {
+        let p = self.prov(provider);
+        p.borrow_fails = if ok { 0 } else { p.borrow_fails.saturating_add(1) };
+    }
+
+    /// 這一家現在停著嗎（連續試了很多個網站都沒有用）
+    pub fn paused(&self, provider: &str, now: u32) -> bool {
+        self.providers.get(provider).is_some_and(|p| p.pause_until > now)
+    }
+
+    /// 一個網站試完了：有沒有找到更近的節點、是哪個鄰近網段的
+    pub fn tried(&mut self, provider: &str, ok: bool, near: Option<&str>, now: u32) {
+        let p = self.prov(provider);
+        if ok {
+            p.wins = p.wins.saturating_add(1);
+            p.fails = 0;
+            if let Some(s) = near {
+                *p.near.entry(s.to_string()).or_default() += 1;
+                p.near_idle = 0;
+            }
+            self.dirty = true;
+        } else {
+            p.fails += 1;
+            if p.fails >= if p.wins == 0 { TRIAL_FAILS } else { PROVEN_FAILS } {
+                p.fails = 0;
+                p.pause_until = now + PAUSE_MIN;
+                self.dirty = true; // 平常的「沒有用」不必寫檔（少寫 Flash）
+            }
+        }
+    }
+
+    /// 這一家要問哪些鄰近網段：累積夠了就只問最常成功的 3 個，再輪流加問 1 個（路由會變，其他的還有機會）
+    pub fn near_order(&mut self, provider: &str, list: &[String]) -> Vec<String> {
+        let p = self.prov(provider);
+        p.near_idle = p.near_idle.saturating_add(1);
+        let won = |s: &String| p.near.get(s).copied().unwrap_or(0);
+        if list.iter().map(won).sum::<u32>() < NEAR_LEARNED && p.near_idle <= NEAR_IDLE {
+            return list.to_vec();
+        }
+        let mut by: Vec<&String> = list.iter().collect();
+        by.sort_by_key(|s| std::cmp::Reverse(won(s)));
+        let top = by.iter().take(3).filter(|s| won(s) > 0).count();
+        let mut out: Vec<String> = by[..top].iter().map(|s| s.to_string()).collect();
+        let rest = &by[top..];
+        if !rest.is_empty() {
+            p.turn = p.turn.wrapping_add(1);
+            out.push(rest[p.turn as usize % rest.len()].to_string());
+        }
+        out
+    }
+
+    /// 換了線路：「試了沒用」要重來，節點與有用過的鄰近網段留著（用之前本來就會重新量）
+    pub fn wan_changed(&mut self) {
+        for p in self.providers.values_mut() {
+            p.fails = 0;
+            p.pause_until = 0;
+            p.borrow_fails = 0;
+        }
+        self.dirty = true;
+    }
+
+    /// 狀態輸出：每家（節點數、找到更近節點的次數、是不是停著）
+    pub fn status(&self, now: u32) -> serde_json::Value {
+        self.providers
+            .iter()
+            .map(|(k, p)| {
+                let v = serde_json::json!({ "nodes": p.nodes.len(), "wins": p.wins, "paused": p.pause_until > now });
+                (k.clone(), v)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(n: u32) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::from(0xC633_6400u32 + n))
+    }
+
+    #[test]
+    fn keeps_old_nodes_and_only_drops_bad_ones() {
+        let mut n = Nodes::default();
+        assert_eq!(n.note("x", ip(1), Some(5.0), 5.0, 100), Noted::New);
+        assert_eq!(n.note("x", ip(2), None, 5.0, 100), Noted::Skipped, "連不上的新節點不收");
+        assert_eq!(n.note("x", ip(2), Some(180.0), 5.0, 100), Noted::Skipped, "明顯慢的新節點不收");
+        assert_eq!(n.note("x", ip(2), Some(40.0), 5.0, 100), Noted::New, "鄰近國家的照收");
+        // 時間過很久不丟
+        assert_eq!(n.note("x", ip(1), Some(6.0), 5.0, 10_000_000), Noted::Kept);
+        // 同一次斷線只算一次；隔開來連續 3 次才淘汰
+        for (t, want) in [
+            (0, Noted::Kept),
+            (1, Noted::Kept),
+            (2, Noted::Kept),
+            (31, Noted::Kept),
+            (62, Noted::Dropped),
+        ] {
+            assert_eq!(n.note("x", ip(1), None, 5.0, 10_000_000 + t), want, "{t}");
+        }
+        // 中間好了就重算
+        n.note("x", ip(2), None, 5.0, 1000);
+        n.note("x", ip(2), None, 5.0, 1040);
+        n.note("x", ip(2), Some(30.0), 5.0, 1041);
+        assert_eq!(n.note("x", ip(2), None, 5.0, 1100), Noted::Kept);
+        // 太慢：一個晚上的尖峰不會連算三次
+        n.note("x", ip(2), Some(200.0), 5.0, 2000);
+        assert_eq!(n.note("x", ip(2), Some(200.0), 5.0, 2100), Noted::Kept);
+        assert_eq!(n.note("x", ip(2), Some(200.0), 5.0, 2400), Noted::Kept);
+        assert_eq!(n.note("x", ip(2), Some(200.0), 5.0, 2800), Noted::Dropped);
+        assert_eq!(n.total(), 0);
+    }
+
+    #[test]
+    fn full_store_replaces_the_slowest() {
+        let mut n = Nodes::default();
+        for i in 0..MAX_PER_PROVIDER as u32 {
+            n.note("x", ip(i), Some(10.0 + i as f64 / 100.0), 10.0, 1);
+        }
+        assert_eq!(n.note("x", ip(9000), Some(45.0), 10.0, 2), Noted::Skipped);
+        assert_eq!(n.note("x", ip(9001), Some(9.0), 9.0, 2), Noted::New);
+        assert_eq!(n.total(), MAX_PER_PROVIDER);
+        assert!(!n.providers["x"].nodes.contains_key(&ip(MAX_PER_PROVIDER as u32 - 1)), "最慢的換掉");
+    }
+
+    #[test]
+    fn pick_uses_previous_fastest_and_rotates() {
+        let mut n = Nodes::default();
+        for i in 0..6 {
+            n.note("x", ip(i), Some(10.0 + i as f64), 10.0, 100 - i);
+        }
+        assert_eq!(
+            n.pick("x", &[ip(4)], &[ip(0)], 4),
+            [ip(4), ip(1), ip(2), ip(5)],
+            "上次用的、最快的、最久沒量的"
+        );
+        assert!(n.pick("y", &[], &[], 4).is_empty());
+        // 一直不行：改成偶爾試
+        for _ in 0..BORROW_FAILS {
+            n.borrowed("x", false);
+        }
+        assert_eq!((0..16).filter(|_| !n.pick("x", &[], &[], 4).is_empty()).count(), 2);
+        n.borrowed("x", true);
+        assert!(!n.pick("x", &[], &[], 4).is_empty());
+    }
+
+    #[test]
+    fn useless_provider_pauses_and_comes_back() {
+        let mut n = Nodes::default();
+        for _ in 0..TRIAL_FAILS {
+            assert!(!n.paused("x", 10));
+            n.tried("x", false, None, 10);
+        }
+        assert!(n.paused("x", 10) && n.paused("x", 10 + PAUSE_MIN - 1));
+        assert!(!n.paused("x", 10 + PAUSE_MIN), "一週後自己恢復");
+        n.wan_changed();
+        assert!(!n.paused("x", 10), "換線路馬上重來");
+    }
+
+    #[test]
+    fn near_subnets_narrow_down_to_what_worked() {
+        let l: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let mut n = Nodes::default();
+        assert_eq!(n.near_order("x", &l), l);
+        for s in ["c", "c", "c", "a", "a"] {
+            n.tried("x", true, Some(s), 1);
+        }
+        assert_eq!(n.near_order("x", &l), l, "還不夠多");
+        n.tried("x", true, Some("c"), 1);
+        let mut extra = std::collections::HashSet::new();
+        for _ in 0..6 {
+            let o = n.near_order("x", &l);
+            assert_eq!((o.len(), &o[..2]), (3, &["c".to_string(), "a".to_string()][..]));
+            extra.insert(o[2].clone());
+        }
+        assert_eq!(extra.len(), 3, "其他的輪流問");
+    }
+
+    #[test]
+    fn near_subnets_that_never_help_are_asked_less() {
+        let l: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let mut n = Nodes::default();
+        for _ in 0..NEAR_IDLE {
+            assert_eq!(n.near_order("x", &l).len(), 4);
+        }
+        assert_eq!(n.near_order("x", &l).len(), 1, "一次輪流問一個");
+        n.tried("x", true, Some("b"), 1);
+        assert_eq!(n.near_order("x", &l).len(), 4, "有用了就恢復");
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let mut n = Nodes::default();
+        n.note("x", ip(1), Some(5.5), 5.0, 100);
+        n.tried("x", true, Some("192.0.2.0/24"), 100);
+        let m = Nodes::from_json(&n.to_json()).unwrap();
+        assert_eq!(m.providers, n.providers);
+        assert!(Nodes::from_json(b"{}").unwrap().providers.is_empty());
+        assert!(Nodes::from_json(b"[").is_err());
+    }
+}
