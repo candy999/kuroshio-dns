@@ -476,6 +476,17 @@ async fn stale_if_error_when_all_upstreams_down() {
     assert_eq!(m.rcode, 2);
 }
 
+/// 等開機預熱做完（最多 20 秒）
+async fn wait_warm(r: &kuroshio::resolver::Resolver) {
+    for _ in 0..200 {
+        if r.warm.json(json!([]))["state"] == "done" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("預熱沒做完：{}", r.warm.json(json!([])));
+}
+
 #[tokio::test]
 async fn warmup_from_hot_names() {
     let (up, _, n) = switchable(300).await;
@@ -486,7 +497,8 @@ async fn warmup_from_hot_names() {
     c["system"]["persistDir"] = json!(dir.to_string_lossy());
     c["listen"] = json!({ "plain": { "binds": ["127.0.0.1"], "port": 0 } });
     let started = kuroshio::app::start(&c).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(3400)).await;
+    // 等 3 秒之後開始，每秒 2 個起（3.7.0）
+    wait_warm(&started.resolver).await;
     assert_eq!(n.load(Ordering::SeqCst), 3, "開機後重新查詢上次最常用的網域");
     // 用戶第一次查就是快取命中
     started.resolver.handle(&q(9, "hot-a.test", 1), &CTX).await.unwrap();
@@ -584,7 +596,7 @@ async fn warmup_skips_one_shot_names_from_old_list() {
     c["system"]["persistDir"] = json!(dir.to_string_lossy());
     c["listen"] = json!({ "plain": { "binds": ["127.0.0.1"], "port": 0 } });
     let started = kuroshio::app::start(&c).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(3600)).await;
+    wait_warm(&started.resolver).await;
     assert_eq!(n.load(Ordering::SeqCst), 9, "同一個網域最多重查 8 筆，加上另一個網域 1 筆");
     started.shutdown();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1577,8 +1589,8 @@ async fn comm_prefetched_without_recent_hit() {
     for (name, want) in [(comm.as_str(), 2usize), ("plain.example.test", 1)] {
         let before = n.load(Ordering::SeqCst);
         r.handle(&q(1, name, 1), &CTX).await.unwrap();
-        // 超過「最近問過」的 1 秒，剩下的 TTL（約 4.8 秒）小於預取門檻 5 秒
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // 超過「最近問過」的 1 秒，剩下的 TTL（約 2.7 秒）小於預取門檻（5 秒，但不超過 TTL 的一半 3 秒；3.7.0）
+        tokio::time::sleep(Duration::from_millis(3300)).await;
         r.handle(&q(2, name, 1), &CTX).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(n.load(Ordering::SeqCst) - before, want, "{name}");
@@ -1801,14 +1813,14 @@ async fn only_push_quake_and_user_names_use_prefetch_slots() {
         ("gw.ocsp.essential.example.com".into(), 1),
         ("gw.update.essential.example.com".into(), 1),
     ];
-    // 同時跑：每個名稱各自的時間軸一樣（查一次、1.2 秒後再查一次）
+    // 同時跑：每個名稱各自的時間軸一樣（查一次、3.3 秒後再查一次：剩不到 TTL 6 秒的一半）
     let mut set = tokio::task::JoinSet::new();
     let before = n.load(Ordering::SeqCst);
     for (name, _) in cases.clone() {
         let r = r.clone();
         set.spawn(async move {
             r.handle(&q(1, &name, 1), &CTX).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            tokio::time::sleep(Duration::from_millis(3300)).await;
             r.handle(&q(2, &name, 1), &CTX).await.unwrap();
         });
     }

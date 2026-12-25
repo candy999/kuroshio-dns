@@ -2,6 +2,7 @@
 //! 過濾 → 快取 → 並行上游（第一個正常回應先回）→ 背景合併所有 IP、測速排序。
 //! CDN 台灣節點改寫在階段 2 接上。
 
+use crate::bgpace::{self, Why};
 use crate::cache::{Cache, Entry};
 use crate::iprank::IpRank;
 use crate::stats::{Kind as StatKind, Stats};
@@ -63,7 +64,10 @@ pub struct Params {
     pub serve_stale: u64,
     /// 所有上游都失敗時，過期多久的舊資料還能回（規格 06 第 1.3 節）
     pub stale_if_error: u64,
-    pub prefetch_threshold: f64,
+    /// 快過期就預取（`resolver.prefetch`，預設開，3.7.0）。關掉時過期的照樣先回舊答案、背景更新
+    pub prefetch: bool,
+    /// 剩幾秒就預取（實際的門檻見 [`prefetch_window`]）
+    pub prefetch_threshold: u32,
     pub prefetch_recent: Duration,
     pub parallel: usize,
     pub hedge: Duration,
@@ -112,7 +116,8 @@ impl Params {
             negative_max_ttl: n("negativeMaxTtl", 300) as u32,
             serve_stale: n("serveStaleSec", 3600),
             stale_if_error: n("staleIfErrorSec", 86400),
-            prefetch_threshold: n("prefetchThresholdSec", 5) as f64,
+            prefetch: b("prefetch", true),
+            prefetch_threshold: n("prefetchThresholdSec", 5).min(86_400) as u32,
             prefetch_recent: Duration::from_secs(n("prefetchRecentSec", 600)),
             parallel: n("parallel", 0) as usize,
             hedge: Duration::from_millis(300),
@@ -227,6 +232,37 @@ struct Decided {
     chained: bool,
 }
 
+/// 為什麼問上游（3.7.0）：背景的先避開很忙的上游，結果也餵給背景節流（[`crate::bgpace`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// 使用者在等答案（或替他查核）
+    User,
+    /// 過期了，已經先回舊答案
+    Refresh,
+    /// 快過期，提早更新
+    Prefetch,
+    /// 背景補問
+    Backfill,
+    /// 開機預熱：成敗不算進上游的紀錄
+    Warm,
+}
+
+/// 開機預熱一筆的結果（[`Resolver::warm_query`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Warmed {
+    /// 放進快取了
+    Stored,
+    /// 已經有新鮮的答案、或正有人在問
+    Cached,
+    /// 不存在、沒有這種記錄：只有一台說的不放進快取，但預熱名單不再留（有人查過、有答案的會再進名單）
+    Gone,
+    /// 被上游擋、答案不能採用：等真的有人查再照平常的方式問
+    Skipped,
+    /// 答案不適合單獨採用（固定上游自帶的 CDN IP）：改問別台
+    Unfit,
+    Failed(Why),
+}
+
 type Waiters = Vec<oneshot::Sender<Arc<Entry>>>;
 
 pub struct Resolver {
@@ -274,6 +310,8 @@ pub struct Resolver {
     pub hot_prev: Mutex<Vec<crate::cache::HotName>>,
     /// 通訊類網域預取中的數量（3.5.0）
     comm_prefetching: AtomicU32,
+    /// 開機預熱的進度與停止（3.7.0）
+    pub warm: crate::warmup::Warm,
     inflight: Mutex<HashMap<String, Waiters>>,
     /// 最近一次「所有上游都失敗」的時間（0.1 秒，相對 `base`）；0 = 沒發生過
     last_outage: AtomicU32,
@@ -378,6 +416,7 @@ impl Resolver {
             cache_adopted: Default::default(),
             hot_prev: Default::default(),
             comm_prefetching: AtomicU32::new(0),
+            warm: Default::default(),
             inflight: Mutex::new(HashMap::new()),
             last_outage: AtomicU32::new(0),
             job_timeout_logged: AtomicU32::new(0),
@@ -474,24 +513,83 @@ impl Resolver {
         t > 0 && self.now_ds().saturating_sub(t) < 300
     }
 
-    /// 背景預先查詢（開機預熱用，不計入查詢統計）
-    pub async fn prefetch(self: &Arc<Self>, name: &str, qtype: u16) {
-        let key = Cache::key(qtype, name);
-        if self
-            .cache
+    /// 這個鍵有新鮮的答案、或正有人在問：不用預熱
+    pub fn warm_skip(&self, key: &str) -> bool {
+        self.cache
             .lock()
             .unwrap()
-            .peek(&key)
-            .map(|e| e.remaining(Instant::now()) > 0.0)
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let Ok(q) = Message::parse(&kuroshio_proto::build_query(0, name, qtype)) else {
-            return;
+            .peek(key)
+            .is_some_and(|e| e.remaining(Instant::now()) > 0.0)
+            || self.inflight.lock().unwrap().contains_key(key)
+    }
+
+    /// 正在問上游的工作數（使用者的查詢、預取；開機預熱自己的不算）
+    pub fn jobs_running(&self) -> u32 {
+        self.jobs_running.load(Ordering::Relaxed)
+    }
+
+    /// 開機預熱一筆（3.7.0）：只問 `up` 這一台、不做背景補問。不佔 singleflight：同時有人查同一個名稱時，
+    /// 他照平常的方式問，不必等這一筆。成敗不算進這台上游的紀錄（不會害它被暫停），只餵給背景節流；不計入查詢統計。
+    /// 回傳（結果, 毫秒）
+    pub async fn warm_query(self: &Arc<Self>, name: &str, qtype: u16, up: &Arc<Up>) -> (Warmed, f64) {
+        let Ok(query) = Message::parse(&kuroshio_proto::build_query(0, name, qtype)) else {
+            return (Warmed::Skipped, 0.0);
         };
         self.stats.count(StatKind::Prefetch);
-        self.fetch(key, q).await;
+        let ecs = if self.params.send_ecs {
+            *self.ecs_subnet.read().unwrap()
+        } else {
+            None
+        };
+        let upq = logic::upstream_query(&query, 0, ecs).encode();
+        let t0 = Instant::now();
+        let list = [up.clone()];
+        let answers = self.ask(&list, &upq, qtype, false, true, How::Warm, |_| {}).await.answers;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let Some(a) = answers.first() else {
+            return (Warmed::Failed(Why::Lost), ms);
+        };
+        let ms = a.ms;
+        match a.class {
+            Class::Ok => {}
+            Class::ServFail | Class::Refused | Class::Error => return (Warmed::Failed(Why::Refused), ms),
+            Class::NoData | Class::NxDomain => return (Warmed::Gone, ms),
+            Class::Blocked => return (Warmed::Skipped, ms),
+        }
+        up.note_warm(ms);
+        let cdn = self.steer_cdn();
+        // 固定上游（路由器）自帶的 CDN 優選 IP 沒有針對這個網站驗證過（同 job() 的快速回應）
+        if up.role == Role::Pinned && cdn.as_ref().is_some_and(|c| !c.pinned_alias(&a.msg, qtype, None).is_empty()) {
+            return (Warmed::Unfit, ms);
+        }
+        let Some(mut d) = decide(&answers, false, cdn.as_deref(), qtype) else {
+            return (Warmed::Skipped, ms);
+        };
+        let mut note = None;
+        if (qtype == rtype::A || qtype == rtype::AAAA) && self.params.rank_ips && !self.chain_active() {
+            if let Some((msg, source, n)) = self.merge_rank(&d.oks, name, qtype).await {
+                (d.msg, d.source, note) = (msg, source, Some(n));
+            }
+        }
+        // 等的這段時間有人查過了：那份答案問了比較多台，不要蓋掉
+        let key = Cache::key(qtype, name);
+        if self.warm_skip(&key) {
+            return (Warmed::Cached, ms);
+        }
+        let baseline = baseline_of(cdn.as_deref(), qtype, &answers);
+        self.store(
+            &key,
+            &d.msg,
+            d.class,
+            d.source,
+            name,
+            false,
+            note,
+            baseline,
+            d.chained,
+            Mark::New(false),
+        );
+        (Warmed::Stored, ms)
     }
 
     pub fn flush(&self) {
@@ -755,19 +853,24 @@ impl Resolver {
             let usable = e.class != Class::ServFail;
             let stale_ok = usable && remain > -(p.serve_stale as f64);
             // 外網斷線中：更舊的資料也先回（規格 06 第 1.3 節）
-            let outage_ok = usable && remain > -(p.stale_if_error as f64) && self.in_outage();
+            // 剛更新失敗過（3.7.0）：30 秒內直接回舊答案，不再問上游
+            let failed = e.failed_recently(now);
+            let outage_ok = usable && remain > -(p.stale_if_error as f64) && (failed || self.in_outage());
             if remain > 0.0 || stale_ok || outage_ok {
                 let stale = remain <= 0.0;
-                let recent = since_last < p.prefetch_recent;
-                let popular = e.hits.load(Ordering::Relaxed) >= 3;
-                // 自適應預取：剩餘 ≤ max(門檻, 原始 TTL 的 10%)，而且最近有人用或很熱門
-                let threshold = p.prefetch_threshold.max(e.ttl as f64 * 0.1);
-                if stale || (remain <= threshold && (recent || popular)) {
-                    self.refresh(key.clone(), query.clone());
-                } else if remain <= threshold && kuroshio_net::comm::flags_of(&qname).prefetch {
-                    // 通訊類網域（推播，3.5.0）：快到期就預取，不要求最近問過或很熱門（同時最多 COMM_PREFETCH_MAX 個）。
-                    // 3.5.0 F11：只有推播、地震速報、使用者自己加的用這些名額（`prefetch` 旗標）
-                    self.refresh_comm(key.clone(), query.clone());
+                if stale {
+                    if !failed {
+                        self.refresh(key.clone(), query.clone(), How::Refresh);
+                    }
+                } else if p.prefetch && remain <= prefetch_window(p.prefetch_threshold, e.ttl) && !failed {
+                    // 自適應預取：快到期，而且最近有人用或很熱門
+                    if since_last < p.prefetch_recent || e.hits.load(Ordering::Relaxed) >= 3 {
+                        self.refresh(key.clone(), query.clone(), How::Prefetch);
+                    } else if kuroshio_net::comm::flags_of(&qname).prefetch {
+                        // 通訊類網域（推播，3.5.0）：快到期就預取，不要求最近問過或很熱門（同時最多 COMM_PREFETCH_MAX 個）。
+                        // 3.5.0 F11：只有推播、地震速報、使用者自己加的用這些名額（`prefetch` 旗標）
+                        self.refresh_comm(key.clone(), query.clone());
+                    }
                 }
                 if stale {
                     self.stats.count(StatKind::Stale);
@@ -789,7 +892,7 @@ impl Resolver {
         }
 
         // 3. 上游
-        let e = self.fetch(key, query.clone()).await;
+        let e = self.fetch(key, query.clone(), How::User).await;
         self.stats.count(StatKind::Miss);
         // 上游全部失敗時 store() 會保留舊資料：這時回的是過期的舊資料
         let stale = e.remaining(Instant::now()) <= 0.0 && e.class != Class::ServFail;
@@ -946,7 +1049,9 @@ impl Resolver {
         self.stats.count(StatKind::Prefetch);
         let me = self.clone();
         tokio::spawn(async move {
-            me.fetch(key, query).await;
+            if !me.all_busy() {
+                me.fetch(key, query, How::Prefetch).await;
+            }
             me.comm_prefetching.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -956,14 +1061,23 @@ impl Resolver {
         self.comm_prefetching.load(Ordering::Relaxed)
     }
 
-    fn refresh(self: &Arc<Self>, key: String, query: Message) {
+    /// 能問的上游現在都很忙（3.7.0）：預取先不做——答案還沒過期，等過期再更新也來得及
+    fn all_busy(&self) -> bool {
+        let now = Instant::now();
+        bgpace::any_busy(now) && self.upstreams.background().iter().all(|u| u.bg_busy(now))
+    }
+
+    fn refresh(self: &Arc<Self>, key: String, query: Message, how: How) {
         if self.inflight.lock().unwrap().contains_key(&key) {
             return;
         }
         self.stats.count(StatKind::Prefetch);
         let me = self.clone();
         tokio::spawn(async move {
-            let e = me.fetch(key, query).await;
+            if how == How::Prefetch && me.all_busy() {
+                return;
+            }
+            let e = me.fetch(key, query, how).await;
             // 3.5.0 F3：背景更新做完還是過期的（上游全部失敗時 store() 保留舊資料）或 SERVFAIL：記一次更新失敗
             // （背景工作裡；命中快取的路徑不動）
             if e.class == Class::ServFail || e.remaining(Instant::now()) <= 0.0 {
@@ -973,7 +1087,7 @@ impl Resolver {
     }
 
     /// singleflight：同一個鍵同時只問一次上游；呼叫者拿到「快速回應」或最終結果（先到的那個）
-    async fn fetch(self: &Arc<Self>, key: String, query: Message) -> Arc<Entry> {
+    async fn fetch(self: &Arc<Self>, key: String, query: Message, how: How) -> Arc<Entry> {
         let (tx, rx) = oneshot::channel();
         let first = {
             let mut inflight = self.inflight.lock().unwrap();
@@ -1007,7 +1121,14 @@ impl Resolver {
                 // 總期限（3.5.1 H1）：任何一步沒有在期限內結束，就放棄這個工作——`InflightGuard` 把鍵拿掉，
                 // 等待的人收到「通道關閉」回 SERVFAIL，之後同一個鍵的查詢重新問。
                 // 以前沒有總期限，卡住的那一筆讓同名同類型的查詢全部跟著等，直到重新啟動
-                if tokio::time::timeout(JOB_DEADLINE, me.clone().job(k.clone(), query)).await.is_err() {
+                if tokio::time::timeout(JOB_DEADLINE, me.clone().job(k.clone(), query, how))
+                    .await
+                    .is_err()
+                {
+                    // 有舊答案的先回舊答案，不要每一筆都再卡一次（3.7.0）
+                    if let Some(e) = me.cache.lock().unwrap().peek(&k) {
+                        e.note_failed(Instant::now());
+                    }
                     me.note_job_timeout(&k);
                 }
             });
@@ -1115,7 +1236,7 @@ impl Resolver {
         }
     }
 
-    async fn job(self: Arc<Self>, key: String, query: Message) {
+    async fn job(self: Arc<Self>, key: String, query: Message, how: How) {
         // 這個工作中途死掉（panic、被取消）時把鍵拿掉：等待的人收到「通道關閉」回 SERVFAIL，
         // 不然他們會永遠等下去，之後同一個鍵的查詢也都會排進沒有人處理的名單
         let guard = InflightGuard(&self.inflight, &key);
@@ -1130,11 +1251,16 @@ impl Resolver {
         };
         let upq = logic::upstream_query(&query, 0, ecs).encode();
         let mut fast_sent = false;
+        // 快速回應真的寫進快取了（還有新鮮的完整結果時不寫）：之後的完整結果是同一次更新的後續（3.7.0）
+        let mut fast_stored = false;
         let cdn = self.steer_cdn();
 
-        let active = self.upstreams.active();
+        let mut active = self.upstreams.active();
+        if how != How::User {
+            avoid_busy(&mut active);
+        }
         let Asked { answers: results, unasked } = self
-            .ask(&active, &upq, qtype, false, false, |a| {
+            .ask(&active, &upq, qtype, false, false, how, |a| {
                 if fast_sent || !self.params.fast_path || a.class != Class::Ok {
                     return;
                 }
@@ -1153,7 +1279,9 @@ impl Resolver {
                     None,
                     None,
                     a.up.role == Role::Chain,
+                    Mark::New(how == How::Prefetch),
                 );
+                fast_stored = e.fast;
                 self.notify(&key, &e, false);
             })
             .await;
@@ -1167,7 +1295,7 @@ impl Resolver {
             // 連續失敗一直累積，被暫停 1→2→4 分鐘（3.4.4，3.4.3 複驗 G6）
             let chain_servfail = results.iter().any(|r| r.up.role == Role::Chain && r.class == Class::ServFail);
             let backup = self.upstreams.backup();
-            let more = self.ask(&backup, &upq, qtype, false, chain_servfail, |_| {}).await.answers;
+            let more = self.ask(&backup, &upq, qtype, false, chain_servfail, how, |_| {}).await.answers;
             let first = decide(&more, false, cdn.as_deref(), qtype);
             // 上游黑潮解析不到、自己的上游裡只有一台回否定答案（其他都沒回應或也解析不到）：不採用，照上游的 SERVFAIL。
             // 權威伺服器掛掉的網域，偶爾有一台上游回空答案，裝置就以為「網域存在、沒有這種記錄」（3.4.4，3.4.3 複驗 G7）
@@ -1197,6 +1325,7 @@ impl Resolver {
         if decided.is_none() {
             self.last_outage.store(self.now_ds().max(1), Ordering::Relaxed);
         }
+        let mark = if fast_stored { Mark::Same } else { Mark::New(how == How::Prefetch) };
         let e = match decided {
             None => self.store(
                 &key,
@@ -1211,6 +1340,7 @@ impl Resolver {
                 None,
                 None,
                 false,
+                Mark::Same,
             ),
             Some(mut d) => {
                 let mut note = None;
@@ -1228,7 +1358,7 @@ impl Resolver {
                     }
                 }
                 let baseline = baseline_of(cdn.as_deref(), qtype, &results);
-                self.store(&key, &d.msg, d.class, d.source, &qname, false, note, baseline, d.chained)
+                self.store(&key, &d.msg, d.class, d.source, &qname, false, note, baseline, d.chained, mark)
             }
         };
         self.notify(&key, &e, true);
@@ -1290,7 +1420,7 @@ impl Resolver {
                 SiteCheck::Invalid => {
                     // 自己的加密上游（不經攔截者）解析一次，看是網站本身的問題、還是上游給的答案不對
                     let own = me.upstreams.backup();
-                    let asked = me.ask(&own, &upq, qtype, false, false, |_| {}).await;
+                    let asked = me.ask(&own, &upq, qtype, false, false, How::User, |_| {}).await;
                     let mine = asked
                         .answers
                         .iter()
@@ -1329,11 +1459,19 @@ impl Resolver {
     /// 背景補問：條件符合就在背景問這次沒問到的上游，跟前面的回答合在一起重新 `decide()`、
     /// `merge_rank()`、`store()`（快取換成合併後的）。不呼叫 `notify`（沒有人在等）。
     /// 同時最多 `backfill_max` 個，拿不到名額就放棄（不排隊）；記憶體壓力不是 Normal 不做
-    fn backfill(self: &Arc<Self>, b: Backfilling) {
+    fn backfill(self: &Arc<Self>, mut b: Backfilling) {
         let p = &self.params;
         // 便宜的條件先看：大部分查詢（parallel = 0、DO、非 A／AAAA、關掉）在這裡就結束
         if !backfill_possible(p, b.qtype, b.verbatim, b.unasked.len()) {
             return;
+        }
+        // 很忙的上游先不補問（3.7.0）
+        let now = Instant::now();
+        if bgpace::any_busy(now) {
+            b.unasked.retain(|u| !u.bg_busy(now));
+            if b.unasked.is_empty() {
+                return;
+            }
         }
         let cdn_hit = b.cdn.as_ref().is_some_and(|c| {
             b.entry
@@ -1372,7 +1510,7 @@ impl Resolver {
                 cdn,
                 ..
             } = b;
-            let more = me.ask(&unasked, &upq, qtype, true, false, |_| {}).await.answers;
+            let more = me.ask(&unasked, &upq, qtype, true, false, How::Backfill, |_| {}).await.answers;
             if backfill_mismatch(&first, &more) {
                 me.stats.count(StatKind::BackfillMismatch);
                 debug!(
@@ -1399,7 +1537,18 @@ impl Resolver {
                 }
             }
             let baseline = baseline_of(cdn.as_deref(), qtype, &all);
-            me.store(&key, &d.msg, d.class, d.source, &qname, false, note, baseline, d.chained);
+            me.store(
+                &key,
+                &d.msg,
+                d.class,
+                d.source,
+                &qname,
+                false,
+                note,
+                baseline,
+                d.chained,
+                Mark::Same,
+            );
         });
     }
 
@@ -1407,7 +1556,35 @@ impl Resolver {
     /// `parallel` > 0 時先問前幾個，失敗或每隔 hedge 沒有正常回應再加問下一個。
     /// `all`：不套 `parallel`，全部一起問（背景補問用）。回傳收到的回答與這次沒有問到的上游
     /// `defer_silent`：沒有回應的上游跟 SERVFAIL 一樣，同一輪有別的上游正常回答才算失敗（串接上游 SERVFAIL 後的重問用）
-    async fn ask(&self, list: &[Arc<Up>], q: &[u8], qtype: u16, all: bool, defer_silent: bool, mut on_each: impl FnMut(&Answer)) -> Asked {
+    /// `how`（3.7.0）：開機預熱的成敗不算進上游的紀錄；其他背景的照算，另外餵給背景節流
+    #[allow(clippy::too_many_arguments)]
+    async fn ask(
+        &self,
+        list: &[Arc<Up>],
+        q: &[u8],
+        qtype: u16,
+        all: bool,
+        defer_silent: bool,
+        how: How,
+        mut on_each: impl FnMut(&Answer),
+    ) -> Asked {
+        // 記一筆成敗
+        let record = |up: &Up, ok: bool, class: Option<Class>, ms: f64| {
+            if how == How::Warm {
+                return;
+            }
+            up.record(ok, ms);
+            if matches!(how, How::Refresh | How::Prefetch | How::Backfill) {
+                let bad = match class {
+                    None => Some(Why::Lost),
+                    Some(Class::ServFail | Class::Refused | Class::Error) => Some(Why::Refused),
+                    Some(_) => None,
+                };
+                let now = Instant::now();
+                let sent = now.checked_sub(Duration::from_secs_f64(ms / 1000.0)).unwrap_or(now);
+                up.bg_result(sent, bad, ms, u32::MAX);
+            }
+        };
         let mut out = Vec::new();
         if list.is_empty() {
             return Asked::default();
@@ -1507,13 +1684,13 @@ impl Resolver {
                             if class == Class::Blocked && up.role != Role::Chain {
                                 self.note_upstream_blocked(&up.up.id);
                             }
-                            if class == Class::ServFail {
+                            if class == Class::ServFail && how != How::Warm {
                                 up.note_servfail();
                             }
                             if class == Class::ServFail && up.role != Role::Chain {
                                 servfails.push((up.clone(), ms, false));
                             } else {
-                                up.record(answered_ok(&up, class), ms);
+                                record(&up, answered_ok(&up, class), Some(class), ms);
                             }
                             let a = Arc::new(Answer { up, msg, class, ms });
                             on_each(&a);
@@ -1552,7 +1729,7 @@ impl Resolver {
                             if (defer_silent && up.role != Role::Chain) || timed_out {
                                 servfails.push((up.clone(), ms, timed_out));
                             } else {
-                                up.record(false, ms);
+                                record(&up, false, None, ms);
                             }
                             if let Some((i, u)) = rest.next() { spawn(&mut set, &mut sent_at, i, u); }
                         }
@@ -1586,8 +1763,8 @@ impl Resolver {
         let any_ok = out.iter().any(|a| a.class == Class::Ok);
         for (up, ms, timed_out) in servfails {
             if (timed_out && answered) || (!timed_out && any_ok) {
-                up.record(false, ms);
-            } else if timed_out {
+                record(&up, false, (!timed_out).then_some(Class::ServFail), ms);
+            } else if timed_out && how != How::Warm {
                 up.note_unanswered();
             }
         }
@@ -1666,6 +1843,7 @@ impl Resolver {
         ranked: Option<String>,
         baseline: Option<kuroshio_cdn::Baseline>,
         chained: bool,
+        mark: Mark,
     ) -> Arc<Entry> {
         let p = &self.params;
         let qtype = Cache::key_qtype(key);
@@ -1709,6 +1887,8 @@ impl Resolver {
             // 上游全部失敗：還能用的舊資料保留，不用 SERVFAIL 蓋掉
             if let Some(old) = cache.peek(key) {
                 if old.class != Class::ServFail && old.remaining(now) > -(p.stale_if_error as f64) {
+                    // 30 秒內同一個鍵直接回這份舊資料，不再問上游（RFC 8767，3.7.0）
+                    old.note_failed(now);
                     return old;
                 }
             }
@@ -1727,8 +1907,41 @@ impl Resolver {
         e.blocked_bypass = blocked_bypass;
         e.baseline = baseline;
         e.chained = chained;
-        cache.insert(key.to_string(), e, now)
+        match mark {
+            Mark::New(prefetched) => {
+                e.prefetched = prefetched.into();
+                cache.insert(key.to_string(), e, now)
+            }
+            Mark::Same => cache.insert_same(key.to_string(), e, now),
+        }
     }
+}
+
+/// 寫進快取的是不是預取來的（統計「預取之後有沒有人用到」，3.7.0）
+#[derive(Debug, Clone, Copy)]
+enum Mark {
+    /// 一次新的更新；true = 預取
+    New(bool),
+    /// 同一次更新的後續寫入：沿用原本的記號
+    Same,
+}
+
+/// 背景的查詢先避開很忙的上游（3.7.0）；全部都忙、或串接中（只有上游黑潮能問）時照原本的名單
+fn avoid_busy(list: &mut Vec<Arc<Up>>) {
+    let now = Instant::now();
+    if bgpace::any_busy(now) && list.iter().all(|u| u.role != Role::Chain) && list.iter().any(|u| !u.bg_busy(now)) {
+        list.retain(|u| !u.bg_busy(now));
+    }
+}
+
+/// 剩幾秒以內就預取：max(門檻, 原始 TTL 的 10%)，但不超過原始 TTL 的一半；TTL 1 秒以下不預取（3.7.0）。
+/// 以前 TTL 比門檻（5 秒）短的名稱整段時間都在門檻內，每問一次就再問一次上游
+fn prefetch_window(threshold: u32, ttl: u32) -> f64 {
+    if ttl <= 1 {
+        return 0.0;
+    }
+    let ms = (threshold * 1000).max(ttl.saturating_mul(100)).min(ttl.saturating_mul(500));
+    f64::from(ms) * 0.001
 }
 
 /// singleflight 的保險：工作沒有走到最後的 notify 就結束時，把鍵從進行中的名單拿掉
@@ -2203,6 +2416,19 @@ mod tests {
         let mut c = kuroshio_config::defaults();
         kuroshio_config::merge(&mut c, &json!({ "resolver": extra }));
         Params::from_cfg(&c)
+    }
+
+    #[test]
+    fn prefetch_window_follows_ttl() {
+        let w = |t, ttl| (prefetch_window(t, ttl) * 1000.0).round() as u32;
+        assert_eq!(w(5, 300), 30_000, "TTL 的 10%");
+        assert_eq!(w(5, 30), 5_000, "至少門檻");
+        assert_eq!(w(5, 6), 3_000, "不超過 TTL 的一半");
+        assert_eq!(w(5, 2), 1_000);
+        assert_eq!((w(5, 1), w(5, 0)), (0, 0), "TTL 1 秒以下不預取");
+        assert_eq!(w(0, 300), 30_000);
+        assert!(prefetch_window(86_400, u32::MAX) > 0.0, "不溢位");
+        assert!(params(json!({})).prefetch && !params(json!({ "prefetch": false })).prefetch);
     }
 
     #[test]

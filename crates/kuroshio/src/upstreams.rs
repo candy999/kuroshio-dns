@@ -9,6 +9,7 @@
 //! 不是整台斷網）先不用（`benched`）：每 6 小時只放 1 筆試探，成功就恢復；登記給下一次評測（`neverOk`）。
 //! 可用的自動上游不夠時，依序補上評測結果裡的候補（`spares`）；連候補都沒有就提早評測（12 小時內最多一次）。
 
+use crate::bgpace::{Busy, Pace, Why};
 use crate::upstream::{Kind, Upstream};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -262,6 +263,10 @@ pub struct Up {
     servfail: AtomicU32,
     /// 逾時、但整輪沒有人回答所以沒有算它失敗的次數（3.5.0 F4）
     unanswered: AtomicU32,
+    /// 背景工作的節流（3.7.0，[`crate::bgpace`]）：開機預熱的速度、背景查詢的成敗。查詢路徑不碰這把鎖
+    bg: Mutex<Pace>,
+    /// 「這台很忙」：背景工作先避開它
+    bg_busy: Busy,
 }
 
 impl Up {
@@ -281,6 +286,8 @@ impl Up {
             pulse,
             servfail: AtomicU32::new(0),
             unanswered: AtomicU32::new(0),
+            bg: Default::default(),
+            bg_busy: Default::default(),
         })
     }
 
@@ -295,6 +302,8 @@ impl Up {
             pulse: None,
             servfail: AtomicU32::new(0),
             unanswered: AtomicU32::new(0),
+            bg: Default::default(),
+            bg_busy: Default::default(),
         })
     }
 
@@ -392,6 +401,77 @@ impl Up {
                 f();
             }
         }
+    }
+
+    /// 開機預熱（3.7.0）：還要多久可以對這台送下一筆、送過幾筆；None = 等前面的回來
+    pub fn bg_ready(&self, now: Instant) -> (Option<Duration>, u32) {
+        let p = self.bg.lock().unwrap();
+        (p.ready_in(now), p.sent)
+    }
+
+    /// 開機預熱要對這台送一筆；`cap` = 速度上限（千分之一筆／秒）
+    pub fn bg_take(&self, now: Instant, cap: u32) {
+        self.bg.lock().unwrap().take(now, cap);
+    }
+
+    /// [`Up::bg_take`] 送出的那一筆結束了
+    pub fn bg_done(&self) {
+        self.bg.lock().unwrap().done();
+    }
+
+    /// 背景查詢的結果（3.7.0）：只調整背景工作的速度與「很忙」的記號，不算進連續失敗暫停
+    pub fn bg_result(&self, sent: Instant, bad: Option<Why>, ms: f64, cap: u32) {
+        let now = Instant::now();
+        let rest = {
+            let mut p = self.bg.lock().unwrap();
+            let rest = p.result(sent, now, bad, ms, cap);
+            if let Some(d) = rest {
+                info!(
+                    "{} 背景工作放慢：{}，休息 {} 秒，之後每秒最多 {:.1} 筆",
+                    self.up.id,
+                    match p.why {
+                        Some(Why::Refused) => "拒絕回答變多",
+                        Some(Why::Slow) => "回應突然變慢",
+                        _ => "沒有回應變多（丟包或逾時）",
+                    },
+                    d.as_secs(),
+                    p.per_sec()
+                );
+            }
+            rest
+        };
+        match rest {
+            Some(d) => self.bg_busy.set(now, d),
+            None if bad.is_none() => self.bg_busy.clear(),
+            None => {}
+        }
+    }
+
+    /// 開機預熱問到答案（3.7.0）：還沒有延遲紀錄的記一筆，成敗次數不動
+    pub fn note_warm(&self, ms: f64) {
+        self.stats.lock().unwrap().ewma.get_or_insert(ms);
+    }
+
+    /// 這台現在很忙（背景工作先避開；一次原子讀取）
+    pub fn bg_busy(&self, now: Instant) -> bool {
+        self.bg_busy.is(now)
+    }
+
+    /// 放慢之後還沒有成功過
+    pub fn bg_probing(&self) -> bool {
+        self.bg.lock().unwrap().probing()
+    }
+
+    /// 背景工作放慢過的上游（狀態頁）；沒放慢過是 None
+    fn bg_json(&self, now: Instant) -> Option<Value> {
+        let p = self.bg.lock().unwrap();
+        (p.cuts > 0).then(|| {
+            json!({
+                "id": self.up.id, "perSec": (p.per_sec() * 10.0).round() / 10.0,
+                "restSec": p.rest_left(now).as_secs_f64().ceil() as u64,
+                "why": p.why.map(Why::code), "times": p.cuts, "noAnswer": p.probing(),
+            })
+        })
     }
 
     /// 這台正常回應了 SERVFAIL（3.5.0 F4：分開計，算不算失敗照舊看同一輪別台）
@@ -873,7 +953,7 @@ impl Manager {
     /// 系統時間還沒對時（見 `crate::clock`）：只用明文上游，見 [`select_active`]。
     /// 串接中（3.4.0）：串接上游 + 固定上游，見 [`select_chain`]
     pub fn active(&self) -> Vec<Arc<Up>> {
-        let (list, _) = self.select();
+        let (list, _) = self.select(true);
         select_active(list, &self.fallback, &self.last_resort, crate::clock::synced())
     }
 
@@ -881,11 +961,43 @@ impl Manager {
     /// 串接中另外加上自己的自動上游（上游黑潮掛掉時退回自己的加密上游，固定行為）
     pub fn backup(&self) -> Vec<Arc<Up>> {
         let synced = crate::clock::synced();
-        let (_, backup) = self.select();
+        let (_, backup) = self.select(true);
         backup.into_iter().filter(|u| synced || is_plain(u.up.kind)).collect()
     }
 
-    fn select(&self) -> (Vec<Arc<Up>>, Vec<Arc<Up>>) {
+    /// 開機預熱與「是不是全部都忙」用的名單（3.7.0）：同 [`Manager::active`]，但不放出「先不用」的上游的試探
+    /// （那一筆要留給一般查詢，成功了才恢復）。串接中只有上游黑潮；有別台可以問時不問經由攔截者的
+    pub fn background(&self) -> Vec<Arc<Up>> {
+        let (list, _) = self.select(false);
+        let mut v = select_active(list, &self.fallback, &self.last_resort, crate::clock::synced());
+        if let Some(c) = v.iter().find(|u| u.role == Role::Chain) {
+            return vec![c.clone()];
+        }
+        if v.iter().any(|u| !u.via_interceptor()) {
+            v.retain(|u| !u.via_interceptor());
+        }
+        v
+    }
+
+    /// 背景工作放慢過的上游（`/api/status` 的 `warmup.slowed`，3.7.0）
+    pub fn slowed_json(&self) -> Value {
+        let now = Instant::now();
+        let auto = self.auto.read().unwrap();
+        let chain = self.chain().filter(|c| c.role == Role::Chain);
+        Value::Array(
+            chain
+                .iter()
+                .chain(&self.pinned)
+                .chain(&auto.list)
+                .chain(&auto.spares)
+                .chain(&self.fallback)
+                .filter_map(|u| u.bg_json(now))
+                .collect(),
+        )
+    }
+
+    /// `probe`：要不要放出「先不用」的上游的試探
+    fn select(&self, probe: bool) -> (Vec<Arc<Up>>, Vec<Arc<Up>>) {
         let now = Instant::now();
         // 路徑檢查判斷不能用的（協定被擋、沒有 IPv6）先不用；路恢復了（下一次檢查）自動加回。
         // 暫停中、先不用的跳過（先不用的時間到了放 1 筆試探）
@@ -894,7 +1006,7 @@ impl Manager {
         let mut usable = 0usize;
         // 加進這次的名單；回傳是不是正常可用（試探的不算）
         let take = |u: &Arc<Up>, auto: &mut Vec<Arc<Up>>| -> bool {
-            if u.path_blocked() {
+            if u.path_blocked() || (!probe && u.benched()) {
                 return false;
             }
             match u.avail(now) {

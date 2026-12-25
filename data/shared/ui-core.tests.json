@@ -203,6 +203,22 @@
     {"name":"關掉的小機器","args":[{"enabled":false,"lite":true,"perMin":30,"maxPerMin":30,"minPerMin":null,"paced":false,"usedLastMin":0,"usedThisMin":0,"cpuPct":null,"waited":0,"capped":0,"since":null}],"expect":{"text":"CDN 驗證節流已關閉（小機器照舊：只驗證問過 2 次以上的網域，每分鐘最多 30 個）","warn":false}},
     {"name":"關掉的一般機器","args":[{"enabled":false,"lite":false,"perMin":null,"maxPerMin":null,"minPerMin":null,"paced":false,"usedLastMin":3,"usedThisMin":0,"cpuPct":20,"waited":0,"capped":0,"since":null}],"expect":{"text":"CDN 驗證節流已關閉（只有小機器有每分鐘上限）","warn":false}}
   ],
+  "prefetchText": [
+    {"name":"舊版核心","args":[null],"expect":null},
+    {"name":"關掉","args":[{"enabled":false,"used":3,"unused":1,"usefulPct":75}],"expect":"預取已關閉"},
+    {"name":"還沒有資料","args":[{"enabled":true,"used":0,"unused":0,"usefulPct":null}],"expect":null},
+    {"name":"比例","args":[{"enabled":true,"used":30,"unused":10,"usefulPct":75}],"expect":"預取後有用到 75%（30／40）"}
+  ],
+  "warmupView": [
+    {"name":"舊版核心","args":[null],"expect":null},
+    {"name":"關掉","args":[{"state":"off"}],"expect":null},
+    {"name":"接手快取","args":[{"state":"skipped"}],"expect":{"text":"沿用上一輪的快取，不用預熱","slowed":[]}},
+    {"name":"等穩定","args":[{"state":"waiting","total":300,"startsInSec":15}],"expect":{"text":"15 秒後開始，共 300 個","slowed":[]}},
+    {"name":"等路徑檢查","args":[{"state":"waiting","total":300,"startsInSec":0}],"expect":{"text":"等網路檢查完成就開始，共 300 個","slowed":[]}},
+    {"name":"進行中","args":[{"state":"running","total":300,"done":120,"perSec":7.5,"maxPerSec":20,"failed":2,"slowed":[{"id":"udp://192.0.2.53","why":"timeout","times":2,"restSec":3,"perSec":2.5},{"id":"udp://192.0.2.54","why":"refused","times":1,"restSec":0,"perSec":4}]}],"expect":{"text":"進行中 120／300 個，目前每秒 7.5 個（上限 20），失敗 2 個","slowed":["udp://192.0.2.53：沒有回應變多，放慢過 2 次，休息中（剩 3 秒）","udp://192.0.2.54：拒絕回答變多，放慢過 1 次，現在每秒最多 4 筆"]}},
+    {"name":"完成","args":[{"state":"done","total":300,"done":300,"failed":0}],"expect":{"text":"完成 300／300 個","slowed":[]}},
+    {"name":"停手","args":[{"state":"stopped","total":300,"done":8,"why":"noAnswer"}],"expect":{"text":"提早停手 8／300 個：上游都沒有回應","slowed":[]}}
+  ],
   "cdnStoreText": [
     {"name":"CDN 關或舊版","args":[null],"expect":null},
     {"name":"沒有 dbEntries","args":[{"enabled":true}],"expect":null},

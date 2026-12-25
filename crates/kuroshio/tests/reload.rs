@@ -684,14 +684,23 @@ fn reload_with_adopted_cache_skips_warmup() {
     )
     .unwrap();
     let (up, asked) = counting_upstream(Duration::ZERO);
-    let cfg = plain_config(&dir, 0, up, json!({ "resolver": { "warmRate": 20 } }));
+    let cfg = plain_config(
+        &dir,
+        0,
+        up,
+        // 串接開著時要先等第一次路徑檢查（3.7.0），這裡不測
+        json!({ "resolver": { "warmRate": 20 }, "upstream": { "chain": false } }),
+    );
+    let warm = std::cell::RefCell::new(Value::Null);
+    let state = || warm.borrow()["state"].clone();
     let round = |cfg: &Value| {
         let rt = runtime();
         let adopted = rt.block_on(async {
             let s = kuroshio::app::start(cfg).await.unwrap();
-            // 預熱 3 秒後開始，每秒 20 筆
-            tokio::time::sleep(Duration::from_millis(3600)).await;
+            // 預熱 3 秒後開始，每秒 2 個起（3.7.0），3 個約 1 秒
+            tokio::time::sleep(Duration::from_millis(5000)).await;
             let adopted = s.resolver.cache_adopted.load(Ordering::SeqCst);
+            *warm.borrow_mut() = s.resolver.warm.json(json!([]));
             s.shutdown_reload().await;
             adopted
         });
@@ -700,6 +709,7 @@ fn reload_with_adopted_cache_skips_warmup() {
     };
     // 開機：照舊預熱名單裡的 3 個
     assert_eq!(round(&cfg), (false, 3), "開機照舊預熱");
+    assert_eq!(state(), "done");
     // 名單裡多一個快取裡沒有的（實際上是過期、被清掉或 CNAME 被丟掉的）：以前接手快取之後還是會去問
     std::fs::write(
         dir.join("state").join("hot-names.json"),
@@ -708,11 +718,20 @@ fn reload_with_adopted_cache_skips_warmup() {
     .unwrap();
     // 重新載入、接手快取：不預熱
     assert_eq!(round(&cfg), (true, 3), "接手快取的那一輪不預熱、不送查詢");
+    assert_eq!(state(), "skipped");
     // 解析的設定改了（快取重新開始）：照舊預熱
     let mut changed = cfg.clone();
     changed["resolver"]["timeoutMs"] = json!(1400);
-    // 名單是上一輪寫出的（3.5.1 起跟上一份合併）：`28|w1` 在假的上游是沒有 AAAA（否定答案）不留，其他 3 個照舊預熱
-    assert_eq!(round(&changed), (false, 6), "快取沒接手：照舊預熱");
+    // 名單是上一輪寫出的（3.5.1 起跟上一份合併）。`28|w1` 在假的上游是沒有 AAAA：預熱問過才會從名單拿掉，
+    // 上面手動寫回去之後還沒預熱過，所以還在（4 個）
+    // 3.7.0：5 分鐘內重新啟動過，先等 15 秒穩定才開始，不是馬上把名單再問一次
+    assert_eq!(round(&changed), (false, 3), "快取沒接手：有排預熱，但先等");
+    assert_eq!(
+        (state(), warm.borrow()["total"].clone()),
+        (json!("waiting"), json!(4)),
+        "{}",
+        warm.borrow()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

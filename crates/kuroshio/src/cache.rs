@@ -7,7 +7,7 @@
 use kuroshio_proto::logic::Class;
 use kuroshio_proto::message::Record;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,14 @@ pub struct Entry {
     pub ttl: u32,
     last_access: AtomicU32,
     pub hits: AtomicU32,
+    /// 上次更新失敗的時間（0.1 秒，相對 `stored_at`，加 1；0 = 沒有失敗過；3.7.0，[`Entry::failed_recently`]）
+    failed_at: AtomicU32,
+    /// 預取來的、還沒有人用到（3.7.0，[`Cache::prefetch_used`]）
+    pub prefetched: AtomicBool,
 }
+
+/// 更新失敗之後，這段時間同一個鍵直接回舊答案、不再問上游（RFC 8767 的 failure recheck timer，建議 30 秒；3.7.0）
+pub const FAIL_RECHECK: Duration = Duration::from_secs(30);
 
 /// 記憶體控制縮快取時，通訊類網域加的分數（比任何單調時間都大：一定排在最後才淘汰）
 const COMM_KEEP_BONUS: u64 = 1 << 40;
@@ -137,7 +144,21 @@ impl Entry {
             ttl,
             last_access: AtomicU32::new(0),
             hits: AtomicU32::new(0),
+            failed_at: AtomicU32::new(0),
+            prefetched: AtomicBool::new(false),
         }
+    }
+
+    /// 更新失敗、保留這份舊答案（3.7.0）：記在項目上，成功的更新會換掉整個項目，自然恢復
+    pub fn note_failed(&self, now: Instant) {
+        self.failed_at
+            .store(mono_ds(self.stored_at, now).saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// [`FAIL_RECHECK`] 以內更新失敗過：先不再問上游（沒失敗過時只有一次原子讀取）
+    pub fn failed_recently(&self, now: Instant) -> bool {
+        let t = self.failed_at.load(Ordering::Relaxed);
+        t != 0 && u64::from(mono_ds(self.stored_at, now).saturating_sub(t - 1)) * 100 < FAIL_RECHECK.as_millis() as u64
     }
 
     /// 剩幾秒（負數 = 已過期幾秒）
@@ -162,6 +183,9 @@ pub struct Cache {
     map: HashMap<String, Arc<Entry>>,
     pub max: usize,
     base: Instant,
+    /// 預取來的項目：有人用到的、換掉或清掉時還沒人用過的（3.7.0；重新載入時跟著快取走）
+    prefetch_used: AtomicU32,
+    prefetch_unused: AtomicU32,
 }
 
 impl Cache {
@@ -170,7 +194,35 @@ impl Cache {
             map: HashMap::new(),
             max: max.max(16),
             base: Instant::now(),
+            prefetch_used: AtomicU32::new(0),
+            prefetch_unused: AtomicU32::new(0),
         }
+    }
+
+    /// 預取有沒有用（3.7.0）：（有人用到, 換掉或清掉時還沒人用過）
+    pub fn prefetch_used(&self) -> (u32, u32) {
+        (
+            self.prefetch_used.load(Ordering::Relaxed),
+            self.prefetch_unused.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 要丟掉的項目裡，預取來、還沒人用過的
+    fn note_dropped(&self, e: &Entry) {
+        if e.prefetched.load(Ordering::Relaxed) {
+            self.prefetch_unused.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 只留下 `keep` 的，丟掉的算進預取統計
+    fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
+        let mut unused = 0;
+        self.map.retain(|k, e| {
+            let ok = keep(k, e);
+            unused += u32::from(!ok && e.prefetched.load(Ordering::Relaxed));
+            ok
+        });
+        self.prefetch_unused.fetch_add(unused, Ordering::Relaxed);
     }
 
     /// 一般查詢（類別 IN、沒有 DO / CD）的鍵
@@ -210,6 +262,11 @@ impl Cache {
         let now_ds = mono_ds(self.base, now);
         let last = e.last_access.swap(now_ds, Ordering::Relaxed);
         e.hits.fetch_add(1, Ordering::Relaxed);
+        // 預取來的第一次被用到（過期之後才有人問的不算：那一次還是要再更新）
+        if e.prefetched.load(Ordering::Relaxed) && e.expires_at > now {
+            e.prefetched.store(false, Ordering::Relaxed);
+            self.prefetch_used.fetch_add(1, Ordering::Relaxed);
+        }
         Some((e, Duration::from_millis(now_ds.saturating_sub(last) as u64 * 100)))
     }
 
@@ -232,6 +289,9 @@ impl Cache {
             .map(|o| o.last_access.load(Ordering::Relaxed))
             .unwrap_or_else(|| mono_ds(self.base, now));
         let hits = old.map(|o| o.hits.load(Ordering::Relaxed)).unwrap_or(0);
+        if let Some(o) = old {
+            self.note_dropped(o);
+        }
         e.last_access.store(last, Ordering::Relaxed);
         e.hits.store(hits, Ordering::Relaxed);
         let e = Arc::new(e);
@@ -242,14 +302,22 @@ impl Cache {
         e
     }
 
+    /// 同一次更新的後續寫入（快速回應之後的完整結果、背景補問合併後的；3.7.0）：預取的記號沿用，不算換掉
+    pub fn insert_same(&mut self, key: String, e: Entry, now: Instant) -> Arc<Entry> {
+        if let Some(o) = self.map.get(&key) {
+            e.prefetched.store(o.prefetched.swap(false, Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.insert(key, e, now)
+    }
+
     pub fn remove_where(&mut self, f: impl Fn(&str) -> bool) -> usize {
         let before = self.map.len();
-        self.map.retain(|k, _| !f(k));
+        self.retain(|k, _| !f(k));
         before - self.map.len()
     }
 
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.retain(|_, _| false);
     }
 
     /// 重新載入設定時把整份快取交給下一輪（不複製）：取出後這裡變成空的
@@ -265,8 +333,7 @@ impl Cache {
         *self = old;
         self.max = max;
         if recheck_cname {
-            self.map
-                .retain(|_, e| e.blocked.is_none() && !e.answers.iter().any(|r| r.rtype == kuroshio_proto::message::rtype::CNAME));
+            self.retain(|_, e| e.blocked.is_none() && !e.answers.iter().any(|r| r.rtype == kuroshio_proto::message::rtype::CNAME));
         }
         if self.map.len() > self.max {
             // 只依上限縮（過期的照 serve-stale 規則由定時清掃處理）
@@ -278,7 +345,7 @@ impl Cache {
     /// 清掃：過期超過 stale 秒的刪掉；超過上限刪掉最久沒用的，降到 90%
     pub fn sweep(&mut self, now: Instant, stale_sec: u64) {
         let stale = Duration::from_secs(stale_sec);
-        self.map.retain(|_, e| e.expires_at + stale >= now);
+        self.retain(|_, e| e.expires_at + stale >= now);
         if self.map.len() > self.max {
             let target = self.max * 9 / 10;
             let mut v: Vec<(String, u32)> = self
@@ -289,7 +356,9 @@ impl Cache {
             v.sort_by_key(|x| x.1);
             let n = self.map.len() - target;
             for (k, _) in v.into_iter().take(n) {
-                self.map.remove(&k);
+                if let Some(e) = self.map.remove(&k) {
+                    self.note_dropped(&e);
+                }
             }
         }
     }
@@ -319,6 +388,7 @@ impl Cache {
         let mut bytes = 0;
         for k in drop {
             if let Some(e) = self.map.remove(&k) {
+                self.note_dropped(&e);
                 bytes += k.len() + 48 + e.approx_bytes();
             }
         }
@@ -419,6 +489,61 @@ mod tests {
             fast,
             None,
         )
+    }
+
+    /// 3.7.0：更新失敗之後 30 秒內不再問；時間到了、或換成新的答案就恢復
+    #[test]
+    fn failed_entry_rechecks_after_30s() {
+        let e = entry(1, false);
+        let t = e.stored_at;
+        let s = |n: u64| t + Duration::from_secs(n);
+        assert!(!e.failed_recently(s(5)), "沒失敗過");
+        e.note_failed(s(5));
+        assert!(e.failed_recently(s(5)) && e.failed_recently(s(34)));
+        assert!(!e.failed_recently(s(36)), "30 秒後再試一次");
+        e.note_failed(s(36));
+        assert!(e.failed_recently(s(60)));
+        assert!(!entry(1, false).failed_recently(s(60)), "成功換上新的項目：記號不會留著");
+    }
+
+    /// 3.7.0：預取來的項目第一次被用到算有用；換掉、清掉、過期之後才有人問的算沒用到；同一次更新的後續寫入不重複算
+    #[test]
+    fn prefetch_usefulness_is_counted_once() {
+        let now = Instant::now();
+        let mut c = Cache::new(100);
+        let pre = |ttl: u32, fast: bool| {
+            let e = entry(ttl, fast);
+            e.prefetched.store(true, Ordering::Relaxed);
+            e
+        };
+        c.insert("1|a.example.com".into(), pre(300, false), now);
+        c.get("1|a.example.com", now);
+        c.get("1|a.example.com", now);
+        assert_eq!(c.prefetch_used(), (1, 0), "只算第一次");
+        c.insert("1|a.example.com".into(), entry(300, false), now);
+        assert_eq!(c.prefetch_used(), (1, 0), "用過的換掉不算沒用到");
+        // 沒人用過就換掉、清掉、過期清掃
+        c.insert("1|a.example.com".into(), pre(300, false), now);
+        c.insert("1|a.example.com".into(), pre(300, false), now);
+        assert_eq!(c.prefetch_used(), (1, 1));
+        c.remove_where(|k| k == "1|a.example.com");
+        assert_eq!(c.prefetch_used(), (1, 2));
+        c.insert("1|b.example.com".into(), pre(10, false), now);
+        c.get("1|b.example.com", now + Duration::from_secs(20));
+        c.sweep(now + Duration::from_secs(20), 0);
+        assert_eq!(c.prefetch_used(), (1, 3), "過期之後才有人問：不算有用");
+        // 快速回應 → 完整結果 → 背景補問合併：同一次更新
+        c.insert("1|c.example.com".into(), pre(300, true), now);
+        c.insert_same("1|c.example.com".into(), entry(300, false), now);
+        assert_eq!(c.prefetch_used(), (1, 3));
+        c.get("1|c.example.com", now);
+        c.insert_same("1|c.example.com".into(), entry(300, false), now);
+        c.get("1|c.example.com", now);
+        assert_eq!(c.prefetch_used(), (2, 3));
+        // 重新載入接手：累計跟著走
+        let mut n = Cache::new(100);
+        n.adopt(c.take(), false, now);
+        assert_eq!(n.prefetch_used(), (2, 3));
     }
 
     /// 3.5.0 B6：記憶體控制縮快取時，通訊類網域（推播）優先留下

@@ -789,6 +789,19 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 - `firstAt`：這台第一次看到的時間（沒人讀狀態時可能比實際晚）；`lastAt`：最近一次（狀態類成立時每次評估更新）。`active`：這一次評估條件還成立（事件類是最近一小時內發生過）。
 - 上限與過期：最多 32 筆；`lastAt` 超過 24 小時（`info` 6 小時）沒再發生就拿掉；30 秒最多評估一次；只在記憶體，重新啟動、重新載入設定清空；系統時間還沒對時是 `[]`。
 
+### `prefetch`、`warmup`（預取與開機預熱，3.7.0）
+
+```json
+"prefetch": { "enabled": true, "used": 820, "unused": 95, "usefulPct": 89 },
+"warmup": { "state": "running", "total": 300, "done": 120, "stored": 110, "failed": 2, "retried": 5,
+  "perSec": 7.5, "maxPerSec": 20, "startsInSec": 0, "why": null,
+  "slowed": [{ "id": "udp://192.0.2.53", "perSec": 2.5, "restSec": 3, "why": "timeout", "times": 2, "noAnswer": false }] }
+```
+
+- `prefetch`：啟動以來預取更新的項目裡，後來有人用到的（`used`）、換掉或清掉時還沒人用過的（`unused`）；`usefulPct` 是百分比，還沒有資料時是 `null`。
+- `warmup.state`：`off`（關閉或沒有名單）、`skipped`（接手上一輪的快取，不用預熱）、`waiting`（`startsInSec` 秒後開始）、`running`、`done`、`stopped`（提早停手，`why` = `memory`／`noAnswer`／`timeLimit`／`reload`）。`done` 含放進快取、不用問、不採用與失敗的。
+- `warmup.slowed`：背景工作放慢過的上游：現在每秒最多幾筆、還要休息幾秒、最近一次的原因（`timeout`／`refused`／`slow`）、放慢過幾次、放慢之後是不是還沒有成功過。
+
 ### `stale`（過期快取的比率）
 
 ```json

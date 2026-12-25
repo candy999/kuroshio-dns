@@ -15,6 +15,8 @@
  *   regionLabel(u, tr)              上游的地區（region、regionSource、near）→「台灣」「鄰近（註冊地 GB）」「註冊地 GB」「鄰近」
  *   upstreamExtra(u, tr)            上游的 servfail、late（3.5.0 F4）→「SERVFAIL 3、來不及 5」（都沒有回 ''）
  *   paceView(pace, tr)              /api/status 的 cdn.pace（3.5.0 F12）→ CDN 驗證節流的一句話
+ *   prefetchText(p, tr)             /api/status 的 prefetch（enabled、usefulPct、used、unused；3.7.0）→ 一行摘要
+ *   warmupView(w, tr)               /api/status 的 warmup（開機預熱；3.7.0）→ { text, slowed: [每台一行] }
  *   cdnStoreText(cdn, tr)           /api/status 的 cdn（dbEntries、dbDiskKB、dbFileKB、dbBudgetKB、cdnDirKB；3.5.0 F8）→ 一行摘要
  *   agoText(t, now, tr)             多久以前（剛剛／5 分鐘前／3 小時前／2 天前；未來的是「…後」）
  *   freshnessView(list, tr, now)    /api/status 的 freshness（3.5.0 E1）→ 資料新鮮度表格的每一列
@@ -465,6 +467,35 @@
 		if (typeof cdn.dbBudgetKB === 'number') out.push(format(t('預算 %s'), [kb(cdn.dbBudgetKB)]));
 		if (typeof cdn.cdnDirKB === 'number') out.push(format(t('cdn 目錄合計 %s（含節點池等，不算進預算）'), [kb(cdn.cdnDirKB)]));
 		return out.join(' · ');
+	}
+
+	/** 預取有沒有用（3.7.0）：關掉時說一聲；還沒有資料時回 null；舊版核心沒有這個欄位也回 null */
+	function prefetchText(p, tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		if (!p || typeof p !== 'object') return null;
+		if (p.enabled === false) return t('預取已關閉');
+		if (typeof p.usefulPct !== 'number') return null;
+		return format(t('預取後有用到 %s%（%d／%d）'), [p.usefulPct, p.used, p.used + p.unused]);
+	}
+
+	/** 開機預熱的進度（3.7.0）；沒有預熱（關掉、沒有名單）或舊版核心回 null */
+	function warmupView(w, tr) {
+		var t = typeof tr === 'function' ? tr : function (s) { return s; };
+		if (!w || typeof w !== 'object' || !w.state || w.state === 'off') return null;
+		var WHY = { timeout: t('沒有回應變多'), refused: t('拒絕回答變多'), slow: t('回應變慢') };
+		var STOP = { memory: t('記憶體不足'), noAnswer: t('上游都沒有回應'), timeLimit: t('超過時間上限'), reload: t('重新載入') };
+		var n = format(t('%d／%d 個'), [w.done || 0, w.total || 0]), text;
+		if (w.state === 'skipped') text = t('沿用上一輪的快取，不用預熱');
+		else if (w.state === 'waiting') text = w.startsInSec ? format(t('%d 秒後開始，共 %d 個'), [w.startsInSec, w.total || 0]) : format(t('等網路檢查完成就開始，共 %d 個'), [w.total || 0]);
+		else if (w.state === 'running') text = format(t('進行中 %s，目前每秒 %s 個（上限 %d）'), [n, w.perSec || 0, w.maxPerSec || 0]);
+		else if (w.state === 'stopped') text = format(t('提早停手 %s：%s'), [n, STOP[w.why] || w.why || '-']);
+		else text = format(t('完成 %s'), [n]);
+		if (w.failed) text += format(t('，失敗 %d 個'), [w.failed]);
+		var slowed = (Array.isArray(w.slowed) ? w.slowed : []).map(function (u) {
+			return u.id + '：' + (WHY[u.why] || '-') + format(t('，放慢過 %d 次'), [u.times || 0]) +
+				(u.restSec ? format(t('，休息中（剩 %d 秒）'), [u.restSec]) : format(t('，現在每秒最多 %s 筆'), [u.perSec || 0]));
+		});
+		return { text: text, slowed: slowed };
 	}
 
 	// ---------------------------------------------------------------- 觀測（3.5.0 E 組）
@@ -982,6 +1013,8 @@
 		upstreamExtra: upstreamExtra,
 		paceView: paceView,
 		cdnStoreText: cdnStoreText,
+		prefetchText: prefetchText,
+		warmupView: warmupView,
 		agoText: agoText,
 		freshnessView: freshnessView,
 		findingsView: findingsView,

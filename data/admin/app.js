@@ -692,7 +692,8 @@
 			// system.rssKB 讀不到時（3.5.0 之前的 Windows）退回 memory.rssKB
 			tile('本程式記憶體', (sys.rssKB || mem.rssKB) ? ((sys.rssKB || mem.rssKB) / 1024).toFixed(1) + ' MB' : '-', memSizes(mem.sizes)),
 			tile('已執行', fmtUptime(st.stats && st.stats.uptimeSec), '今天：' + (d.date || '-')),
-			tile('今天查詢', fmtNum(d.query), '快取命中率 ' + (d.hitRate != null ? d.hitRate + '%' : '-')),
+			tile('今天查詢', fmtNum(d.query), ['快取命中率 ' + (d.hitRate != null ? d.hitRate + '%' : '-'),
+				typeof core.prefetchText === 'function' ? core.prefetchText(st.prefetch) : null].filter(Boolean).join(' · ')),
 			tile('攔截', fmtNum(d.blocked), '廣告 ' + fmtNum(d.blockedAds) + ' · 遙測 ' + fmtNum(d.blockedTelemetry) + ' · 惡意 ' + fmtNum(d.blockedMalware)),
 			tile('回應時間 p50 / p95', ms(lat.hit), '問上游 ' + ms(lat.miss)),
 			tile('拉回台灣', fmtNum(routeAcc), 'CDN 連線的 ' + pct(routeAcc, routeN)),
@@ -809,6 +810,13 @@
 			ex.appendChild(el('h3', { text: 'CDN 驗證與資料' }));
 			if (pv) ex.appendChild(el('p', { class: 'msg ' + (pv.warn ? 'warn' : 'info'), id: 'st-cdn-pace', text: pv.text }));
 			if (store) ex.appendChild(el('p', { class: 'msg info', id: 'st-cdn-store', text: store }));
+		}
+		// 開機預熱（3.7.0；ui-core.js 的 warmupView）：進度、速度、因為丟包／拒絕而放慢的上游
+		var wv = typeof core.warmupView === 'function' ? core.warmupView(st.warmup) : null;
+		if (wv) {
+			ex.appendChild(el('h3', { text: '開機預熱' }));
+			ex.appendChild(el('p', { class: 'msg info', id: 'st-warmup', text: wv.text }));
+			wv.slowed.forEach(function (l) { ex.appendChild(el('p', { class: 'msg info', text: l })); });
 		}
 		// 網路路徑（3.3.6）：一般 DNS 有沒有被接走、被誰；被擋的協定；IPv6
 		var np = st.network && st.network.path;

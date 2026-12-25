@@ -8,6 +8,7 @@ pub mod allocator;
 pub mod app;
 pub mod backup;
 pub mod benchjob;
+pub mod bgpace;
 pub mod cache;
 #[cfg(test)]
 mod cdntest;
@@ -51,6 +52,7 @@ pub mod space;
 pub mod stats;
 pub mod sysinfo;
 pub mod upstreams;
+pub mod warmup;
 pub mod webui;
 pub mod winsetup;
 

@@ -96,7 +96,11 @@ const DDNS = () => (uci.kuroshio.ddns.enabled === '1' ? { enabled: true, provide
 const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
 const STATUS = {
     version: '3.7.0', stats: { uptimeSec: 3700, today: { date: '2026-11-11', query: 1234, hit: 900, hitRate: 72.9, blocked: 50, blockedAds: 40, blockedTelemetry: 8, blockedMalware: 2, route: {}, latency: { hit: { p50: 1, p95: 2 }, miss: { p50: 20, p95: 80 } } } },
-    cacheEntries: 800, cacheBytes: 300000, errors: { count: 1, recent: [{ at: Date.now() - 60000, msg: '上游回應格式錯誤：' + XSS }] }, ownIp: null,
+    cacheEntries: 800, cacheBytes: 300000,
+    prefetch: { enabled: true, used: 30, unused: 10, usefulPct: 75 },
+    warmup: { state: 'running', total: 300, done: 120, stored: 110, failed: 2, retried: 5, perSec: 7.5, maxPerSec: 20, startsInSec: 0, why: null,
+        slowed: [{ id: 'udp://192.0.2.53', perSec: 2.5, restSec: 3, why: 'timeout', times: 2, noAnswer: false }] },
+    errors: { count: 1, recent: [{ at: Date.now() - 60000, msg: '上游回應格式錯誤：' + XSS }] }, ownIp: null,
     upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ok: 100, fail: 1, avgMs: 12, servfail: 2, late: 5, unanswered: 1 },
       { id: 'https://doh.example/dns-query', role: 'auto', reason: '最快', ok: 50, fail: 0, avgMs: 20 },
       { id: 'quic://doq.example:853', role: 'auto', reason: '覆蓋', region: 'JP', ok: 0, fail: 0, avgMs: null, pathBlocked: true },

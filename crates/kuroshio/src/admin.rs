@@ -967,9 +967,9 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
     let r = &st.resolver;
     match path {
         "/api/status" => {
-            let (cache_entries, cache_bytes) = {
+            let (cache_entries, cache_bytes, (pre_used, pre_unused)) = {
                 let c = r.cache.lock().unwrap();
-                (c.len(), c.approx_bytes())
+                (c.len(), c.approx_bytes(), c.prefetch_used())
             };
             let filter = r.filter.read().unwrap().as_ref().map(|f| f.stats()).unwrap_or(Value::Null);
             let data = crate::manifest::check(&crate::app::share_dir(&st.cfg));
@@ -1010,6 +1010,14 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 "stats": r.stats.summary(),
                 "cacheEntries": cache_entries,
                 "cacheBytes": cache_bytes,
+                // 預取（3.7.0）：啟動以來預取更新的項目，後來有人用到的、換掉或清掉時還沒人用過的
+                "prefetch": {
+                    "enabled": r.params.prefetch, "used": pre_used, "unused": pre_unused,
+                    "usefulPct": (pre_used + pre_unused > 0)
+                        .then(|| (u64::from(pre_used) * 100 / (u64::from(pre_used) + u64::from(pre_unused))) as u32),
+                },
+                // 開機預熱（3.7.0）：進度、目前速度、因為丟包／拒絕／變慢而放慢過的上游
+                "warmup": r.warm.json(r.upstreams.slowed_json()),
                 "errors": r.errors_json(),
                 "ownIp": null,
                 "upstreams": r.upstreams.list_json(),

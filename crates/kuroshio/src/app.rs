@@ -155,8 +155,15 @@ const CDN_CROSS_BACKGROUND_KEYS: [&str; 3] = ["concurrency", "requestScore", "re
 fn answer_fingerprint(cfg: &Value) -> String {
     let mut res = get(cfg, "resolver").cloned().unwrap_or_default();
     if let Some(m) = res.as_object_mut() {
-        // 只影響快取大小、開機預熱的不算
-        for k in ["cacheMax", "warmNames", "warmRate"] {
+        // 只影響快取大小、預取與開機預熱的不算（只決定什麼時候更新，不改變答案；3.7.0 加上預取的三個）
+        for k in [
+            "cacheMax",
+            "warmNames",
+            "warmRate",
+            "prefetch",
+            "prefetchThresholdSec",
+            "prefetchRecentSec",
+        ] {
             m.remove(k);
         }
     }
@@ -1664,14 +1671,15 @@ pub fn decode_hot_names(raw: Vec<String>) -> Vec<crate::cache::HotName> {
     out
 }
 
-/// 開機預熱：依序重新查詢上次最常用的網域，每秒 `rate` 筆。
+/// 開機預熱：依序重新查詢上次最常用的網域，每秒最多 `rate` 筆，照每台上游的狀況調整（[`crate::warmup`]，3.7.0）。
 /// 讀進來的名單照寫出時的規則再過濾一次（[`crate::cache::cap_per_site`]）：3.5.0 以前寫的名單
 /// 可能塞滿同一個網域底下的一次性子網域，不再逐一重問上游。
 ///
 /// 重新載入時接手了上一輪的 DNS 快取（3.5.1）：不預熱。名單本來就是從那份快取取的，快取裡有的照常命中，
 /// 沒有或過期的上一輪也是一樣、照一般查詢的流程更新；以前每次重新載入都把整份名單再問一次上游
-/// （而且新的一輪上游的成敗紀錄是空的，每筆都同時問好幾台）。回傳有沒有排預熱
-fn spawn_warmup(r: Arc<Resolver>, p: Arc<Mutex<Persister>>, rate: u64) -> bool {
+/// （而且新的一輪上游的成敗紀錄是空的，每筆都同時問好幾台）。
+/// `starts`：記最近幾次啟動時間的檔案（放記憶體），短時間連續重啟時先等穩定。回傳有沒有排預熱
+fn spawn_warmup(r: Arc<Resolver>, p: Arc<Mutex<Persister>>, rate: u64, starts: PathBuf) -> bool {
     // 上一份名單（下一次寫出時跟它合併，3.5.1）：接手快取、不預熱時也要讀
     let raw: Vec<String> = p
         .lock()
@@ -1684,6 +1692,7 @@ fn spawn_warmup(r: Arc<Resolver>, p: Arc<Mutex<Persister>>, rate: u64) -> bool {
     *r.hot_prev.lock().unwrap() = prev;
     if r.cache_adopted.load(Ordering::Relaxed) {
         info!("重新載入：已經接手上一輪的 DNS 快取，不重跑開機預熱");
+        r.warm.set_skipped();
         return false;
     }
     let before = raw.len();
@@ -1697,19 +1706,25 @@ fn spawn_warmup(r: Arc<Resolver>, p: Arc<Mutex<Persister>>, rate: u64) -> bool {
             before - keys.len()
         );
     }
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        info!("開機預熱：重新查詢上次最常用的 {} 個網域", keys.len());
-        let gap = Duration::from_millis(1000 / rate.max(1));
-        for k in keys {
-            let Some((t, name)) = k.split_once('|') else { continue };
-            let Ok(t) = t.parse::<u16>() else { continue };
-            let (r, name) = (r.clone(), name.to_string());
-            tokio::spawn(async move { r.prefetch(&name, t).await });
-            tokio::time::sleep(gap).await;
-        }
-    });
+    let delay = crate::warmup::restart_delay(&starts, crate::persist::now_secs());
+    if delay > Duration::from_secs(3) {
+        info!("開機預熱：最近幾分鐘重新啟動過，先等 {} 秒穩定下來再開始", delay.as_secs());
+    }
+    tokio::spawn(crate::warmup::run(
+        r,
+        keys,
+        rate.min(u64::from(crate::warmup::RATE_MAX)) as u32,
+        delay,
+    ));
     true
+}
+
+/// 記最近幾次啟動時間的檔案：在執行期暫存資料夾（記憶體），同一台跑好幾個實例時用快照目錄分開
+fn warm_starts_file(cfg: &Value) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    persist_dir(cfg).hash(&mut h);
+    runtime_dir(cfg).join(format!("warm-starts-{:08x}", h.finish() as u32))
 }
 
 fn spawn_hot_names(r: Arc<Resolver>, p: Arc<Mutex<Persister>>, n: usize) {
@@ -2969,7 +2984,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     }
     let warm_names = get(cfg, "resolver.warmNames").and_then(Value::as_u64).unwrap_or(0) as usize;
     let warm_rate = get(cfg, "resolver.warmRate").and_then(Value::as_u64).unwrap_or(20);
-    spawn_warmup(resolver.clone(), persister.clone(), warm_rate);
+    spawn_warmup(resolver.clone(), persister.clone(), warm_rate, warm_starts_file(cfg));
     spawn_hot_names(resolver.clone(), persister.clone(), warm_names);
     // 內建 ACME：憑證不存在或快到期時在背景申請，不擋啟動（3.6.1；以前最多等 3 分鐘，設定頁要等申請完才開）。
     // 加密監聽照常先建立，憑證檔出現後 10 秒內自動換上（CertStore）；系統時間沒對時的話背景會等對時之後再處理
@@ -3336,6 +3351,22 @@ mod tests {
             let l = r.log_line();
             assert!(!l.contains("  ") && !l.contains("收到 服") && !l.contains("收到 主"), "{l}");
         }
+    }
+
+    /// 3.7.0：預取與開機預熱的設定只決定什麼時候更新，改了照樣沿用快取
+    #[test]
+    fn fingerprint_ignores_prefetch_and_warmup_settings() {
+        let a0 = answer_fingerprint(&kuroshio_config::build(&json!({})));
+        for r in [
+            json!({ "prefetch": false }),
+            json!({ "warmRate": 0 }),
+            json!({ "prefetchThresholdSec": 20 }),
+            json!({ "prefetchRecentSec": 60 }),
+        ] {
+            assert_eq!(answer_fingerprint(&kuroshio_config::build(&json!({ "resolver": r }))), a0, "{r}");
+        }
+        let ttl = kuroshio_config::build(&json!({ "resolver": { "maxTtl": 60 } }));
+        assert_ne!(answer_fingerprint(&ttl), a0, "會改變答案的照舊算");
     }
 
     /// 串接的設定（3.4.0）：`upstream.chain` 改了不沿用快取；清單的 `bypass`、`upstream.allowDownstream` 改了算過濾設定變了

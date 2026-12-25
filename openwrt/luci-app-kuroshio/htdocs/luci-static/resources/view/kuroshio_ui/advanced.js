@@ -246,8 +246,19 @@ return view.extend({
 		num('min_ttl', _('TTL 下限（秒）'), 'resolver.minTtl');
 		num('negative_max_ttl', _('不存在網域的 TTL 上限（秒）'), 'resolver.negativeMaxTtl');
 		num('serve_stale_sec', _('過期後仍可先回舊資料（秒）'), 'resolver.serveStaleSec');
+		common.flag(s, null, 'prefetch', _('快過期就預取'), 'resolver.prefetch',
+			_('最近有人查、或很熱門的網域在過期前先在背景更新。關掉時不提早更新，過期的照樣先回舊資料、背景更新。'));
 		num('prefetch_threshold_sec', _('剩餘 TTL 低於幾秒就預取'), 'resolver.prefetchThresholdSec');
 		num('prefetch_recent_sec', _('最近幾秒內有人查才預取'), 'resolver.prefetchRecentSec');
+		// 開機預熱（3.7.0）：自動／關閉，或自己填每秒最多幾個
+		o = s.option(form.Value, 'warm_rate', _('開機預熱'),
+			_('重開機後把上次常用的網域先查一遍。自動 = 依 CPU 核心數每秒最多 5～20 個；也可以自己填每秒最多幾個（1～200）。從每秒 2 個開始，照每台上游的狀況加快或放慢，自動避開上游限速。'));
+		o.value('auto', _('自動'));
+		o.value('0', _('關閉'));
+		o.placeholder = _('自動');
+		o.validate = function(sid, v) {
+			return !v || v === 'auto' || (/^\d+$/.test(v) && +v <= 200) ? true : _('請填 0～200 的整數');
+		};
 		num('cache_max', _('快取筆數上限'), 'resolver.cacheMax');
 		common.flag(s, null, 'send_ecs', _('對上游附帶 ECS（本機對外 IP 的 /24）'), 'resolver.sendEcs');
 		common.flag(s, null, 'android_probe_fast', _('Android 私人 DNS 驗證查詢立即回覆'), 'resolver.androidProbeFast');
