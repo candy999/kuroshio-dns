@@ -893,13 +893,13 @@ impl Resolver {
             }
         } else if let Some(cdn) = self.steer_cdn().filter(|_| !verbatim) {
             let (qname, qtype) = (&query.questions[0].name, query.questions[0].qtype);
-            // 串接的下游黑潮帶著它自己的「積極台灣節點」設定（3.5.2）：照下游的決定。只有 AAAA／HTTPS 才看
-            let tw_first = if qtype == rtype::AAAA || qtype == rtype::HTTPS {
-                tw_first_of(query)
+            // 串接的下游黑潮帶著它自己的「先不回 IPv6」設定（3.5.2、3.7.0）：照下游的決定。只有 AAAA／HTTPS 才看
+            let prefs = if qtype == rtype::AAAA || qtype == rtype::HTTPS {
+                v6_prefs_of(query)
             } else {
-                None
+                Default::default()
             };
-            let res = cdn.apply_with(&mut r, qname, qtype, tw_first);
+            let res = cdn.apply_with(&mut r, qname, qtype, prefs);
             check = res.check;
             if let Some(cap) = res.ttl_cap {
                 ttl = ttl.min(cap.max(1));
@@ -1437,12 +1437,12 @@ impl Resolver {
         let list = &ordered[..];
         let mut set = JoinSet::new();
         // 這台自己沒開 CDN 置換：問上游黑潮時請它照原樣回答（3.4.3）。
-        // 開著時，AAAA／HTTPS 帶這台的「積極台灣節點」設定，上游黑潮照下游的設定決定要不要先不回 IPv6（3.5.2）。
+        // 開著時，AAAA／HTTPS 帶這台的「先不回 IPv6」設定，上游黑潮照下游的設定決定（3.5.2、3.7.0）。
         // 名單裡有串接上游才做（重新編碼一次查詢）
         let chain_q = if list.iter().any(|u| u.role == Role::Chain) {
             match self.steer_cdn() {
                 None => with_no_cdn(q),
-                Some(c) if qtype == rtype::AAAA || qtype == rtype::HTTPS => with_tw_first(q, c.cfg.tw_first),
+                Some(c) if qtype == rtype::AAAA || qtype == rtype::HTTPS => with_v6_prefs(q, c.cfg.tw_first, c.cfg.v6_slow_skip),
                 Some(_) => None,
             }
         } else {
@@ -1879,24 +1879,32 @@ fn with_no_cdn(q: &[u8]) -> Option<Vec<u8>> {
     Some(m.encode())
 }
 
-/// 查詢帶著的「積極台灣節點」選項（串接的下游黑潮的設定；3.5.2）：沒帶、格式不對回 None（用這台自己的設定）
-fn tw_first_of(q: &Message) -> Option<bool> {
-    q.opt
-        .as_ref()?
-        .options
-        .iter()
-        .find_map(|(c, d)| (*c == kuroshio_proto::message::opt_code::KUROSHIO_TW_FIRST && d.len() == 1).then(|| d[0] != 0))
+/// 查詢帶著的「先不回 IPv6」設定（串接的下游黑潮的；3.5.2、3.7.0）：沒帶、格式不對的那一項是 None（用這台自己的設定）。
+/// 3.6.x 以前的下游只帶「積極台灣節點」：它關掉（要照原本的 IPv6）時，「IPv6 比較慢」也不替它做
+fn v6_prefs_of(q: &Message) -> kuroshio_cdn::V6Prefs {
+    use kuroshio_proto::message::opt_code::{KUROSHIO_TW_FIRST, KUROSHIO_V6_SLOW};
+    let get = |code: u16| {
+        let (_, d) = q.opt.as_ref()?.options.iter().find(|(c, d)| *c == code && d.len() == 1)?;
+        Some(d[0] != 0)
+    };
+    let tw_first = get(KUROSHIO_TW_FIRST);
+    kuroshio_cdn::V6Prefs {
+        tw_first,
+        v6_slow: get(KUROSHIO_V6_SLOW).or(tw_first.filter(|on| !on)),
+    }
 }
 
-/// 在查詢加上「積極台灣節點」選項（沒有 OPT 就加一個）；解析不了 → None（照原樣送）
-fn with_tw_first(q: &[u8], on: bool) -> Option<Vec<u8>> {
+/// 在查詢加上這台的「先不回 IPv6」設定（沒有 OPT 就加一個）；解析不了 → None（照原樣送）
+fn with_v6_prefs(q: &[u8], tw_first: bool, v6_slow: bool) -> Option<Vec<u8>> {
     let mut m = Message::parse(q).ok()?;
     let o = m.opt.get_or_insert_with(|| kuroshio_proto::message::Opt {
         udp_size: 1232,
         ..Default::default()
     });
     o.options
-        .push((kuroshio_proto::message::opt_code::KUROSHIO_TW_FIRST, vec![on as u8]));
+        .push((kuroshio_proto::message::opt_code::KUROSHIO_TW_FIRST, vec![tw_first as u8]));
+    o.options
+        .push((kuroshio_proto::message::opt_code::KUROSHIO_V6_SLOW, vec![v6_slow as u8]));
     Some(m.encode())
 }
 
@@ -2165,20 +2173,30 @@ mod tests {
         assert!(with_no_cdn(b"bad").is_none());
     }
 
-    /// 3.5.2：「積極台灣節點」選項的往返（1 = 開、0 = 關；沒帶或格式不對 = 照這台的設定）
+    /// 3.5.2、3.7.0：「先不回 IPv6」兩個選項的往返（1 = 開、0 = 關；沒帶或格式不對 = 照這台的設定）
     #[test]
-    fn tw_first_option_roundtrip() {
+    fn v6_prefs_option_roundtrip() {
         let q = kuroshio_proto::build_query(7, "www.example.com", rtype::AAAA);
-        assert_eq!(tw_first_of(&Message::parse(&q).unwrap()), None);
-        for on in [true, false] {
-            let m = Message::parse(&with_tw_first(&q, on).unwrap()).unwrap();
-            assert_eq!(tw_first_of(&m), Some(on));
+        let of = |m: &Message| {
+            let p = v6_prefs_of(m);
+            (p.tw_first, p.v6_slow)
+        };
+        assert_eq!(of(&Message::parse(&q).unwrap()), (None, None));
+        for (tw, slow) in [(true, true), (true, false), (false, true), (false, false)] {
+            let m = Message::parse(&with_v6_prefs(&q, tw, slow).unwrap()).unwrap();
+            assert_eq!(of(&m), (Some(tw), Some(slow)));
             assert_eq!(m.questions[0].name, "www.example.com");
         }
-        let mut bad = Message::parse(&with_tw_first(&q, true).unwrap()).unwrap();
+        let mut bad = Message::parse(&with_v6_prefs(&q, true, true).unwrap()).unwrap();
         bad.opt.as_mut().unwrap().options[0].1 = vec![1, 1];
-        assert_eq!(tw_first_of(&bad), None, "長度不對不採用");
-        assert!(with_tw_first(b"bad", true).is_none());
+        assert_eq!(of(&bad), (None, Some(true)), "長度不對不採用");
+        assert!(with_v6_prefs(b"bad", true, true).is_none());
+        // 3.6.x 以前的下游只帶 65432：關掉的兩個都不做，開著的照這台的設定
+        for (tw, want) in [(false, (Some(false), Some(false))), (true, (Some(true), None))] {
+            let mut old = Message::parse(&with_v6_prefs(&q, tw, true).unwrap()).unwrap();
+            old.opt.as_mut().unwrap().options.truncate(1);
+            assert_eq!(of(&old), want);
+        }
     }
 
     #[test]

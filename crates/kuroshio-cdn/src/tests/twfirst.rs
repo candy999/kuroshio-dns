@@ -18,6 +18,14 @@ const TW6: &str = "2001:db8:10::1";
 const ABROAD6: &str = "2001:db8:99::1";
 const SITE: &str = "www.example.com";
 
+/// 串接的下游黑潮指定「積極台灣節點」（另一項照這台的設定）
+fn tw(on: bool) -> crate::V6Prefs {
+    crate::V6Prefs {
+        tw_first: Some(on),
+        ..Default::default()
+    }
+}
+
 fn node(i: &str, ms: f64) -> PoolNode {
     let mut n = PoolNode::new(ip(i));
     n.ms = Num::V(ms);
@@ -333,7 +341,7 @@ fn untouched_when_not_cdn_or_off() {
     assert_eq!(r, crate::ApplyResult::default());
     // 串接的下游黑潮說它關著：照常回
     let mut m = msg("edge.example.net", 28, &[ABROAD6], vec![cname(SITE, "edge.example.net", 300)]);
-    c.apply_with(&mut m, SITE, rtype::AAAA, Some(false));
+    c.apply_with(&mut m, SITE, rtype::AAAA, tw(false));
     assert_eq!(answer_ips(&m, 28), [ABROAD6]);
     assert_eq!(c.stats().aaaa_suppressed, 0);
 
@@ -351,11 +359,11 @@ fn untouched_when_not_cdn_or_off() {
     assert_eq!(c.status_lite()["twFirst"]["enabled"], false);
     // 串接的下游黑潮說它開著：照下游的
     let mut m = msg("edge.example.net", 28, &[ABROAD6], vec![cname(SITE, "edge.example.net", 300)]);
-    c.apply_with(&mut m, SITE, rtype::AAAA, Some(true));
+    c.apply_with(&mut m, SITE, rtype::AAAA, tw(true));
     assert!(answer_ips(&m, 28).is_empty());
     // A 查詢不受影響
     let mut m = msg(SITE, 1, &[ABROAD4], vec![]);
-    c.apply_with(&mut m, SITE, 1, Some(true));
+    c.apply_with(&mut m, SITE, 1, tw(true));
     assert_eq!(answer_ips(&m, 1)[0], TW4);
     // 手動「不換」的網域不碰
     let (c, _) = setup(json!({}));
@@ -507,4 +515,92 @@ fn explain_says_no_v6_when_upstream_has_none() {
     let _ = aaaa(&c, SITE, ABROAD6);
     let (d, _) = explain_tw(&c, SITE);
     assert_eq!(d, "suppress");
+}
+
+/// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`）：兩邊都是台灣節點、IPv6 連續兩輪明顯比較慢 → 先不回 IPv6；
+/// 恢復、關掉、IPv4 變塞、WAN 變動、下游說不要 → 照常回
+#[test]
+fn v6_slower_than_v4_is_skipped() {
+    use crate::twfirst::FamRound;
+    let fam = |ms: f64| {
+        Some(FamRound {
+            nodes: 4,
+            bad: 0,
+            median_ms: Some(ms),
+        })
+    };
+    let rounds = |c: &Arc<Cdn>, v6: f64, n: usize| {
+        c.with_state(|st| (0..n).for_each(|_| c.tw_first_round(st, "cloudflare", fam(3.0), fam(v6))));
+    };
+    let ready = |over: Value| {
+        let (c, _) = setup(over);
+        v4_ok(&c, SITE);
+        verdict(&c, SITE, 6, "ok", Some(TW6));
+        c
+    };
+    let c = ready(json!({}));
+    let kept = |c: &Arc<Cdn>| !answer_ips(&aaaa(c, SITE, ABROAD6).0, 28).is_empty();
+    assert_eq!(answer_ips(&aaaa(&c, SITE, ABROAD6).0, 28)[0], TW6, "差不多快：照常回台灣 IPv6");
+    rounds(&c, 60.0, 1);
+    assert!(kept(&c), "一輪還不算");
+    rounds(&c, 60.0, 1);
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty(), "IPv6 明顯比較慢：先不回");
+    assert_eq!(m.answers.len(), 1, "CNAME 留著");
+    assert_eq!(r.ttl_cap, Some(60));
+    assert!(r.tags.iter().any(|t| t.contains("IPv6 比較慢")), "{:?}", r.tags);
+    assert_eq!((c.stats().aaaa_slow, c.stats().aaaa_suppressed), (1, 0), "分開計數");
+    let (d, text) = explain_tw(&c, SITE);
+    assert_eq!(d, "v6-slow");
+    assert!(text.contains("IPv6 台灣節點的延遲明顯比 IPv4 高"), "{text}");
+    // 原本的答案就是台灣 IPv6：一樣
+    let (m, _) = aaaa(&c, SITE, TW6);
+    assert!(answer_ips(&m, 28).is_empty());
+    // HTTPS 記錄拿掉 ipv6hint、IPv4 提示留著
+    let mut h = https(SITE, ABROAD4, TW6);
+    c.apply(&mut h, SITE, rtype::HTTPS);
+    assert_eq!(hints(&h).0[0], TW4);
+    assert!(hints(&h).1.is_empty());
+    // A 查詢不受影響
+    let mut m = msg(SITE, 1, &[ABROAD4], vec![]);
+    c.apply(&mut m, SITE, 1);
+    assert_eq!(answer_ips(&m, 1)[0], TW4);
+    // 串接的下游黑潮偏好 IPv6：照下游的
+    let mut m = msg(SITE, 28, &[TW6], vec![]);
+    let no = crate::V6Prefs {
+        v6_slow: Some(false),
+        ..Default::default()
+    };
+    c.apply_with(&mut m, SITE, rtype::AAAA, no);
+    assert_eq!(answer_ips(&m, 28)[0], TW6);
+    // 這個網域的 IPv4 沒有台灣節點可用：照常回 IPv6
+    let mut m = msg("other.example.com", 28, &[TW6], vec![]);
+    c.apply(&mut m, "other.example.com", rtype::AAAA);
+    assert_eq!(answer_ips(&m, 28)[0], TW6);
+    // 一輪不慢就恢復
+    rounds(&c, 3.0, 1);
+    assert!(kept(&c));
+    // WAN 變動：重新量
+    rounds(&c, 60.0, 2);
+    assert!(!kept(&c));
+    c.on_wan_changed();
+    assert!(kept(&c));
+    // IPv4 變塞：照常回 IPv6
+    rounds(&c, 60.0, 2);
+    assert!(!kept(&c));
+    measured(&c, true);
+    assert!(kept(&c));
+
+    // 關掉（偏好 IPv6 優先）
+    let c = ready(json!({ "v6SlowSkip": false }));
+    rounds(&c, 60.0, 3);
+    assert!(kept(&c));
+    assert_eq!(c.stats().aaaa_slow, 0);
+    assert_eq!(c.status_lite()["twFirst"]["v6SlowSkip"], false);
+    // 只關「積極台灣節點」：兩個開關分開
+    let c = ready(json!({ "twFirst": false }));
+    assert!(c.explain(SITE, Context::default()).get("twFirst").is_none());
+    rounds(&c, 60.0, 2);
+    assert!(!kept(&c));
+    assert_eq!(explain_tw(&c, SITE).0, "v6-slow");
 }

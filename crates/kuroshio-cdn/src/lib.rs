@@ -40,3 +40,4 @@ pub use net::{Net, RealNet};
 pub use optimizer::{ApplyResult, Baseline, Check, Rewrite};
 pub use pools::{Class, Cls};
 pub use reach::{LineEnv, ObserveCounters};
+pub use twfirst::V6Prefs;

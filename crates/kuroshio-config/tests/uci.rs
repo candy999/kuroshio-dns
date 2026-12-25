@@ -897,7 +897,12 @@ fn cdn_tw_first_from_uci() {
     assert_eq!(g(&c, "cdn.twFirst"), &json!(true));
     let c = load("config cdn 'cdn'\n\toption tw_first '0'\n", &env());
     assert_eq!(g(&c, "cdn.twFirst"), &json!(false));
+    // 3.7.0：IPv6 比較慢時先走 IPv4，同樣預設開、分開關
+    assert_eq!(g(&c, "cdn.v6SlowSkip"), &json!(true));
+    let c = load("config cdn 'cdn'\n\toption v6_slow_skip '0'\n", &env());
+    assert_eq!((g(&c, "cdn.v6SlowSkip"), g(&c, "cdn.twFirst")), (&json!(false), &json!(true)));
     let shipped = shipped_text();
+    assert!(shipped.contains("# option v6_slow_skip '1'"), "預設 UCI 要有註解");
     assert!(shipped.contains("# option tw_first '1'"), "預設 UCI 要有註解");
     let raw = overrides(&parse_text(&shipped).unwrap(), &env());
     assert!(get(&raw, "cdn.twFirst").is_none(), "預設 UCI 只寫註解");

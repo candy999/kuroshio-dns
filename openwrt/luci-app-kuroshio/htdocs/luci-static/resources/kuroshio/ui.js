@@ -505,7 +505,7 @@ return baseclass.extend({
 		window.setTimeout(function() { URL.revokeObjectURL(a.href); document.body.removeChild(a); }, 1000);
 	},
 
-	/** 查詢紀錄的 CDN 換節點依據（ui-core.js 的 qlogCheck，3.7.0） */
+	/** 查詢紀錄的 CDN 換節點依據（ui-core.js 的 qlogCheck，3.6.9） */
 	qlogCheck: function(code) { var c = core(); return c && c.qlogCheck ? c.qlogCheck(code) : String(code || ''); },
 	/** 查詢紀錄 → 給 AI 看的純文字（ui-core.js 的 qlogText，3.6.8） */
 	qlogText: function(d, opt) { return needCore().qlogText(d, opt); },

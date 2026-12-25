@@ -308,12 +308,12 @@ impl Cdn {
 
     /// 在送出回應前呼叫（`msg` 是可以修改的副本）。`qtype` 只處理 A / AAAA / HTTPS
     pub fn apply(self: &Arc<Self>, msg: &mut Message, qname: &str, qtype: u16) -> ApplyResult {
-        self.apply_with(msg, qname, qtype, None)
+        self.apply_with(msg, qname, qtype, Default::default())
     }
 
-    /// 同 [`Cdn::apply`]；`tw_first` 是這筆查詢指定的「積極台灣節點」（3.5.2：串接的下游黑潮帶著它自己的設定），
-    /// `None` 用這台的 `cdn.twFirst`
-    pub fn apply_with(self: &Arc<Self>, msg: &mut Message, qname: &str, qtype: u16, tw_first: Option<bool>) -> ApplyResult {
+    /// 同 [`Cdn::apply`]；`prefs` 是這筆查詢指定的「先不回 IPv6」設定（3.5.2、3.7.0：串接的下游黑潮帶著它自己的設定），
+    /// `None` 的用這台的 `cdn.twFirst`、`cdn.v6SlowSkip`
+    pub fn apply_with(self: &Arc<Self>, msg: &mut Message, qname: &str, qtype: u16, prefs: crate::V6Prefs) -> ApplyResult {
         let mut res = ApplyResult::default();
         if !self.cfg.enabled || msg.answers.is_empty() {
             return res;
@@ -364,17 +364,24 @@ impl Cdn {
             let dropped_before = st.stats.v6dropped;
             let eligible = self.apply_locked(st, msg, &name, qtype, provider, via, &cname, c1, &mut res, &mut tasks);
             // 積極台灣節點（3.5.2）：只有 AAAA／HTTPS、只有走到改寫流程的 CDN 網域（手動「不換」、App 自選節點、
-            // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。關掉時只多讀一個設定
-            if eligible && (qtype == rtype::AAAA || qtype == rtype::HTTPS) && tw_first.unwrap_or(self.cfg.tw_first) {
+            // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。關掉時只多讀兩個設定
+            let tw_first = prefs.tw_first.unwrap_or(self.cfg.tw_first);
+            // IPv6 比較慢時先走 IPv4（3.7.0）：這家的旗標沒亮（絕大多數時候）就跟沒開一樣
+            let v6_slow = prefs.v6_slow.unwrap_or(self.cfg.v6_slow_skip) && self.tw_flags.v6_worse(provider);
+            if eligible && (qtype == rtype::AAAA || qtype == rtype::HTTPS) && (tw_first || v6_slow) {
                 // `v6Policy = drop` 這次把 AAAA 丟光了（空答案）：TTL 也最多 60 秒（試用期的 10 秒照 10 秒），
                 // IPv6 換成功之後跟積極台灣節點的空答案一樣一分鐘內恢復
-                if qtype == rtype::AAAA && st.stats.v6dropped != dropped_before && !msg.answers.iter().any(|a| a.rtype == rtype::AAAA) {
+                if tw_first
+                    && qtype == rtype::AAAA
+                    && st.stats.v6dropped != dropped_before
+                    && !msg.answers.iter().any(|a| a.rtype == rtype::AAAA)
+                {
                     res.ttl_cap = Some(
                         res.ttl_cap
                             .map_or(crate::twfirst::TW_FIRST_TTL, |c| c.min(crate::twfirst::TW_FIRST_TTL)),
                     );
                 }
-                self.tw_first_locked(st, msg, &name, qtype, provider, &mut res);
+                self.tw_first_locked(st, msg, &name, qtype, provider, tw_first, v6_slow, &mut res);
             }
             // 小機器減量（3.4.2）：只問過一次的網域先不驗證（剛註冊、只出現一次的網域不值得驗）。
             // 答案照樣是原始結果、試用期 TTL 10 秒，真的有人在用的話很快會再問，那時才排驗證。
@@ -1117,7 +1124,20 @@ impl Cdn {
     /// 積極台灣節點（3.5.2，`cdn.twFirst`；規則見 `twfirst.rs`）：`apply_locked()` 改寫完之後，IPv6 還不是台灣節點、
     /// IPv4 是驗證過的台灣節點（或原本就在台灣）而且不塞 → AAAA 拿掉（留下 CNAME，就是 NODATA）、
     /// HTTPS 記錄拿掉 `ipv6hint`，TTL 最多 60 秒。拿著狀態鎖；只有開了設定、AAAA／HTTPS、CDN 網域才會走到
-    fn tw_first_locked(&self, st: &mut State, msg: &mut Message, name: &str, qtype: u16, provider: &str, res: &mut ApplyResult) {
+    ///
+    /// `v6_slow`（3.7.0）：開著 `cdn.v6SlowSkip`、而且這家的 IPv6 台灣節點明顯比 IPv4 差——IPv6 是這家的台灣節點時也一樣先不回
+    #[allow(clippy::too_many_arguments)]
+    fn tw_first_locked(
+        &self,
+        st: &mut State,
+        msg: &mut Message,
+        name: &str,
+        qtype: u16,
+        provider: &str,
+        tw_first: bool,
+        v6_slow: bool,
+        res: &mut ApplyResult,
+    ) {
         use crate::twfirst::{tw6, TW_FIRST_TTL, V4};
         // 這次要回的 IPv6（AAAA，或 HTTPS 記錄的 ipv6hint）：沒有就沒有事；有任何一個是台灣節點就照常回（規則 1）
         let (mut any6, mut tw) = (false, false);
@@ -1138,13 +1158,35 @@ impl Cdn {
                 }
             }
         }
-        if !any6 || tw {
+        if !any6 {
+            return;
+        }
+        // IPv6 是台灣節點：只有這家的 IPv6 明顯比 IPv4 差、而且位址都是這家自己的才繼續（3.7.0）
+        let slow = tw && v6_slow && {
+            let ips: Vec<IpAddr> = if qtype == rtype::AAAA {
+                msg.answers.iter().filter(|a| a.rtype == rtype::AAAA).filter_map(ip_of).collect()
+            } else {
+                msg.answers
+                    .iter()
+                    .filter(|a| is_svcb(a))
+                    .filter_map(|a| match &a.data {
+                        RData::Raw(d) => Some(svcb::hints(d).1),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(IpAddr::V6)
+                    .collect()
+            };
+            Self::own_v6(st, provider, ips)
+        };
+        if if tw { !slow } else { !tw_first } {
             return;
         }
         let Some(e) = st.db.get(name) else { return };
         let label = label_of(provider);
         match self.tw_first_v4(st, e, provider, now_ms()) {
             V4::Tw { .. } => {}
+            _ if slow => return,
             V4::Busy(_) | V4::Unmeasured => {
                 st.stats.aaaa_kept_busy = st.stats.aaaa_kept_busy.saturating_add(1);
                 res.tags.push(format!("{label}:IPv4 很塞→照常回 IPv6"));
@@ -1167,6 +1209,11 @@ impl Cdn {
             }
         }
         res.ttl_cap = Some(res.ttl_cap.map_or(TW_FIRST_TTL, |c| c.min(TW_FIRST_TTL)));
+        if slow {
+            res.tags.push(format!("{label}:IPv6 比較慢→不回 IPv6"));
+            st.stats.aaaa_slow = st.stats.aaaa_slow.saturating_add(1);
+            return;
+        }
         res.tags.push(format!("{label}:積極台灣→不回 IPv6"));
         st.stats.aaaa_suppressed = st.stats.aaaa_suppressed.saturating_add(1);
     }

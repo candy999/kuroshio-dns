@@ -15,6 +15,10 @@
 //!
 //! 空答案照黑潮其他自己產生的空答案（`v6Policy = drop`、HTTPS 擋掉）的慣例不另外造 SOA：沒有 SOA 的否定回應
 //! RFC 2308 第 5 節說不該快取，裝置很快會再問；串接的下游黑潮把它當 60 秒的否定答案（`logic::negative_ttl`）。
+//!
+//! **IPv6 比較慢時先走 IPv4**（3.7.0，`cdn.v6SlowSkip`，預設開，跟上面分開的開關）：兩邊都是台灣節點，但這家 CDN 的
+//! IPv6 台灣節點明顯比 IPv4 差（[`v6_worse_reason`]）時，一樣先不回 IPv6。用同一輪健檢的量測，不另外發探測；
+//! 連續 [`V6_WORSE_ROUNDS`] 輪都差才開始、一輪不差就恢復（不確定時照常回 IPv6）。
 
 use crate::cdn::{Cdn, State};
 use crate::db::Domain;
@@ -33,6 +37,11 @@ pub const TW_FIRST_TTL: u32 = 60;
 /// 「很塞」解除要連續幾輪健檢都不塞（定時健檢預設 30 分鐘一輪：最快 1 小時）。進入只要一輪：
 /// 進入很塞＝照常回 IPv6（3.5.1 的行為），是保守的那一邊；離開才要確認，不在邊界來回
 pub const BUSY_CLEAR_ROUNDS: u8 = 2;
+/// IPv6 明顯比較差要連續幾輪健檢都成立才先不回 IPv6（3.7.0）；離開只要一輪：照常回 IPv6 是保守的那一邊
+pub const V6_WORSE_ROUNDS: u8 = 2;
+/// IPv6 台灣節點連不上（或機房跑到國外）的比例到這麼多才算差（3.7.0）。比 [`POP_BAD_RATE`] 高：
+/// 壞掉的節點本來就會從節點池排除，剩下的還能用，只有大半都壞才是 IPv6 這條路有問題
+pub const V6_BAD_RATE: f64 = 0.5;
 /// 「很塞」的量測幾輪健檢沒更新就過期（照常回 IPv6，下一輪健檢自然恢復）
 pub const STALE_ROUNDS: u64 = 3;
 /// 「平常」的延遲：最近幾個小時裡每小時健檢量到的 IPv4 台灣節點延遲中位數，取最低的
@@ -116,6 +125,40 @@ pub fn busy_reason(usable4: usize, r4: Option<&FamRound>, r6: Option<&FamRound>,
     None
 }
 
+/// IPv6 台灣節點明顯比 IPv4 差的原因（3.7.0）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V6Worse {
+    /// 延遲中位數明顯比 IPv4 高（同 E7「比原本慢」：× 0.7 還多 10 毫秒以上）
+    Slower,
+    /// 這一輪有一半以上連不上、或機房不在台灣
+    Loss,
+}
+
+impl V6Worse {
+    pub fn code(self) -> &'static str {
+        match self {
+            V6Worse::Slower => "slower-than-v4",
+            V6Worse::Loss => "loss",
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            V6Worse::Slower => "IPv6 台灣節點的延遲明顯比 IPv4 高",
+            V6Worse::Loss => "IPv6 台灣節點有一半以上連不上",
+        }
+    }
+}
+
+/// IPv6 台灣節點明顯比 IPv4 差嗎（純函式，3.7.0；呼叫端先確認 IPv4 不塞）。有一邊沒量到就是「不知道」，回 None
+pub fn v6_worse_reason(r4: Option<&FamRound>, r6: Option<&FamRound>) -> Option<V6Worse> {
+    let (m4, r6) = (r4?.median_ms?, r6?);
+    if r6.bad >= 2 && r6.bad as f64 / r6.nodes.max(1) as f64 >= V6_BAD_RATE {
+        return Some(V6Worse::Loss);
+    }
+    slower_than(r6.median_ms?, m4).then_some(V6Worse::Slower)
+}
+
 /// 「平常」的延遲：每小時一格（固定大小），記那一小時量到的最低中位數
 #[derive(Debug, Clone, Default)]
 pub struct Usual {
@@ -161,6 +204,12 @@ pub struct ProvWatch {
     pub last4: Option<f64>,
     pub last6: Option<f64>,
     pub at: u64,
+    /// IPv6 明顯比 IPv4 差（3.7.0；已經連續 [`V6_WORSE_ROUNDS`] 輪）
+    pub v6_worse: Option<V6Worse>,
+    /// 從什麼時候開始（Unix 毫秒）
+    pub v6_since: u64,
+    /// 連續幾輪明顯比較差
+    v6_hits: u8,
 }
 
 /// 各家 CDN 的「很塞」狀態（`Line` 裡；重新啟動清空，不存檔）
@@ -214,13 +263,44 @@ impl Watch {
             }
             None => {}
         }
+        // IPv6 比 IPv4 差（3.7.0）：IPv4 自己很塞時不判（那時要照常回 IPv6）
+        let worse = if p.busy.is_none() {
+            v6_worse_reason(r4.as_ref(), r6.as_ref())
+        } else {
+            None
+        };
+        match worse {
+            Some(w) => {
+                p.v6_hits = p.v6_hits.saturating_add(1);
+                if p.v6_hits >= V6_WORSE_ROUNDS {
+                    if p.v6_worse.is_none() {
+                        p.v6_since = now;
+                        info!(
+                            "{label} 的{}（連續 {V6_WORSE_ROUNDS} 輪）：`cdn.v6SlowSkip` 開著時先不回 IPv6",
+                            w.text()
+                        );
+                    }
+                    p.v6_worse = Some(w);
+                }
+            }
+            None => {
+                if p.v6_worse.is_some() {
+                    info!("{label} 的 IPv6 台灣節點沒有明顯比 IPv4 差了，照常回 IPv6");
+                }
+                p.v6_worse = None;
+                p.v6_hits = 0;
+            }
+        }
         p.busy
     }
 
-    /// WAN 變動：線路可能不一樣了，「平常」的延遲重新累積（很塞的狀態留著，下一輪健檢自然更新）
+    /// WAN 變動：線路可能不一樣了，「平常」的延遲重新累積（很塞的狀態留著，下一輪健檢自然更新）。
+    /// 「IPv6 比較差」要重新連續量到才算（3.7.0）
     pub fn wan_changed(&mut self) {
         for p in &mut self.provs {
             p.1.usual = Usual::default();
+            p.1.v6_worse = None;
+            p.1.v6_hits = 0;
         }
     }
 }
@@ -240,6 +320,8 @@ impl Watch {
 pub struct Flags {
     known: AtomicU32,
     busy: AtomicU32,
+    /// IPv6 台灣節點明顯比 IPv4 差（3.7.0）
+    v6_worse: AtomicU32,
 }
 
 fn bit(provider: &str) -> Option<u32> {
@@ -261,12 +343,40 @@ impl Flags {
         self.known.fetch_or(b, Ordering::Release);
     }
 
+    pub fn set_v6_worse(&self, provider: &str, on: bool) {
+        let Some(b) = bit(provider) else { return };
+        if on {
+            self.v6_worse.fetch_or(b, Ordering::Relaxed);
+        } else {
+            self.v6_worse.fetch_and(!b, Ordering::Relaxed);
+        }
+    }
+
+    /// IPv6 台灣節點明顯比 IPv4 差嗎（3.7.0）
+    pub fn v6_worse(&self, provider: &str) -> bool {
+        bit(provider).is_some_and(|b| self.v6_worse.load(Ordering::Relaxed) & b != 0)
+    }
+
+    /// WAN 變動：全部當成沒有比較差，重新量
+    pub fn clear_v6_worse(&self) {
+        self.v6_worse.store(0, Ordering::Relaxed);
+    }
+
     /// （量過了沒，很塞嗎）
     pub fn get(&self, provider: &str) -> (bool, bool) {
         let Some(b) = bit(provider) else { return (false, false) };
         let known = self.known.load(Ordering::Acquire) & b != 0;
         (known, self.busy.load(Ordering::Relaxed) & b != 0)
     }
+}
+
+/// 這筆查詢要照誰的「先不回 IPv6」設定：串接的下游黑潮帶著它自己的設定；`None` = 用這台的
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V6Prefs {
+    /// 積極台灣節點（`cdn.twFirst`，3.5.2）
+    pub tw_first: Option<bool>,
+    /// IPv6 比較慢時先走 IPv4（`cdn.v6SlowSkip`，3.7.0）
+    pub v6_slow: Option<bool>,
 }
 
 /// 這個網域的 IPv4 現在會不會回台灣節點
@@ -442,6 +552,20 @@ impl Cdn {
         let usable4 = st.pools.pool_size(provider, 4);
         let busy = st.line.tw.round(provider, usable4, r4, r6, now_ms());
         self.tw_flags.set(provider, busy.is_some());
+        let worse = st.line.tw.get(provider).is_some_and(|p| p.v6_worse.is_some());
+        self.tw_flags.set_v6_worse(provider, worse);
+    }
+
+    /// 這些 IPv6 都是這家 CDN 自己的位址（節點池的量測才代表得了它們；多家混在一起的不算）
+    pub(crate) fn own_v6(st: &State, provider: &str, ips: impl IntoIterator<Item = IpAddr>) -> bool {
+        let mut any = false;
+        for ip in ips {
+            if st.pools.classify(ip).is_none_or(|c| c.provider != provider) {
+                return false;
+            }
+            any = true;
+        }
+        any
     }
 
     /// `/api/status` 的 `cdn.twFirst`：開了沒、各家 IPv4 台灣節點的「很塞」狀態（背景算好的，這裡只複製）
@@ -459,10 +583,12 @@ impl Cdn {
                     "provider": name, "busy": p.busy.is_some(), "reason": p.busy.map(Busy::code),
                     "text": p.busy.map(Busy::text), "since": p.busy.map(|_| p.since),
                     "v4MedianMs": p.last4, "v6MedianMs": p.last6, "usualMs": p.usual.get(now), "at": p.at,
+                    "v6Worse": p.v6_worse.is_some(), "v6Reason": p.v6_worse.map(V6Worse::code),
+                    "v6Text": p.v6_worse.map(V6Worse::text), "v6Since": p.v6_worse.map(|_| p.v6_since),
                 })
             })
             .collect();
-        json!({ "enabled": self.cfg.tw_first, "ttl": TW_FIRST_TTL, "slowerFuse": fuse, "providers": provs })
+        json!({ "enabled": self.cfg.tw_first, "v6SlowSkip": self.cfg.v6_slow_skip, "ttl": TW_FIRST_TTL, "slowerFuse": fuse, "providers": provs })
     }
 }
 
@@ -541,6 +667,53 @@ mod tests {
     }
 
     #[test]
+    fn v6_worse_rules() {
+        let v4 = r(4, 0, Some(5.0));
+        let w = |r6: FamRound| v6_worse_reason(Some(&v4), Some(&r6));
+        assert_eq!(w(r(4, 0, Some(40.0))), Some(V6Worse::Slower));
+        assert_eq!(w(r(4, 0, Some(20.0))), None, "20 × 0.7 = 14，沒有多 10 毫秒");
+        assert_eq!(w(r(4, 0, Some(3.0))), None);
+        assert_eq!(w(r(4, 1, Some(5.0))), None, "壞一個：節點池自己會排除");
+        assert_eq!(w(r(4, 2, Some(5.0))), Some(V6Worse::Loss));
+        assert_eq!(w(r(3, 3, None)), Some(V6Worse::Loss), "全部連不上");
+        assert_eq!(w(r(1, 1, None)), None, "只有一個節點、壞一次不判");
+        assert_eq!(v6_worse_reason(None, Some(&r(4, 4, None))), None, "IPv4 沒量到：不知道");
+        assert_eq!(v6_worse_reason(Some(&v4), None), None, "IPv6 沒量到：不知道");
+    }
+
+    #[test]
+    fn v6_worse_needs_two_rounds_and_leaves_after_one() {
+        let mut w = Watch::default();
+        let t = 2_000 * HOUR_MS;
+        let v4 = Some(r(4, 0, Some(4.0)));
+        let (slow, fine) = (Some(r(4, 0, Some(60.0))), Some(r(4, 0, Some(4.0))));
+        let worse = |w: &Watch| w.get("cloudflare").unwrap().v6_worse;
+        w.round("cloudflare", 4, v4, slow, t);
+        assert_eq!(worse(&w), None, "一輪還不算");
+        w.round("cloudflare", 4, v4, slow, t + 1);
+        assert_eq!(worse(&w), Some(V6Worse::Slower));
+        assert_eq!(w.get("cloudflare").unwrap().v6_since, t + 1);
+        w.round("cloudflare", 4, v4, fine, t + 2);
+        assert_eq!(worse(&w), None, "一輪不差就恢復");
+        // 中間斷掉要重新算
+        w.round("cloudflare", 4, v4, slow, t + 3);
+        w.round("cloudflare", 4, v4, None, t + 4);
+        w.round("cloudflare", 4, v4, slow, t + 5);
+        assert_eq!(worse(&w), None);
+        w.round("cloudflare", 4, v4, slow, t + 6);
+        assert!(worse(&w).is_some());
+        // IPv4 變塞：馬上照常回 IPv6
+        w.round("cloudflare", 4, Some(r(4, 4, None)), slow, t + 7);
+        assert_eq!(worse(&w), None);
+        // WAN 變動：重新量
+        let mut w = Watch::default();
+        w.round("cloudflare", 4, v4, slow, t);
+        w.round("cloudflare", 4, v4, slow, t + 1);
+        w.wan_changed();
+        assert_eq!(worse(&w), None);
+    }
+
+    #[test]
     fn flags_are_per_provider() {
         let f = Flags::default();
         assert_eq!(f.get("cloudflare"), (false, false), "還沒量過");
@@ -551,5 +724,10 @@ mod tests {
         f.set("cloudflare", false);
         assert_eq!(f.get("cloudflare"), (true, false));
         assert_eq!(f.get("no-such-cdn"), (false, false));
+        f.set_v6_worse("cloudflare", true);
+        assert!(f.v6_worse("cloudflare") && !f.v6_worse("gcore") && !f.v6_worse("no-such-cdn"));
+        assert_eq!(f.get("cloudflare"), (true, false), "跟很塞分開");
+        f.clear_v6_worse();
+        assert!(!f.v6_worse("cloudflare"));
     }
 }

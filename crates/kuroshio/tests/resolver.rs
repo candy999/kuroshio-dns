@@ -1231,14 +1231,14 @@ async fn option_upstream() -> (SocketAddr, Arc<std::sync::Mutex<Vec<(u16, Vec<(u
 /// 下游關掉 CDN 置換時照舊只帶 65431
 #[tokio::test]
 async fn chained_queries_carry_tw_first_setting() {
-    use kuroshio_proto::message::opt_code::{KUROSHIO_NO_CDN, KUROSHIO_TW_FIRST};
+    use kuroshio_proto::message::opt_code::{KUROSHIO_NO_CDN, KUROSHIO_TW_FIRST, KUROSHIO_V6_SLOW};
     for (tw_first, want) in [(true, 1u8), (false, 0u8)] {
         let (chain, seen) = option_upstream().await;
         // 備援（自己的上游的替身）：串接上游正常時不會被問
         let (own, _) = upstream(0, answer).await;
         let c = cfg(
             &[],
-            json!({ "cdn": { "twFirst": tw_first }, "upstream": { "fallback": [format!("udp://{own}")] } }),
+            json!({ "cdn": { "twFirst": tw_first, "v6SlowSkip": !tw_first }, "upstream": { "fallback": [format!("udp://{own}")] } }),
         );
         let r = kuroshio::app::build_resolver(&c).unwrap();
         r.upstreams
@@ -1253,6 +1253,12 @@ async fn chained_queries_carry_tw_first_setting() {
             Some(vec![want]),
             "AAAA 帶下游的設定：{seen:?}"
         );
+        assert_eq!(
+            opt(rtype::AAAA).iter().find(|o| o.0 == KUROSHIO_V6_SLOW).map(|o| o.1.clone()),
+            Some(vec![1 - want]),
+            "「IPv6 比較慢」分開帶（3.7.0）：{seen:?}"
+        );
+        assert!(opt(1).iter().all(|o| o.0 != KUROSHIO_V6_SLOW), "A 不帶：{seen:?}");
         assert!(opt(1).iter().all(|o| o.0 != KUROSHIO_TW_FIRST), "A 不帶：{seen:?}");
         assert!(seen.iter().all(|x| x.1.iter().all(|o| o.0 != KUROSHIO_NO_CDN)));
     }

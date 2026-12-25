@@ -355,6 +355,7 @@
     "spreadPrefixes": true,
     "slowerFallback": true,
     "twFirst": true,
+    "v6SlowSkip": true,
     "dbFile": "./state/cdn-domains.json",
     "maxEntries": 200000,
     "dbDiskBudgetKB": "auto",

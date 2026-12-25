@@ -961,6 +961,7 @@ impl Cdn {
     /// 等下一輪定時健檢自然更新（E3；D3 第 3 輪 D24 撥號後 3.5 分鐘那一輪就是原本排好的）
     pub fn on_wan_changed(&self) {
         self.with_state(|st| st.line.wan_changed());
+        self.tw_flags.clear_v6_worse();
         info!("WAN 變動：這條線到得了哪些台灣機房等下一輪定時健檢重新量（照原本的排程，不提前、不另外探測）；機房切換的連續計數與暫緩清掉");
     }
 

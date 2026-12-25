@@ -1113,6 +1113,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 | `cdn.multiCdn` | 3.5.0：尊重多來源 CDN、第一層 CNAME 變了就失效（預設 `true`；UCI 是 `config cdn` 的 `option multi_cdn '0'`／`'1'`）。關掉＝3.4.x：每個網域只記一家、業者欄位直接改寫 |
 | `cdn.appLayer` | 3.5.0：App 自己選節點的服務（目前 Google、Apple）只辨識、不改寫（預設 `true`；UCI 是 `option app_layer`） |
 | `cdn.twFirst` | 3.5.2：積極台灣節點（預設 `true`；UCI 是 `config cdn` 的 `option tw_first '0'`／`'1'`，OpenWrt、Padavan 一樣，不寫＝開）。CDN 網域的 IPv6 換不到台灣、IPv4 是台灣節點而且不塞時，AAAA 回空答案、HTTPS 記錄拿掉 `ipv6hint`（TTL 最多 60 秒）。狀態：`cdn.stats.aaaaSuppressed`、`aaaaKeptBusy`、`cdn.twFirst`；見下面「積極台灣節點」 |
+| `cdn.v6SlowSkip` | 3.7.0：IPv6 比較慢時先走 IPv4（預設 `true`；UCI 是 `config cdn` 的 `option v6_slow_skip '0'`／`'1'`，不寫＝開）。兩邊都是台灣節點、但這家 CDN 的 IPv6 連續兩輪健檢明顯比 IPv4 差時，先不回 IPv6（做法同 `cdn.twFirst`）。跟 `cdn.twFirst` 是分開的開關；偏好 IPv6 優先的關掉 |
 | `cdn.dbDiskBudgetKB` | 3.5.0：CDN 網域資料在磁碟上的預算。`auto`（預設：狀態目錄所在的檔案系統小於 64 MB 時用總容量的 30%，64 MB 以上或讀不到大小時不限）／數字（KB，下限 512）／`0`（不限）。UCI 是 `config cdn` 的 `option db_disk_budget_kb`。超過時在背景分批淘汰最久沒用的網域（一天內查過的、手動設定策略的不動），不會一次重寫全部分片。狀態：`cdn.dbBudgetKB`、`dbBudgetEntries`、`dbEntries`、`dbDiskKB`（實際）、`dbDiskEstKB`、`prunedForBudget`。3.5.0 F8：`dbDiskKB` 量的是網域分片**實際佔用的磁碟區塊**（Unix 是 `blocks × 512`；`blocks` 是 0 的檔案系統與 Windows 用檔案長度），預算比的就是它；`dbFileKB` 是檔案長度合計（F8 之前 `dbDiskKB` 的量法，小檔多時少算約兩成）；`cdnDirKB` 是整個 `cdn/` 目錄（含節點池、網段掃描等，往下量兩層）實際佔用，只顯示、不算進預算。三個值在每一輪預算時量（不在查詢路徑上）：有預算的機器載入時就量，沒有預算的機器要等第一輪預算（每次登記快照之前）才有值。升級後小 Flash 的網域筆數上限會變低一些，多出來的照既有的方式分批淘汰 |
 | `system.oomScoreAdj` | 預設 -500；設 0 就跟一般程式一樣讓核心挑 |
 | `filter.lists` | 少開幾份訂閱清單（每份的大小在 `filter.sources`） |
@@ -1202,6 +1203,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 - **積極台灣節點**（3.5.2，`cdn.twFirst`）：開了時 `/api/cdn/explain` 多 `twFirst: { decision, text }`。`decision`：`suppress`（IPv6 不是台灣節點、IPv4 是：先不回 AAAA）、`v6-tw`（IPv6 也是台灣節點）、`v6-dropped`（這家沒有台灣 IPv6 節點，`v6Policy` 本來就不回）、`v4-busy`（IPv4 台灣節點很塞，照常回 IPv6）、`unmeasured`（開機後還沒量過）、`v4-trial`（IPv4 還在驗證）、`v4-not-tw`（IPv4 也換不到台灣）、`not-applicable`（這個網域不做 CDN 改寫）、`chained`（串接中由上游判斷）。`suppress`、`v4-busy` 的 `text` 也接在整體的 `text` 後面。Akamai 這類 ECS 型（與最近節點型、只認得 CNAME 的）用台灣 IP 範圍（`tw-ip.json`）判斷實際要回的 IPv4 是不是台灣業者網路裡的節點，`suppress` 的說明寫「IPv4 是台灣業者網路裡的 Akamai 節點」。
   `/api/status` 的 `cdn` 多 `twFirst`：`{ "enabled", "ttl": 60, "slowerFuse", "providers": [{ "provider", "busy", "reason"（`empty`｜`loss`｜`slower-than-v6`｜`slower-than-usual`）, "text", "since", "v4MedianMs", "v6MedianMs", "usualMs", "at" }] }`（每一輪定時健檢結束時更新；`slowerFuse` 是「比原本慢」的保險絲，跳了時所有 CDN 都當成很塞），`cdn.stats` 多 `aaaaSuppressed`（先不回 IPv6 的次數：AAAA 空答案或拿掉 `ipv6hint`）與 `aaaaKeptBusy`（IPv4 很塞或還沒量過、照常回 IPv6 的次數），都是 32 位元、到上限就停。
   串接：下游問上游黑潮的 AAAA／HTTPS 查詢帶私有 EDNS 選項 65432（`KUROSHIO_TW_FIRST`，1 個位元組，1＝開、0＝關），上游照下游的設定判斷；其他 DNS 伺服器會忽略。
+  3.7.0（`cdn.v6SlowSkip`）：`twFirst` 多 `v6SlowSkip`（開了沒）；`providers[]` 多 `v6Worse`、`v6Reason`（`slower-than-v4`｜`loss`）、`v6Text`、`v6Since`；`decision` 多 `v6-slow`（只開這一項時，只有真的先不回才有 `twFirst`）；`cdn.stats` 多 `aaaaSlow`；串接另帶選項 65433（`KUROSHIO_V6_SLOW`，格式同 65432）。
 - **多來源 CDN 的欄位**（3.5.0）：`/api/cdn/domain` 與 `/api/cdn/explain` 多回：
   - `c1`：第一層 CNAME 的鍵（查詢名稱的第一個 CNAME 目標取最後三段，例如 `a1b2.node7.edge.example.net` → `edge.example.net`；最長 64 位元組；沒有 CNAME 就沒有這個欄位）。
   - `multi`：7 天內看過兩家 CDN 輪流回答。

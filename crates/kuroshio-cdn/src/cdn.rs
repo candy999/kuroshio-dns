@@ -134,6 +134,8 @@ pub struct Stats {
     pub aaaa_suppressed: u32,
     /// 同上，但 IPv4 台灣節點很塞（或剛開機還沒量過）、照常回 IPv6 的次數
     pub aaaa_kept_busy: u32,
+    /// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`）：兩邊都是台灣節點、IPv6 明顯比較差，先不回 IPv6 的次數
+    pub aaaa_slow: u32,
 }
 
 /// 網域資料（記憶體＋移出的）超過磁碟預算換算筆數的這麼多倍時，先不收新網域（3.5.1 K4）：淘汰是一輪一輪做的，

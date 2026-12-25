@@ -52,6 +52,8 @@ pub mod tw_first {
     pub const SUPPRESS: &str = "suppress";
     /// IPv6 也是台灣節點：照常回
     pub const V6_TW: &str = "v6-tw";
+    /// 兩邊都是台灣節點，但這家的 IPv6 明顯比 IPv4 差：先不回 AAAA（3.7.0，`cdn.v6SlowSkip`）
+    pub const V6_SLOW: &str = "v6-slow";
     /// 這家沒有台灣 IPv6 節點，照 `cdn.v6Policy`（`drop`）本來就不回這家的 IPv6
     pub const V6_DROPPED: &str = "v6-dropped";
     /// IPv4 台灣節點很塞：照常回 IPv6
@@ -293,13 +295,16 @@ impl Cdn {
             );
         }
         v["steps"] = Value::Array(steps);
-        // 積極台灣節點（3.5.2）：開了才說明 AAAA 會不會先不回
-        if self.cfg.tw_first {
+        // 積極台灣節點（3.5.2）、IPv6 比較慢時先走 IPv4（3.7.0）：開了才說明 AAAA 會不會先不回
+        if self.cfg.tw_first || self.cfg.v6_slow_skip {
             let tf = self.tw_first_explain(&st, e, &provider, decision, ctx, now);
-            if matches!(tf.0, tf::SUPPRESS | tf::V4_BUSY) {
-                v["text"] = json!(format!("{}{}", v["text"].as_str().unwrap_or(""), tf.1));
+            // 只開後者時，只有真的因為它先不回才說明
+            if self.cfg.tw_first || tf.0 == tf::V6_SLOW {
+                if matches!(tf.0, tf::SUPPRESS | tf::V4_BUSY | tf::V6_SLOW) {
+                    v["text"] = json!(format!("{}{}", v["text"].as_str().unwrap_or(""), tf.1));
+                }
+                v["twFirst"] = json!({ "decision": tf.0, "text": tf.1 });
             }
-            v["twFirst"] = json!({ "decision": tf.0, "text": tf.1 });
         }
         // 多來源（3.5.1 M5）：另一家的那一格也說明——查詢路徑依這次回答的業者用那一家的驗證結果
         // （以前只看目前這一格，例如這一格是只辨識的業者，就說「只辨識不改寫」，回答換成另一家時其實會換）
@@ -362,6 +367,26 @@ impl Cdn {
             None => e.ips6.iter().any(|ip| tw6(st, *ip)),
         } || (alias && v6_ok.is_some_and(|v| !Cdn::verified_ips(pools, provider, 6, v, None).is_empty()));
         if v6_tw {
+            if self.cfg.v6_slow_skip
+                && self.tw_flags.v6_worse(provider)
+                && Cdn::own_v6(st, provider, e.ips6.iter().copied())
+                && matches!(self.tw_first_v4(st, e, provider, now), V4::Tw { .. })
+            {
+                let w = st
+                    .line
+                    .tw
+                    .get(provider)
+                    .and_then(|p| p.v6_worse)
+                    .unwrap_or(crate::twfirst::V6Worse::Slower);
+                return (
+                    tf::V6_SLOW,
+                    format!(
+                        "IPv6 比較慢時先走 IPv4：{}，先不回 AAAA，讓裝置走 IPv4 的台灣節點（TTL {} 秒）。",
+                        w.text(),
+                        crate::twfirst::TW_FIRST_TTL
+                    ),
+                );
+            }
             return (tf::V6_TW, format!("{pre}IPv6 也是台灣節點，照常回 AAAA。"));
         }
         // 上游本來就沒有 AAAA（最近的答案沒有 IPv6、也沒有驗證過 IPv6）：回的是上游的空答案，不是這個功能捨棄的

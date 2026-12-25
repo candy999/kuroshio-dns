@@ -126,6 +126,9 @@ pub struct CdnConfig {
     /// （或原本就在台灣）而且不塞時，AAAA 先回空答案、HTTPS 記錄拿掉 `ipv6hint`，讓裝置走 IPv4 的台灣節點。
     /// 關掉（false、UCI 的 "0"）＝3.5.1 的行為。見 `twfirst.rs`
     pub tw_first: bool,
+    /// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`，預設開）：兩邊都是台灣節點，但這家的 IPv6 明顯比 IPv4 差時，
+    /// 一樣先不回 IPv6。偏好 IPv6 優先的人關掉。見 `twfirst.rs`
+    pub v6_slow_skip: bool,
     /// 定時健檢的間隔（分鐘，`cdn.healthIntervalMin`；計時器在主程式）。積極台灣節點用它判斷「很塞」的量測是不是太久沒更新
     pub health_interval_min: u64,
     pub providers: Vec<ProviderCfg>,
@@ -226,6 +229,7 @@ impl CdnConfig {
             spread_prefixes: lite_value(c.get("spreadPrefixes")) != Some(false),
             slower_fallback: lite_value(c.get("slowerFallback")) != Some(false),
             tw_first: lite_value(c.get("twFirst")) != Some(false),
+            v6_slow_skip: lite_value(c.get("v6SlowSkip")) != Some(false),
             health_interval_min: (or(c, "healthIntervalMin", 30.0) as u64).max(1),
             providers,
             ecs: EcsCfg {
@@ -424,6 +428,12 @@ mod tests {
         }
         for v in [json!(false), json!("0"), json!("off")] {
             assert!(!CdnConfig::from_value(&json!({ "cdn": { "twFirst": v } })).tw_first, "{v}");
+        }
+        // 3.7.0 IPv6 比較慢時先走 IPv4：一樣預設開，而且跟積極台灣節點分開
+        assert!(d.v6_slow_skip && CdnConfig::from_value(&json!({ "cdn": {} })).v6_slow_skip);
+        for v in [json!(false), json!("0"), json!("off")] {
+            let c = CdnConfig::from_value(&json!({ "cdn": { "v6SlowSkip": v } }));
+            assert!(!c.v6_slow_skip && c.tw_first, "{v}");
         }
     }
 

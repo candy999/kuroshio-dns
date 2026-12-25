@@ -35,6 +35,9 @@ pub mod opt_code {
     /// 黑潮的私有選項：串接的下游黑潮問 AAAA／HTTPS 時帶著它自己的「積極台灣節點」（`cdn.twFirst`）設定，
     /// 內容 1 個位元組（1 = 開、0 = 關）；上游黑潮照它決定要不要先不回 IPv6（3.5.2）。其他 DNS 伺服器會忽略
     pub const KUROSHIO_TW_FIRST: u16 = 65432;
+    /// 黑潮的私有選項：同上，帶的是「IPv6 比較慢時先走 IPv4」（`cdn.v6SlowSkip`，3.7.0）。
+    /// 另開一個選項：舊版上游把 65432 的內容當成「不是 0 就是開」，不能在裡面加位元
+    pub const KUROSHIO_V6_SLOW: u16 = 65433;
 }
 
 pub const FLAG_QR: u16 = 0x8000;
