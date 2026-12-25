@@ -162,19 +162,37 @@ pub fn gateway_override() -> Option<Option<SocketAddr>> {
     overrides().map(|o| o.gateway)
 }
 
+/// 「檢查中」的記號：同一時間只做一次。放掉時一定清掉。
+///
+/// 記號是整個行程共用的，檢查卻跑在每一輪自己的執行環境裡：檢查到一半重新載入設定，工作會直接被取消，
+/// 不會走到最後面。3.6.9 以前記號就留在「檢查中」，之後每一次都略過，直到整個重新啟動
+struct Running(());
+
+impl Running {
+    fn claim() -> Option<Running> {
+        (!RUNNING.swap(true, Ordering::SeqCst)).then_some(Running(()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// 做一次檢查並套用；跟上一次不同時記一行
 pub async fn run_once() -> Option<Report> {
     let s = settings();
     if !s.enabled {
         return None;
     }
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    let Some(running) = Running::claim() else {
         return path::current();
-    }
+    };
     let before = path::current().map(|r| path::summary(&r));
     let r = path::check(&targets()).await;
     path::apply(&r, s.policy == "ignore");
-    RUNNING.store(false, Ordering::SeqCst);
+    drop(running);
     let now = path::summary(&r);
     if before.as_deref() != Some(now.as_str()) {
         info!("路徑檢查：{now}");
@@ -251,4 +269,24 @@ fn chain_filter(mut w: Vec<String>) -> Vec<String> {
         w.retain(|x| !is_intercept_warning(x));
     }
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 3.6.10：檢查到一半工作被取消（重新載入設定），記號要清掉，之後照常檢查
+    #[tokio::test]
+    async fn cancelled_check_does_not_block_later_ones() {
+        let job = tokio::spawn(async {
+            let _running = Running::claim().unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(Running::claim().is_none(), "檢查中：同一時間只做一次");
+        job.abort();
+        let _ = job.await;
+        assert!(Running::claim().is_some(), "取消之後可以再檢查");
+        assert!(Running::claim().is_some(), "做完也會清掉");
+    }
 }

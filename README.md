@@ -149,7 +149,13 @@ docker compose up -d
 |---|---|---|---|
 | 記憶體 | 128 MB | 256 MB | 512 MB 以上 |
 | Flash | 16 MB（安裝後剩 4 MB 以上） | 32 MB 以上或 NAND | 128 MB 以上，或外接儲存 |
-| CPU | MIPS 24Kc 單核 ~575 MHz | 雙核（MT7621、Cortex-A53） | ARMv8 四核、x86 |
+| CPU | MIPS 24Kc 單核 ~575 MHz（MT7620A 實測可用） | 雙核（MT7621、Cortex-A53） | ARMv8 四核、x86 |
+
+**最低規格實測**（3.6.9）：小米路由器 Mini（MT7620A 單核 620 MHz、128 MB，padavan-tw）刻意把可用記憶體壓到剩 8～10 MB、同時大量查詢，跑 3 輪：
+
+- 黑潮只用 16～22 MB，沒有重啟、沒有被系統關掉；已查過的網域每秒約 1,000 筆以上。
+- 沒查過的網域一般約 0.2 秒；記憶體那麼緊時，最慢的 5% 有時要 1～2 秒。
+- 還沒測過：這台自己當主路由器、Wi-Fi 滿載、累積好幾天資料。
 
 支援 64 / 32 位元 ARM、MIPS（大小端序）、x86_64 與 Windows。該買哪一台、手邊的機器能不能用，見[選硬體](docs/hardware.md)；記憶體怎麼用見[用量估算](docs/guide/memory-and-reliability.md#用量估算)。
 
