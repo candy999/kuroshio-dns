@@ -2818,6 +2818,14 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         // 磁碟上的狀態剛合併過匯入的備份：上一輪交出的 CDN 網域資料庫是合併之前的，不沿用、改從磁碟讀（3.6.0 F2）
         drop_cdn_handoff();
     }
+    // 上一次被強制結束留下的暫存檔（3.6.10）：整個行程只清一次。重新載入時不清，上一輪可能還有沒寫完的
+    static TMP_CLEANED: std::sync::Once = std::sync::Once::new();
+    TMP_CLEANED.call_once(|| {
+        let (n, bytes) = crate::space::clean_stale_tmp(&persist_dir(cfg));
+        if n > 0 {
+            info!("清掉上一次沒寫完的暫存檔 {n} 個（{} KB）", bytes.div_ceil(1024));
+        }
+    });
     let persister = Arc::new(Mutex::new(new_persister(cfg)));
     {
         let p = persister.lock().unwrap();

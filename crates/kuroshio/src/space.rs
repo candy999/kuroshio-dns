@@ -164,6 +164,26 @@ pub fn register(path: PathBuf, tier: Tier) {
     }
 }
 
+/// 清掉上一次被強制結束時留下的暫存檔（3.6.10）；回傳刪了幾個、共幾 bytes。
+///
+/// 只能在行程剛啟動、還沒有開始寫快照時呼叫。暫存檔還沒改名、從來不會被讀回來，刪掉不會少資料；
+/// 不刪也會在下次寫同一份時蓋掉，只是先佔著 Flash。
+/// 檔名帶行程編號的（`x.json.1234.tmp`）不碰：可能是同時在跑的指令（例如手動評測）正在寫的
+pub fn clean_stale_tmp(dir: &Path) -> (usize, u64) {
+    let (mut n, mut bytes) = (0, 0);
+    for c in candidates_in(dir, &[]) {
+        let Some(base) = c.rel.strip_suffix(".tmp") else { continue };
+        let by_pid = base
+            .rsplit_once('.')
+            .is_some_and(|(_, x)| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()));
+        if !by_pid && std::fs::remove_file(&c.path).is_ok() {
+            n += 1;
+            bytes += c.size;
+        }
+    }
+    (n, bytes)
+}
+
 /// 列出狀態目錄（最多往下 4 層）與外部登記的檔案裡可以刪的（日誌、可重建），依刪除順序排好：
 /// 先日誌、再可重建；同一級裡舊的先刪，一樣舊的大的先刪
 pub fn candidates(dir: &Path, extra: &[(PathBuf, Tier)]) -> Vec<Candidate> {
@@ -259,6 +279,28 @@ pub fn free_up(list: Vec<Candidate>, mut enough: impl FnMut(u64) -> bool) -> (Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.6.10：啟動時清掉強制結束留下的暫存檔；正式的檔、帶行程編號的不碰
+    #[test]
+    fn stale_tmp_cleaned_at_start() {
+        let dir = std::env::temp_dir().join(format!("kuroshio-stale-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cdn/domains")).unwrap();
+        let w = |n: &str| std::fs::write(dir.join(n), b"1234").unwrap();
+        let keep = ["cdn/domains/256-000.json.zst", "stats.json", "benchmark-learn.json.1234.tmp"];
+        let gone = [
+            "cdn/domains/256-000.json.zst.tmp",
+            "cdn/domains/256-001.json.zst.tmp",
+            "stats.json.tmp",
+        ];
+        keep.iter().chain(&gone).for_each(|n| w(n));
+        assert_eq!(clean_stale_tmp(&dir), (3, 12));
+        assert!(keep.iter().all(|n| dir.join(n).exists()), "正式的檔、別的指令正在寫的不碰");
+        assert!(gone.iter().all(|n| !dir.join(n).exists()));
+        assert_eq!(clean_stale_tmp(&dir), (0, 0));
+        assert_eq!(clean_stale_tmp(&dir.join("沒有這個目錄")), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tiers() {
