@@ -337,5 +337,19 @@
     {"name":"完成","args":[{"state":"done","domain":"example.dedyn.io","email":"user@example.com","tries":5,"error":null,"doneAt":1794450123000},null,1794450123000],"expect":{"state":"done","domain":"example.dedyn.io","title":"註冊完成：example.dedyn.io","lines":["按「套用」：DNS 業者改成 deSEC，記錄名稱、綁定網域改成這個名稱，token 填進設定並儲存。","拿到 token 的時間：2026-11-12 10:22"],"error":null,"reasons":[],"checkWaitSec":0,"terms":"https://desec.io/terms"}},
     {"name":"放棄：原因逐條","args":[{"state":"failed","domain":"example.dedyn.io","email":"user@example.com","tries":90,"error":"13 小時內沒有完成信箱驗證","reasons":["沒有點驗證連結","這個 email 已經註冊過 deSEC","<img src=x>"]},null,1794450123000],"expect":{"state":"failed","domain":"example.dedyn.io","title":"沒有完成 example.dedyn.io 的註冊","lines":[],"error":"13 小時內沒有完成信箱驗證","reasons":["沒有點驗證連結","這個 email 已經註冊過 deSEC","<img src=x>"],"checkWaitSec":0,"terms":"https://desec.io/terms"}},
     {"name":"翻譯函式","args":[{"state":"done","domain":"example.dedyn.io"},"bracket",1794450123000],"expect":{"state":"done","domain":"example.dedyn.io","title":"[註冊完成：example.dedyn.io]","lines":["[按「套用」：DNS 業者改成 deSEC，記錄名稱、綁定網域改成這個名稱，token 填進設定並儲存。]"],"error":null,"reasons":[],"checkWaitSec":0,"terms":"https://desec.io/terms"}}
+  ],
+  "qlogHash": [
+    {"name": "只有結果", "args": [{"result": "blocked"}], "expect": "result=blocked"},
+    {"name": "網域與結果", "args": [{"result": "blocked", "name": "ads.example.com"}], "expect": "result=blocked&name=ads.example.com"},
+    {"name": "IPv6 來源", "args": [{"client": "2001:db8::5"}], "expect": "client=2001%3Adb8%3A%3A5"},
+    {"name": "空的", "args": [null], "expect": ""}
+  ],
+  "qlogFromHash": [
+    {"name": "設定頁", "args": ["#log?result=blocked&name=ads.example.com"], "expect": {"result": "blocked", "name": "ads.example.com", "client": ""}},
+    {"name": "LuCI（只有參數）", "args": ["#client=2001%3Adb8%3A%3A5"], "expect": {"result": "", "name": "", "client": "2001:db8::5"}},
+    {"name": "沒有參數", "args": ["#log"], "expect": null},
+    {"name": "空的", "args": [""], "expect": null},
+    {"name": "不認得的結果、欄位丟掉", "args": ["#log?result=x&foo=1"], "expect": null},
+    {"name": "編碼壞掉的丟掉，其他照用", "args": ["#log?name=%E0%A4%A&result=fail"], "expect": {"result": "fail", "name": "", "client": ""}}
   ]
 }

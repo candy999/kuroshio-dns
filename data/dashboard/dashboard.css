@@ -208,3 +208,8 @@
 /* 「其他」（量太小合併）與「沒辨識出來」：灰色、斜體，跟一般的 CDN 分開 */
 .kd .rank-row.other .name, .kd .cross .pair.other .lbl, .kd .cross .pair.unknown .lbl, .kd .gauge.other .name, .kd .gauge.unknown .name { color: var(--text-2); font-style: italic; font-weight: 500; }
 .kd .stack-legend small { display: block; font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+/* 點下去看查詢紀錄（3.7.0；只有設定頁與 LuCI） */
+.kd .kd-log { cursor: pointer; }
+.kd .kd-log:hover, .kd .kd-log:hover .v, .kd .kd-log:hover .name { text-decoration: underline; text-underline-offset: 3px; }
+.kd .kd-log:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; border-radius: 6px; }

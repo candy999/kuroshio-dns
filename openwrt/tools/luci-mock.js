@@ -95,7 +95,7 @@ const DDNS = () => (uci.kuroshio.ddns.enabled === '1' ? { enabled: true, provide
 // luci-e2e.js 檢查頁面上看得到原文字、而且沒有被當成 HTML 執行（window.__xss 沒有被設）
 const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
 const STATUS = {
-    version: '3.7.0', stats: { uptimeSec: 3700, today: { date: '2026-11-11', query: 1234, hit: 900, hitRate: 72.9, blocked: 50, blockedAds: 40, blockedTelemetry: 8, blockedMalware: 2, route: {}, latency: { hit: { p50: 1, p95: 2 }, miss: { p50: 20, p95: 80 } } } },
+    version: '3.7.0', stats: { uptimeSec: 3700, today: { date: '2026-11-11', query: 1234, hit: 900, hitRate: 72.9, servfail: 3, blocked: 50, blockedAds: 40, blockedTelemetry: 8, blockedMalware: 2, route: {}, latency: { hit: { p50: 1, p95: 2 }, miss: { p50: 20, p95: 80 } } } },
     cacheEntries: 800, cacheBytes: 300000,
     prefetch: { enabled: true, used: 30, unused: 10, usefulPct: 75 },
     warmup: { state: 'running', total: 300, done: 120, stored: 110, failed: 2, retried: 5, perSec: 7.5, maxPerSec: 20, startsInSec: 0, why: null,

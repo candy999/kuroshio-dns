@@ -195,6 +195,31 @@ pub fn v6_refused(v4: Option<&crate::db::Verdict>, v6: Option<&crate::db::Verdic
     matches!(status(v6), Some(403 | 451)) && matches!(status(v4), Some(200..=399))
 }
 
+/// 驗證紀錄裡的 403／451 是什麼意思（一句話，3.7.0）：`verdict: ok` 配 `status: 403` 很容易看成「IPv6 壞了」。
+/// 驗證看的是節點對不對（換之前、換之後回得一樣），不是網頁開不開得了。沒有這種狀態碼就是 `None`
+pub fn refused_note(v4: Option<&crate::db::Verdict>, v6: Option<&crate::db::Verdict>, now: u64) -> Option<String> {
+    let code = |v: Option<&crate::db::Verdict>| match v.filter(|v| v.is("ok"))?.status {
+        crate::util::Num::V(s) if s == 403.0 || s == 451.0 => Some(s as u32),
+        _ => None,
+    };
+    if v6_refused(v4, v6, now) {
+        let c = code(v6).unwrap_or(403);
+        return Some(format!(
+            "黑潮檢查節點時，這個網站用 IPv6 回 {c}、IPv4 正常：多半是網站不讓 IPv6 進來。「IPv6 比較慢時先走 IPv4」開著時會先不回 IPv6。"
+        ));
+    }
+    let (four, six) = (code(v4), code(v6));
+    let (c, side) = match (four, six) {
+        (Some(c), Some(_)) => (c, "IPv4、IPv6 都"),
+        (Some(c), None) => (c, "IPv4 "),
+        (None, Some(c)) => (c, "IPv6 "),
+        (None, None) => return None,
+    };
+    Some(format!(
+        "黑潮檢查節點時，{side}收到網站回的 {c}：連得到、節點也對，是網站擋下自動檢查（例如要瀏覽器才過得了的檢查頁），不代表用瀏覽器開不了。"
+    ))
+}
+
 /// 從回應拿掉 IPv6：AAAA 查詢拿掉 AAAA（CNAME 留著，就是 NODATA）、HTTPS 記錄拿掉 `ipv6hint`。回傳有沒有拿掉東西
 pub fn strip_v6(msg: &mut Message, qtype: u16) -> bool {
     if qtype == rtype::AAAA {
@@ -721,6 +746,25 @@ mod tests {
         assert_eq!(w.round("cloudflare", 0, None, None, t + 4), Some(Busy::Empty));
         assert_eq!(w.get("cloudflare").unwrap().since, t + 4);
         assert!(w.get("gcore").is_none());
+    }
+
+    #[test]
+    fn refused_note_explains_403() {
+        use crate::db::Verdict;
+        let v = |verdict: &str, status: f64| Verdict {
+            verdict: Some(verdict.into()),
+            status: crate::util::Num::V(status),
+            until: Some(1_000),
+            ..Default::default()
+        };
+        let note = |a: Option<&Verdict>, b: Option<&Verdict>| refused_note(a, b, 1);
+        let (ok, no) = (v("ok", 200.0), v("ok", 403.0));
+        assert!(note(Some(&ok), Some(&no)).unwrap().contains("IPv4 正常"));
+        assert!(note(Some(&no), Some(&no)).unwrap().contains("IPv4、IPv6 都收到網站回的 403"));
+        assert!(note(None, Some(&no)).unwrap().contains("IPv6 收到"));
+        assert_eq!(note(Some(&ok), Some(&ok)), None);
+        assert_eq!(note(None, Some(&v("fail", 403.0))), None, "節點驗證失敗的原因另外寫在 reason");
+        assert_eq!(note(None, None), None);
     }
 
     #[test]

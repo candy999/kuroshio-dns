@@ -61,7 +61,7 @@ function memSizes(z) {
 	return out.join(' · ');
 }
 
-var tile = function(label, value, sub) { return common.tile(label, value, sub); };
+var tile = function(label, value, sub, f) { return common.tile(label, value, sub, f); };
 // 外來的字串（核心 API 的提醒、路徑檢查的版本文字、上游名稱…）一律當純文字（見 kuroshio/ui.js 的說明）
 var T = common.T;
 
@@ -143,9 +143,10 @@ return view.extend({
 		var tiles = common.section(_('今天'), [
 			common.tiles([
 				tile(_('查詢'), fmtNum(q), _('快取命中 ') + pct(d.hit || 0, q)),
-				tile(_('攔截'), fmtNum(d.blocked), _('廣告 %s · 遙測 %s · 惡意 %s').format(fmtNum(d.blockedAds), fmtNum(d.blockedTelemetry), fmtNum(d.blockedMalware))),
+				tile(_('攔截'), fmtNum(d.blocked), _('廣告 %s · 遙測 %s · 惡意 %s').format(fmtNum(d.blockedAds), fmtNum(d.blockedTelemetry), fmtNum(d.blockedMalware)), { result: 'blocked' }),
+				tile(_('解析失敗'), fmtNum(d.servfail), _('回 SERVFAIL 的次數'), { result: 'fail' }),
 				tile(_('拉回台灣'), fmtNum(routeAcc), _('CDN 連線的 ') + pct(routeAcc, routeN)),
-				tile(_('CDN 置換'), fmtNum(cdn.rewrites), _('ECS %s · 跨 CDN %s').format(fmtNum(cdn.ecsRewrites), fmtNum(cdn.crossRewrites))),
+				tile(_('CDN 置換'), fmtNum(cdn.rewrites), _('ECS %s · 跨 CDN %s').format(fmtNum(cdn.ecsRewrites), fmtNum(cdn.crossRewrites)), { result: 'swap' }),
 				tile(_('快取筆數'), fmtNum(api.cacheEntries), _('CDN 網域庫 ') + fmtNum(api.cdn && api.cdn.domains)),
 				tile(_('過濾規則'), fmtNum(api.filter && (api.filter.lists + api.filter.custom)), _('自訂 ') + fmtNum(api.filter && api.filter.custom))
 			])

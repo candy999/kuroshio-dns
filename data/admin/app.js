@@ -441,7 +441,8 @@
 	// ---------------------------------------------------------------- 分頁
 	var TABS = ['status', 'dashboard', 'settings', 'tools', 'log', 'about'];
 	function route() {
-		var t = location.hash.replace('#', '');
+		// #log?result=blocked&name=…：儀表板、狀態的數字點下去帶過來的篩選（3.7.0）
+		var t = location.hash.replace('#', '').replace(/\?.*$/, '');
 		if (TABS.indexOf(t) < 0) t = 'status';
 		S.tab = t;
 		document.querySelectorAll('#tabs a').forEach(function (a) {
@@ -453,7 +454,7 @@
 		if (t === 'settings') renderSettings();
 		noticeVisibility();
 		if (t === 'tools') renderTools();
-		if (t === 'log') { refreshLog(); refreshQlog(); }
+		if (t === 'log') { qlogApplyHash(); refreshLog(); refreshQlog(); }
 		if (t === 'about') renderAbout();
 	}
 
@@ -581,6 +582,7 @@
 			toolbar: true,
 			domainsMode: 'server',
 			showErrors: true,
+			onLog: openQlog,
 			refreshMs: 15000
 		});
 	}
@@ -589,8 +591,10 @@
 	var ROLE = { pinned: '固定', auto: '自動', fallback: '備援', chain: '串接' };
 	var statusBusy = false;
 
-	function tile(k, v, s) {
-		return el('div', { class: 'tile' }, [el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }), s ? el('div', { class: 's', text: s }) : null]);
+	/** `f`：點下去看查詢紀錄的篩選條件（3.7.0；沒給就是一般的卡片） */
+	function tile(k, v, s, f) {
+		var h = f && core.qlogHash ? '#log?' + core.qlogHash(f) : '';
+		return el(h ? 'a' : 'div', h ? { class: 'tile tile-log', href: h, title: '點一下看查詢紀錄' } : { class: 'tile' }, [el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }), s ? el('div', { class: 's', text: s }) : null]);
 	}
 	function badge(text, kind) { return el('span', { class: 'badge ' + (kind || ''), text: text }); }
 	function tableRows(tbody, rows, cols) {
@@ -694,10 +698,11 @@
 			tile('已執行', fmtUptime(st.stats && st.stats.uptimeSec), '今天：' + (d.date || '-')),
 			tile('今天查詢', fmtNum(d.query), ['快取命中率 ' + (d.hitRate != null ? d.hitRate + '%' : '-'),
 				typeof core.prefetchText === 'function' ? core.prefetchText(st.prefetch) : null].filter(Boolean).join(' · ')),
-			tile('攔截', fmtNum(d.blocked), '廣告 ' + fmtNum(d.blockedAds) + ' · 遙測 ' + fmtNum(d.blockedTelemetry) + ' · 惡意 ' + fmtNum(d.blockedMalware)),
+			tile('攔截', fmtNum(d.blocked), '廣告 ' + fmtNum(d.blockedAds) + ' · 遙測 ' + fmtNum(d.blockedTelemetry) + ' · 惡意 ' + fmtNum(d.blockedMalware), { result: 'blocked' }),
+			tile('解析失敗', fmtNum(d.servfail), '回 SERVFAIL 的次數', { result: 'fail' }),
 			tile('回應時間 p50 / p95', ms(lat.hit), '問上游 ' + ms(lat.miss)),
 			tile('拉回台灣', fmtNum(routeAcc), 'CDN 連線的 ' + pct(routeAcc, routeN)),
-			tile('CDN 台灣節點', fmtNum(d.cdnServed), '置換 ' + fmtNum(d.cdnRewrite) + ' · ECS ' + fmtNum(d.ecsRewrite) + ' · 跨 CDN ' + fmtNum(d.crossRewrite)),
+			tile('CDN 台灣節點', fmtNum(d.cdnServed), '置換 ' + fmtNum(d.cdnRewrite) + ' · ECS ' + fmtNum(d.ecsRewrite) + ' · 跨 CDN ' + fmtNum(d.crossRewrite), { result: 'swap' }),
 			tile('快取筆數', fmtNum(st.cacheEntries), '約 ' + fmtBytes(st.cacheBytes)),
 			tile('過濾規則', f ? fmtNum((f.lists || 0) + (f.custom || 0)) : '未啟用', f ? '自訂 ' + fmtNum(f.custom) + (f.domains != null ? ' · ' + fmtNum(f.domains) + ' 個網域' : '') : ''),
 			st.access ? tile('連線來源', ACCESS_MODE[st.access.mode] || st.access.mode || '-',
@@ -2902,7 +2907,19 @@
 	}
 	var QLOG_RESULT = { hit: '快取', miss: '上游', blocked: '擋掉', stale: '過期資料', rewrite: '自訂對應' };
 	var QLOG_TYPE = { 1: 'A', 5: 'CNAME', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS' };
-	var qlogBusy = false, qlogLast = null, qlogMarks = [];
+	var qlogBusy = false, qlogAgain = false, qlogLast = null, qlogMarks = [];
+	/** 開查詢紀錄，帶篩選條件（儀表板的數字點下去；3.7.0） */
+	function openQlog(f) { location.hash = '#log?' + core.qlogHash(f); }
+	/** 網址帶了篩選條件：填進畫面，其他條件清掉，捲到查詢紀錄 */
+	function qlogApplyHash() {
+		var f = core.qlogFromHash && core.qlogFromHash(location.hash);
+		if (!f) return;
+		$('qlog-result').value = f.result;
+		$('qlog-name').value = f.name;
+		$('qlog-client').value = f.client;
+		['qlog-since', 'qlog-until', 'qlog-mark'].forEach(function (id) { $(id).value = ''; });
+		setTimeout(function () { $('qlog').scrollIntoView(); }, 0);
+	}
 	function p2(n) { return (n < 10 ? '0' : '') + n; }
 	function toLocalInput(ms) {
 		if (!ms) return '';
@@ -2952,11 +2969,13 @@
 		return t;
 	}
 	function refreshQlog() {
-		if (qlogBusy) return;
+		if (qlogBusy) { qlogAgain = true; return; }
 		qlogBusy = true;
 		var x = qlogQuery(200);
 		Promise.all([api(x.path), api('/api/querylog/marks'), api('/api/debug/keys')]).then(function (rs) {
 			qlogBusy = false;
+			// 等的時候條件又改了：用新的條件再查一次
+			if (qlogAgain) { qlogAgain = false; return refreshQlog(); }
 			var r = rs[0];
 			if (r.status === 401) return;
 			renderMarks(rs[1]);

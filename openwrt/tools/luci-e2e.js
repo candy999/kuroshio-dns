@@ -226,6 +226,17 @@ const XSS_TEXT = '<img src=x onerror=';
             await page.waitForFunction(() => [].some.call(document.querySelectorAll('.alert-message'), x => x.innerText.includes('過濾清單沒有變化')), null, { timeout: 8000 })
                 .then(() => ok('狀態頁：更新過濾清單等背景結束、照結果顯示（沒有變化）'), () => bad('狀態頁：更新過濾清單沒有等背景結果'));
         }
+        // 3.7.0：狀態頁的數字點下去，日誌頁的查詢紀錄帶好篩選（真的容器核心沒跑，沒有這些數字）
+        if (MOCK && NAME === 'kuroshio' && p === 'status') {
+            const href = await page.getAttribute('#view a.kuroshio-tile:has-text("解析失敗")', 'href').catch(() => null);
+            /\/log#result=fail$/.test(href || '') ? ok('狀態頁：「解析失敗」連到篩選好的查詢紀錄') : bad('狀態頁：「解析失敗」沒有連結', String(href));
+        }
+        if (NAME === 'kuroshio' && p === 'log') {
+            await page.evaluate(() => { window.location.hash = '#result=blocked&name=ads.example.com'; });
+            await page.waitForTimeout(500);
+            const got = await page.evaluate(() => [document.querySelector('#view input[placeholder^="網域（包含"]').value, [].some.call(document.querySelectorAll('#view select'), s => s.value === 'blocked')]);
+            got[0] === 'ads.example.com' && got[1] ? ok('日誌頁：網址帶的篩選條件填進畫面') : bad('日誌頁：網址帶的篩選條件沒有用', JSON.stringify(got));
+        }
         // 3.6.8：日誌頁有查詢紀錄（時間區間、一鍵複製）、「出問題了」標記、帶金鑰的除錯網址
         if (NAME === 'kuroshio' && p === 'log') {
             /查詢紀錄/.test(text) && /出問題了/.test(text) && /帶金鑰的除錯網址/.test(text) && /複製這個區間的全部/.test(text)

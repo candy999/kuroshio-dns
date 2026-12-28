@@ -410,8 +410,10 @@ return baseclass.extend({
 	},
 
 	/** 數字卡片：label 標題、value 數字（數字與單位不會被拆開）、sub 小字說明 */
-	tile: function(label, value, sub) {
-		return E('div', { 'class': 'kuroshio-tile' }, [
+	/** `f`：點下去看查詢紀錄的篩選條件（3.7.0；沒給就是一般的卡片） */
+	tile: function(label, value, sub, f) {
+		var href = f ? this.qlogUrl(f) : '';
+		return E(href ? 'a' : 'div', href ? { 'class': 'kuroshio-tile', 'href': href, 'title': _('點一下看查詢紀錄'), 'style': 'color:inherit' } : { 'class': 'kuroshio-tile' }, [
 			T('div', { 'class': 'kuroshio-tile-l' }, label),
 			E('div', { 'class': 'kuroshio-tile-v' }, keepNumbers(value == null ? '-' : value)),
 			sub ? E('div', { 'class': 'kuroshio-tile-s' }, keepNumbers(sub)) : ''
@@ -519,6 +521,10 @@ return baseclass.extend({
 		a.click();
 		window.setTimeout(function() { URL.revokeObjectURL(a.href); document.body.removeChild(a); }, 1000);
 	},
+
+	/** 日誌頁的查詢紀錄，帶篩選條件（ui-core.js 的 qlogHash；3.7.0）；共用邏輯沒載入時回 '' */
+	qlogUrl: function(f) { var c = core(); return c && c.qlogHash ? L.url('admin/services/kuroshio/log') + '#' + c.qlogHash(f) : ''; },
+	qlogFromHash: function(h) { var c = core(); return c && c.qlogFromHash ? c.qlogFromHash(h) : null; },
 
 	/** 查詢紀錄的 CDN 換節點依據（ui-core.js 的 qlogCheck，3.6.9） */
 	qlogCheck: function(code) { var c = core(); return c && c.qlogCheck ? c.qlogCheck(code) : String(code || ''); },

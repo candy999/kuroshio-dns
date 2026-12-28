@@ -220,6 +220,17 @@ return view.extend({
 		var refresh = function() { return Promise.all([loadMarks(), loadKeys()]).then(loadQ); };
 		var quick = function(min) { return function() { qMark.value = ''; qSince.value = min ? toInput(Date.now() - min * 60000) : ''; qUntil.value = ''; return loadQ(); }; };
 		[qResult, qMark, qSince, qUntil].forEach(function(x) { x.addEventListener('change', loadQ); });
+		// 儀表板、狀態頁的數字點下去帶過來的篩選（3.7.0）：其他條件清掉，捲到查詢紀錄
+		var applyHash = function() {
+			var f = common.qlogFromHash(window.location.hash);
+			if (!f) return false;
+			qResult.value = f.result; qName.value = f.name; qClient.value = f.client;
+			qSince.value = qUntil.value = qMark.value = '';
+			window.setTimeout(function() { if (qState.isConnected) qState.parentNode.scrollIntoView(); }, 200);
+			return true;
+		};
+		applyHash();
+		window.addEventListener('hashchange', function() { if (qState.isConnected && applyHash()) loadQ(); });
 		refresh();
 		poll.add(function() { return L.resolveDefault(callLog(300), []).then(show); }, 5);
 		return E([], [

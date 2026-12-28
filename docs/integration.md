@@ -602,7 +602,7 @@ LuCI 與 Windows / Linux 設定頁的狀態頁有「串接」區塊：下游角�
 
 `/api/status` 的 `stats.today` 多 `backfill`（補問次數）與 `backfillMismatch`（抽樣比對不一致的次數）。3.4.2 起另有 `chainBypass`：串接中上游黑潮擋掉、這台自己的過濾沒擋，改用自己的加密上游解析的次數（快取命中不算；自己的上游也沒有答案、照上游擋的也不算）。3.4.3 起另有 `chainRetry`：上游黑潮解析不到（SERVFAIL）、改用自己的加密上游解析到的次數。`memory.pressure`（3.4.3）：當下的記憶體量測（`normal`／`low`／`critical`）；`memory.state` 放鬆前要穩定幾分鐘，兩者會差幾分鐘。
 
-3.5.0：`/api/status` 的 `cdn` 在 CDN 關掉時是 `{"enabled": false}`（以前是 `null`，看不出是關掉還是讀不到）。`/api/status` 多 `perf`（效能計數器，找出沒有 AES 指令的機器把 CPU 花在哪裡）：`perf.tls.dot`／`perf.tls.doh` 各有 `full`（完整握手）、`resumed`（續用 session）、`aes`／`chacha`（協商到的密碼套件）、`fail`（連線或握手失敗）；`perf.tls.quic` 有 `new`（新建的連線數；QUIC 連線每 10 秒送 keep-alive、會一直重複使用，所以前後相減常常是 0）、`fail`、`open`（目前開著的連線數，3.5.0 F4）；`perf.fanout` 是每次詢問送出 1、2、3、4 個以上上游查詢的次數（一筆查詢可能詢問兩次：先問主要的，再問備援），`perf.backfillQueries` 是背景補問送出的上游查詢數。都是啟動以來的累計，32 位元，溢位就從 0 重來。`/api/status?lite=1` 不回 `perf`（3.5.0 起；見「觀測與線路感知」）。`/api/trace` 的 `upstreams[]` 多 `viaInterceptor`：一般 DNS 被路上的攔截者（路由器）接走時是 `true`，並附一句 `note`，表示回答的其實是攔截者、不是那個位址。
+3.5.0：`/api/status` 的 `cdn` 在 CDN 關掉時是 `{"enabled": false}`（以前是 `null`，看不出是關掉還是讀不到）。`/api/status` 多 `perf`（效能計數器，找出沒有 AES 指令的機器把 CPU 花在哪裡）：`perf.tls.dot`／`perf.tls.doh` 各有 `full`（完整握手）、`resumed`（續用 session）、`aes`／`chacha`（協商到的密碼套件）、`fail`（連線或握手失敗）；`perf.tls.quic` 有 `new`（新建的連線數；QUIC 連線每 10 秒送 keep-alive、會一直重複使用，所以前後相減常常是 0）、`fail`、`open`（目前開著的連線數，3.5.0 F4）；`perf.fanout` 是每次詢問送出 1、2、3、4 個以上上游查詢的次數（一筆查詢可能詢問兩次：先問主要的，再問備援），`perf.backfillQueries` 是背景補問送出的上游查詢數。都是啟動以來的累計，32 位元，溢位就從 0 重來。`/api/status?lite=1` 不回 `perf`（3.5.0 起；見「觀測與線路感知」）。`/api/trace` 的 `upstreams[]` 多 `viaInterceptor`：一般 DNS 被路上的攔截者（路由器）接走時是 `true`，並附一句 `note`，表示回答的其實是攔截者、不是那個位址。3.7.0：`cdnDb` 可能多一句 `note`，說明網站回 403／451 是什麼意思（`/api/cdn/domain` 也有）。
 
 3.5.1：`/api/status` 的 `perf` 多 `jobTimeouts`（往上游問的工作超過 12 秒被放棄的次數）、`rankSkipped`（查詢路徑因為測速名額用完而沒有排序 IP 的次數），
 以及 `perf.server`（加密 DNS 伺服器的過載保護，見[規格 01 第 1.1.2 節](spec/01-protocols.md#112-過載保護連線與請求的上限351)）：
@@ -839,6 +839,10 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 - `sites`：有原本或台灣結果的網域數；`orig.ok`／`fail`：原本的 IP 探測成功／失敗；`orig.abroad`：原本在國外機房；`tw.ok`／`fail`：台灣節點驗證通過／沒通過；`tw.slower`：台灣節點能用但實測比原本慢、暫時用原本的答案（E7）；`medianMs` 只算成功的。
 - `both`：兩邊都量到延遲的；`twFaster`／`twSlower`：其中台灣比較快／慢的；`medianSavedMs`：原本 − 台灣的中位數（負的 = 台灣比較慢；以前的 `acceleration.medianSavedMs` 只收台灣比較快的，照舊不變）。
 - `paths`、`stale`、`history` 是營運狀態，**公開頁（`/api/public/stats`）不帶**。
+
+### 數字點下去看查詢紀錄（3.7.0）
+
+共用儀表板 `KuroshioDashboard.mount()` 多一個可省略的選項 `onLog(f)`：給了，數字才可以點，`f` 是 `{ result, name, client }`（都可省略，對應 `/api/querylog` 的同名參數）。`ui-core.js` 的 `qlogHash(f)`、`qlogFromHash(hash)` 把它放進網址的 `#` 後面、再讀回來。沒給 `onLog` 時畫面跟以前一樣。
 
 ### `cdn` 的線路感知欄位
 

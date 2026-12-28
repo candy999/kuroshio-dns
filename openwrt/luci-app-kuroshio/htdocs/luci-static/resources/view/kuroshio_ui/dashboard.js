@@ -122,6 +122,8 @@ return view.extend({
 				toolbar: true,
 				domainsMode: 'server',
 				showErrors: true,
+				// 數字點下去看查詢紀錄（3.7.0）
+				onLog: function(f) { var u = common.qlogUrl(f); if (u) window.location.href = u; },
 				refreshMs: 15000
 			});
 		} else {

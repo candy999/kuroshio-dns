@@ -7,6 +7,8 @@
  *   - Windows 設定頁：KuroshioDashboard.httpAdapter('/api/', 取資料的函式)（登入後的管理 API，完整資料）
  *   - LuCI：KuroshioDashboard.callAdapter(呼叫 rpcd 的函式)（透過 rpcd 轉送到本機管理 API，不開任何埠）
  *
+ * 數字點下去看查詢紀錄（3.7.0）：掛載時給 `onLog(篩選條件)` 才有（設定頁、LuCI）；公開頁不給，畫面跟以前一樣。
+ *
  * 安全：伺服器給的字串一律用 textContent 放進頁面，不組 HTML 字串；樣式只用 CSSOM（el.style.x），
  * 不寫 style 屬性，Windows 設定頁的嚴格 CSP（style-src 'self'）下也能用。
  */
@@ -48,6 +50,15 @@
   /** 拉回台灣（含跨 CDN 備援）裡跨 CDN 的次數（舊版核心沒有 routedAccelerated 時是 0） */
   const crossExtra = o => typeof o.routedAccelerated === 'number' ? Math.max(0, (o.accelerated || 0) - o.routedAccelerated) : 0;
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  /** 點下去（或按 Enter、空白鍵）看篩選好的查詢紀錄；沒有 `onLog`、沒有條件時原樣不動 */
+  const logLink = (node, onLog, filter) => {
+    if (!onLog || !filter) return node;
+    node.classList.add('kd-log'); node.tabIndex = 0; node.setAttribute('role', 'link');
+    node.title = (node.title ? node.title + '。' : '') + '點一下看查詢紀錄';
+    node.addEventListener('click', () => onLog(filter));
+    node.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onLog(filter); } });
+    return node;
+  };
   const NS = 'http://www.w3.org/2000/svg';
   const sv = (tag, attrs = {}, parent) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (parent) parent.appendChild(n); return n; };
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -772,7 +783,7 @@
    * 排行（依數值由大到小，跟後端給的順序一樣）。`other`（3.5.1，可省略）：前幾名以外合併的那一列
    * { name, value, text }，一律排在最後、灰色、不編號，跟「沒辨識出來」分開
    */
-  function rank(container, rows, { label, value, valueText, color = 'var(--s1)', other = null }) {
+  function rank(container, rows, { label, value, valueText, color = 'var(--s1)', other = null, onLog = null, log = null }) {
     container.textContent = '';
     if (!rows.length) { container.appendChild(el('div', 'empty', '資料累積中')); return; }
     const max = Math.max(...rows.map(value), other ? other.value : 0, 1);
@@ -783,8 +794,9 @@
       const bw = el('div', 'bar-wrap'); const bar = el('div', 'bar'); bar.style.background = c; bar.style.width = Math.max(2, v / max * 74) + '%';
       bw.appendChild(bar); bw.appendChild(el('span', 'val', text)); row.appendChild(bw);
       container.appendChild(row);
+      return row;
     };
-    rows.forEach((r, i) => add('', String(i + 1).padStart(2, '0'), label(r), value(r), valueText(r), typeof color === 'function' ? color(r) : color));
+    rows.forEach((r, i) => logLink(add('', String(i + 1).padStart(2, '0'), label(r), value(r), valueText(r), typeof color === 'function' ? color(r) : color), onLog, log && log(r)));
     if (other && other.value > 0) add(' other', '··', other.name, other.value, other.text, 'var(--text-3)');
   }
   /** 「最常用到的 CDN」：前 8 家以外合併的那一列（3.5.1，後端的 cdnOther） */
@@ -792,13 +804,13 @@
 
   // ---------- 查詢去向（100% 長條） ----------
   /** 回傳查詢總數 */
-  function outcomes(stack, legend, oc) {
+  function outcomes(stack, legend, oc, onLog = null) {
     const tot = oc.cache + oc.upstream + oc.ads + oc.malware;
-    const parts = [['快取直接回應', oc.cache, 'var(--s1)'], ['問上游解析', oc.upstream, 'var(--s7)'], ['擋下廣告追蹤', oc.ads, 'var(--s2)'], ['擋下惡意詐騙', oc.malware, 'var(--s8)']];
+    const parts = [['快取直接回應', oc.cache, 'var(--s1)', { result: 'hit' }], ['問上游解析', oc.upstream, 'var(--s7)', { result: 'miss' }], ['擋下廣告追蹤', oc.ads, 'var(--s2)'], ['擋下惡意詐騙', oc.malware, 'var(--s8)']];
     stack.textContent = ''; legend.textContent = '';
     if (tot) parts.forEach(([n, v, c]) => { if (!v) return; const d = el('div'); d.style.background = c; d.style.flexGrow = v; d.title = `${n}：${nf.format(v)}（${pct(v / tot, 1)}）`; stack.appendChild(d); });
     // 3.5.1：比例旁邊附次數
-    parts.forEach(([n, v, c]) => { const d = el('div'); const i = el('i'); i.style.background = c; d.appendChild(i); d.appendChild(document.createTextNode(n)); d.appendChild(el('b', '', tot ? pct(v / tot, 1) : '—')); d.appendChild(el('small', 'cnt', nf.format(v) + ' 次')); legend.appendChild(d); });
+    parts.forEach(([n, v, c, f]) => { const d = el('div'); const i = el('i'); i.style.background = c; d.appendChild(i); d.appendChild(document.createTextNode(n)); d.appendChild(el('b', '', tot ? pct(v / tot, 1) : '—')); d.appendChild(el('small', 'cnt', nf.format(v) + ' 次')); legend.appendChild(logLink(d, onLog, f)); });
     return tot;
   }
 
@@ -1103,27 +1115,27 @@
       if (sec.tiles) {
         const tiles = [
           ['DNS 查詢', nf.format(t.queries), `快取命中 ${pct1(t.cacheHitRate)}`],
-          ['攔截', nf.format(t.blocked), `廣告 ${nf.format(t.blockedAds)} · 惡意 ${nf.format(t.blockedMalware)} · 自訂 ${nf.format(t.blockedCustom)}`],
+          ['攔截', nf.format(t.blocked), `廣告 ${nf.format(t.blockedAds)} · 惡意 ${nf.format(t.blockedMalware)} · 自訂 ${nf.format(t.blockedCustom)}`, { result: 'blocked' }],
           ['CDN 連線比對', nf.format(o2.connections), `一般 DNS 出國 ${pct1(o2.otherDnsAbroadShare)}`],
           // 3.5.1：大數字含跨 CDN 備援（不在「CDN 連線比對」的連線數裡），說明另外寫出來
-          ['拉回台灣', nf.format(o2.accelerated), (crossExtra(o2) ? `含跨 CDN 備援 ${nf.format(crossExtra(o2))} · ` : '') + `仍在國外 ${nf.format(o2.stillAbroad)}（${pct1(o2.oursAbroadShare)}）`],
+          ['拉回台灣', nf.format(o2.accelerated), (crossExtra(o2) ? `含跨 CDN 備援 ${nf.format(crossExtra(o2))} · ` : '') + `仍在國外 ${nf.format(o2.stillAbroad)}（${pct1(o2.oursAbroadShare)}）`, { result: 'swap' }],
           // 估計值都標樣本數（3.5.1）：平均縮短是幾次連線量到的、網站中位數是幾個網站量到的
           ['平均縮短', o2.avgSavedMs !== null ? o2.avgSavedMs + ' ms' : '—', (typeof o2.savedSamples === 'number' ? samplesText(o2.savedSamples) + ' · ' : '') + `合計 ${o2.totalSavedSec} 秒`],
           ['網站中位數差距', medianText(p.acceleration.medianSavedMs), samplesText(p.acceleration.samples || 0, '個網站兩邊都量到')],
           ['已驗證可加速網站', nf.format(p.acceleration.verifiedSites), `台灣節點 v4 ${p.acceleration.twNodesV4} · v6 ${p.acceleration.twNodesV6}`]
         ];
         sec.tiles.textContent = '';
-        tiles.forEach(([l, v, n]) => { const d = el('div', 'tile glass'); d.appendChild(el('div', 'l', l)); d.appendChild(el('div', 'v', v)); d.appendChild(el('div', 'n', n)); sec.tiles.appendChild(d); });
+        tiles.forEach(([l, v, n, f]) => { const d = el('div', 'tile glass'); d.appendChild(el('div', 'l', l)); d.appendChild(el('div', 'v', v)); d.appendChild(el('div', 'n', n)); sec.tiles.appendChild(logLink(d, o.onLog, f)); });
       }
       if (sec.rt) { if (o.rich) realtime(sec.rt, p.realtime); else lineChartCompact(sec.rt, p.realtime, RT_SERIES); }
       if (sec.stack) {
         const rangeName = range === 'today' ? '今天' : `近 ${p.days} 天`;
-        const tot = outcomes(sec.stack, sec.stackLegend, p.outcomes);
+        const tot = outcomes(sec.stack, sec.stackLegend, p.outcomes, o.onLog);
         sec.outCap.textContent = `${rangeName}共 ${nf.format(tot)} 次查詢`;
         trend(sec.trend, sec.trendTable, p.trend);
         rank(sec.cdnRank, p.cdn, { label: r => r.label, value: r => r.count, valueText: r => pct(r.share, 1), color: r => CDN_COLOR[r.provider] || 'var(--s7)', other: cdnOtherRow(p.cdnOther) });
-        rank(sec.siteRank, p.topSites, { label: r => r.site, value: r => r.count, valueText: r => compact(r.count) });
-        rank(sec.blockRank, p.topBlocked, { label: r => r.site, value: r => r.count, valueText: r => compact(r.count), color: 'var(--s2)' });
+        rank(sec.siteRank, p.topSites, { label: r => r.site, value: r => r.count, valueText: r => compact(r.count), onLog: o.onLog, log: r => ({ name: r.site }) });
+        rank(sec.blockRank, p.topBlocked, { label: r => r.site, value: r => r.count, valueText: r => compact(r.count), color: 'var(--s2)', onLog: o.onLog, log: r => ({ name: r.site, result: 'blocked' }) });
       }
       if (sec.routeTable) table(sec.routeTable, p.routing, [
         { h: 'CDN', v: r => unknownCdn(r.provider) ? '未辨識的 CDN' : r.label },
@@ -1258,9 +1270,9 @@
           eb.style.color = er.count ? 'var(--s8, #e66767)' : '';
         }
         if (sec.topDom) {
-          table(sec.topDom, s.stats.topDomains || [], [{ h: '網域', v: r => r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
-          table(sec.topBlk, s.stats.topBlocked || [], [{ h: '網域', v: r => r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
-          table(sec.topCli, s.stats.topClients || [], [{ h: '用戶端', v: r => r.device ? r.device + '（' + r.name + '）' : r.name, cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
+          table(sec.topDom, s.stats.topDomains || [], [{ h: '網域', v: r => logLink(el('span', '', r.name), o.onLog, { name: r.name }), cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
+          table(sec.topBlk, s.stats.topBlocked || [], [{ h: '網域', v: r => logLink(el('span', '', r.name), o.onLog, { name: r.name, result: 'blocked' }), cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
+          table(sec.topCli, s.stats.topClients || [], [{ h: '用戶端', v: r => logLink(el('span', '', r.device ? r.device + '（' + r.name + '）' : r.name), o.onLog, { client: r.name }), cls: 'mono' }, { h: '次數', v: r => nf.format(r.count), num: 1 }]);
         }
         const f = s.filter;
         if (f && sec.filterTable) table(sec.filterTable, [{ name: '自訂過濾規則.txt', category: 'custom', lines: f.custom, updated: f.loadedAt || f.updatedAt, url: '' }, ...(f.sources || []).map(x => ({ ...x, lines: x.lines ?? x.rules, updated: x.updated || f.updatedAt }))], [
@@ -1286,10 +1298,12 @@
       return A.benchmark().then(b => {
         const box = sec.bench; box.textContent = '';
         if (!b || !b.selected) { box.textContent = '尚無評測結果'; return; }
+        // 隨附的預設名單（還沒在這台跑過評測）：沒有測試數量，也沒有逐台的數字
+        if (!b.counts || b.counts.total == null) { box.textContent = '還沒有跑過每日評測，先用內建的上游名單。跑過之後這裡會列出各台的結果。'; return; }
         box.className = '';
         box.appendChild(el('div', 'muted', `${fmtTime(b.generatedAt)} · 測試 ${b.counts.total} 台 · 存活 ${b.counts.survivors} · 淘汰 ${b.counts.eliminated} · 位址覆蓋 ${pct1(b.coverage)}`));
         const t = el('table'); const w = el('div', 'tbl kd-mt8'); w.appendChild(t); box.appendChild(w);
-        table(t, [...b.selected.map(x => ({ ...x, role: '自動' })), ...b.pinned.map(x => ({ ...x, role: '固定', type: '', newItems: x.coverageItems, reason: x.issues.length ? x.issues.length + ' 個問題' : '' }))], [
+        table(t, [...b.selected.map(x => ({ ...x, role: '自動' })), ...(b.pinned || []).map(x => ({ ...x, role: '固定', type: '', newItems: x.coverageItems, reason: x.issues.length ? x.issues.length + ' 個問題' : '' }))], [
           { h: '上游', v: r => r.id, cls: 'mono' }, { h: '', v: r => tag(r.role) }, { h: '平均 ms', v: r => r.avgMs, num: 1 }, { h: '新增覆蓋', v: r => r.newItems, num: 1 },
           // 台灣率（3.5.0）：CDN 網域的答案本來就是台灣節點的比例（只在覆蓋差不多時當決勝條件）；ECS＝名單標記會帶 ECS
           { h: '地區', v: r => KD.regionLabel(r) || '—' },
@@ -1495,6 +1509,7 @@
           { h: 'IP', v: x => x.ip, cls: 'mono' }, { h: '延遲', v: x => x.ok ? x.ms.toFixed(1) + ' ms' : '不通', num: 1 },
           { h: 'CDN 分類', v: x => cls[x.ip] ? `${LABEL[cls[x.ip].provider] || cls[x.ip].provider} · ${cls[x.ip].cls === 'tw' ? '台灣' : cls[x.ip].cls === 'global' ? '國外' : cls[x.ip].cls}` : '—' }
         ], '沒有 IP');
+        if (r.cdnDb && r.cdnDb.note) out.appendChild(el('p', 'muted kd-mt10', r.cdnDb.note));
         if (r.cdnDb) { const p = el('pre', 'muted kd-mt10'); p.textContent = 'CDN 資料庫：' + JSON.stringify(r.cdnDb, null, 2); out.appendChild(p); }
         if (r.cache) { const p = el('pre', 'muted kd-mt10'); p.textContent = `快取（剩 ${r.cache.expiresInSec} 秒，來源 ${r.cache.source}）：\n` + r.cache.answers.join('\n'); out.appendChild(p); }
       });

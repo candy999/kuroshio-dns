@@ -34,6 +34,8 @@
  *   desecPausedNote(tr)             deSEC 註冊區塊上方的提醒（2026-09 起暫停新的 dedyn.io 註冊）
  *   desecSignupView(st, tr, now)    /api/ddns/desec/signup 的狀態 → 顯示用（等待中、完成、放棄的原因）
  *   qlogText(d, opt)                /api/querylog（或標記）的回應 → 一鍵複製給 AI 看的純文字（說明、摘要、Tab 分隔明細；3.6.8）
+ *   qlogHash(f)                     查詢紀錄的篩選（result、name、client）→ 網址 # 後面的參數（儀表板數字點下去用；3.7.0）
+ *   qlogFromHash(hash)              反過來：網址的 # → 篩選條件（不認得的結果丟掉；沒有參數回 null）
  *   format(template, args)          %s / %d 代換
  * 每個函式的輸入與預期輸出在 data/shared/ui-core.tests.json（CI 用 tools/ui-core-test.js 檢查）。
  *
@@ -930,6 +932,28 @@
 		'no-node': '沒換，沒有更好的節點'
 	};
 
+	var QLOG_RESULTS = ['blocked', 'fail', 'swap', 'miss', 'hit', 'stale', 'rewrite'];
+
+	/** 查詢紀錄的篩選 → 'result=blocked&name=example.com'（空的不寫） */
+	function qlogHash(f) {
+		return ['result', 'name', 'client'].filter(function (k) { return f && f[k]; })
+			.map(function (k) { return k + '=' + encodeURIComponent(String(f[k])); }).join('&');
+	}
+
+	/** '#log?result=blocked&name=example.com' → { result, name, client }；沒有參數回 null */
+	function qlogFromHash(hash) {
+		var out = { result: '', name: '', client: '' }, found = false;
+		String(hash || '').replace(/^#?([a-z]+\?)?/, '').split('&').forEach(function (x) {
+			var i = x.indexOf('='), k = x.slice(0, i), v;
+			if (i < 1 || !Object.prototype.hasOwnProperty.call(out, k)) return;
+			try { v = decodeURIComponent(x.slice(i + 1)); } catch (e) { return; }
+			if (!v || v.length > 255 || (k === 'result' && QLOG_RESULTS.indexOf(v) < 0)) return;
+			out[k] = v;
+			found = true;
+		});
+		return found ? out : null;
+	}
+
 	/** 查詢紀錄的 cdnCheck → 「CDN 換過，已驗證」（3.6.9）；沒有這個欄位是空字串，不認得的代碼照原樣寫 */
 	function qlogCheck(code) { return code === 'v6-slow' ? 'IPv6 比較慢，先走 IPv4' : code ? 'CDN ' + (QCHECK[code] || code) : ''; }
 
@@ -1048,7 +1072,9 @@
 		ddnsView: ddnsView,
 		desecForm: desecForm,
 		desecPausedNote: desecPausedNote,
-		desecSignupView: desecSignupView
+		desecSignupView: desecSignupView,
+		qlogHash: qlogHash,
+		qlogFromHash: qlogFromHash
 	};
 
 	if (root) root.KuroshioUiCore = core;

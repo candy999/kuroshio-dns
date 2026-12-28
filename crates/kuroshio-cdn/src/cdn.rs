@@ -2258,11 +2258,17 @@ impl Cdn {
         out
     }
 
-    /// 某個網域的紀錄（`/api/trace` 的 cdnDb）
+    /// 某個網域的紀錄（`/api/trace` 的 cdnDb）。`note`（3.7.0）：網站回 403／451 時的說明
     pub fn domain(&self, name: &str) -> Option<Value> {
         self.ensure_loaded(&normalize(name));
         let st = self.state();
-        st.db.get(&normalize(name)).map(Self::domain_json)
+        st.db.get(&normalize(name)).map(|d| {
+            let mut v = Self::domain_json(d);
+            if let Some(n) = crate::twfirst::refused_note(d.v4.as_deref(), d.v6.as_deref(), now_ms()) {
+                v["note"] = json!(n);
+            }
+            v
+        })
     }
 
     /// 網域紀錄加上算出來的來源資訊（3.5.0 B3）：`multi`（多來源）、`provs`（最近看到的業者，最多 3 個）

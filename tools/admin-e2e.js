@@ -1397,6 +1397,25 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             // 範例資料裡只有 1 位使用者造訪的網站：公開頁預設也列（minClients = 1），管理介面一定列
             check(/cloudflare\.com/.test(live), '儀表板：排行不受 site.minClients 限制');
             check(/快取直接回應/.test(live) && /\d+\.\d%/.test(live), '儀表板：查詢去向');
+            // 3.7.0：數字點下去直接打開篩選好的查詢紀錄（滑鼠、鍵盤都可以）
+            const qf = () => sp.evaluate(() => ({ tab: !document.getElementById('tab-log').hidden, r: document.getElementById('qlog-result').value, n: document.getElementById('qlog-name').value }));
+            await sp.locator('#kd-overview .tile', { hasText: '攔截' }).first().click();
+            await sp.waitForTimeout(300);
+            const f1 = await qf();
+            check(f1.tab && f1.r === 'blocked' && f1.n === '', '儀表板：點「攔截」打開擋掉的查詢紀錄', JSON.stringify(f1));
+            await sp.goBack();
+            await sp.waitForSelector('#dash-root #kd-live .rank-row');
+            await sp.locator('#kd-live .rank-row', { hasText: 'doubleclick.net' }).first().press('Enter');
+            await sp.waitForTimeout(300);
+            const f2 = await qf();
+            check(f2.tab && f2.r === 'blocked' && f2.n === 'doubleclick.net', '儀表板：被擋網域按 Enter 帶網域篩選', JSON.stringify(f2));
+            await sp.goto(`${BASE}/#status`);
+            await sp.locator('#tab-status a.tile-log', { hasText: '解析失敗' }).click();
+            await sp.waitForTimeout(300);
+            const f3 = await qf();
+            check(f3.tab && f3.r === 'fail' && f3.n === '', '狀態：點「解析失敗」打開失敗的查詢紀錄，之前的條件清掉', JSON.stringify(f3));
+            await sp.goto(`${BASE}/#dashboard`);
+            await sp.waitForSelector('#dash-root #kd-live .rank-row');
             const routing = await sp.textContent('#kd-routing');
             check(/Cloudflare/.test(routing) && /CloudFront/.test(routing) && await sp.locator('#kd-routing .gauge').count() >= 3, '儀表板：機會成本（表格與環形儀表）', routing.slice(0, 200));
             check(await sp.locator('#kd-map svg').count() >= 1, '儀表板：路由地圖');
