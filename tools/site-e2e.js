@@ -96,6 +96,9 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             await sleep(200);
         }
         if (!up) throw new Error(`kuroshio 沒有啟動（結束碼 ${exited}）`);
+        // DoH 比公開頁的路徑先準備好：等到啟動的最後一步（管理 API）再開始，機器忙時不會讀不到詳細頁的路徑
+        for (let i = 0; i < 100 && exited === null && !out.includes('管理 API http'); i++) await sleep(100);
+        if (!out.includes('管理 API http')) throw new Error(`kuroshio 沒有啟動完成（結束碼 ${exited}）`);
         console.log(`kuroshio ${BIN}\n公開頁 ${BASE}/`);
 
         // 3.5.3：對外開放（公開頁、DoH 都開、有網域）時詳細頁不用猜得到的 /detail，改用快照目錄裡的隨機路徑
