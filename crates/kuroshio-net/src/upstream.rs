@@ -205,7 +205,7 @@ fn split_host_port(a: &str, default_port: u16) -> Result<(String, u16)> {
     }
 }
 
-fn next_id() -> u16 {
+pub(crate) fn next_id() -> u16 {
     // 不需要密碼學等級：每次查詢用新的 socket（來源埠隨機），id 只是再多一層
     static SEED: AtomicU32 = AtomicU32::new(0);
     let mut x = SEED.fetch_add(0x9e37_79b9, Ordering::Relaxed)

@@ -775,6 +775,7 @@ async fn start_encrypted(cfg: &Value, resolver: &Arc<Resolver>, base: &std::path
             trust_proxy,
             alt_svc: None,
             gate: gate.clone(),
+            idle: crate::encrypted::DOH_IDLE,
         };
         // DoH3（UDP，預設跟 DoH 同樣的位址與埠號；`listen.doh.http3Binds` 可以另外指定位址）：
         // 一定要憑證；開成功時 DoH 的回應加 Alt-Svc。HTTP.sys 開了 HTTP/3 的模式 B 由 HTTP.sys 提供，不綁 UDP
@@ -2951,6 +2952,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     // 明文 DNS 監聽：越早越好（重新啟動時區網斷線的時間越短）。CDN 網域資料庫、過濾清單等大的載入都在這之後
     let acl_list = strings(get(cfg, "listen.plain.allowFrom"));
     let server = Arc::new(Server {
+        tcp: crate::server::tcp_limits(),
         resolver: resolver.clone(),
         acl: Arc::new(Acl::new(acl_list.iter().map(String::as_str))),
     });

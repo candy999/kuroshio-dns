@@ -179,7 +179,7 @@ impl ExtRule {
                         return false;
                     }
                 }
-                re.is_match(q.chars())
+                re.is_match_within(q.chars(), &q.fuel)
             }
             _ => false,
         }

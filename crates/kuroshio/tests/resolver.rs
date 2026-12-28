@@ -1975,3 +1975,59 @@ async fn job_cap_rejects_new_names_when_full() {
     assert_eq!(m.rcode, 0);
     assert_eq!(n.load(Ordering::SeqCst), 129);
 }
+
+/// 同一個名稱一起等的查詢有上限（3.7.0）：超過的馬上回 SERVFAIL，等著的照常拿到答案，只問上游一次
+#[tokio::test]
+async fn waiters_for_one_name_are_bounded() {
+    let (up, n) = upstream(800, answer).await;
+    let r = kuroshio::app::build_resolver(&cfg(&[up], json!({ "resolver": { "timeoutMs": 3000 } }))).unwrap();
+    r.set_job_max(0);
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..300u16 {
+        let r = r.clone();
+        set.spawn(async move { r.handle(&q(i, "same.example.test", 1), &CTX).await.unwrap() });
+    }
+    let (mut ok, mut busy) = (0, 0);
+    while let Some(x) = set.join_next().await {
+        match Message::parse(&x.unwrap()).unwrap().rcode {
+            0 => ok += 1,
+            2 => busy += 1,
+            c => panic!("rcode {c}"),
+        }
+    }
+    assert_eq!((ok, busy), (256, 44));
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    let m = Message::parse(&r.handle(&q(9, "same.example.test", 1), &CTX).await.unwrap()).unwrap();
+    assert_eq!(m.rcode, 0, "忙碌的回答沒有寫進快取");
+}
+
+/// 本機轉發（3.7.0）：後面的 DNS 不回應時同時進行的有上限，超過的馬上回 SERVFAIL；一般網域不受影響
+#[tokio::test]
+async fn local_forward_is_bounded_when_the_server_is_silent() {
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = kuroshio_config::with_overrides(&serde_json::json!({
+        "upstream": { "pinned": ["udp://127.0.0.1:9"], "fallback": [] },
+        "resolver": { "timeoutMs": 3000, "localForward": { "server": format!("udp://{}", silent.local_addr().unwrap()), "domains": ["lan"] } }
+    }));
+    let r = kuroshio::app::build_resolver(&cfg).unwrap();
+    let t0 = std::time::Instant::now();
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..300u16 {
+        let r = r.clone();
+        set.spawn(async move { r.handle(&q(i, &format!("h{i}.lan"), 1), &CTX).await });
+    }
+    let mut quick = 0;
+    while quick < 44 {
+        let out = tokio::time::timeout(std::time::Duration::from_secs(2), set.join_next()).await;
+        let out = out.expect("超過上限的要馬上回").unwrap().unwrap().expect("要有回應");
+        assert_eq!(out[3] & 15, 2, "SERVFAIL");
+        quick += 1;
+    }
+    assert!(t0.elapsed() < std::time::Duration::from_millis(2500));
+    let mut rest = 0;
+    while let Some(x) = set.join_next().await {
+        assert_eq!(x.unwrap().expect("要有回應")[3] & 15, 2);
+        rest += 1;
+    }
+    assert_eq!(rest, 256);
+}

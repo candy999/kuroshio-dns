@@ -549,6 +549,7 @@ fn quiesce_waits_for_fresh_connections() {
     let (plain, dot, doh, r) = rt.block_on(async {
         let r = stuck_resolver(&dir, upstream().await);
         let server = std::sync::Arc::new(kuroshio::server::Server {
+            tcp: kuroshio::server::tcp_limits(),
             resolver: r.clone(),
             acl: std::sync::Arc::new(kuroshio::acl::Acl::new(["127.0.0.0/8"])),
         });
@@ -637,4 +638,128 @@ fn quiesce_waits_for_fresh_connections() {
         "閒著的連線只等 200 ms，不等滿 1 秒：{waited:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DoH（HTTP/2）：用過之後閒置的連線會被關掉、名額還回來；處理中的不算閒置，用戶端下次自動重連（3.7.0）
+#[tokio::test]
+async fn doh_idle_connection_is_closed() {
+    let dir = std::env::temp_dir().join(format!("kuroshio-enc-idle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    kuroshio::tls::add_root(write_cert(&dir));
+    let r = stuck_resolver(&dir, upstream_with_stuck().await);
+    let certs = kuroshio::encrypted::CertStore::new(dir.join("cert.pem"), dir.join("key.pem"));
+    let limits = kuroshio::encrypted::Limits::new(4);
+    let mut opts = kuroshio::encrypted::DohOptions::new("/dns-query", kuroshio::encrypted::DohGate::new(64));
+    assert_eq!(opts.idle, kuroshio::encrypted::DOH_IDLE);
+    opts.idle = Duration::from_millis(1000);
+    let doh = kuroshio::encrypted::listen_doh("127.0.0.1:0".parse().unwrap(), Some(certs), r, opts, limits.clone())
+        .await
+        .unwrap();
+    let u = std::sync::Arc::new(Upstream::parse(&format!("https://{doh}/dns-query")).unwrap());
+    let ask = |i: u16, name: &str| {
+        let (u, m) = (u.clone(), q(i, name));
+        async move { u.exchange(&m, Duration::from_secs(4)).await }
+    };
+    assert!(ask(1, "one.test").await.is_ok());
+    assert_eq!(limits.in_use(), 1, "用完先留著，下一筆不用重新握手");
+    wait_until("閒置的連線關掉", || limits.in_use() == 0).await;
+    assert!(ask(2, "two.test").await.is_ok(), "自動重連");
+    // 上游卡住的查詢還在處理：超過閒置時間也不關
+    let stuck = tokio::spawn(ask(3, "slow.test"));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(limits.in_use(), 1, "處理中不算閒置");
+    stuck.abort();
+}
+
+/// DoQ 只用雙向串流：不收單向串流；DoH3 一個請求送太多資料只有那一條被停掉，同一條連線照常（3.7.0）
+#[tokio::test]
+async fn quic_streams_are_bounded() {
+    let _quic = QUIC_TESTS.lock().await;
+    let dir = std::env::temp_dir().join(format!("kuroshio-enc-quicmax-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    kuroshio::tls::add_root(write_cert(&dir));
+    let r = stuck_resolver(&dir, upstream().await);
+    let certs = kuroshio::encrypted::CertStore::new(dir.join("cert.pem"), dir.join("key.pem"));
+    let limits = || kuroshio::encrypted::Limits::new(8);
+    let any = "127.0.0.1:0".parse().unwrap();
+    let doq = kuroshio::encrypted::listen_doq(any, certs.clone(), r.clone(), limits())
+        .await
+        .unwrap();
+    let opts = kuroshio::encrypted::DohOptions::new("/dns-query", kuroshio::encrypted::DohGate::new(16));
+    let h3 = kuroshio::encrypted::listen_doh3(any, certs, r, opts, limits()).await.unwrap();
+
+    let open = |a: SocketAddr, alpn: &'static [u8]| async move {
+        kuroshio_net::quic::connect_addrs("localhost", &[a], alpn, Duration::from_secs(3))
+            .await
+            .unwrap()
+    };
+    let c = open(doq, b"doq").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), c.open_uni()).await.is_err(),
+        "DoQ 不給單向串流的額度"
+    );
+    let (mut send, mut recv) = c.open_bi().await.unwrap();
+    let m = q(0, "one.test");
+    send.write_all(&[&(m.len() as u16).to_be_bytes()[..], &m].concat()).await.unwrap();
+    send.finish().unwrap();
+    assert!(recv.read_to_end(4096).await.unwrap().len() > 14);
+
+    let c = open(h3, b"h3").await;
+    let (mut send, _recv) = c.open_bi().await.unwrap();
+    // HEADERS 訊框，宣告 1 MB
+    let mut big = vec![0x01, 0x80, 0x10, 0x00, 0x00];
+    big.resize(512 * 1024, 0);
+    let sent = tokio::time::timeout(Duration::from_secs(5), send.write_all(&big)).await;
+    assert!(matches!(sent, Ok(Err(quinn::WriteError::Stopped(_)))), "{sent:?}");
+    assert!(c.close_reason().is_none(), "只停掉那一條");
+    let u = Upstream::parse(&format!("h3://{h3}/dns-query")).unwrap();
+    assert!(u.exchange(&q(5, "two.test"), Duration::from_secs(5)).await.is_ok());
+}
+
+/// DoH：連上之後一直不送請求的連線，10 秒後關掉、名額還回來（3.7.0）
+#[tokio::test]
+async fn doh_silent_connection_is_closed() {
+    let dir = std::env::temp_dir().join(format!("kuroshio-enc-silent-{}", std::process::id()));
+    let r = stuck_resolver(&dir, upstream().await);
+    let opts = kuroshio::encrypted::DohOptions::new("/dns-query", kuroshio::encrypted::DohGate::new(16));
+    let limits = kuroshio::encrypted::Limits::new(4);
+    let doh = kuroshio::encrypted::listen_doh("127.0.0.1:0".parse().unwrap(), None, r, opts, limits.clone())
+        .await
+        .unwrap();
+    let mut s = tokio::net::TcpStream::connect(doh).await.unwrap();
+    wait_until("接受連線", || limits.in_use() == 1).await;
+    let got = tokio::time::timeout(Duration::from_secs(14), s.read(&mut [0u8; 16])).await;
+    assert!(matches!(got.expect("要關掉"), Ok(0) | Err(_)));
+    wait_until("名額還回來", || limits.in_use() == 0).await;
+}
+
+/// 反向代理：用戶端自己帶的 X-Forwarded-For 不採用，以代理加上的（最後一個）判斷能不能用（3.7.0）
+#[tokio::test]
+async fn forwarded_for_uses_the_address_added_by_the_proxy() {
+    let dir = std::env::temp_dir().join(format!("kuroshio-enc-xff-{}", std::process::id()));
+    let up = upstream().await;
+    let cfg = kuroshio_config::with_overrides(&json!({
+        "system": { "persistDir": dir.join("state").to_string_lossy() },
+        "admin": { "port": 0, "auth": false }, "filter": { "enabled": false },
+        "listen": { "plain": { "binds": ["127.0.0.1"], "port": 0 }, "doh": { "enabled": true, "host": "127.0.0.1", "port": 0, "cert": "", "key": "", "trustProxy": true } },
+        "upstream": { "pinned": [format!("udp://{up}")], "fallback": [] },
+        "resolver": { "specialUse": false, "lastResort": [], "rankIps": false }
+    }));
+    let started = kuroshio::app::start(&cfg).await.unwrap();
+    let doh = started.encrypted.doh.unwrap();
+    let status = |headers: &'static str| async move {
+        let mut s = tokio::net::TcpStream::connect(doh).await.unwrap();
+        let dns = base64url(&q(0, "p.test"));
+        let req = format!("GET /dns-query?dns={dns} HTTP/1.1\r\nHost: dns.example\r\n{headers}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out[9..12]).to_string()
+    };
+    assert_eq!(status("X-Forwarded-For: 192.168.1.50\r\n").await, "200");
+    assert_eq!(status("X-Forwarded-For: 203.0.113.9\r\n").await, "403");
+    assert_eq!(status("X-Forwarded-For: 192.168.1.50, 203.0.113.9\r\n").await, "403");
+    let two = "X-Forwarded-For: 192.168.1.50\r\nX-Forwarded-For: 203.0.113.9\r\n";
+    assert_eq!(status(two).await, "403", "分成兩個標頭也一樣");
+    assert_eq!(status("X-Forwarded-For: 203.0.113.9, 192.168.1.50\r\n").await, "200");
 }

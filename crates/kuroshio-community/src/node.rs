@@ -17,6 +17,11 @@ use crate::share::{remote_load, remote_snapshot, RemoteSet, ShareSet};
 use crate::transport::{canonical_ip, Endpoint, Scheme, Timeouts};
 use crate::util::{b64, friend_hash, hex, now_ms, random_bytes, unb64, valid_domain, DAY, HOUR, MINUTE};
 
+/// 收一個請求最多等多久（TLS、QUIC）
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 送一個回應最多等多久：同步資料最大 8 MB，慢的線路要留時間
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// 這一版的黑潮版本（同步回應的 `ver`，3.6.7；工作區的套件共用同一個版本號）
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 use anyhow::{anyhow, Result};
@@ -781,11 +786,7 @@ impl Community {
     /// TCP 853（ALPN `kuroshio/2`）的 TLS 連線：長度前綴的訊框，可以連續送；閒置 30 秒關閉
     pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(&self, mut s: S, peer_ip: IpAddr) {
         loop {
-            let f = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                crate::transport::read_frame(&mut s, MAX_REQUEST),
-            )
-            .await;
+            let f = tokio::time::timeout(IO_TIMEOUT, crate::transport::read_frame(&mut s, MAX_REQUEST)).await;
             let frame = match f {
                 Ok(Ok(Some(f))) => f,
                 Ok(Err(e)) => {
@@ -807,13 +808,21 @@ impl Community {
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
             let Some(me) = self.me.upgrade() else { break };
             tokio::spawn(async move {
-                let resp = match recv.read_to_end(MAX_REQUEST).await {
-                    Ok(b) => me.handle_frame(&b, peer_ip).await,
-                    Err(_) => error_reply(413, "too-large"),
+                // 收、送各有期限（3.7.0）：開了串流不送完、不收回應的不會一直佔著
+                let resp = match tokio::time::timeout(IO_TIMEOUT, recv.read_to_end(MAX_REQUEST)).await {
+                    Ok(Ok(b)) => me.handle_frame(&b, peer_ip).await,
+                    Ok(Err(_)) => error_reply(413, "too-large"),
+                    Err(_) => {
+                        debug!("社群 QUIC 連線 {peer_ip}：請求沒有在期限內送完");
+                        return;
+                    }
                 };
-                let _ = send.write_all(&resp).await;
-                let _ = send.finish();
-                let _ = send.stopped().await;
+                let _ = tokio::time::timeout(SEND_TIMEOUT, async {
+                    let _ = send.write_all(&resp).await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                })
+                .await;
             });
         }
     }

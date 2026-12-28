@@ -173,7 +173,7 @@ host 網路下沒有 IPv6 路由時，路徑檢查會自動只用 IPv4 連上游
 主機上已經有網站伺服器佔用 443 時，DoH 可以交給它轉送。通用的四條規則：
 
 1. **用專屬的子網域**（例如 `dns.example.net`），整個子網域都轉給黑潮 DNS；至少要轉 `/dns-query`、`/.well-known/kuroshio/` 與公開頁（`/`、`/index.html`、`/api/public/`……，所以用整個子網域最簡單）。轉到 `http://127.0.0.1:8053`。
-2. **帶 `X-Forwarded-For`**，黑潮 DNS 設 `listen.doh.trustProxy: true`。只有連線來自本機（127.0.0.1 / ::1）時才採用這個標頭，所以反向代理要跟黑潮 DNS 在同一台主機、用 host 網路。
+2. **帶 `X-Forwarded-For`**，黑潮 DNS 設 `listen.doh.trustProxy: true`。只有連線來自本機（127.0.0.1 / ::1）時才採用這個標頭，所以反向代理要跟黑潮 DNS 在同一台主機、用 host 網路。標頭裡有好幾個位址時用**最後一個**（你的代理加上的；前面的可能是用戶端自己寫的，不採用，3.7.0）。前面還有另一層代理（例如 Cloudflare 的橘色雲朵）時，請讓網站伺服器先還原真正的來源（Nginx 的 `real_ip_header`、Caddy 用 `header_up X-Forwarded-For {client_ip}` 搭配 `trusted_proxies`）。
 3. **代理到黑潮 DNS 用不加密的 HTTP**：`listen.doh.tls: false`，HTTPS 由網站伺服器處理。
 4. **HTTP/3**：網站伺服器有提供（Caddy 預設就有）就好；沒有的話黑潮 DNS 可以自己聽 UDP 443：`listen.doh.http3: true`、`http3Port: 443`、`http3Binds: ["0.0.0.0", "::"]`，並設定 `tls.cert` / `tls.key`（DoH3 一定要憑證）。
 

@@ -3,6 +3,7 @@
 //! 查詢交給 `Resolver`（過濾、快取、並行上游、IP 測速）。
 
 use crate::acl::Acl;
+use crate::encrypted::Limits;
 use crate::ipfilter::Kind;
 use crate::resolver::{Ctx, Resolver};
 use anyhow::{Context, Result};
@@ -18,6 +19,19 @@ use tracing::{debug, info};
 pub struct Server {
     pub resolver: Arc<Resolver>,
     pub acl: Arc<Acl>,
+    /// 一般 DNS 的 TCP 連線數（所有監聽位址共用；[`tcp_limits`]）
+    pub tcp: Limits,
+}
+
+/// 一般 DNS 的 TCP 連線：總共最多幾條（3.7.0）。平常只有答案太大的查詢會用 TCP
+pub const TCP_MAX: usize = 256;
+/// 一般 DNS 的 TCP 連線：每個來源最多幾條（IPv6 以 /64 算；本機不算）
+pub const TCP_MAX_PER_IP: usize = 64;
+/// 一般 DNS 的 TCP：等下一筆查詢、讀完一筆、送出回應各最多這麼久
+const TCP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn tcp_limits() -> Limits {
+    Limits::new(TCP_MAX).with_per_ip(Some(TCP_MAX_PER_IP))
 }
 
 /// 重新載入時交出 DNS 快取之前，先等處理中的查詢做完最多這麼久（規格 10 第 7.3 節）。
@@ -329,17 +343,24 @@ impl Server {
             let (s, peer) = match l.accept().await {
                 Ok(x) => x,
                 Err(e) => {
+                    // 檔案代號用完之類：稍等再接，不空轉
                     debug!("TCP accept 錯誤：{e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
                 }
             };
             if !open && !(self.acl.allows(peer.ip()) && self.resolver.access_allows(Kind::Plain, peer.ip())) {
                 continue;
             }
+            // 滿了就關掉新的；UDP 與已經建立的連線不受影響。記憶體不足時照收（區網的一般 DNS 一直要能用）
+            let (Ok(conn), Ok(src)) = (self.tcp.conns.clone().try_acquire_owned(), self.tcp.claim_source(peer.ip())) else {
+                continue;
+            };
             let me = self.clone();
             // 接受了就算進處理中，第一筆查詢回完才放（重新載入時交接會等它，3.5.1）
             let fresh = self.resolver.serving.accept();
             tokio::spawn(async move {
+                let _slot = (conn, src);
                 let _ = me.tcp_conn(s, peer.ip(), fresh).await;
             });
         }
@@ -349,13 +370,13 @@ impl Server {
     async fn tcp_conn(&self, mut s: TcpStream, client: std::net::IpAddr, mut fresh: Option<Fresh>) -> Result<()> {
         let ctx = Ctx { proto: "tcp", client };
         loop {
-            let read = tokio::time::timeout(Duration::from_secs(10), s.read_u16());
+            let read = tokio::time::timeout(TCP_TIMEOUT, s.read_u16());
             let len = match hold_while(fresh.as_ref(), FRESH_GRACE, read).await {
                 Ok(Ok(l)) => l as usize,
                 _ => return Ok(()), // 閒置逾時或對方關閉
             };
             let mut q = vec![0u8; len];
-            s.read_exact(&mut q).await?;
+            tokio::time::timeout(TCP_TIMEOUT, s.read_exact(&mut q)).await??;
             let _pending = self.resolver.serving.begin();
             let Some(resp) = self.resolver.handle(&q, &ctx).await else {
                 return Ok(());
@@ -363,7 +384,7 @@ impl Server {
             let mut out = Vec::with_capacity(resp.len() + 2);
             out.extend_from_slice(&(resp.len() as u16).to_be_bytes());
             out.extend_from_slice(&resp);
-            s.write_all(&out).await?;
+            tokio::time::timeout(TCP_TIMEOUT, s.write_all(&out)).await??;
             // 第一筆回完了：之後跟一般的連線一樣
             fresh = None;
         }

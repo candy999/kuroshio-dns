@@ -150,6 +150,8 @@ pub(crate) struct Query<'q> {
     target: bool,
     qtype_name: OnceCell<Cow<'static, str>>,
     chars: OnceCell<Vec<char>>,
+    /// 這一筆所有正規表示式合計的步數
+    pub fuel: crate::regex::Fuel,
     trigrams: OnceCell<[u64; 64]>,
 }
 
@@ -278,7 +280,7 @@ impl TierData {
                     continue;
                 }
             }
-            if p.re.is_match(q.chars.get_or_init(|| q.name.chars().collect())) {
+            if p.re.is_match_within(q.chars(), &q.fuel) {
                 consider(
                     &mut hits,
                     class,
@@ -488,6 +490,7 @@ impl Filter {
             target,
             qtype_name: OnceCell::new(),
             chars: OnceCell::new(),
+            fuel: Default::default(),
             trigrams: OnceCell::new(),
         };
 

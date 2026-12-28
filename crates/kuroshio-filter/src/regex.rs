@@ -13,6 +13,20 @@ use std::cell::Cell;
 
 /// 每次比對最多走幾步（所有起點合計）
 pub(crate) const STEP_LIMIT: u32 = 100_000;
+/// 一條規則用到這個步數以內是正常的，不算進合計（一般的規則只有幾十到幾百步）
+const STEP_FREE: u32 = 5_000;
+/// 同一筆查詢所有規則合計最多「多花」幾步（3.7.0，[`Fuel`]）
+const STEP_TOTAL: u32 = 200_000;
+
+/// 一筆查詢裡所有正規表示式共用的額度：很多條很慢的規則加起來也不會拖住 DNS。
+/// 用完之後，後面的規則每條只給 [`STEP_FREE`] 步，正常的規則照樣有效
+pub(crate) struct Fuel(Cell<u32>);
+
+impl Default for Fuel {
+    fn default() -> Fuel {
+        Fuel(Cell::new(STEP_TOTAL))
+    }
+}
 
 /// 群組最多巢狀幾層。解析是遞迴的：清單裡一行幾萬個 `(` 會把堆疊用完、整個程式當掉，
 /// 超過就當成「不支援」略過（實際的規則不會超過十層）
@@ -545,6 +559,10 @@ fn concat(items: Vec<Node>) -> Node {
 struct Matcher<'a> {
     s: &'a [char],
     steps: Cell<u32>,
+    /// 這一次最多幾步
+    limit: u32,
+    /// 遞迴太深：這一次當作沒命中
+    dead: Cell<bool>,
     depth: Cell<u32>,
     /// 開始比對時的堆疊位置
     base: usize,
@@ -553,18 +571,18 @@ struct Matcher<'a> {
 impl Matcher<'_> {
     fn tick(&self) -> bool {
         let n = self.steps.get();
-        if n >= STEP_LIMIT {
+        if n >= self.limit || self.dead.get() {
             return false;
         }
         self.steps.set(n + 1);
         true
     }
 
-    /// 進入一層遞迴；太深就把步數設成用完（整次比對當作沒命中）
+    /// 進入一層遞迴；太深就整次比對當作沒命中
     fn enter(&self) -> bool {
         let d = self.depth.get();
         if d >= MAX_DEPTH || stack_pos().abs_diff(self.base) > STACK_BUDGET {
-            self.steps.set(STEP_LIMIT);
+            self.dead.set(true);
             return false;
         }
         self.depth.set(d + 1);
@@ -766,22 +784,39 @@ impl Regex {
 
     /// 等同 JS 的 `re.test(s)`（不含 g 旗標）
     pub(crate) fn is_match(&self, s: &[char]) -> bool {
+        self.is_match_within(s, &Fuel::default())
+    }
+
+    /// 同 [`Regex::is_match`]，步數算進這一筆查詢的合計
+    pub(crate) fn is_match_within(&self, s: &[char], fuel: &Fuel) -> bool {
+        let left = fuel.0.get();
+        let (hit, used) = self.run(s, STEP_LIMIT.min(STEP_FREE + left));
+        if used > STEP_FREE {
+            fuel.0.set(left.saturating_sub(used - STEP_FREE));
+        }
+        hit
+    }
+
+    /// 回（有沒有命中，用了幾步）
+    fn run(&self, s: &[char], limit: u32) -> (bool, u32) {
         let m = Matcher {
             s,
             steps: Cell::new(0),
+            limit,
+            dead: Cell::new(false),
             depth: Cell::new(0),
             base: stack_pos(),
         };
         let last = if self.anchored { 0 } else { s.len() };
         for start in 0..=last {
             if m.node(&self.root, start, &mut |_| true) {
-                return true;
+                return (true, m.steps.get());
             }
-            if m.steps.get() >= STEP_LIMIT {
-                return false;
+            if m.steps.get() >= limit || m.dead.get() {
+                break;
             }
         }
-        false
+        (false, m.steps.get())
     }
 
     /// 比對成功時名稱裡一定會出現的固定字串（小寫 ASCII），當作快速排除用；找不到就回傳 None。
@@ -865,6 +900,28 @@ mod tests {
         let s: Vec<char> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab".chars().collect();
         let re = Regex::parse("^(a+)+$").unwrap();
         assert!(!re.is_match(&s));
+    }
+
+    #[test]
+    fn many_slow_rules_share_one_budget() {
+        let s: Vec<char> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab".chars().collect();
+        let slow = Regex::parse("^(a+)+$").unwrap();
+        let fuel = Fuel::default();
+        let total: u32 = (0..500)
+            .map(|_| {
+                let before = fuel.0.get();
+                assert!(!slow.is_match_within(&s, &fuel));
+                before - fuel.0.get()
+            })
+            .sum();
+        assert_eq!(total, STEP_TOTAL, "合計有上限");
+        // 額度用完，正常的規則照樣有效
+        assert!(Regex::parse("^a+b$").unwrap().is_match_within(&s, &fuel));
+        // 正常的規則再多條也不扣額度
+        let fuel = Fuel::default();
+        let ok = Regex::parse("^ad[0-9]+\\.example\\.com$").unwrap();
+        (0..5000).for_each(|_| assert!(!ok.is_match_within(&s, &fuel)));
+        assert_eq!(fuel.0.get(), STEP_TOTAL);
     }
 
     /// 在小堆疊（1 MiB，比 tokio 工作執行緒的 2 MiB 還小）的執行緒裡跑：堆疊用完會讓整個測試程序當掉

@@ -150,3 +150,33 @@ async fn channels_and_fallback() {
         "等對方升級，最多 30 天"
     );
 }
+
+/// QUIC：開了串流卻不送完請求，30 秒後伺服器放掉這條串流；同一條連線上別的請求照常（3.7.0）
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_quic_request_is_dropped() {
+    let r = resolver(&[]);
+    let d = node(
+        "d.test",
+        &r,
+        Spec {
+            direct: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let addr = std::net::SocketAddr::new(LOCAL, d.endpoint(Scheme::Doq).port);
+    let conn = kuroshio_net::quic::connect_addrs("d.test", &[addr], b"kuroshio/2", Duration::from_secs(3))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"x").await.unwrap();
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(Duration::from_secs(40), recv.read_to_end(1024)).await;
+    assert!(matches!(got.expect("要放掉").as_deref(), Ok([]) | Err(_)));
+    assert!(t0.elapsed() > Duration::from_secs(25), "正常的慢線路要等得到");
+    assert!(conn.close_reason().is_none(), "只放掉那一條串流");
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"bad").await.unwrap();
+    send.finish().unwrap();
+    assert!(!recv.read_to_end(65536).await.unwrap().is_empty(), "其他請求照常有回應");
+}

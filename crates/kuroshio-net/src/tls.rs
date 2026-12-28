@@ -56,6 +56,16 @@ pub fn bootstrap_servers() -> Vec<IpAddr> {
     }
 }
 
+/// 等到編號與問題都相符的回應；不相符的（遲到的、偽造的）丟掉繼續等，時限由呼叫端管
+async fn recv_matching(s: &UdpSocket, q: &[u8], buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        let n = s.recv(buf).await?;
+        if kuroshio_proto::matches(q, &buf[..n]) {
+            return Ok(n);
+        }
+    }
+}
+
 async fn udp_query(server: IpAddr, name: &str, qtype: u16) -> Result<(Vec<IpAddr>, u32)> {
     let bind: SocketAddr = if server.is_ipv4() {
         "0.0.0.0:0".parse()?
@@ -64,14 +74,10 @@ async fn udp_query(server: IpAddr, name: &str, qtype: u16) -> Result<(Vec<IpAddr
     };
     let s = UdpSocket::bind(bind).await?;
     s.connect(SocketAddr::new(server, 53)).await?;
-    let id = (Instant::now().elapsed().subsec_nanos() as u16) ^ 0x5a5a;
-    let q = kuroshio_proto::build_query(id, name, qtype);
+    let q = kuroshio_proto::build_query(crate::upstream::next_id(), name, qtype);
     s.send(&q).await?;
     let mut buf = vec![0u8; 1500];
-    let n = tokio::time::timeout(Duration::from_millis(1500), s.recv(&mut buf)).await??;
-    if !kuroshio_proto::matches(&q, &buf[..n]) {
-        bail!("bootstrap 回應不符");
-    }
+    let n = tokio::time::timeout(Duration::from_millis(1500), recv_matching(&s, &q, &mut buf)).await??;
     let m = kuroshio_proto::Message::parse(&buf[..n])?;
     let ips = kuroshio_proto::logic::ips_of(&m, qtype);
     let ttl = m.answers.iter().map(|r| r.ttl).min().unwrap_or(300);
@@ -179,14 +185,10 @@ pub async fn lookup_txt(name: &str) -> Result<Vec<String>> {
             };
             let s = UdpSocket::bind(bind).await?;
             s.connect(SocketAddr::new(server, 53)).await?;
-            let id = (Instant::now().elapsed().subsec_nanos() as u16) ^ 0x3c3c;
-            let q = kuroshio_proto::build_query(id, &key, 16);
+            let q = kuroshio_proto::build_query(crate::upstream::next_id(), &key, 16);
             s.send(&q).await?;
             let mut buf = vec![0u8; 4096];
-            let n = tokio::time::timeout(Duration::from_millis(2000), s.recv(&mut buf)).await??;
-            if !kuroshio_proto::matches(&q, &buf[..n]) {
-                bail!("TXT 回應不符");
-            }
+            let n = tokio::time::timeout(Duration::from_millis(2000), recv_matching(&s, &q, &mut buf)).await??;
             let m = kuroshio_proto::Message::parse(&buf[..n])?;
             Ok::<_, anyhow::Error>(
                 m.answers

@@ -5,7 +5,7 @@
 //! - 金鑰 128 位元亂數，只在建立時顯示一次；存檔只存 SHA-256（`<狀態目錄>/debug-keys.json`），比對用常數時間。
 //! - 每組有名稱、期限（無期限或到某個時間）、權限（唯讀，或可以做一鍵動作：標記、清快取、不換、暫時放行）。
 //!   最多 [`MAX_KEYS`] 組；到期的自動失效；後台可以作廢。
-//! - 猜錯限速：每個來源 IP 每分鐘 [`FAIL_PER_MIN`] 次，超過一律 429（猜對也不給）。
+//! - 猜錯限速：每個來源（IPv6 以 /64 算一個）每分鐘 [`FAIL_PER_MIN`] 次，超過一律 429（猜對也不給）。
 //! - 回應一律 `no-store`、`no-referrer`、`noindex`、只准自己（CSP），金鑰不寫進任何日誌。
 
 use serde_json::{json, Value};
@@ -208,13 +208,14 @@ pub fn revoke(path: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 猜錯的紀錄最多記幾個來源
+const FAIL_SOURCES: usize = 4096;
+
 /// 猜錯限速：這個來源這一分鐘還能不能試
 fn allowed(ip: IpAddr) -> bool {
+    let ip = crate::encrypted::source_key(ip);
     let mut m = fails().lock().unwrap();
     let now = Instant::now();
-    if m.len() > 4096 {
-        m.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(60));
-    }
     match m.get_mut(&ip) {
         Some((n, t)) if now.duration_since(*t) < Duration::from_secs(60) => *n < FAIL_PER_MIN,
         Some(e) => {
@@ -226,8 +227,16 @@ fn allowed(ip: IpAddr) -> bool {
 }
 
 fn note_fail(ip: IpAddr) {
+    let ip = crate::encrypted::source_key(ip);
     let mut m = fails().lock().unwrap();
     let now = Instant::now();
+    if m.len() >= FAIL_SOURCES && !m.contains_key(&ip) {
+        m.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(60));
+        // 一分鐘內就有這麼多來源：不再多記（金鑰是 128 位元，猜不到；記憶體不能一直長）
+        if m.len() >= FAIL_SOURCES {
+            return;
+        }
+    }
     let e = m.entry(ip).or_insert((0, now));
     if now.duration_since(e.1) >= Duration::from_secs(60) {
         *e = (0, now);
@@ -436,6 +445,12 @@ mod tests {
         }
         assert!(!allowed(ip), "一分鐘內猜錯太多次");
         assert!(allowed("198.51.100.8".parse().unwrap()), "別的來源不受影響");
+        // IPv6：同一個 /64 裡換位址算同一個來源
+        for i in 0..FAIL_PER_MIN {
+            note_fail(format!("2001:db8:5:6::{i:x}").parse().unwrap());
+        }
+        assert!(!allowed("2001:db8:5:6:ffff::1".parse().unwrap()));
+        assert!(allowed("2001:db8:5:7::1".parse().unwrap()));
     }
 
     #[test]

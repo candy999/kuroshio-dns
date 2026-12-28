@@ -263,6 +263,10 @@ impl LocalForward {
     }
 }
 
+/// 本機轉發（區網名稱、內網反查）最多同時幾筆：後面的 dnsmasq 沒回應時，每一筆都要等到逾時，
+/// 沒有上限會一直累積。超過的馬上回 SERVFAIL
+const LOCAL_MAX: usize = 256;
+
 struct Answer {
     up: Arc<Up>,
     msg: Message,
@@ -367,6 +371,8 @@ pub struct Resolver {
     /// 開機預熱的進度與停止（3.7.0）
     pub warm: crate::warmup::Warm,
     inflight: Mutex<HashMap<String, Waiters>>,
+    /// 正在一起等別人問的結果的查詢數（3.7.0，上限見 [`Resolver::fetch`]）
+    waiting: AtomicU32,
     /// 最近一次「所有上游都失敗」的時間（0.1 秒，相對 `base`）；0 = 沒發生過
     last_outage: AtomicU32,
     /// 上一次寫「查詢工作超過期限」日誌的時間（`now_ds`；3.5.1 H1）
@@ -377,6 +383,8 @@ pub struct Resolver {
     sample_tick: AtomicU32,
     /// 背景補問的名額（`Params::backfill_max`）
     backfills: Arc<tokio::sync::Semaphore>,
+    /// 本機轉發同時進行的數量（3.7.0，[`LOCAL_MAX`]）
+    local_gate: tokio::sync::Semaphore,
     /// 正在問上游的工作數（3.6.6）
     jobs_running: AtomicU32,
     /// 寬裕時的工作數上限（`Params::job_max`；[`Resolver::set_job_max`] 可以改）
@@ -475,11 +483,13 @@ impl Resolver {
             comm_prefetching: AtomicU32::new(0),
             warm: Default::default(),
             inflight: Mutex::new(HashMap::new()),
+            waiting: AtomicU32::new(0),
             last_outage: AtomicU32::new(0),
             job_timeout_logged: AtomicU32::new(0),
             picks: AtomicU32::new(0),
             sample_tick: AtomicU32::new(0),
             backfills,
+            local_gate: tokio::sync::Semaphore::new(LOCAL_MAX),
             upstream_blocked: AtomicU32::new(0),
             upstream_blocked_logged: AtomicU32::new(0),
             jobs_running: AtomicU32::new(0),
@@ -610,15 +620,18 @@ impl Resolver {
         Message::response_to(query, 2)
     }
 
+    /// 問本機轉發的 DNS；同時太多筆、逾時、連不上都是 None
+    async fn ask_local(&self, l: &LocalForward, q: &[u8]) -> Option<Vec<u8>> {
+        let _permit = self.local_gate.try_acquire().ok()?;
+        l.up.exchange(q, self.params.timeout).await.ok()
+    }
+
     /// 改寫的目標照平常的方式查（過濾由呼叫端判斷過了）：本機轉發 → 特殊用途網域 → 快取 → 上游
     async fn resolve_plain(self: &Arc<Self>, query: &Message, name: &str, who: &crate::clients::Who) -> Message {
         if let Some(l) = self.local.as_ref().filter(|l| l.matches(name)) {
             // 裝置的 IP、MAC 不往外轉（同一般的本機轉發）
             let clean = logic::without_client_info(query);
-            let r =
-                l.up.exchange(&clean.as_ref().unwrap_or(query).encode(), self.params.timeout)
-                    .await
-                    .ok();
+            let r = self.ask_local(l, &clean.as_ref().unwrap_or(query).encode()).await;
             return match r.and_then(|b| Message::parse(&b).ok()) {
                 Some(m) => Message {
                     opt: Message::response_to(query, 0).opt,
@@ -1039,9 +1052,9 @@ impl Resolver {
                 self.stats.count(StatKind::Local);
                 // 前面的 dnsmasq 附上的裝置 IP、MAC（或裝置自己帶的 ECS）不往外轉（3.7.0）
                 let clean = logic::without_client_info(&query).map(|m| m.encode());
-                return match l.up.exchange(clean.as_deref().unwrap_or(buf), self.params.timeout).await {
-                    Ok(r) => Some((Out::Raw(r), false)),
-                    Err(_) => msg(logic::servfail(&query)),
+                return match self.ask_local(l, clean.as_deref().unwrap_or(buf)).await {
+                    Some(r) => Some((Out::Raw(r), false)),
+                    None => msg(logic::servfail(&query)),
                 };
             }
         }
@@ -1396,10 +1409,24 @@ impl Resolver {
     /// singleflight：同一個鍵同時只問一次上游；呼叫者拿到「快速回應」或最終結果（先到的那個）
     async fn fetch(self: &Arc<Self>, key: String, query: Message, how: How) -> Arc<Entry> {
         let (tx, rx) = oneshot::channel();
+        let mut _waiting = None;
         let first = {
             let mut inflight = self.inflight.lock().unwrap();
             match inflight.get_mut(&key) {
                 Some(w) => {
+                    // 3.7.0：一起等的也有上限（同一個名稱 [`waiters_per_name`]，全部合計是它的 4 倍）：
+                    // 上游卡住時，同一個名稱一直重送的查詢不會一路疊上去。超過的直接回 SERVFAIL（不寫進快取）
+                    let max = waiters_per_name(self.job_cap());
+                    // 對方已經放棄的（連線斷了）先清掉再算
+                    if w.len() >= max as usize {
+                        w.retain(|t| !t.is_closed());
+                    }
+                    if w.len() >= max as usize || self.waiting.load(Ordering::Relaxed) >= max * 4 {
+                        drop(inflight);
+                        return busy_entry();
+                    }
+                    self.waiting.fetch_add(1, Ordering::Relaxed);
+                    _waiting = Some(Waiting(self));
                     w.push(tx);
                     false
                 }
@@ -1411,7 +1438,7 @@ impl Resolver {
                     if self.jobs_running.load(Ordering::Relaxed) >= cap {
                         drop(inflight);
                         self.note_jobs_full(cap);
-                        return Arc::new(Entry::new(2, vec![], vec![], Class::ServFail, "忙碌".into(), 3, false, None));
+                        return busy_entry();
                     }
                     self.jobs_running.fetch_add(1, Ordering::Relaxed);
                     inflight.insert(key.clone(), vec![tx]);
@@ -2303,6 +2330,25 @@ fn prefetch_window(threshold: u32, ttl: u32) -> f64 {
     }
     let ms = (threshold * 1000).max(ttl.saturating_mul(100)).min(ttl.saturating_mul(500));
     f64::from(ms) * 0.001
+}
+
+/// 同一個名稱最多幾筆查詢一起等（跟著同時問上游的上限縮放）
+fn waiters_per_name(job_cap: u32) -> u32 {
+    job_cap.max(256)
+}
+
+/// 到了上限：直接回 SERVFAIL，不寫進快取
+fn busy_entry() -> Arc<Entry> {
+    Arc::new(Entry::new(2, vec![], vec![], Class::ServFail, "忙碌".into(), 3, false, None))
+}
+
+/// 一起等的名額；等到結果、或對方放棄時放掉
+struct Waiting<'a>(&'a Resolver);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// singleflight 的保險：工作沒有走到最後的 notify 就結束時，把鍵從進行中的名單拿掉

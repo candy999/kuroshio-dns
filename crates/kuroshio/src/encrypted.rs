@@ -162,7 +162,7 @@ pub fn doh_inflight_default(max_tls: usize) -> usize {
 }
 
 /// 每個來源算一份的鍵：IPv4 用位址；IPv6 用前 64 位元（同一個用戶通常拿到整段 /64）
-fn source_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn source_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -906,6 +906,8 @@ pub struct DohOptions {
     pub alt_svc: Option<String>,
     /// 同時處理中的請求上限（所有 DoH 共用一份，3.5.1 K7）
     pub gate: DohGate,
+    /// 連線多久沒有請求就關掉（[`DOH_IDLE`]；測試用短的）
+    pub idle: Duration,
 }
 
 impl DohOptions {
@@ -915,6 +917,7 @@ impl DohOptions {
             trust_proxy: false,
             alt_svc: None,
             gate,
+            idle: DOH_IDLE,
         }
     }
 }
@@ -995,11 +998,7 @@ pub async fn doh_core(
         )
     };
     let client = if opts.trust_proxy && peer.is_loopback() {
-        req.forwarded_for
-            .as_deref()
-            .and_then(|v| v.split(',').next())
-            .and_then(|v| parse_forwarded_ip(v.trim()))
-            .unwrap_or(peer)
+        req.forwarded_for.as_deref().and_then(forwarded_client).unwrap_or(peer)
     } else {
         peer
     };
@@ -1129,7 +1128,20 @@ pub async fn handle_doh(
     opts: Arc<DohOptions>,
 ) -> Response<Full<Bytes>> {
     let hdr = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let (content_type, forwarded_for) = (hdr("content-type").unwrap_or_default(), hdr("x-forwarded-for"));
+    let content_type = hdr("content-type").unwrap_or_default();
+    // 可能有好幾個 X-Forwarded-For 標頭（訪客自己帶的、代理加的）：照順序接起來，採用最後一個位址
+    let forwarded_for = opts
+        .trust_proxy
+        .then(|| {
+            let all: Vec<&str> = req
+                .headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            all.join(",")
+        })
+        .filter(|v| !v.is_empty());
     let host = hdr("host").or_else(|| req.uri().authority().map(|a| a.to_string()));
     let (method, path, query) = (
         req.method().clone(),
@@ -1169,6 +1181,91 @@ pub async fn handle_doh(
         b = b.header(k, v);
     }
     b.body(Full::new(body)).unwrap()
+}
+
+/// 連線開始後 [`READ_TIMEOUT`] 內要送來第一個請求（`seen`），不然回 None（呼叫端關掉連線、還名額）。
+/// hyper 的標頭期限要認出 HTTP 版本之後才開始算，握手完就不說話的連線不會到期
+async fn first_request<F: std::future::Future>(seen: &std::sync::atomic::AtomicBool, conn: F) -> Option<F::Output> {
+    tokio::pin!(conn);
+    tokio::select! {
+        biased;
+        r = &mut conn => return Some(r),
+        _ = tokio::time::sleep(READ_TIMEOUT) => {}
+    }
+    if !seen.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(conn.await)
+}
+
+/// DoH 連線這麼久沒有請求就關掉（HTTP/2 送 GOAWAY，用戶端下次自動重連）。
+/// HTTP/2 的 ping 只能證明對方還在，不算使用：以前只回 ping 的連線會一直佔著名額（3.7.0）
+pub const DOH_IDLE: Duration = Duration::from_secs(300);
+
+/// 一條 DoH 連線的使用情形：處理中幾個、最近一次開始或結束是什麼時候（連線開始後幾毫秒；MT7621 沒有 64 位元原子操作）
+struct Usage {
+    t0: std::time::Instant,
+    active: std::sync::atomic::AtomicU32,
+    last: std::sync::atomic::AtomicU32,
+}
+
+/// 處理中的一個請求；結束（含對方取消）時記下時間
+struct InUse(Arc<Usage>);
+
+impl Usage {
+    fn new() -> Arc<Usage> {
+        Arc::new(Usage {
+            t0: std::time::Instant::now(),
+            active: Default::default(),
+            last: Default::default(),
+        })
+    }
+
+    fn touch(&self) {
+        let ms = self.t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        self.last.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn enter(self: &Arc<Self>) -> InUse {
+        self.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.touch();
+        InUse(self.clone())
+    }
+
+    /// 閒置多久；有處理中的是 0
+    fn idle(&self) -> Duration {
+        if self.active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return Duration::ZERO;
+        }
+        let last = Duration::from_millis(self.last.load(std::sync::atomic::Ordering::Relaxed).into());
+        self.t0.elapsed().saturating_sub(last)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 跑這條連線；閒置 `limit` 就請對方收尾（最多等 [`READ_TIMEOUT`]），還不走就直接關
+async fn until_idle<C: hyper_util::server::graceful::GracefulConnection>(conn: C, usage: Arc<Usage>, limit: Duration) -> C::Output {
+    tokio::pin!(conn);
+    loop {
+        // 剩下多久到期；處理中的會是整段，醒來再看一次
+        let wait = limit.saturating_sub(usage.idle());
+        if wait.is_zero() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            r = &mut conn => return r,
+            _ = tokio::time::sleep(wait.max(Duration::from_millis(10))) => {}
+        }
+    }
+    conn.as_mut().graceful_shutdown();
+    tokio::time::timeout(READ_TIMEOUT, conn).await.unwrap_or(Ok(()))
 }
 
 /// DoH 監聽；`certs` 為 None 時是純 HTTP（給本機反向代理）
@@ -1218,11 +1315,18 @@ pub async fn listen_doh(
                 let _permit = permit;
                 let _ = tcp.set_nodelay(true);
                 let f = fresh.clone();
+                let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mark = seen.clone();
+                let usage = Usage::new();
+                let (using, idle) = (usage.clone(), o.idle);
                 let svc = hyper::service::service_fn(move |req| {
+                    mark.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let in_use = using.enter();
                     let (r, o) = (r.clone(), o.clone());
                     // 第一個請求（還算在處理中時）：開始處理時標記、回完放掉；之後的請求只多一次原子讀取
                     let first = f.as_ref().filter(|f| f.held()).cloned();
                     async move {
+                        let _in_use = in_use;
                         if let Some(f) = &first {
                             f.start();
                         }
@@ -1249,19 +1353,21 @@ pub async fn listen_doh(
                 let res = match acc {
                     Some(acc) => match fresh_tls(fresh.as_deref(), tcp, &acc).await {
                         Some(s) => {
-                            let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(s), svc);
-                            hold_while(fresh.as_deref(), FRESH_GRACE, conn).await
+                            let conn = until_idle(builder.serve_connection(hyper_util::rt::TokioIo::new(s), svc), usage, idle);
+                            first_request(&seen, hold_while(fresh.as_deref(), FRESH_GRACE, conn)).await
                         }
                         None => return,
                     },
                     None => {
                         fresh_first_byte(fresh.as_deref(), &tcp).await;
-                        let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(tcp), svc);
-                        hold_while(fresh.as_deref(), FRESH_GRACE, conn).await
+                        let conn = until_idle(builder.serve_connection(hyper_util::rt::TokioIo::new(tcp), svc), usage, idle);
+                        first_request(&seen, hold_while(fresh.as_deref(), FRESH_GRACE, conn)).await
                     }
                 };
-                if let Err(e) = res {
-                    debug!("DoH 連線結束：{e}");
+                match res {
+                    Some(Err(e)) => debug!("DoH 連線結束：{e}"),
+                    None => debug!("DoH 連線沒有送請求，關閉"),
+                    _ => {}
                 }
             });
         }
@@ -1284,6 +1390,11 @@ fn quic_endpoint(tag: &'static str, cfg: quinn::ServerConfig, addr: SocketAddr) 
     )
 }
 
+/// QUIC 伺服器：每條串流收到還沒讀的資料上限
+const QUIC_STREAM_WINDOW: u32 = 128 * 1024;
+/// QUIC 伺服器：整條連線收到還沒讀的資料上限
+const QUIC_CONN_WINDOW: u32 = 1024 * 1024;
+
 fn quic_server(certs: &Arc<CertStore>, alpn: &[&[u8]], max_conns: u32) -> Result<quinn::ServerConfig> {
     let tls = certs.server_config(alpn);
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| anyhow!("QUIC TLS 設定：{e}"))?;
@@ -1293,7 +1404,12 @@ fn quic_server(certs: &Arc<CertStore>, alpn: &[&[u8]], max_conns: u32) -> Result
     t.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     // 每條連線同時最多 128 筆查詢（雙向串流）
     t.max_concurrent_bidi_streams(128u32.into());
-    t.max_concurrent_uni_streams(16u32.into());
+    // 單向串流只有 HTTP/3 用（控制、QPACK）；DoQ 與社群不用，不收
+    t.max_concurrent_uni_streams(if alpn.contains(&b"h3".as_slice()) { 16u32 } else { 0 }.into());
+    // 收到、程式還沒讀的資料：每條串流、每條連線各最多留這麼多（quinn 預設每條串流 1.25 MB、連線不限）。
+    // DNS 查詢最大 64 KB，一般只有一兩百 bytes。讀出來、還沒處理完的另外算（[`crate::h3cap`]）
+    t.stream_receive_window(QUIC_STREAM_WINDOW.into());
+    t.receive_window(QUIC_CONN_WINDOW.into());
     cfg.transport_config(Arc::new(t));
     cfg.max_incoming(max_conns.max(1) as usize);
     Ok(cfg)
@@ -1351,10 +1467,12 @@ pub async fn listen_doq(addr: SocketAddr, certs: Arc<CertStore>, resolver: Arc<R
                     }
                     return;
                 }
+                let used = Arc::new(std::sync::atomic::AtomicU32::new(0));
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                    let r = r.clone();
+                    let (r, used) = (r.clone(), used.clone());
                     tokio::spawn(async move {
-                        let Ok(Ok(buf)) = tokio::time::timeout(READ_TIMEOUT, recv.read_to_end(65537)).await else {
+                        let read = crate::h3cap::read_all(&mut recv, 65537, &used);
+                        let Ok(Some((buf, _meter))) = tokio::time::timeout(READ_TIMEOUT, read).await else {
                             return;
                         };
                         if buf.len() < 14 {
@@ -1409,13 +1527,14 @@ pub async fn listen_doh3(
                     return;
                 }
                 let _permit = permit;
-                let Ok(mut h3c) = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await else {
+                let Ok(mut h3c) = h3::server::Connection::<_, Bytes>::new(crate::h3cap::Conn::new(conn)).await else {
                     return;
                 };
                 while let Ok(Some(resolver)) = h3c.accept().await {
                     let (r, o) = (r.clone(), o.clone());
                     tokio::spawn(async move {
-                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                        // 標頭同樣最多等 READ_TIMEOUT
+                        let Ok(Ok((req, mut stream))) = tokio::time::timeout(READ_TIMEOUT, resolver.resolve_request()).await else {
                             return;
                         };
                         let hdr = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -1462,7 +1581,12 @@ pub async fn listen_doh3(
     Ok(bound)
 }
 
-/// X-Forwarded-For 的第一段：IIS ARR 預設會帶埠號（`1.2.3.4:5678`、`[2001:db8::1]:5678`）
+/// X-Forwarded-For 裡的用戶端：最後一段（本機的反向代理自己加上的）。前面的可能是用戶端自己寫的，不能拿來判斷權限（3.7.0）
+pub fn forwarded_client(v: &str) -> Option<IpAddr> {
+    parse_forwarded_ip(v.rsplit(',').next()?.trim())
+}
+
+/// X-Forwarded-For 的一段：IIS ARR 預設會帶埠號（`1.2.3.4:5678`、`[2001:db8::1]:5678`）
 pub fn parse_forwarded_ip(v: &str) -> Option<IpAddr> {
     v.parse::<IpAddr>()
         .ok()

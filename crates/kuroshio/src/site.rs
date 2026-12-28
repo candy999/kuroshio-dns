@@ -52,7 +52,7 @@ use bytes::Bytes;
 use kuroshio_config::get;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -155,21 +155,16 @@ pub fn mask_ip(ip: &str) -> String {
     }
 }
 
-/// 訪客的真實 IP：反向代理在本機（`trust_proxy` 且連線來自 127.0.0.1 / ::1）時採用 X-Forwarded-For 的第一個位址，
+/// 訪客的真實 IP：反向代理在本機（`trust_proxy` 且連線來自 127.0.0.1 / ::1）時採用 X-Forwarded-For 的**最後一個**位址
+/// （代理自己加上的；前面的是訪客自己帶來的，不能信，3.7.0），
 /// 也接受 IIS 會帶的 `1.2.3.4:5678`、`[::1]:5678` 格式（同 2.x `cleanIp`）
 pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trust_proxy: bool) -> IpAddr {
     let peer = peer.to_canonical();
     if !(trust_proxy && peer.is_loopback()) {
         return peer;
     }
-    let Some(first) = forwarded_for.and_then(|v| v.split(',').next()).map(str::trim) else {
-        return peer;
-    };
-    first
-        .parse::<IpAddr>()
-        .ok()
-        .or_else(|| first.parse::<SocketAddr>().ok().map(|s| s.ip()))
-        .or_else(|| first.trim_start_matches('[').split(']').next().and_then(|s| s.parse().ok()))
+    forwarded_for
+        .and_then(crate::encrypted::forwarded_client)
         .map(|ip| ip.to_canonical())
         .unwrap_or(peer)
 }
@@ -1754,8 +1749,9 @@ mod tests {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         let far: IpAddr = "198.51.100.7".parse().unwrap();
         assert_eq!(
-            client_ip(lo, Some("203.0.113.5, 10.0.0.1"), true),
-            "203.0.113.5".parse::<IpAddr>().unwrap()
+            client_ip(lo, Some("192.168.1.50, 203.0.113.5"), true),
+            "203.0.113.5".parse::<IpAddr>().unwrap(),
+            "訪客自己帶來的不採用，用代理加上的最後一個"
         );
         assert_eq!(
             client_ip(lo, Some("203.0.113.5:5678"), true),
