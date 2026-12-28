@@ -197,7 +197,7 @@ kuroshio notify simulate-memory --avail-mb MB [--minutes 分鐘] | --off [-c 設
 | `kuroshio paths [-c 設定檔] [--uci]` | 列出設定、快照、執行期、唯讀資料、憑證、token 的位置（JSON，不含密鑰內容） |
 | `kuroshio check-config <檔案>` | 檢查設定檔，印出合併預設值之後的結果；格式錯誤時結束碼非 0 |
 | `kuroshio defaults` | 完整預設設定 |
-| `kuroshio uci-migrate [檔案] [-o 輸出] [--dry-run]` | UCI 設定檔的升級遷移（不需要 `uci` 指令）：依 `main.lists_version` 更新沒動過的預設過濾清單、加上新版本的預設清單，使用者改過的不動。規則跟 OpenWrt 套件升級時做的一樣。沒指定檔案時用 `KUROSHIO_UCI_FILE`，再沒有就是 `/etc/config/kuroshio`。**請明確給使用者自己的設定檔路徑**：`KUROSHIO_UCI_FILE` 常常指到韌體每次開機重新產生的暫存檔，改它沒有用。已經是最新的就不改檔。`main.lists_version` 是看不懂的值時不做遷移，只印出一行說明。第三方韌體升級黑潮 DNS 時、啟動前執行一次 |
+| `kuroshio uci-migrate [檔案] [-o 輸出] [--dry-run]` | UCI 設定檔的升級遷移（不需要 `uci` 指令）：依 `main.lists_version` 更新沒動過的預設過濾清單、加上新版本的預設清單，使用者改過的不動；舊的預設台灣網段 `35.229.0.0/24` 換成 `175.96.0.0/24`（3.7.0）。規則跟 OpenWrt 套件升級時做的一樣。沒指定檔案時用 `KUROSHIO_UCI_FILE`，再沒有就是 `/etc/config/kuroshio`。**請明確給使用者自己的設定檔路徑**：`KUROSHIO_UCI_FILE` 常常指到韌體每次開機重新產生的暫存檔，改它沒有用。已經是最新的就不改檔。`main.lists_version` 是看不懂的值時不做遷移，只印出一行說明。第三方韌體升級黑潮 DNS 時、啟動前執行一次 |
 | `kuroshio import <檔案> [--restore] [-c 設定檔] [--uci] [--json]` | 匯入（合併）備份。部分項目寫入失敗時結束碼 1（3.3.2 起；以前是 0），服務執行中合併時留下的備份檔改名成 `import-pending.kuroshio.failed`。**3.5.3 起預設只收分享檔**；還原自己的完整備份要加 `--restore`（只收完整備份），檔案種類跟入口不合時拒絕（結束碼 1）。以前開機時用 `kuroshio import` 還原完整備份的腳本要加 `--restore` |
 | `kuroshio url [-c 設定檔] [--uci] [--open]` | 設定頁、公開頁的網址。要登入時印出含**一次性登入碼**的網址（`/login?code=…`，10 分鐘內、只能用一次；3.3.2 起），不含長期的 token。服務沒在執行時拿不到登入碼，改印說明 |
 | `kuroshio query <網域> [-t 類型] [-s 伺服器]` | 診斷查詢（類似 dig）。結束碼 0 = 有答案、1 = 沒有答案或錯誤。`-s` 預設 `127.0.0.1:53`，寫法同上游（`192.0.2.53`、`[2001:db8::1]:5353`、`udp://…`、`tcp://…`、`tls://…`、`https://…`）。3.6.2 起一般 DNS（沒寫協定、`udp://`、`tcp://`）也可以寫主機名稱，例如 `localhost:5353`、`tcp://dns.example.net`：用系統的解析查一次，先試第一個位址，同時有 IPv4 與 IPv6 時第一個沒回應再試另一族；解析不到時錯誤訊息是「名稱解析失敗：…」。輸出的第一行是 `<網域> <類型> @<實際查詢的伺服器>（主機名稱）：rcode …` |
@@ -1146,6 +1146,9 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 設定：頂層的 `clients`（`[{name, ids[], tags[]}]`，UCI 是 `config client` 的 `name`、`list id`、`list tag`），以及 `listen.plain.clientInfo`（預設 `false`：相信**本機** dnsmasq 用一般 DNS 送來的 EDNS Client Subnet〔/32、/128〕與 65001 號選項〔MAC〕）。
 
 - `clientInfo` 只對從 loopback 進來的一般 DNS 有效，沒有「可信來源」清單可以設。打開之前，前面的 dnsmasq 一定要有 `strip-subnet` 與 `strip-mac`。
+- **dnsmasq 改問別的 DNS 之前（黑潮停止、改用業者 DNS），先拿掉 `add-subnet`、`add-mac`、`strip-subnet`、`strip-mac` 並重新啟動 dnsmasq**（SIGHUP 不會重讀設定檔），不然區網裝置的 IP 與 MAC 會送出去。OpenWrt 套件會自動處理，自己接的韌體要自己做。
+- `KUROSHIO_CLIENT_INFO` 是環境變數，行程啟動後就不會變：開關之後要重新啟動黑潮，不能只重新載入。
+- dnsmasq 開著防重新綁定（`stop-dns-rebind`）時，自訂網域對應（`rewrites`）回的內網 IP 會被它丟掉：每個對應的網域加一行 `rebind-domain-ok=/nas.example.com/`（OpenWrt 套件會自動加）。
 - 不管有沒有打開，轉給上游（含 `resolver.localForward`）之前都會拿掉用戶端帶來的 ECS 與 MAC 選項。
 - 認出來的裝置 IP 只用在過濾規則、統計與查詢紀錄；存取控制、串接與 `version.kuroshio` 看實際連進來的位址。
 
