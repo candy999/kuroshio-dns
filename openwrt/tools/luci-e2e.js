@@ -818,6 +818,9 @@ const XSS_TEXT = '<img src=x onerror=';
             (await page.locator('.modal img').count()) ? bad('裝置：來源的主機名稱被當成 HTML') : ok('裝置：來源的主機名稱當純文字');
             await page.click('.modal button[data-ip="192.168.1.50"]');
             await page.waitForSelector(`[id="cbi-${NAME}-client"] tr.cbi-section-table-row`);
+            // 表格先出現、設定才寫完：機器忙時要等一下（最多 5 秒）
+            const t0 = Date.now();
+            while (!(await uciGet(`${NAME}.@client[0].id`).catch(() => '')) && Date.now() - t0 < 5000) await page.waitForTimeout(100);
             const got = [await uciGet(`${NAME}.@client[0].name`), await uciGet(`${NAME}.@client[0].id`)].join('|');
             got === 'tv|192.168.1.50 aa:bb:cc:dd:ee:ff' ? ok('裝置：從查詢過的來源加入，帶出名稱、IP、MAC') : bad(`裝置：加入後的設定不對（${got}）`);
             const heads = (await page.locator(`[id="cbi-${NAME}-client"] tr.cbi-section-table-titles th`).allTextContents()).map(x => x.trim()).filter(Boolean).join('、');
