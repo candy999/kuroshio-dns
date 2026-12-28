@@ -351,12 +351,23 @@ impl Slot {
     }
 }
 
-/// 好友的網域與最近一次連線的來源 IP（`peers_json` 裡 rel = friend 的）
+/// 我送出、還在等對方回覆的請求，最多放行幾個網域
+const MAX_WAITING: usize = 16;
+
+/// 好友的網域與最近一次連線的來源 IP（`peers_json` 裡 rel = friend 的），以及我送出好友請求、還在等對方的網域
+/// （3.7.0：對方要連進來核對身分、通知結果）。對方送來、我還沒同意的不算
 pub fn friend_targets(peers: &serde_json::Value) -> (Vec<String>, Vec<IpAddr>) {
     let (mut domains, mut ips) = (Vec::new(), Vec::new());
+    let mut waiting = 0;
     for p in peers.as_array().into_iter().flatten() {
-        if p.get("rel").and_then(serde_json::Value::as_str) != Some("friend") {
-            continue;
+        match p.get("rel").and_then(serde_json::Value::as_str) {
+            Some("friend") => {}
+            Some("out") if waiting < MAX_WAITING => {
+                waiting += 1;
+                domains.extend(p.get("domain").and_then(serde_json::Value::as_str).map(str::to_string));
+                continue;
+            }
+            _ => continue,
         }
         if let Some(d) = p.get("domain").and_then(serde_json::Value::as_str) {
             domains.push(d.to_string());
@@ -401,22 +412,60 @@ pub fn pick_friend_ips(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
 }
 
 /// 存取控制（規格 08）：好友目前的 IP 永遠允許。每 10 分鐘解析一次好友網域（A / AAAA），
-/// 每個網域最多 [`FRIEND_IPS_PER_DOMAIN`] 個位址，再加上好友最近一次連線的來源 IP
+/// 每個網域最多 [`FRIEND_IPS_PER_DOMAIN`] 個位址，再加上好友最近一次連線的來源 IP。
+/// 送出好友請求、同意對方的那一刻另外馬上解析那一個網域（3.7.0），不等下一輪
 pub fn spawn_friend_ips(node: Weak<Community>, access: Arc<crate::ipfilter::Access>) {
+    async fn lookup(domain: &str) -> Vec<IpAddr> {
+        let look = tokio::net::lookup_host((domain, 443));
+        match tokio::time::timeout(std::time::Duration::from_secs(5), look).await {
+            Ok(Ok(addrs)) => pick_friend_ips(addrs.map(|a| a.ip())),
+            _ => vec![],
+        }
+    }
+    /// 每一輪解析到的，與這一輪開始之後才臨時放行的（什麼時候放的）
+    #[derive(Default)]
+    struct Known {
+        round: Vec<IpAddr>,
+        fresh: Vec<(std::time::Instant, IpAddr)>,
+    }
+    impl Known {
+        fn apply(&self, access: &crate::ipfilter::Access) {
+            let mut l: Vec<IpAddr> = self.round.iter().copied().chain(self.fresh.iter().map(|f| f.1)).collect();
+            l.sort();
+            l.dedup();
+            access.set_friends(&l);
+        }
+    }
+    let known: Arc<std::sync::Mutex<Known>> = Default::default();
+    if let Some(n) = node.upgrade() {
+        let (known, access) = (known.clone(), access.clone());
+        n.on_expect(Box::new(move |domain| {
+            let (known, access) = (known.clone(), access.clone());
+            Box::pin(async move {
+                let new = lookup(&domain).await;
+                let mut k = known.lock().unwrap();
+                let now = std::time::Instant::now();
+                k.fresh.extend(new.into_iter().map(|ip| (now, ip)));
+                k.apply(&access);
+            })
+        }));
+    }
     tokio::spawn(async move {
         loop {
+            let started = std::time::Instant::now();
             let Some(n) = node.upgrade() else { return };
             let (domains, mut ips) = friend_targets(&n.peers_json());
             drop(n);
             for d in domains {
-                let look = tokio::net::lookup_host((d.as_str(), 443));
-                if let Ok(Ok(addrs)) = tokio::time::timeout(std::time::Duration::from_secs(5), look).await {
-                    ips.extend(pick_friend_ips(addrs.map(|a| a.ip())));
-                }
+                ips.extend(lookup(&d).await);
             }
-            ips.sort();
-            ips.dedup();
-            access.set_friends(&ips);
+            {
+                let mut k = known.lock().unwrap();
+                k.round = ips;
+                // 這一輪讀好友清單之前放行的，已經在清單裡了（請求取消、被拒絕的就不再放行）
+                k.fresh.retain(|f| f.0 >= started);
+                k.apply(&access);
+            }
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         }
     });
@@ -617,10 +666,12 @@ mod access_tests {
         let peers = json!([
             { "domain": "a.example.com", "rel": "friend", "info": { "ip": "203.0.113.5" } },
             { "domain": "b.example.com", "rel": "in", "info": { "ip": "198.51.100.1" } },
-            { "domain": "c.example.net", "rel": "friend", "info": {} }
+            { "domain": "c.example.net", "rel": "friend", "info": {} },
+            { "domain": "d.example.net", "rel": "out", "info": { "ip": "198.51.100.2" } }
         ]);
         let (d, ips) = friend_targets(&peers);
-        assert_eq!(d, vec!["a.example.com", "c.example.net"]);
+        // 我送出請求、在等的也算（對方要回連核對身分），只認網域解析的位址；對方送來、我還沒同意的不算
+        assert_eq!(d, vec!["a.example.com", "c.example.net", "d.example.net"]);
         assert_eq!(ips, vec!["203.0.113.5".parse::<std::net::IpAddr>().unwrap()]);
     }
 }

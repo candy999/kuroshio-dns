@@ -57,6 +57,10 @@ pub trait FilterCheck: Send + Sync {
     fn check_target(&self, name: &str, qtype: u16, _client: Option<&kuroshio_filter::ClientRef<'_>>) -> Option<Verdict> {
         self.check(name, qtype)
     }
+    /// 只看使用者自己寫的規則（3.7.0，不看訂閱清單）：判斷自訂網域對應要不要讓給規則
+    fn check_custom(&self, _name: &str, _qtype: u16, _client: &kuroshio_filter::ClientRef<'_>) -> Option<Verdict> {
+        None
+    }
     fn stats(&self) -> Value {
         Value::Null
     }
@@ -528,6 +532,14 @@ impl Resolver {
         f.and_then(|f| f.check_client(name, qtype, &who.as_filter()))
     }
 
+    /// 自訂網域對應的名稱，自己寫的規則也有命中（擋掉、`$dnsrewrite`）嗎：有就照規則，讓「只有這台裝置查不到 A」這種
+    /// 規則對自己的對應也有效。訂閱清單不算。只有命中對應的名稱才會問，一般查詢不多做事
+    fn rule_over_mapping(&self, name: &str, qtype: u16, who: &crate::clients::Who) -> bool {
+        let f = self.filter.read().unwrap().clone();
+        f.and_then(|f| f.check_custom(name, qtype, &who.as_filter()))
+            .is_some_and(|v| (v.block && !self.temp_allowed(name)) || v.rewrite.is_some())
+    }
+
     /// 回改寫後的答案（3.7.0）：自訂網域對應與 `$dnsrewrite` 共用，不進共用快取。改成另一個網域時往下查目標（自訂對應、本機轉發、過濾、
     /// 快取、上游都照平常的規矩），接上目標的答案；最多跟 [`crate::rewrites::MAX_DEPTH`] 層，繞圈時回 SERVFAIL（全程在本機，不問上游）
     async fn answer_rewrite_for(
@@ -552,8 +564,10 @@ impl Resolver {
         let mut sub = query.clone();
         for _ in 0..crate::rewrites::MAX_DEPTH {
             sub.questions[0].name = target.clone();
-            let next = if plain { None } else { self.mapped(&target, who.ip) };
-            let verdict = match (&next, plain || self.is_local_name(&target)) {
+            let mapped = if plain { None } else { self.mapped(&target, who.ip) };
+            let ruled = mapped.is_some() && self.rule_over_mapping(&target, qtype, who);
+            let next = mapped.filter(|_| !ruled);
+            let verdict = match (&next, plain || (!ruled && self.is_local_name(&target))) {
                 (None, false) => self.filter_check_for(&target, qtype, who),
                 _ => None,
             };
@@ -992,13 +1006,14 @@ impl Resolver {
             proto: ctx.proto,
             client: who.ip,
         };
-        // 自訂網域對應（3.7.0）：先於本機轉發、特殊用途網域、過濾、快取
-        if let Some(rw) = self
+        // 自訂網域對應（3.7.0）：先於本機轉發、特殊用途網域、訂閱清單、快取；只有自己寫的規則比它優先
+        let mapped = self
             .rewrites
             .get()
             .filter(|_| qclass == 1 && ctx.proto != "internal")
-            .and_then(|_| self.mapped(&qname, who.ip))
-        {
+            .and_then(|_| self.mapped(&qname, who.ip));
+        let ruled = mapped.is_some() && self.rule_over_mapping(&qname, qtype, &who);
+        if let Some(rw) = mapped.filter(|_| !ruled) {
             self.stats.count(StatKind::Local);
             if let Some(p) = self.presence.get() {
                 p.record(ctx.proto, who.ip, &qname);
@@ -1019,7 +1034,7 @@ impl Resolver {
             );
             return msg(out);
         }
-        if let Some(l) = &self.local {
+        if let Some(l) = self.local.as_ref().filter(|_| !ruled) {
             if l.matches(&qname) {
                 self.stats.count(StatKind::Local);
                 // 前面的 dnsmasq 附上的裝置 IP、MAC（或裝置自己帶的 ECS）不往外轉（3.7.0）
@@ -1032,7 +1047,7 @@ impl Resolver {
         }
         // 特殊用途網域（RFC 6761，3.5.1）：本機直接回答，不問上游、不過濾、不快取、不算進熱門與網站排行。
         // 放在本地轉發之後：使用者把這些網域轉給區網的 DNS 時照轉
-        if qclass == 1 && self.params.special_use {
+        if qclass == 1 && self.params.special_use && !ruled {
             if let Some(kind) = special_use(&qname) {
                 self.stats.count(StatKind::Local);
                 return msg(special_use_response(&query, kind));
@@ -1080,7 +1095,14 @@ impl Resolver {
                 self.stats.blocked(v.category);
                 self.stats.blocked_name(&qname, who.ip, v.category);
                 debug!("{} {qname} 攔截（{}）{}", ctx.proto, v.category, v.rule);
-                let out = self.blocked_reply(&query, Some(ctx.client), v.category, &format!("{}：{}", v.category, v.rule));
+                let why = format!("{}：{}", v.category, v.rule);
+                let out = if ruled && !self.is_downstream(ctx.client) {
+                    // 自己對應的名稱：回空答案，不回 0.0.0.0，裝置才會去用另一種位址（例如只擋 A、照走 AAAA）
+                    let mode = logic::BlockMode::CustomIp { v4: None, v6: None };
+                    logic::blocked_response_as(&query, mode, self.params.blocked_ttl, ede::FILTERED, &why)
+                } else {
+                    self.blocked_reply(&query, Some(ctx.client), v.category, &why)
+                };
                 self.qlog(
                     &qname,
                     qtype,

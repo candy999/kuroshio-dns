@@ -325,6 +325,13 @@ fn is_all(p: &str) -> bool {
     !t.is_empty() && t.bytes().all(|b| b == b'*')
 }
 
+/// `||ntp.^`：名稱裡有一段正好是 `ntp` 的網域（`ntp.example.com`、`tw.pool.ntp.example.org`）。照字面是「結尾是 `ntp.`」，
+/// 不會命中任何名稱，寫的人要的是這一段。只有一段的才算：`||example.com.^` 是結尾多一個點的一般網域
+fn label_anywhere(p: &str) -> Option<String> {
+    let l = p.strip_prefix("||")?.strip_suffix(".^")?;
+    (!l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then(|| l.to_ascii_lowercase())
+}
+
 const EXT_KEYS: [&str; 4] = ["client", "ctag", "denyallow", "dnsrewrite"];
 
 fn options(opts: &str) -> impl Iterator<Item = (String, Option<&str>)> {
@@ -353,18 +360,19 @@ pub(crate) fn parse(line: &str, meta: u8) -> Line {
         return Line::Plain;
     }
     let ext = opts.is_some_and(|o| options(o).any(|(k, _)| EXT_KEYS.contains(&&*k)));
+    // `||^`：很多人寫來指「全部網域」（照字面是「沒有網域」，不會命中任何名稱），照意思處理
     let nothing = matches!(pattern, "^" | "|^" | "||^");
-    let all = is_all(pattern);
-    if !ext && !nothing && !all {
+    let all = nothing || is_all(pattern);
+    if !ext && !all && label_anywhere(pattern).is_none() {
         return Line::Plain;
     }
-    match parse_ext(line, allow, pattern, opts.unwrap_or(""), all, nothing, meta) {
+    match parse_ext(line, allow, pattern, opts.unwrap_or(""), all, meta) {
         Ok((rule, badfilter)) => Line::Rule { rule, badfilter },
         Err(e) => Line::Bad(e),
     }
 }
 
-fn parse_ext(line: &str, allow: bool, pattern: &str, opts: &str, all: bool, nothing: bool, meta: u8) -> Result<(ExtRule, bool), String> {
+fn parse_ext(line: &str, allow: bool, pattern: &str, opts: &str, all: bool, meta: u8) -> Result<(ExtRule, bool), String> {
     let mut r = ExtRule {
         body: ExtBody::All,
         allow,
@@ -422,14 +430,20 @@ fn parse_ext(line: &str, allow: bool, pattern: &str, opts: &str, all: bool, noth
             _ => return Err(unsupported_key(&k)),
         }
     }
-    if nothing {
-        return Err("只有 ^（網域結尾）沒有網域，不會命中任何名稱；要指全部網域請寫 ||*^".into());
-    }
     if all {
         // 照 urlfilter 的 isTooWide：太短又沒有限制條件的不採用；`||*^` 這種寫明了的照意思處理
-        if pattern.len() < 3 && r.unrestricted() {
+        if (pattern.len() < 3 || !pattern.contains('*')) && r.unrestricted() {
             return Err("範圍太大：對象是全部網域、又沒有限制條件，不採用（AdGuard Home 也是）。真的要全部擋掉請寫 ||*^".into());
         }
+        return Ok((r, badfilter));
+    }
+    if let Some(label) = label_anywhere(pattern) {
+        let re = Regex::parse(&format!(r"(^|\.){label}(\.|$)")).map_err(|_| "樣式寫錯了".to_string())?;
+        r.body = ExtBody::Pattern {
+            tri: lit_trigrams(&label),
+            lit: Some(label.into_boxed_str()),
+            re,
+        };
         return Ok((r, badfilter));
     }
     r.body = match parse_rule(pattern, false) {
@@ -740,18 +754,12 @@ mod tests {
             "$dnstype=AAAA,denyallow=example.org,dnsrewrite=NOERROR;;",
             "||$client=192.168.1.5",
             "||*^$client=192.168.1.5,dnsrewrite=NXDOMAIN;;",
+            "||^$client=192.168.1.5",
+            "^$client=192.168.1.5",
         ] {
             assert!(matches!(ext(l).body, ExtBody::All), "{l}");
         }
-        for l in [
-            "*",
-            "||",
-            "@@*",
-            "*$important",
-            "$dnsrewrite=NXDOMAIN;;",
-            "^",
-            "||^$client=192.168.1.5",
-        ] {
+        for l in ["*", "||", "@@*", "*$important", "$dnsrewrite=NXDOMAIN;;", "^", "||^", "@@||^"] {
             assert!(matches!(parse(l, 0), Line::Bad(_)), "{l}");
         }
     }

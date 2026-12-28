@@ -355,6 +355,13 @@ impl Cdn {
         if skip {
             return (tf::NOT_APPLICABLE, format!("{pre}這個網域不做 CDN 改寫，IPv6 照常回。"));
         }
+        if self.cfg.v6_slow_skip && crate::twfirst::v6_refused(e.v4.as_deref(), e.v6.as_deref(), now) {
+            let text = format!(
+                "這個網站用 IPv6 開會被拒絕（403）、IPv4 正常：先不回 AAAA，讓裝置走 IPv4（TTL {} 秒）。",
+                crate::twfirst::TW_FIRST_TTL
+            );
+            return (tf::V6_SLOW, text);
+        }
         let alias = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
         let v6_ok = e.v6.as_deref().filter(|v| v.is("ok") && v.valid(now));
         // ECS 型採用的 IPv6（台灣網段問到的）也算這次要回的

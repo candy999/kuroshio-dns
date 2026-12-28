@@ -164,6 +164,64 @@ async fn cname_target_is_judged_per_device() {
     assert_eq!(ask(&b.r, PC, "cdn.example.net", 1).await.rcode, 3);
 }
 
+/// 自己寫的規則對自訂網域對應也有效：只擋某一台的 A 時照回 AAAA；別台、訂閱清單以外的情況照對應回答
+#[tokio::test]
+async fn own_rules_win_over_mappings() {
+    let (up, n) = upstream(300).await;
+    let rules = format!(
+        "||nas.example.com^$client={TV},dnstype=A\n||off.example.com^$client={TV}\n||other.example.com^$client={TV},dnsrewrite=192.168.1.9\n"
+    );
+    let map = json!({ "rewrites": [
+        { "domain": "nas.example.com", "answer": "192.168.1.2" },
+        { "domain": "nas.example.com", "answer": "2001:db8::2" },
+        { "domain": "off.example.com", "answer": "192.168.1.3" },
+        { "domain": "other.example.com", "answer": "192.168.1.4" },
+        { "domain": "link.example.com", "answer": "nas.example.com" },
+    ] });
+    let b = mk("mapping", &[up], &rules, map);
+    let v6 = |m: &Message| m.answers.iter().any(|a| matches!(a.data, RData::Aaaa(_)));
+    let m = ask(&b.r, TV, "nas.example.com", 1).await;
+    assert_eq!((m.rcode, m.answers.len(), m.authorities.len()), (0, 0, 1), "空答案，不是 0.0.0.0");
+    assert!(logic::blocked_by_ede(&m));
+    assert!(v6(&ask(&b.r, TV, "nas.example.com", 28).await), "AAAA 照回");
+    assert_eq!(
+        ips(&ask(&b.r, PC, "nas.example.com", 1).await),
+        [Ipv4Addr::new(192, 168, 1, 2)],
+        "別台照常"
+    );
+    for t in [1, 28] {
+        assert!(ask(&b.r, TV, "off.example.com", t).await.answers.is_empty());
+    }
+    assert_eq!(ips(&ask(&b.r, TV, "other.example.com", 1).await), [Ipv4Addr::new(192, 168, 1, 9)]);
+    assert_eq!(ips(&ask(&b.r, PC, "other.example.com", 1).await), [Ipv4Addr::new(192, 168, 1, 4)]);
+    // 對應到另一筆對應：目標也照規則
+    assert!(!ips(&ask(&b.r, PC, "link.example.com", 1).await).is_empty());
+    let m = ask(&b.r, TV, "link.example.com", 1).await;
+    assert!(ips(&m).iter().all(|ip| ip.is_unspecified()), "{:?}", m.answers);
+    assert!(v6(&ask(&b.r, TV, "link.example.com", 28).await));
+    assert_eq!(n.load(Ordering::SeqCst), 0, "都不問上游");
+}
+
+/// `||^` 是全部網域、`||ntp.^` 是名稱裡有一段 `ntp`、`|` 可以寫好幾台；同一台有擋也有放行時，放行優先（跟寫的順序無關）
+#[tokio::test]
+async fn block_everything_but_one_label_for_two_devices() {
+    let (up, _) = upstream(300).await;
+    let block = format!("||^$client={TV}|{PC}");
+    let allow = format!("@@||ntp.^$client={TV}|{PC}");
+    for rules in [format!("{block}\n{allow}\n"), format!("{allow}\n{block}\n")] {
+        let b = mk("label", &[up], &rules, json!({}));
+        for c in [TV, PC] {
+            for ok in ["ntp.example.com", "tw.pool.ntp.example.org", "alias.ntp.example.com"] {
+                assert_eq!(ips(&ask(&b.r, c, ok, 1).await), real(), "{c} {ok}");
+            }
+            for no in ["www.example.com", "ntpx.example.com", "my-ntp.example.com"] {
+                assert_eq!(ips(&ask(&b.r, c, no, 1).await), zero(), "{c} {no}");
+            }
+        }
+        assert_eq!(ips(&ask(&b.r, "192.168.1.77", "www.example.com", 1).await), real(), "別台不受影響");
+    }
+}
+
 #[tokio::test]
 async fn dnsrewrite_answers() {
     let (up, n) = upstream(300).await;

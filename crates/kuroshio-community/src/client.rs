@@ -354,12 +354,23 @@ impl Community {
                 p.old_version_since = 0;
             }
         }
+        // 對方收到請求會馬上回連這台核對身分：先放行，不然存取控制套用在社群共享時會把它擋掉
+        self.expect_from(domain).await;
         let mut bits = {
             let st = self.lock();
             self.cfg.read().unwrap().pow_bits.max(st.pow_need.get(domain).copied().unwrap_or(0))
         };
         for attempt in 0..2 {
-            let req_id = self.lock().store.get(domain).and_then(|p| p.out_req_id.clone()).unwrap_or_default();
+            let (req_id, friend) = {
+                let st = self.lock();
+                let p = st.store.get(domain);
+                (p.and_then(|p| p.out_req_id.clone()), p.is_some_and(|p| p.rel == Rel::Friend))
+            };
+            // 準備送的時候，對方的請求剛好先到、已經成為好友：不用再送（沒有請求編號，對方會回格式錯誤）
+            let req_id = match req_id {
+                None if friend => return json!({ "ok": true, "status": "accepted" }),
+                x => x.unwrap_or_default(),
+            };
             let (from, nonce) = (self.domain(), random_bytes::<12>().to_vec());
             let invite = secret
                 .as_ref()
@@ -493,6 +504,9 @@ impl Community {
             return fail("沒有待處理的請求");
         }
         let n = View { req_id, ..v.clone() };
+        if v.status == "accepted" {
+            self.expect_from(domain).await;
+        }
         self.send_relation(domain, &n).await;
         if v.status == "accepted" {
             self.later(self.tuning.follow_up_ms, Job::Sync(domain.to_string()));

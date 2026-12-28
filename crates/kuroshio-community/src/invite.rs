@@ -442,7 +442,11 @@ impl Community {
                 let msg = if e.downcast_ref::<OldVersion>().is_some() {
                     "對方版本較舊（v1），不支援邀請碼".to_string()
                 } else {
-                    format!("連不上 {domain} 或無法驗證對方的身分文件：{e}")
+                    let mut m = format!("連不上 {domain} 或無法驗證對方的身分文件：{e}");
+                    if m.ends_with("HTTP 403") {
+                        m.push_str("。對方的「連線來源」（只開放台灣）可能套用在社群共享，擋掉了你這台；請對方把你的 IP 加進允許名單，或改由對方貼上你的邀請碼");
+                    }
+                    m
                 };
                 steps.push(step("identity", false, &msg));
                 return fail("identity", msg, steps);
@@ -497,6 +501,14 @@ impl Community {
             ),
             "rejected" => (false, "request", "對方拒絕了你的請求".to_string()),
             "blocked" => (false, "request", "對方封鎖了你".to_string()),
+            "unverified" => (
+                false,
+                "request",
+                format!(
+                    "對方連不回你這台核對身分，請確認對外的埠有開、防火牆沒有擋對方{}",
+                    r["error"].as_str().map(|e| format!("：{e}")).unwrap_or_default()
+                ),
+            ),
             other => (
                 false,
                 "request",

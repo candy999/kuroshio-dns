@@ -2854,6 +2854,11 @@ impl FilterCheck for FilterService {
         self.check_lists(name, qtype)
     }
 
+    fn check_custom(&self, name: &str, qtype: u16, client: &kuroshio_filter::ClientRef<'_>) -> Option<Verdict> {
+        let custom = self.custom.read().unwrap().clone();
+        custom.check_client(name, qtype, client).map(|v| verdict(v, false))
+    }
+
     fn device_rules(&self) -> bool {
         self.device_rules.load(Ordering::Relaxed)
     }

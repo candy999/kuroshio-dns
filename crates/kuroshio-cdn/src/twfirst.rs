@@ -178,6 +178,23 @@ pub fn site_v6_slow(v4: f64, v6: f64, v6_usable: bool) -> bool {
     v6 - v4 >= SITE_SLOW_MIN_MS && slower_than(v6, v4)
 }
 
+/// 驗證紀錄過期之後，還沒重新驗證完之前，「IPv6 被網站拒絕」再沿用多久（毫秒）：不要每次到期就閃一下
+const REFUSED_GRACE_MS: u64 = 3_600_000;
+
+/// 這個網站用 IPv6 開會被拒絕（403、451）、IPv4 正常（2xx、3xx）嗎（純函式，3.7.0）。兩邊都是黑潮本來就會做的節點驗證：
+/// IPv6 那筆是 `ok`，也就是原本的節點與要換的節點回得一樣，所以是網站自己不讓 IPv6 進來，不是節點換錯。
+/// 兩邊都回 403（例如要瀏覽器才過得了的檢查頁）就分不出來，不動
+pub fn v6_refused(v4: Option<&crate::db::Verdict>, v6: Option<&crate::db::Verdict>, now: u64) -> bool {
+    let status = |v: Option<&crate::db::Verdict>| -> Option<u32> {
+        let v = v.filter(|v| v.is("ok") && v.until.is_some_and(|u| now < u.saturating_add(REFUSED_GRACE_MS)))?;
+        match v.status {
+            crate::util::Num::V(s) if s > 0.0 => Some(s as u32),
+            _ => None,
+        }
+    };
+    matches!(status(v6), Some(403 | 451)) && matches!(status(v4), Some(200..=399))
+}
+
 /// 從回應拿掉 IPv6：AAAA 查詢拿掉 AAAA（CNAME 留著，就是 NODATA）、HTTPS 記錄拿掉 `ipv6hint`。回傳有沒有拿掉東西
 pub fn strip_v6(msg: &mut Message, qtype: u16) -> bool {
     if qtype == rtype::AAAA {
@@ -704,6 +721,30 @@ mod tests {
         assert_eq!(w.round("cloudflare", 0, None, None, t + 4), Some(Busy::Empty));
         assert_eq!(w.get("cloudflare").unwrap().since, t + 4);
         assert!(w.get("gcore").is_none());
+    }
+
+    #[test]
+    fn v6_refused_rules() {
+        use crate::db::Verdict;
+        let v = |verdict: &str, status: f64, until: u64| Verdict {
+            verdict: Some(verdict.into()),
+            status: crate::util::Num::V(status),
+            until: Some(until),
+            ..Default::default()
+        };
+        let now = 10 * REFUSED_GRACE_MS;
+        let hit = |a: &Verdict, b: &Verdict| v6_refused(Some(a), Some(b), now);
+        assert!(hit(&v("ok", 200.0, now + 1), &v("ok", 403.0, now + 1)));
+        assert!(hit(&v("ok", 301.0, now + 1), &v("ok", 451.0, now + 1)));
+        assert!(!hit(&v("ok", 403.0, now + 1), &v("ok", 403.0, now + 1)), "兩邊都一樣：分不出來");
+        assert!(
+            !hit(&v("ok", 200.0, now + 1), &v("fail", 403.0, now + 1)),
+            "是節點不對，不是網站拒絕"
+        );
+        assert!(!hit(&v("ok", 200.0, now + 1), &v("ok", 404.0, now + 1)));
+        assert!(hit(&v("ok", 200.0, now + 1), &v("ok", 403.0, now - 1)), "剛到期、還沒重新驗證完");
+        assert!(!hit(&v("ok", 200.0, now + 1), &v("ok", 403.0, now - REFUSED_GRACE_MS)), "太舊了");
+        assert!(!v6_refused(None, Some(&v("ok", 403.0, now + 1)), now));
     }
 
     #[test]

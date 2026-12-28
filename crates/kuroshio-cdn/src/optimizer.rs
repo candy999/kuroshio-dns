@@ -375,8 +375,25 @@ impl Cdn {
             // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。關掉時只多讀兩個設定
             let tw_first = prefs.tw_first.unwrap_or(self.cfg.tw_first);
             // IPv6 比較慢時先走 IPv4（3.7.0）：這家的旗標沒亮（絕大多數時候）就跟沒開一樣
-            let v6_slow = prefs.v6_slow.unwrap_or(self.cfg.v6_slow_skip) && self.tw_flags.v6_worse(provider);
-            if eligible && (qtype == rtype::AAAA || qtype == rtype::HTTPS) && (tw_first || v6_slow) {
+            let v6_skip = prefs.v6_slow.unwrap_or(self.cfg.v6_slow_skip);
+            let v6_slow = v6_skip && self.tw_flags.v6_worse(provider);
+            // 網站自己不讓 IPv6 進來（403）、IPv4 正常：先不回 IPv6
+            let refused = v6_skip
+                && eligible
+                && (qtype == rtype::AAAA || qtype == rtype::HTTPS)
+                && st
+                    .db
+                    .get(&name)
+                    .is_some_and(|e| crate::twfirst::v6_refused(e.v4.as_deref(), e.v6.as_deref(), now_ms()));
+            if refused {
+                if crate::twfirst::strip_v6(msg, qtype) {
+                    let cap = crate::twfirst::TW_FIRST_TTL;
+                    res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
+                    res.tags.push(format!("{}:網站拒絕 IPv6→不回 IPv6", label_of(provider)));
+                    res.check = Check::V6Slow;
+                    self.note_aaaa_slow();
+                }
+            } else if eligible && (qtype == rtype::AAAA || qtype == rtype::HTTPS) && (tw_first || v6_slow) {
                 // `v6Policy = drop` 這次把 AAAA 丟光了（空答案）：TTL 也最多 60 秒（試用期的 10 秒照 10 秒），
                 // IPv6 換成功之後跟積極台灣節點的空答案一樣一分鐘內恢復
                 if tw_first

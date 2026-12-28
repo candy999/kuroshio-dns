@@ -146,9 +146,14 @@ pub struct Community {
     pub(crate) key_dir: PathBuf,
     /// 邀請密鑰（沒有 = 還沒產生過）
     pub(crate) invite: Mutex<Option<crate::invite::Stored>>,
+    /// 對方馬上要連進來了（我送出好友請求、同意對方）：先讓主程式的存取控制放行它的位址（3.7.0）
+    pub(crate) expect: std::sync::OnceLock<Expect>,
     jobs: mpsc::UnboundedSender<(u64, Job)>,
     jobs_rx: Mutex<Option<mpsc::UnboundedReceiver<(u64, Job)>>>,
 }
+
+/// 參數是對方的網域；放行完才結束
+pub type Expect = Box<dyn Fn(String) -> crate::provider::BoxFut<'static, ()> + Send + Sync>;
 
 type Fail = (u16, &'static str);
 
@@ -239,11 +244,24 @@ impl Community {
             tuning: opts.tuning,
             key_dir: opts.key_dir,
             invite: Mutex::new(invite),
+            expect: Default::default(),
             jobs: tx,
             jobs_rx: Mutex::new(Some(rx)),
         });
         c.ensure_worker();
         Ok(c)
+    }
+
+    /// 主程式接上存取控制（只能設一次）
+    pub fn on_expect(&self, f: Expect) {
+        let _ = self.expect.set(f);
+    }
+
+    /// 對方要連進來之前先放行（最多等 3 秒，放行不了照樣繼續）
+    pub(crate) async fn expect_from(&self, domain: &str) {
+        if let Some(f) = self.expect.get() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), f(domain.to_string())).await;
+        }
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
@@ -1067,6 +1085,7 @@ impl Community {
             v
         };
         if view.status == "accepted" {
+            self.expect_from(&from).await;
             self.later(self.tuning.follow_up_ms, Job::Sync(from.clone()));
         }
         Ok(self.relation_reply(&from, &view, Some(req.req_id), None))

@@ -95,9 +95,26 @@ async fn join_with_valid_code() {
     // 固定：再查一次一樣
     assert_eq!(code_of(&a), code);
 
+    // 存取控制（3.7.0）：送請求的一方在送出之前放行對方（對方要回連核對身分），同意的一方也放行
+    type Calls = Arc<Mutex<Vec<String>>>;
+    let watch = |n: &Node| -> Calls {
+        let calls = Calls::default();
+        let c = calls.clone();
+        n.c.on_expect(Box::new(move |d| {
+            c.lock().unwrap().push(d);
+            Box::pin(async {})
+        }));
+        calls
+    };
+    let (ca, cb) = (watch(&a), watch(&b));
+
     let res = b.c.use_invite(&code).await;
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(res["stage"], "accepted", "{res}");
+    assert_eq!(
+        (ca.lock().unwrap().clone(), cb.lock().unwrap().clone()),
+        (vec!["ib.test".to_string()], vec!["ia.test".to_string()])
+    );
     let stages: Vec<&str> = res["steps"]
         .as_array()
         .unwrap()

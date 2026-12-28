@@ -517,6 +517,38 @@ fn explain_says_no_v6_when_upstream_has_none() {
     assert_eq!(d, "suppress");
 }
 
+/// 網站自己不讓 IPv6 進來（IPv6 回 403、IPv4 正常，3.7.0）：先不回 IPv6；IPv6 好了、關掉開關 → 照常回
+#[test]
+fn site_that_refuses_v6_uses_v4() {
+    let status = |c: &Cdn, fam: u8, s: f64| c.with_state(|st| st.db.set_verdict(SITE, fam, |x| x.status = Num::V(s)));
+    let ready = |over: Value| {
+        let (c, _) = setup(over);
+        v4_ok(&c, SITE);
+        verdict(&c, SITE, 6, "ok", Some(TW6));
+        status(&c, 4, 200.0);
+        status(&c, 6, 403.0);
+        c
+    };
+    // 跟「積極台灣節點」無關
+    let c = ready(json!({ "twFirst": false }));
+    let (m, r) = aaaa(&c, SITE, ABROAD6);
+    assert!(answer_ips(&m, 28).is_empty());
+    assert_eq!((m.answers.len(), r.ttl_cap), (1, Some(60)), "CNAME 留著");
+    assert!(r.tags.iter().any(|t| t.contains("網站拒絕 IPv6")), "{:?}", r.tags);
+    assert_eq!(c.stats().aaaa_slow, 1);
+    let (d, text) = explain_tw(&c, SITE);
+    assert_eq!(d, "v6-slow");
+    assert!(text.contains("用 IPv6 開會被拒絕"), "{text}");
+    let mut m = msg(SITE, 1, &[ABROAD4], vec![]);
+    c.apply(&mut m, SITE, 1);
+    assert_eq!(answer_ips(&m, 1)[0], TW4, "A 查詢不受影響");
+    // 重新驗證之後 IPv6 開得了：恢復
+    status(&c, 6, 200.0);
+    assert_eq!(answer_ips(&aaaa(&c, SITE, ABROAD6).0, 28)[0], TW6);
+    let c = ready(json!({ "twFirst": false, "v6SlowSkip": false }));
+    assert_eq!(answer_ips(&aaaa(&c, SITE, ABROAD6).0, 28)[0], TW6, "關掉就照常回");
+}
+
 /// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`）：兩邊都是台灣節點、IPv6 連續兩輪明顯比較慢 → 先不回 IPv6；
 /// 恢復、關掉、IPv4 變塞、WAN 變動、下游說不要 → 照常回
 #[test]

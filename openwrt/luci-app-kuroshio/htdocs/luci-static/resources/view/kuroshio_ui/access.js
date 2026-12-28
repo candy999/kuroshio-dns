@@ -299,7 +299,7 @@ return view.extend({
 			o.validate = function(sid, v) { return !v || /^\/\S*$/.test(v) || _('請輸入完整路徑（/ 開頭，不能有空白）'); };
 
 			o = s.option(CheckList, 'apply_to', _('套用在哪些服務'),
-				_('社群共享預設不套用（好友的 IP 本來就一律允許）；區網 DNS（53 埠）有「允許查詢的來源」另外把關。全部取消 = 不限制任何服務。'));
+				_('社群共享預設不套用（好友的 IP 本來就一律允許；勾了之後，國外的人不能先來加你，要由你去加他）；區網 DNS（53 埠）有「允許查詢的來源」另外把關。全部取消 = 不限制任何服務。'));
 			o.dflt = APPLY_DEFAULT;
 			o.noneText = _('一項都沒有勾：不限制任何服務。');
 			o.items = ['dot', 'doh', 'doq', 'doh3', 'site', 'community', 'plain'].map(function(k) { return { id: k, body: [T('span', {}, KIND[k])] }; });

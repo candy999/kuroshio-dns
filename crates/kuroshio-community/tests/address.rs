@@ -203,10 +203,14 @@ async fn lost_friends_come_back_by_themselves() {
     wait_for("A 恢復成好友", || a.peer("lb.test").rel == Rel::Friend).await;
 
     // 雙方都自動刪除 → B 送請求 → A 沒有自動規則也直接同意（同一把金鑰的老朋友）
-    a.c.maintain(later * 2);
-    b.c.maintain(later * 2);
-    assert!(a.peer("lb.test").is_lost() && b.peer("la.test").is_lost());
+    // 剛恢復時排的背景同步可能還在跑，會把其中一邊又接回來：都停了再繼續
+    wait_for("雙方都自動刪除", || {
+        a.c.maintain(later * 2);
+        b.c.maintain(later * 2);
+        a.peer("lb.test").is_lost() && b.peer("la.test").is_lost()
+    })
+    .await;
     let res = b.c.send_request(&a.input(), false).await;
     assert_eq!(res["status"], "accepted", "{res}");
-    assert_eq!(a.peer("lb.test").rel, Rel::Friend);
+    wait_for("A 也恢復成好友", || a.peer("lb.test").rel == Rel::Friend).await;
 }
