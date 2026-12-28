@@ -1561,6 +1561,15 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
             c.quality_check().await;
         })
     });
+    // 換過去的節點壞了立刻換備用（3.7.0，`cdn.watch`）：只看正在用的，沒有人用就什麼都不做
+    if cdn.cfg.enabled && cdn.cfg.watch {
+        let every = kuroshio_cdn::watch::TICK * if cdn.cfg.lite { 2 } else { 1 };
+        periodic(Duration::from_secs(45), Duration::from_secs(every), |c| {
+            Box::pin(async move {
+                c.watch_tick().await;
+            })
+        });
+    }
     // 啟動 2 分鐘後先複驗一次：種子資料裡過期的驗證結果不用等一小時
     periodic(Duration::from_secs(120), Duration::from_secs(3600), |c| {
         Box::pin(async move {

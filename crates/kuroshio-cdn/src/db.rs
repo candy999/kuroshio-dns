@@ -430,6 +430,9 @@ pub struct Ecs {
     pub ips4: Option<Vec<IpAddr>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_ips")]
     pub ips6: Option<Vec<IpAddr>>,
+    /// 備用節點（3.7.0，`cdn.watch`）：另一個來源的、也用這個網站驗證過；`ips4` 都連不上時馬上換這個
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_ips")]
+    pub alt4: Option<Vec<IpAddr>>,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
     pub gain_ms: Num,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
@@ -450,6 +453,17 @@ pub struct Ecs {
 impl Ecs {
     pub fn is(&self, v: &str) -> bool {
         self.verdict.as_deref() == Some(v)
+    }
+
+    /// 現在要給裝置的 IPv4（3.7.0）：連得上的；選中的都連不上時換備用的
+    pub fn live4(&self, pools: &crate::pools::Pools) -> Vec<IpAddr> {
+        let live = |l: &Option<Vec<IpAddr>>| -> Vec<IpAddr> { l.iter().flatten().copied().filter(|ip| !pools.is_down(*ip)).collect() };
+        let l = live(&self.ips4);
+        if l.is_empty() {
+            live(&self.alt4)
+        } else {
+            l
+        }
     }
 }
 
@@ -2650,7 +2664,12 @@ impl Db {
         let mut important = false;
         let mut seen = e.hits == 0;
         if !provider.is_empty() && e.provider() != Some(provider) {
-            if !multi_cdn || e.provider().is_none() {
+            // 之前沒收錄、只當成「其他 CDN」的（3.7.0）：認出來了就直接改成那一家，不算多來源
+            let other = e.provider() == Some(crate::providers::OTHER);
+            if other {
+                e.ecs = None;
+            }
+            if !multi_cdn || other || e.provider().is_none() {
                 e.provider = Field::Val(util::intern(provider));
                 e.via = Field::Val(util::intern(via));
                 important = true;

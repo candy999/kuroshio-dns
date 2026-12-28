@@ -253,7 +253,7 @@ fn keep_when_v6_is_tw() {
     verdict(&c, SITE, 6, "ok", Some(TW6));
     let (m, r) = aaaa(&c, SITE, ABROAD6);
     assert_eq!(answer_ips(&m, 28), [TW6], "IPv6 換成台灣節點，照常回");
-    assert_eq!(r.ttl_cap, None);
+    assert_eq!(r.ttl_cap, Some(crate::watch::SWITCH_TTL));
     let (m, _) = aaaa(&c, "tw6.example.com", "2001:db8:10::99");
     assert_eq!(answer_ips(&m, 28), ["2001:db8:10::99"], "原本就在台灣");
     assert_eq!(c.stats().aaaa_suppressed, 0);

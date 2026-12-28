@@ -44,8 +44,11 @@ pub struct Provider {
     /// 台灣本地的 CDN（3.5.1）：節點本來就在台灣（中華電信 HiNet CDN）。只辨識、標成「已是台灣」，
     /// 不換、不 ECS、不跨 CDN（個別網域可以用 `/api/cdn/policy` 設成「一定換」）
     pub tw_native: bool,
-    /// 只認得的 CDN 裡，實測會依查詢來源給不同節點的（3.7.0，規格 06 第 3.18 節）：預設也試 ECS，見 [`crate::config::EcsMode::Trial`]
+    /// 原本就慢的網站才帶別的網段去問有沒有更近的節點（3.7.0，規格 06 第 3.18 節），連續沒有用就停一週：見 [`crate::config::EcsMode::Trial`]。
+    /// 任播型（`alias`）的只在節點池沒有台灣節點時才走到
     pub ecs_trial: bool,
+    /// 調查時問哪裡都給同一組 IP 的、沒收錄的：也試，但連續幾個網站沒有用就停（比其他家早停，見 `nodes.rs`）
+    pub rare: bool,
 }
 
 const fn base(name: &'static str, label: &'static str, cname: &'static [&'static str]) -> Provider {
@@ -67,6 +70,7 @@ const fn base(name: &'static str, label: &'static str, cname: &'static [&'static
         app_layer: false,
         tw_native: false,
         ecs_trial: false,
+        rare: false,
     }
 }
 
@@ -86,6 +90,11 @@ const fn trial(mut p: Provider) -> Provider {
     p
 }
 
+const fn rare(mut p: Provider) -> Provider {
+    p.rare = true;
+    trial(p)
+}
+
 const fn capable(mut p: Provider) -> Provider {
     p.ecs_capable = true;
     p
@@ -103,6 +112,8 @@ pub static PROVIDERS: &[Provider] = &[
     },
     Provider {
         alias: true,
+        // 節點池裡沒有台灣節點時才用（3.7.0）
+        ecs_trial: true,
         probe: Some(("d1.awsstatic.com", "/")),
         speed_url: Some(
             "https://images-assets.nasa.gov/video/GSFC_20100722_Hubble_m10619_Exoplanets/GSFC_20100722_Hubble_m10619_Exoplanets~orig.mp4",
@@ -125,6 +136,8 @@ pub static PROVIDERS: &[Provider] = &[
     },
     Provider {
         alias: true,
+        // 節點池裡沒有台灣節點時才用（3.7.0）
+        ecs_trial: true,
         probe: Some(("cdn.gcore.com", "/")),
         speed_url: Some("https://cc1-speedtest.tools.gcore.com/speedtest-backend/garbage.php?cors=true&ckSize=100"),
         seed_hosts: &["gcore.com", "cdn.gcore.com"],
@@ -132,6 +145,8 @@ pub static PROVIDERS: &[Provider] = &[
     },
     Provider {
         alias: true,
+        // 節點池裡沒有台灣節點時才用（3.7.0）
+        ecs_trial: true,
         probe: Some(("www.microsoft.com", "/")),
         speed_url: Some(
             "https://vscode.download.prss.microsoft.com/dbazure/download/stable/994fd12f8d3a5aa16f17d42c041e5809167e845a/VSCodeUserSetup-x64-1.107.1.exe",
@@ -162,7 +177,7 @@ pub static PROVIDERS: &[Provider] = &[
         )
     },
     // ---- 以下只做蒐集分析（CNAME 辨識），設定開 ecs: true 也會嘗試 ECS 突破 ----
-    capable(base(
+    trial(base(
         "edgio",
         "Edgio / Edgecast / Limelight",
         &["edgecastcdn.net", "systemcdn.net", "edgio.net", "llnwd.net", "llnwi.net", "edgecastdns.net", "transactcdn.com"],
@@ -267,7 +282,7 @@ pub static PROVIDERS: &[Provider] = &[
         "Apple CDN",
         &["aaplimg.com", "apple-dns.net", "cdn-apple.com", "apple.com.edgekey.net"],
     ))),
-    base(
+    trial(base(
         "microsoft",
         "Microsoft",
         &[
@@ -283,18 +298,18 @@ pub static PROVIDERS: &[Provider] = &[
             "bx-msedge.net",
             "wac-msedge.net",
         ],
-    ),
-    base("stackpath", "StackPath / Highwinds", &["stackpathdns.com", "hwcdn.net", "netdna-cdn.com", "netdna-ssl.com"]),
-    base("imperva", "Imperva", &["incapdns.net", "impervadns.net"]),
+    )),
+    trial(base("stackpath", "StackPath / Highwinds", &["stackpathdns.com", "hwcdn.net", "netdna-cdn.com", "netdna-ssl.com"])),
+    rare(base("imperva", "Imperva", &["incapdns.net", "impervadns.net"])),
     // `vercel-dns-0NN.com` 這類有編號的由 [`CNAME_PATTERNS`] 比對
-    base("vercel", "Vercel", &["vercel-dns.com", "vercel.app"]),
-    base("netlify", "Netlify", &["netlify.app", "netlifyglobalcdn.com"]),
+    rare(base("vercel", "Vercel", &["vercel-dns.com", "vercel.app"])),
+    rare(base("netlify", "Netlify", &["netlify.app", "netlifyglobalcdn.com"])),
     trial(base("keycdn", "KeyCDN", &["kxcdn.com"])),
     trial(base("cachefly", "CacheFly", &["cachefly.net"])),
     trial(base("qwilt", "Qwilt", &["qwilted-cds.cqloud.com", "qwilt.com"])),
-    base("github", "GitHub Pages", &["github.io", "githubusercontent.com"]),
-    base("shopify", "Shopify", &["myshopify.com", "shops.myshopify.com"]),
-    base("line", "LINE CDN", &["line-scdn.net", "line-apps.com"]),
+    rare(base("github", "GitHub Pages", &["github.io", "githubusercontent.com"])),
+    rare(base("shopify", "Shopify", &["myshopify.com", "shops.myshopify.com"])),
+    rare(base("line", "LINE CDN", &["line-scdn.net", "line-apps.com"])),
     // ---- 3.5.1 新增：只認得（CNAME 辨識），沒有官方公布的台灣節點範圍，黑潮不換（收或不收的理由見規格 06 第 3.13 節）----
     // 台灣本地的 CDN：節點本來就在台灣，標成「已是台灣」
     tw_native(base("hinet", "中華電信 HiNet CDN", &["cdn.hinet.net"])),
@@ -312,12 +327,12 @@ pub static PROVIDERS: &[Provider] = &[
     trial(base("huawei", "華為雲 CDN", &["rocket-cdn.com"])),
     // `ksyunv5.com`（3.7.0）：權威 DNS 是 `ksyuncdn.com`
     trial(base("ksyun", "金山雲 CDN", &["ksyuncdn.com", "ksyunv5.com"])),
-    base("radware", "Radware Cloud WAF", &["radwarecloud.net"]),
-    base("f5xc", "F5 Distributed Cloud", &["ves.io"]),
+    rare(base("radware", "Radware Cloud WAF", &["radwarecloud.net"])),
+    rare(base("f5xc", "F5 Distributed Cloud", &["ves.io"])),
     // `yundunwafN.com`、`aliyunwafN.com` 由 [`CNAME_PATTERNS`] 比對
-    base("aliwaf", "阿里雲 WAF", &[]),
-    base("huaweiwaf", "華為雲 WAF", &["huaweicloudwaf.com"]),
-    base("wpengine", "WP Engine", &["wpeproxy.com"]),
+    rare(base("aliwaf", "阿里雲 WAF", &[])),
+    rare(base("huaweiwaf", "華為雲 WAF", &["huaweicloudwaf.com"])),
+    rare(base("wpengine", "WP Engine", &["wpeproxy.com"])),
     trial(base("hostinger", "Hostinger CDN", &["cdn.hstgr.net"])),
     trial(base("jstream", "J-Stream", &["stream.ne.jp"])),
     // ---- 3.7.0 新增（B11 重查，權威 DNS／SOA 查證；規格 06 第 3.18 節）：都會依查詢來源給不同節點 ----
@@ -328,7 +343,38 @@ pub static PROVIDERS: &[Provider] = &[
     trial(base("kinx", "KINX CDN（韓國）", &["kinxcdn.com"])),
     trial(base("lguplus", "LG U+ CDN（韓國）", &["lgucdn.com"])),
     trial(base("reflected", "Reflected Networks", &["rncdn7.com"])),
+    // 沒收錄的（3.7.0）：CNAME 指到別的網域、而且原本就慢的網站，見 [`other_zone`]
+    rare(base(OTHER, "其他 CDN", &[])),
 ];
+
+/// 沒收錄的 CDN（3.7.0，規格 06 第 3.18 節）
+pub const OTHER: &str = "other";
+/// 自己收集節點時，沒收錄的 CDN 依 CNAME 的主網域分開記：`other:example.net`
+pub const OTHER_KEY: &str = "other:";
+
+/// 主網域：最後兩段；像 `com.tw`、`co.jp` 這種的取三段。只有一段回空字串。不配置記憶體
+fn zone_of(host: &str) -> &str {
+    let h = host.trim_end_matches('.');
+    let Some(k) = last2(h) else { return "" };
+    let mut it = k.split('.');
+    let (sld, tld) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+    let shared = tld.len() == 2
+        && (sld.len() <= 2
+            || ["com", "net", "org", "gov", "edu", "idv"]
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(sld)));
+    if shared && h.len() > k.len() {
+        let rest = &h[..h.len() - k.len() - 1];
+        return &h[rest.rfind('.').map_or(0, |i| i + 1)..];
+    }
+    k
+}
+
+/// 沒收錄的 CDN：`cname` 指到跟 `name` 不同的主網域時，回那個主網域
+pub fn other_zone<'a>(name: &str, cname: &'a str) -> Option<&'a str> {
+    let z = zone_of(cname);
+    (!z.is_empty() && !z.eq_ignore_ascii_case(zone_of(name))).then_some(z)
+}
 
 /// 有編號的 CNAME 後綴（3.5.1）：倒數第二段是「固定前綴＋數字或英文字母」，編號會一直增加，不逐一列舉。
 /// 只在 [`provider_by_cname`] 的索引沒命中時比（幾個位元組的前綴比對，不配置）。
@@ -952,10 +998,21 @@ mod tests {
         for host in ["x.alicdn.com", "x.xwscncdn.com", "x.rncdn77.com"] {
             assert_eq!(provider_by_cname(host), None, "{host}");
         }
-        assert_eq!(PROVIDERS.len(), 47, "文件（README、guide）寫的家數要一起改");
-        // 用來源分流的才試；有官方範圍、本來就走 ECS、App 自己選、台灣本地的都不在這裡
-        for p in PROVIDERS.iter().filter(|p| p.ecs_trial) {
-            assert!(!p.alias && !p.ecs && !p.app_layer && !p.tw_native, "{}", p.name);
+        assert_eq!(PROVIDERS.len() - 1, 47, "文件（README、guide）寫的家數要一起改（不算「其他」）");
+        // 除了本來就走 ECS、App 自己選、台灣本地、節點到哪都一樣的任播（Cloudflare）、自己有最近節點做法的（Fastly）：全部都試
+        for p in PROVIDERS {
+            let skip = p.ecs || p.app_layer || p.tw_native || ["cloudflare", "fastly"].contains(&p.name);
+            assert!(!(skip && p.ecs_trial), "{}", p.name);
+            assert!(skip || p.ecs_trial || p.ecs_capable, "{}：沒有辦法找更近的節點", p.name);
+        }
+        for (n, c, z) in [
+            ("www.example.com", "x.cdn.example.net", Some("example.net")),
+            ("www.example.com", "a.example.com", None),
+            ("www.example.com.tw", "x.example.net.tw", Some("example.net.tw")),
+            ("www.example.co.jp", "b.example.co.jp.", None),
+            ("www.example.com", "localhost", None),
+        ] {
+            assert_eq!(other_zone(n, c), z, "{n} → {c}");
         }
     }
 

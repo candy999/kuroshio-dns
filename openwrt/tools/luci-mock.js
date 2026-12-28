@@ -306,6 +306,16 @@ function HISTORY(now) {
         stale: col(i => down(i) ? 14 : 0), miss: col(i => Math.round(q[i] * 0.3)), p50: col(i => down(i) ? null : i % 3 ? 20 : 10), p95: col(i => down(i) ? null : 100),
         abroad: col(i => Math.round(q[i] * 0.2)), tw: col(i => Math.round(q[i] * 0.16)) };
 }
+// 自己收集的節點、節點故障時換備用（3.7.0）
+const CDN_STATUS = {
+  ecsNodes: {
+    cdn77: { label: 'CDN77', nodes: 12, wins: 5, paused: false, bestMs: 6.2 },
+    'other:example.net': { label: 'example.net', nodes: 3, wins: 1, paused: false, bestMs: 31.5 },
+    vercel: { label: 'Vercel', nodes: 0, wins: 0, paused: true }
+  },
+  watch: { enabled: true, nodes: 9, down: 1, switched: 2 },
+  down: [{ ip: '192.0.2.77', since: 0, times: 1 }]
+};
 const POOLS = {
     // 3.5.0 F15、F16：speedRefWhy（算得出來時是 null）、quickRef（快測的參考）、節點的 speedAge（沿用前幾輪）與 sample.headSecs
     cloudflare: { ranges: { v4: 14, v6: 7 }, scan: { tw: 78, global: 56, dead: 89 }, speedRef: 55.3, speedRefWhy: null, quickRef: 35.2,
@@ -445,7 +455,7 @@ function DESEC_ACTION(path, query) {
     return fail(404, { error: 'not found' });
 }
 const API = { '/api/ddns/desec/signup': () => desec, '/api/access': ACCESS, '/api/community/status': COMMUNITY_STATUS, '/api/community/peers': () => community.peers, '/api/community/events': COMMUNITY_EVENTS, '/api/community/invite': INVITE, '/api/status': () => STATUS, '/api/interfaces': () => IFACES, '/api/paths': () => PATHS, '/api/ddns': DDNS,
-    '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/domains': DOMAINS_API,
+    '/api/dashboard': DASH, '/api/benchmark': () => BENCH, '/api/cdn/pools': () => POOLS, '/api/cdn/v6nodes': () => V6NODES, '/api/cdn/status': () => CDN_STATUS, '/api/cdn/domains': DOMAINS_API,
     '/api/filter/rules-check': () => ({ rules: 2, errors: 1, warnings: 1, maxIssues: 200, files: [{ file: '/etc/kuroshio/custom-rules.txt', rules: 2, errors: 1, warnings: 1, truncated: false, issues: [{ line: 3, level: 'error', text: 'example.com##' + XSS, message: '這是隱藏網頁元素的規則，瀏覽器外掛才用得到，DNS 沒辦法套用' }, { line: 5, level: 'warn', text: '||*^', message: '這會擋掉每一台裝置的每一個網域（等於全部斷網）；只要擋某一台請加 $client=' }] }] }),
     '/api/filter/check': query => (/ads\./.test(new URLSearchParams(query || '').get('name') || '') ? { action: 'block', rule: '||ads.example.com^', cat: 'ads', tier: 'list' } : { action: 'none' }),
     '/api/trace': () => ({ filter: { action: 'none' }, upstreams: [{ id: 'udp://192.0.2.53', role: 'pinned', ms: 12, cls: 'ok', answers: ['www.example.com 300 IN A 192.0.2.80', 'www.example.com 300 IN TXT "' + XSS + '"'] }], ranking: [{ ip: '192.0.2.80', ok: true, ms: 3.2 }], cdn: [] }) };

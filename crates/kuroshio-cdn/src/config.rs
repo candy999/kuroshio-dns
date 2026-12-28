@@ -134,6 +134,8 @@ pub struct CdnConfig {
     /// IPv6 比較慢時先走 IPv4（3.7.0，`cdn.v6SlowSkip`，預設開）：兩邊都是台灣節點，但這家的 IPv6 明顯比 IPv4 差時，
     /// 一樣先不回 IPv6。偏好 IPv6 優先的人關掉。見 `twfirst.rs`
     pub v6_slow_skip: bool,
+    /// 換過去的節點壞了立刻換備用（3.7.0，`cdn.watch`，預設開）：只看正在用的節點，見 `watch.rs`
+    pub watch: bool,
     /// 定時健檢的間隔（分鐘，`cdn.healthIntervalMin`；計時器在主程式）。積極台灣節點用它判斷「很塞」的量測是不是太久沒更新
     pub health_interval_min: u64,
     pub providers: Vec<ProviderCfg>,
@@ -257,6 +259,7 @@ impl CdnConfig {
             slower_fallback: lite_value(c.get("slowerFallback")) != Some(false),
             tw_first: lite_value(c.get("twFirst")) != Some(false),
             v6_slow_skip: lite_value(c.get("v6SlowSkip")) != Some(false),
+            watch: lite_value(c.get("watch")) != Some(false),
             health_interval_min: (or(c, "healthIntervalMin", 30.0) as u64).max(1),
             providers,
             ecs: EcsCfg {
@@ -456,7 +459,9 @@ mod tests {
         let d = CdnConfig::from_value(&build_for(&Host { cores: 2, aes: false }, &json!({})));
         assert_eq!(d.ecs_mode("akamai"), EcsMode::Always);
         assert_eq!(d.ecs_mode("cdn77"), EcsMode::Trial);
-        assert_eq!(d.ecs_mode("vercel"), EcsMode::Off, "不管從哪裡問都一樣的不試");
+        assert_eq!(d.ecs_mode("vercel"), EcsMode::Trial, "只認得的都試，沒有用會自己停");
+        assert_eq!(d.ecs_mode("azure"), EcsMode::Trial, "沒有台灣節點時才會走到");
+        assert_eq!(d.ecs_mode(crate::providers::OTHER), EcsMode::Trial);
         assert_eq!(d.ecs_mode("cloudflare"), EcsMode::Off);
         assert_eq!(d.ecs.near_subnets.len(), 8);
         assert!(d.ecs.tw_subnets.contains(&"175.96.0.0/24".to_string()) && d.ecs.tw_subnets.len() == 5);

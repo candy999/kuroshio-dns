@@ -6,7 +6,7 @@
 
 var LABELS = {
 	cloudflare: 'Cloudflare', cloudfront: 'Amazon CloudFront', fastly: 'Fastly', gcore: 'Gcore', azure: 'Azure Front Door / CDN',
-	akamai: 'Akamai', edgio: 'Edgio / Edgecast', cdnetworks: 'CDNetworks', tencent: _('騰訊雲 CDN / EdgeOne'),
+	akamai: 'Akamai', other: _('其他 CDN'), edgio: 'Edgio / Edgecast', cdnetworks: 'CDNetworks', tencent: _('騰訊雲 CDN / EdgeOne'),
 	alibaba: _('阿里雲 CDN'), wangsu: _('網宿'), bytedance: _('字節跳動 BytePlus'), apple: 'Apple CDN'
 };
 var ANYCAST = { cloudflare: 1, cloudfront: 1, fastly: 1, gcore: 1, azure: 1 };
@@ -77,6 +77,11 @@ return view.extend({
 		o = add(form.Flag, 'v6_slow_skip', _('IPv6 比較慢時先走 IPv4'),
 			_('同一個網站（不限 CDN）的 IPv6 明顯比 IPv4 慢，或 IPv6 連不上、IPv4 可以時，先不回 IPv6 的位址，讓裝置走 IPv4；手機、電腦有 IPv6 時會先走 IPv6，不這樣做會一直走比較慢的那條。用黑潮本來就會量的延遲判斷，不多發測試；IPv6 恢復後自動照常回，沒把握時也照常回。偏好 IPv6 優先，或家裡有只用 IPv6 的裝置時關掉。'));
 		o.default = common.def('cdn.v6SlowSkip') === false ? '0' : '1';
+		o.rmempty = false;
+		// 節點故障時立刻換備用（3.7.0，預設開）
+		o = add(form.Flag, 'watch', _('節點故障時立刻換備用'),
+			_('每 30 秒看一次正在用的節點還連不連得上（小機器 60 秒），壞了馬上換這個網站驗證過的另一個節點，都沒有就照原本的答案；恢復後自動用回來。只看有人在用的，沒有人用就不看。開著時，換過節點的答案最多讓裝置記 60 秒。'));
+		o.default = common.def('cdn.watch') === false ? '0' : '1';
 		o.rmempty = false;
 
 		if (pro) {
@@ -163,7 +168,7 @@ return view.extend({
 		o.datatype = 'cidr4';
 		// 自己收集節點（3.7.0，預設開）
 		o = s.option(form.Flag, 'learn', _('自己收集各家 CDN 的節點'),
-			_('沒有公布 IP 範圍的 CDN 也找更近的節點：先用台灣網段問，沒有夠近的再問鄰近國家，挑最快的。找到的節點會留著給同一家 CDN 的其他網站試，每個網站都要用 HTTPS 驗證過才換；連不上或一直很慢的才淘汰。原本就快的網站不動。'));
+			_('全部 CDN（沒收錄的也算）都找更近的節點：先用台灣網段問，沒有夠近的再問鄰近國家，挑品質最好的。找到的節點會留著給同一家 CDN 的其他網站試，每個網站都要用 HTTPS 驗證過才換；連不上或一直很慢的才淘汰。原本就快的網站不動。'));
 		o.default = common.def('cdn.ecs.learn') === false ? '0' : '1';
 		o.rmempty = false;
 		o = s.option(form.DynamicList, 'near_subnet', _('鄰近國家網段'),

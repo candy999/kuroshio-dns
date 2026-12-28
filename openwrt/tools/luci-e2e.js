@@ -425,7 +425,7 @@ const XSS_TEXT = '<img src=x onerror=';
                 if (errors.length) bad(`${tag}：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
                 continue;
             }
-            /總覽/.test(text) && /DNS 查詢/.test(text) && /上游 DNS/.test(text) && /台灣節點池/.test(text) && /CDN 網域資料庫/.test(text) && /過濾規則/.test(text) && /排程工作/.test(text)
+            /總覽/.test(text) && /DNS 查詢/.test(text) && /上游 DNS/.test(text) && /台灣節點池/.test(text) && /自己收集的節點/.test(text) && /正在看 9 個使用中的節點 · 節點故障、換成備用 2 次 · 現在連不上：192\.0\.2\.77/.test(text) && /example\.net/.test(text) && /CDN 網域資料庫/.test(text) && /過濾規則/.test(text) && /排程工作/.test(text)
                 ? ok(`${tag}：各區塊都有`) : bad(`${tag}：缺少區塊\n     ${text.slice(0, 300)}`);
             if (MOCK) {
                 /youtube\.com/.test(text) && /doubleclick\.net/.test(text) && /Cloudflare/.test(text) && /udp:\/\/192\.0\.2\.53/.test(text) && /www0\.example\.com/.test(text) && /198\.51\.100\.203/.test(text) && /dns-benchmark/.test(text)

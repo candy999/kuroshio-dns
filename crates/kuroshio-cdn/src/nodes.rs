@@ -27,6 +27,14 @@ const FAIL_GAP_MIN: u32 = 30;
 const SLOW_GAP_MIN: u32 = 360;
 /// 還沒有成功過的，連續試幾個網站沒有用就先停
 const TRIAL_FAILS: u16 = 12;
+/// 不太可能換得到的（沒收錄的 `other:…`、調查時問哪裡都一樣的）：連續幾個沒有用就停
+const RARE_FAILS: u16 = 4;
+/// 沒收錄的最多記幾家、每小時最多試幾個網站
+const OTHER_MAX: usize = 200;
+const OTHER_PER_HOUR: u8 = 20;
+/// 品質（中位數＋抖動＋掉包）量過之後多久內不重量（分鐘）、最多記幾個
+const QUALITY_MIN: u32 = 60;
+const QUALITY_MAX: usize = 256;
 /// 成功過的，連續幾個沒有用才停
 const PROVEN_FAILS: u16 = 60;
 /// 停多久（分鐘）
@@ -68,6 +76,12 @@ pub struct Nodes {
     pub providers: IndexMap<String, Prov>,
     #[serde(skip)]
     pub dirty: bool,
+    /// 沒收錄的這一小時試了幾個：（第幾個小時，次數）
+    #[serde(skip)]
+    other_hour: (u32, u8),
+    /// 節點的品質分數（越低越好）與量的時間（分鐘）
+    #[serde(skip)]
+    quality: std::collections::HashMap<IpAddr, (f64, u32)>,
 }
 
 /// 記錄一次量測的結果
@@ -193,6 +207,49 @@ impl Nodes {
     }
 
     /// 拿別的網站的節點來試的結果
+    /// 沒收錄的 CDN 現在能不能再試一個網站：沒有停著、這一小時的次數與家數都還沒滿（只看，不算次數）
+    pub fn other_ready(&self, key: &str, now: u32) -> bool {
+        if self.paused(key, now) || (self.other_hour.0 == now / 60 && self.other_hour.1 >= OTHER_PER_HOUR) {
+            return false;
+        }
+        self.providers.contains_key(key) || self.others().count() < OTHER_MAX || self.useless_other(now).is_some()
+    }
+
+    fn others(&self) -> impl Iterator<Item = (&String, &Prov)> {
+        self.providers.iter().filter(|(k, _)| k.starts_with(crate::providers::OTHER_KEY))
+    }
+
+    fn useless_other(&self, now: u32) -> Option<String> {
+        self.others()
+            .find(|(_, p)| p.wins == 0 && p.pause_until <= now)
+            .map(|(k, _)| k.clone())
+    }
+
+    /// 開始試一個沒收錄的：算一次；家數滿了換掉沒有用的那家
+    pub fn other_start(&mut self, key: &str, now: u32) {
+        if self.other_hour.0 != now / 60 {
+            self.other_hour = (now / 60, 0);
+        }
+        self.other_hour.1 = self.other_hour.1.saturating_add(1);
+        if !self.providers.contains_key(key) && self.others().count() >= OTHER_MAX {
+            if let Some(old) = self.useless_other(now) {
+                self.providers.shift_remove(&old);
+            }
+        }
+    }
+
+    /// 這個節點最近量過的品質
+    pub fn quality(&self, ip: IpAddr, now: u32) -> Option<f64> {
+        self.quality.get(&ip).filter(|x| now.saturating_sub(x.1) < QUALITY_MIN).map(|x| x.0)
+    }
+
+    pub fn set_quality(&mut self, ip: IpAddr, score: f64, now: u32) {
+        if self.quality.len() >= QUALITY_MAX {
+            self.quality.clear();
+        }
+        self.quality.insert(ip, (score, now));
+    }
+
     pub fn borrowed(&mut self, provider: &str, ok: bool) {
         let p = self.prov(provider);
         p.borrow_fails = if ok { 0 } else { p.borrow_fails.saturating_add(1) };
@@ -205,6 +262,7 @@ impl Nodes {
 
     /// 一個網站試完了：有沒有找到更近的節點、是哪個鄰近網段的
     pub fn tried(&mut self, provider: &str, ok: bool, near: Option<&str>, now: u32) {
+        let rare = provider.starts_with(crate::providers::OTHER_KEY) || crate::providers::get(provider).is_some_and(|p| p.rare);
         let p = self.prov(provider);
         if ok {
             p.wins = p.wins.saturating_add(1);
@@ -216,7 +274,12 @@ impl Nodes {
             self.dirty = true;
         } else {
             p.fails += 1;
-            if p.fails >= if p.wins == 0 { TRIAL_FAILS } else { PROVEN_FAILS } {
+            let limit = match (p.wins, rare) {
+                (0, true) => RARE_FAILS,
+                (0, false) => TRIAL_FAILS,
+                _ => PROVEN_FAILS,
+            };
+            if p.fails >= limit {
                 p.fails = 0;
                 p.pause_until = now + PAUSE_MIN;
                 self.dirty = true; // 平常的「沒有用」不必寫檔（少寫 Flash）
@@ -246,6 +309,7 @@ impl Nodes {
 
     /// 換了線路：「試了沒用」要重來，節點與有用過的鄰近網段留著（用之前本來就會重新量）
     pub fn wan_changed(&mut self) {
+        self.quality.clear();
         for p in self.providers.values_mut() {
             p.fails = 0;
             p.pause_until = 0;
@@ -259,7 +323,15 @@ impl Nodes {
         self.providers
             .iter()
             .map(|(k, p)| {
-                let v = serde_json::json!({ "nodes": p.nodes.len(), "wins": p.wins, "paused": p.pause_until > now });
+                let best = p.nodes.values().filter(|x| x.2 == 0).map(|x| x.0).fold(f32::INFINITY, f32::min);
+                let label = match k.strip_prefix(crate::providers::OTHER_KEY) {
+                    Some(z) => z,
+                    None => crate::providers::label(k),
+                };
+                let mut v = serde_json::json!({ "label": label, "nodes": p.nodes.len(), "wins": p.wins, "paused": p.pause_until > now });
+                if best.is_finite() {
+                    v["bestMs"] = crate::util::round(best as f64, 1).into();
+                }
                 (k.clone(), v)
             })
             .collect::<serde_json::Map<_, _>>()
@@ -351,6 +423,31 @@ mod tests {
         assert!(!n.paused("x", 10 + PAUSE_MIN), "一週後自己恢復");
         n.wan_changed();
         assert!(!n.paused("x", 10), "換線路馬上重來");
+    }
+
+    #[test]
+    fn unlisted_cdns_are_bounded() {
+        let mut n = Nodes::default();
+        let key = |i: usize| format!("other:z{i}.example.net");
+        for i in 0..OTHER_PER_HOUR as usize {
+            assert!(n.other_ready(&key(i), 60));
+            n.other_start(&key(i), 60);
+        }
+        assert!(!n.other_ready(&key(99), 60), "每小時有上限");
+        assert!(n.other_ready(&key(99), 120), "下一個小時恢復");
+        for _ in 0..RARE_FAILS {
+            n.tried(&key(0), false, None, 120);
+        }
+        assert!(n.paused(&key(0), 121));
+        for i in 1..OTHER_MAX {
+            n.tried(&key(i), true, None, 120);
+        }
+        assert!(!n.other_ready("other:new.example.net", 180), "滿了，而且都有用或停著");
+        assert!(n.other_ready("other:new.example.net", 121 + PAUSE_MIN));
+        n.other_start("other:new.example.net", 121 + PAUSE_MIN);
+        assert!(!n.providers.contains_key(&key(0)), "停完還是沒有用的換掉");
+        n.set_quality(ip(1), 12.0, 100);
+        assert_eq!((n.quality(ip(1), 159), n.quality(ip(1), 160)), (Some(12.0), None));
     }
 
     #[test]

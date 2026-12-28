@@ -1726,9 +1726,15 @@ fn zone_restricted_listed_and_lift_logged() {
 
 /// 只認得的 CDN（CDN77）：台灣網段問到 `198.51.100.1`、鄰近網段問到 `198.51.100.2`，原本是 `198.51.100.9`（120 毫秒）
 fn learn_setup() -> (Arc<Cdn>, Arc<MockNet>) {
-    let (c, net) = setup(json!({ "ecs": {
+    learn_setup_with(json!({}))
+}
+
+fn learn_setup_with(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
+    let mut cfg = json!({ "ecs": {
         "twSubnets": ["1.160.0.0/24"], "nearSubnets": ["192.0.2.0/24"], "resolvers": ["udp://8.8.8.8"]
-    } }));
+    } });
+    kuroshio_config::merge(&mut cfg, &over);
+    let (c, net) = setup(cfg);
     net.on_dns(|_, name, qtype, ecs| {
         let mut m = msg(name, qtype, &[], vec![]);
         if qtype == rtype::A {
@@ -1743,6 +1749,7 @@ fn learn_setup() -> (Arc<Cdn>, Arc<MockNet>) {
     });
     net.set_cached("198.51.100.9", 120.0);
     net.on_https(|_, _| resp(200, &[], "<title>x</title>"));
+    net.on_quality(|_| q(25.0, 1.0, 0.0));
     for n in ["a.test", "b.test", "c.test"] {
         c.with_state(|st| {
             st.db.touch(n, "cdn77", "cname", &ips(&["198.51.100.9"]), &[], None);
@@ -1895,4 +1902,185 @@ async fn name_only_cdn_is_left_alone_when_fast_paused_or_disabled() {
     let (c, net) = setup(json!({ "ecs": { "learn": false } }));
     net.set_cached("198.51.100.9", 120.0);
     assert!(!queued(&c), "關掉就是 3.6.x 的行為");
+}
+
+fn q(ms: f64, jitter: f64, loss: f64) -> kuroshio_net::iprank::Quality {
+    kuroshio_net::iprank::Quality { ms, jitter, loss, n: 6 }
+}
+
+fn cdn77_answer() -> Message {
+    msg(
+        "x.rsc.cdn77.org",
+        1,
+        &["198.51.100.9"],
+        vec![cname("a.test", "x.rsc.cdn77.org", 60)],
+    )
+}
+
+/// 鄰近國家的候選：單次連線最快的那個抖動大、會掉包 → 選品質最好的；另一個留著當備用
+#[tokio::test]
+async fn neighbours_are_picked_by_quality_and_the_next_one_is_kept_as_spare() {
+    let (c, net) = setup(json!({ "ecs": {
+        "twSubnets": [], "nearSubnets": ["192.0.2.0/24", "203.0.113.0/24"], "resolvers": ["udp://8.8.8.8"]
+    } }));
+    net.on_dns(|_, name, _, ecs| {
+        let a = if ecs.is_some_and(|e| e.0 == ip("192.0.2.0")) {
+            "198.51.100.2"
+        } else {
+            "198.51.100.3"
+        };
+        Some(msg(name, 1, &[a], vec![]))
+    });
+    net.set_cached("198.51.100.9", 120.0);
+    net.set_cached("198.51.100.2", 25.0);
+    net.set_cached("198.51.100.3", 32.0);
+    net.on_quality(|i| {
+        if i == ip("198.51.100.2") {
+            q(30.0, 15.0, 0.05)
+        } else {
+            q(33.0, 1.0, 0.0)
+        }
+    });
+    net.on_https(|_, _| resp(200, &[], "<title>x</title>"));
+    c.with_state(|st| {
+        st.db.touch("a.test", "cdn77", "cname", &ips(&["198.51.100.9"]), &[], None);
+    });
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    let e = ecs_of(&c, "a.test");
+    assert_eq!((e.ips4, e.near), (Some(ips(&["198.51.100.3"])), Some(true)));
+    assert_eq!(e.alt4, Some(ips(&["198.51.100.2"])));
+}
+
+/// 選中的節點壞了：下一次查詢就換備用；備用也壞：原本的答案、馬上重找；恢復後用回來
+#[tokio::test]
+async fn broken_node_is_replaced_by_the_spare_at_once_and_comes_back() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    c.with_state(|st| {
+        let mut e = (**st.db.get("a.test").unwrap().ecs.as_ref().unwrap()).clone();
+        e.alt4 = Some(ips(&["198.51.100.2"]));
+        st.db.set_ecs("a.test", e);
+    });
+    let ask = || {
+        let mut m = cdn77_answer();
+        let r = c.apply(&mut m, "a.test", 1);
+        (answer_ips(&m, 1), r.ttl_cap)
+    };
+    assert_eq!(ask(), (vec!["198.51.100.1".to_string()], Some(crate::watch::SWITCH_TTL)));
+    // 線路整條斷了：不算節點的
+    c.watch_tick().await;
+    assert_eq!(ask().0, ["198.51.100.1"]);
+    // 節點壞了
+    net.on_ping(|i| {
+        if i == ip("198.51.100.1") {
+            Latency {
+                ok: false,
+                ms: f64::INFINITY,
+            }
+        } else {
+            lat(5.0)
+        }
+    });
+    c.watch_tick().await;
+    assert_eq!(ask().0, ["198.51.100.2"], "換備用");
+    let s = c.status();
+    assert_eq!((&s["watch"]["down"], &s["watch"]["switched"]), (&json!(1), &json!(1)));
+    assert_eq!(s["down"][0]["ip"], "198.51.100.1");
+    // 備用也壞了
+    c.take_tasks();
+    net.on_ping(|i| {
+        if i == ip("1.1.1.1") {
+            lat(5.0)
+        } else {
+            Latency {
+                ok: false,
+                ms: f64::INFINITY,
+            }
+        }
+    });
+    c.watch_tick().await;
+    assert_eq!(ask().0, ["198.51.100.9"], "照原本的答案");
+    assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })), "馬上重新找");
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    let e = ecs_of(&c, "a.test");
+    assert!(
+        !e.is("ok") && e.until.unwrap() <= now_ms() + 30 * 60_000,
+        "停著的不選；半小時內會再找"
+    );
+    // 換線路：全部重來
+    c.on_wan_changed();
+    assert!(c.state().pools.down.is_empty());
+}
+
+/// 節點連得上，但這個網站在上面壞了（原本的節點正常）：只換這個網站
+#[tokio::test]
+async fn site_broken_on_a_working_node_moves_only_that_site() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    for n in ["a.test", "b.test"] {
+        c.ecs_probe(n, &ips(&["198.51.100.9"]), &[]).await;
+        c.apply(&mut cdn77_answer(), n, 1);
+    }
+    c.site_broken("a.test", ip("198.51.100.1"));
+    assert!(ecs_of(&c, "a.test").is("fail"), "沒有備用：照原本的，之後再找");
+    assert!(ecs_of(&c, "b.test").is("ok"));
+}
+
+/// 任播型的節點池沒有台灣節點：也帶網段去找，找到鄰近的就用；有台灣節點時照舊
+#[tokio::test]
+async fn anycast_cdn_without_taiwan_nodes_uses_a_neighbour() {
+    let (c, net) = learn_setup_with(json!({ "providers": { "cloudfront": { "enabled": true } } }));
+    net.set_cached("198.51.100.1", 118.0);
+    net.set_cached("198.51.100.2", 25.0);
+    let ask = |c: &Arc<Cdn>| {
+        let mut m = msg(
+            "d1.cloudfront.net",
+            1,
+            &["198.51.100.9"],
+            vec![cname("d.test", "d1.cloudfront.net", 60)],
+        );
+        let r = c.apply(&mut m, "d.test", 1);
+        (answer_ips(&m, 1), r)
+    };
+    c.with_state(|st| {
+        let d = st.pools.p.get_mut("cloudfront").expect("cloudfront");
+        d.pool4.clear();
+    });
+    ask(&c);
+    assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })));
+    c.ecs_probe("d.test", &ips(&["198.51.100.9"]), &[]).await;
+    let (a, r) = ask(&c);
+    assert_eq!(a, ["198.51.100.2"]);
+    assert!(r.near);
+    assert_eq!(c.explain("d.test", Default::default())["decision"], "nearest");
+}
+
+/// 沒收錄的 CDN：慢的才試、換得到就換；快的、同一個主網域的不碰
+#[tokio::test]
+async fn unlisted_cdn_is_tried_only_when_slow() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    let ask = |c: &Arc<Cdn>, name: &str, target: &str| {
+        let mut m = msg(target, 1, &["198.51.100.9"], vec![cname(name, target, 60)]);
+        let r = c.apply(&mut m, name, 1);
+        (answer_ips(&m, 1), r.provider)
+    };
+    assert_eq!(ask(&c, "www.example.com", "a.example.com").1, None, "同一個主網域");
+    assert_eq!(ask(&c, "www.example.com", "a.cdn.example.net").1, Some("other"));
+    assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })));
+    c.ecs_probe("www.example.com", &ips(&["198.51.100.9"]), &[]).await;
+    assert_eq!(ask(&c, "www.example.com", "a.cdn.example.net").0, ["198.51.100.1"]);
+    assert_eq!(c.status()["ecsNodes"]["other:example.net"]["label"], "example.net");
+    net.set_cached("198.51.100.9", 8.0);
+    assert_eq!(
+        ask(&c, "www.example.com", "a.cdn.example.net"),
+        (vec!["198.51.100.9".to_string()], None)
+    );
+    // 之後認出來了：直接改成那一家，不算多來源
+    c.with_state(|st| {
+        st.db.touch("www.example.com", "cdn77", "cname", &ips(&["198.51.100.9"]), &[], None);
+        let e = st.db.get("www.example.com").unwrap();
+        assert!(e.provider() == Some("cdn77") && e.ecs.is_none() && !e.no_cross(now_ms()));
+    });
 }

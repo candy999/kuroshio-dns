@@ -122,12 +122,16 @@ fn cdn_rewrite() {
     let t = verify_tasks(&opt.take_tasks());
     assert_eq!(t, vec![("site.test".into(), "cloudflare".into(), 4, Some(ip("104.21.0.5")))]);
 
-    // 驗證通過：照換、使用原始 TTL
+    // 驗證通過：照換
     set_ok(&opt, "site.test", 4, "104.16.161.36", &["104.16.161.36", "104.18.20.216"]);
     let mut m = msg("site.test", 1, &["104.21.0.5"], vec![]);
     let r = opt.apply(&mut m, "site.test", 1);
     assert_eq!(answer_ips(&m, 1), ["104.16.161.36", "104.18.20.216"]);
-    assert_eq!(r.ttl_cap, None);
+    assert_eq!(
+        r.ttl_cap,
+        Some(crate::watch::SWITCH_TTL),
+        "3.7.0：換過節點的最多記 60 秒，節點壞了才換得快"
+    );
     assert_eq!(r.check, Check::Verified);
     assert_eq!(m.answers[0].ttl, 300);
     assert_eq!(r.rewritten, Some(Rewrite::Alias));
@@ -173,7 +177,7 @@ fn cdn_rewrite() {
     let mut m = msg("v6b.test", 28, &["2606:4700:3030::1"], vec![]);
     let r = opt.apply(&mut m, "v6b.test", 28);
     assert_eq!(answer_ips(&m, 28), ["2606:4700:10::1"]);
-    assert_eq!(r.ttl_cap, None);
+    assert_eq!(r.ttl_cap, Some(crate::watch::SWITCH_TTL));
     opt.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().pool6 = vec![]);
 
     // HTTPS 記錄：未驗證不改提示（TTL 10），驗證通過後同步改寫

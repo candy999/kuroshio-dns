@@ -930,6 +930,9 @@ fn cdn_tw_first_from_uci() {
     assert_eq!((g(&c, "cdn.v6SlowSkip"), g(&c, "cdn.twFirst")), (&json!(false), &json!(true)));
     let shipped = shipped_text();
     assert!(shipped.contains("# option v6_slow_skip '1'"), "預設 UCI 要有註解");
+    let c = load("config cdn 'cdn'\n\toption watch '0'\n", &env());
+    assert_eq!((g(&c, "cdn.watch"), g(&c, "cdn.v6SlowSkip")), (&json!(false), &json!(true)));
+    assert!(shipped.contains("# option watch '1'"), "預設 UCI 要有註解");
     assert!(shipped.contains("# option tw_first '1'"), "預設 UCI 要有註解");
     let raw = overrides(&parse_text(&shipped).unwrap(), &env());
     assert!(get(&raw, "cdn.twFirst").is_none(), "預設 UCI 只寫註解");

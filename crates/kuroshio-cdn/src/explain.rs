@@ -492,8 +492,11 @@ impl Cdn {
         if matches!(cross, "ok" | "ok-recheck") && (e.best == Some(crate::db::Strategy::Cross) || Cdn::is_nearest(provider)) {
             return (d::CROSS, cross_detail());
         }
+        // 節點池沒有台灣節點、改走自己收集節點的（3.7.0）：照下面 ECS 的說明
+        let learned =
+            self.cfg.is_ecs(provider) && pools.pool_size(provider, 4) == 0 && e.ecs.as_deref().is_some_and(|x| x.until.unwrap_or(0) > now);
         let alias = providers::get(provider).map(|p| p.alias).unwrap_or(false);
-        if alias {
+        if alias && !learned {
             if !has_pool {
                 return (d::NO_POOL, String::new());
             }

@@ -588,8 +588,9 @@ impl Cdn {
         let pools = &st.pools;
         if self.cfg.is_ecs(provider) {
             if let Some(x) = e.ecs.as_deref().filter(|x| x.until.unwrap_or(0) > now && x.is("ok")) {
-                if let Some(l) = x.ips4.as_deref().filter(|l| !l.is_empty()) {
-                    return all_in(st, l);
+                let l = x.live4(pools);
+                if !l.is_empty() {
+                    return all_in(st, &l);
                 }
             }
             return all_in(st, &e.ips4);

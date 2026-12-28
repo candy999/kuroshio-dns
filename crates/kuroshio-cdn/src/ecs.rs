@@ -12,6 +12,7 @@ use crate::config::EcsMode;
 use crate::cross::{cross_broken, same_site};
 use crate::db::Ecs;
 use crate::net::parse_subnet;
+use crate::providers::{other_zone, OTHER, OTHER_KEY};
 use crate::util::{self, intern, now_ms, Num, HOUR_MS};
 use kuroshio_net::probe::{HttpsOpts, ProbeResult};
 use kuroshio_proto::logic::ips_of;
@@ -42,6 +43,12 @@ fn fmt_s(v: f64) -> String {
 const POOL_TRY: usize = 4;
 /// 每個鄰近網段最多量幾個節點
 const NEAR_IPS: usize = 2;
+/// 沒有夠近的節點時，最快的這幾個來源再量品質（3.7.0）：連幾次
+const QUALITY_N: u32 = 6;
+/// 備用節點最多存幾個（3.7.0，`cdn.watch`）
+const SPARE: usize = 2;
+/// 有節點正連不上時，沒找到更近的結論最多用多久：節點恢復後不用等到平常的時間
+const DOWN_RETRY_MS: u64 = 30 * 60_000;
 
 /// 驗證用的選項；要比對內容時多收一點（標題）
 fn ecs_opts(body: bool) -> HttpsOpts {
@@ -56,7 +63,7 @@ fn ecs_opts(body: bool) -> HttpsOpts {
 }
 
 /// 公開的 IPv4（內網、保留位址不收進節點）
-fn is_public4(ip: &IpAddr) -> bool {
+pub(crate) fn is_public4(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let o = v.octets();
@@ -66,6 +73,14 @@ fn is_public4(ip: &IpAddr) -> bool {
         }
         IpAddr::V6(_) => false,
     }
+}
+
+/// 節點記在哪一家：沒收錄的 CDN 依 CNAME 的主網域分開（`other:example.net`），其他就是那一家（回 None）
+pub(crate) fn node_key(name: &str, provider: &str, cname: &str) -> Option<String> {
+    if provider != OTHER {
+        return None;
+    }
+    other_zone(name, cname).map(|z| format!("{OTHER_KEY}{}", z.to_ascii_lowercase()))
 }
 
 fn best(ms: &HashMap<IpAddr, f64>, ips: &[IpAddr]) -> f64 {
@@ -165,33 +180,50 @@ impl Cdn {
         let cfg = &self.cfg.ecs;
         let ttl = (cfg.result_hours * HOUR_MS as f64) as u64;
         let now = (now_ms() / 60_000) as u32;
-        let (provider, used) = {
+        // `key`：節點記在哪一家。沒收錄的 CDN 依 CNAME 的主網域分開
+        let (provider, key, used, down) = {
             let st = self.state();
             let e = st.db.get(name);
             let p = e.and_then(|e| e.provider()).unwrap_or("").to_string();
-            (p, e.and_then(|e| e.ecs.as_ref()?.ips4.clone()).unwrap_or_default())
+            let k = e.and_then(|e| node_key(name, &p, e.cname.val()?)).unwrap_or_else(|| p.clone());
+            (
+                p,
+                k,
+                e.and_then(|e| e.ecs.as_ref()?.ips4.clone()).unwrap_or_default(),
+                st.pools.down.clone(),
+            )
         };
+        if key != provider {
+            self.with_state(|st| st.nodes.other_start(&key, now));
+        }
+        let not_down = |l: &mut Vec<IpAddr>| l.retain(|ip| !down.contains(ip));
         let learn = cfg.learn && !provider.is_empty();
         let trial = self.cfg.ecs_mode(&provider) == EcsMode::Trial;
         // 結論：記到網域上，也記「這一家試了有沒有用」
-        let set = |e: Ecs, near: Option<&str>| {
+        let set = |mut e: Ecs, near: Option<&str>| {
             let ok = e.is("ok");
+            if !ok && !down.is_empty() {
+                e.until = e.until.map(|u| u.min(now_ms() + DOWN_RETRY_MS));
+            }
             self.with_state(|st| {
                 st.db.set_ecs(name, e);
                 // 只認得的 CDN 才算「連續沒有用」（算夠了停一週）；本來就走 ECS 的不停
                 if learn && (ok || trial) {
-                    st.nodes.tried(&provider, ok, near, now);
+                    st.nodes.tried(&key, ok, near, now);
                 }
             })
         };
 
         // 1. 台灣網段
         let mut sets = self.ask_subnets(name, &self.ecs_subnets()).await;
+        sets.iter_mut().for_each(|s| not_down(&mut s.1));
+        sets.retain(|s| !s.1.is_empty());
         let mut all: Vec<IpAddr> = orig4.to_vec();
         push_new(&mut all, sets.iter().flat_map(|s| &s.1));
         // 2. 其他網站找到的節點
         let pool = if learn && !orig4.is_empty() {
-            self.with_state(|st| st.nodes.pick(&provider, &used, &all, POOL_TRY))
+            let skip: Vec<IpAddr> = all.iter().chain(&down).copied().collect();
+            self.with_state(|st| st.nodes.pick(&key, &used, &skip, POOL_TRY))
         } else {
             vec![]
         };
@@ -208,13 +240,14 @@ impl Cdn {
         // 問過鄰近國家還是沒有更近的：隔久一點再問（多問的那幾次不要每 6 小時重複）
         let mut idle_ttl = ttl;
         if learn && !cfg.near_subnets.is_empty() && orig_best.is_finite() && so_far >= far {
-            let order = self.with_state(|st| st.nodes.near_order(&provider, &cfg.near_subnets));
+            let order = self.with_state(|st| st.nodes.near_order(&key, &cfg.near_subnets));
             let mut fresh: Vec<IpAddr> = Vec::new();
             near_from = sets.len();
             idle_ttl = ttl * 4;
             for (subnet, mut ips) in self.ask_subnets(name, &order).await {
                 // 已經量過的不重量；每個網段最多量幾個
                 ips.retain(|ip| !all.contains(ip) && !fresh.contains(ip));
+                not_down(&mut ips);
                 ips.truncate(NEAR_IPS);
                 if !ips.is_empty() {
                     fresh.extend(&ips);
@@ -225,7 +258,7 @@ impl Cdn {
             all.extend(fresh);
         }
         if learn {
-            self.note_nodes(&provider, &all, &ms, now);
+            self.note_nodes(&provider, &key, &all, &ms, now);
         }
         if sets.is_empty() && pool.is_empty() {
             let e = Ecs {
@@ -237,16 +270,22 @@ impl Cdn {
             return set(e, None);
         }
 
-        // 每一種來源挑最快的一組：（毫秒，網段；None = 其他網站找到的節點，IP，要不要跟原本的比是不是同一個網站）
+        // 每一種來源挑最快的幾組（同一批 IP 只算一組；第二組當備用）：（毫秒，網段；None = 其他網站找到的節點，IP，
+        // 要不要跟原本的比是不是同一個網站）。沒收錄的 CDN 一律要比
         let mut picks: Vec<(f64, Option<String>, Vec<IpAddr>, bool)> = Vec::new();
         let near_sets = sets.split_off(near_from.min(sets.len()));
-        for (group, compare) in [(sets, false), (near_sets, true)] {
-            let fastest = group
-                .into_iter()
-                .map(|(s, ips)| (best(&ms, &ips), s, ips))
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((m, s, ips)) = fastest {
-                picks.push((m, Some(s), ips, compare));
+        let other = provider == OTHER;
+        for (group, compare, n) in [(sets, other, 2), (near_sets, true, 3)] {
+            let mut group: Vec<_> = group.into_iter().map(|(s, ips)| (best(&ms, &ips), s, ips)).collect();
+            group.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let from = picks.len();
+            for (m, s, ips) in group {
+                if picks.len() - from >= if learn { n } else { 1 } {
+                    break;
+                }
+                if !picks[from..].iter().any(|p| p.2.iter().any(|ip| ips.contains(ip))) {
+                    picks.push((m, Some(s), ips, compare));
+                }
             }
         }
         if !pool.is_empty() {
@@ -268,19 +307,44 @@ impl Cdn {
             return set(e, None);
         }
 
+        // 沒有夠近的（要走鄰近國家）：單次連線的快慢不準，最快的幾個來源連幾次看中位數、抖動、掉包，挑品質最好的
+        if learn && picks[0].0 >= far {
+            for p in picks.iter_mut().take_while(|p| good_gain(p.0)).take(4) {
+                let top = p.2.iter().copied().min_by(|a, b| {
+                    let m = |ip: &IpAddr| ms.get(ip).copied().unwrap_or(f64::INFINITY);
+                    m(a).total_cmp(&m(b))
+                });
+                if let Some(ip) = top {
+                    p.0 = self.node_quality(ip, now).await.max(p.0);
+                }
+            }
+            picks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+
         // 驗證：快的先試。每一種來源最快的那個不通過就換下一種（只有台灣網段時同 2.x：直接判失敗）；
         // 其餘要回給用戶端的 IP 也逐一驗證，沒通過的不列入
         let mut base: Option<ProbeResult> = None;
         let mut failed: Option<(String, Option<Arc<str>>)> = None;
+        // 選中的（結果，鄰近網段）；之後再驗證一個來源當備用，最多試 2 個
+        let mut won: Option<(Ecs, Option<String>)> = None;
+        let mut spare_tries = 0;
         for (top, subnet, ips4, compare) in picks {
-            if !good_gain(top) {
+            if !good_gain(top) || spare_tries >= 2 || (won.is_some() && !(learn && self.cfg.watch)) {
                 break;
             }
+            spare_tries += won.is_some() as u32;
             let mut ips: Vec<IpAddr> = ips4
                 .into_iter()
                 .filter(|ip| ms.get(ip).is_some_and(|m| m.is_finite() && (!compare || good_gain(*m))))
                 .collect();
             ips.sort_by(|a, b| ms[a].total_cmp(&ms[b]));
+            if let Some((e, _)) = &won {
+                ips.retain(|ip| !e.ips4.iter().flatten().any(|x| x == ip));
+                ips.truncate(SPARE);
+                if ips.is_empty() {
+                    continue;
+                }
+            }
             ips.truncate(4);
             if compare && base.is_none() {
                 let o = orig4.iter().copied().min_by(|a, b| {
@@ -295,7 +359,7 @@ impl Cdn {
             // 「沒有這個網站」跟「首頁本來就不給看」都是 4xx，分不出來
             let base = match (compare, base.as_ref()) {
                 (false, _) => None,
-                (true, Some(b)) if b.ok && (subnet.is_some() || b.status < 400) => Some(b),
+                (true, Some(b)) if b.ok && ((subnet.is_some() && !other) || b.status < 400) => Some(b),
                 (true, _) => {
                     failed.get_or_insert_with(|| ("原本的節點沒有正常的頁面可以比對".into(), subnet.as_deref().map(intern)));
                     continue;
@@ -316,12 +380,16 @@ impl Cdn {
                 }
             }
             if learn && subnet.is_none() {
-                self.with_state(|st| st.nodes.borrowed(&provider, !good.is_empty()));
+                self.with_state(|st| st.nodes.borrowed(&key, !good.is_empty()));
             }
             let Some(&first) = good.first() else {
                 failed.get_or_insert_with(|| (why, subnet.as_deref().map(intern)));
                 continue;
             };
+            if let Some((e, _)) = won.as_mut() {
+                e.alt4 = Some(good);
+                break;
+            }
             let ips6 = match subnet.as_deref() {
                 Some(s) if !orig6.is_empty() && self.net.v6_usable() != Some(false) => self.ecs_v6(name, &provider, s, base).await,
                 _ => vec![],
@@ -343,7 +411,8 @@ impl Cdn {
                 until: Some(now_ms() + ttl),
                 ..Default::default()
             };
-            set(e, near_net);
+            let near_net = near_net.map(str::to_string);
+            won = Some((e, near_net));
             if let Some(s) = &subnet {
                 self.with_state(|st| *st.ecs_wins.entry(s.clone()).or_default() += 1);
             }
@@ -353,7 +422,9 @@ impl Cdn {
                 fmt_s(orig_best),
                 util::round(top, 1)
             );
-            return;
+        }
+        if let Some((e, near_net)) = won {
+            return set(e, near_net.as_deref());
         }
         let (reason, subnet) = failed.unwrap_or_default();
         let e = Ecs {
@@ -390,6 +461,20 @@ impl Cdn {
         out
     }
 
+    /// 節點的品質分數（中位數＋2×抖動＋掉包懲罰，越低越好；同節點池的算法）。一小時內量過的不重量
+    async fn node_quality(&self, ip: IpAddr, now: u32) -> f64 {
+        if let Some(s) = self.state().nodes.quality(ip, now) {
+            return s;
+        }
+        let q = self
+            .net
+            .quality(ip, QUALITY_N, Duration::from_millis(1200), Duration::from_millis(120))
+            .await;
+        let s = crate::pools::qscore_of(Num::of(q.ms), Num::of(q.jitter), Num::of(q.loss), Num::Absent);
+        self.with_state(|st| st.nodes.set_quality(ip, s, now));
+        s
+    }
+
     async fn ecs_rank(&self, ips: &[IpAddr], ms: &mut HashMap<IpAddr, f64>) {
         if ips.is_empty() {
             return;
@@ -401,7 +486,7 @@ impl Cdn {
 
     /// 這一輪量到的節點收起來（只收 IPv4）。一個都連不上（多半是本機網路）就不記；
     /// 落在別家 CDN 官方範圍裡的不收
-    fn note_nodes(&self, provider: &str, ips: &[IpAddr], ms: &HashMap<IpAddr, f64>, now: u32) {
+    fn note_nodes(&self, provider: &str, key: &str, ips: &[IpAddr], ms: &HashMap<IpAddr, f64>, now: u32) {
         let fastest = ms.values().copied().fold(f64::INFINITY, f64::min);
         if !fastest.is_finite() {
             return;
@@ -410,7 +495,7 @@ impl Cdn {
             for ip in ips.iter().filter(|ip| is_public4(ip)) {
                 let Some(m) = ms.get(ip) else { continue };
                 if st.pools.classify(*ip).is_none_or(|c| c.provider == provider) {
-                    st.nodes.note(provider, *ip, m.is_finite().then_some(*m), fastest, now);
+                    st.nodes.note(key, *ip, m.is_finite().then_some(*m), fastest, now);
                 }
             }
         });

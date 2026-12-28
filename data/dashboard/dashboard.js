@@ -63,7 +63,7 @@
   const sv = (tag, attrs = {}, parent) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (parent) parent.appendChild(n); return n; };
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
   const ago = ms => { if (!ms) return '—'; const s = (Date.now() - ms) / 1000; return s < 60 ? Math.round(s) + ' 秒前' : s < 3600 ? Math.round(s / 60) + ' 分前' : s < 86400 ? Math.round(s / 3600) + ' 小時前' : Math.round(s / 86400) + ' 天前'; };
-  const LABEL = { cloudflare: 'Cloudflare', cloudfront: 'CloudFront', fastly: 'Fastly', gcore: 'Gcore', azure: 'Azure', akamai: 'Akamai' };
+  const LABEL = { cloudflare: 'Cloudflare', cloudfront: 'CloudFront', fastly: 'Fastly', gcore: 'Gcore', azure: 'Azure', akamai: 'Akamai', other: '其他 CDN' };
   const SHORT = { cloudflare: 'Cloudflare', cloudfront: 'CloudFront', fastly: 'Fastly', akamai: 'Akamai', gcore: 'Gcore', azure: 'Azure' };
   const CDN_COLOR = { cloudflare: 'var(--s1)', cloudfront: 'var(--s2)', fastly: 'var(--s3)', akamai: 'var(--s4)', gcore: 'var(--s5)', azure: 'var(--s6)' };
   /**
@@ -891,6 +891,8 @@
       benchmark: () => get('benchmark'),
       pools: () => get('cdn/pools'),
       v6nodes: () => get('cdn/v6nodes'),
+      // 自己收集的節點（3.7.0）：沒收錄的 CDN 會列出網域，只給管理介面看
+      cdnStatus: () => (kind === 'admin' ? get('cdn/status').catch(() => null) : Promise.resolve(null)),
       domains: p => get('cdn/domains', p),
       filterCheck: name => get('filter/check', { name }),
       trace: (name, type) => get('trace', { name, type }),
@@ -1350,10 +1352,30 @@
       }, e => fail(sec.bench, e));
     }
 
+    // 自己收集的節點、節點故障時換備用（3.7.0）；舊版核心沒有這些欄位時不顯示
+    function learnedCard(wrap, cs) {
+      if (!cs || !cs.ecsNodes) return;
+      const rows = Object.values(cs.ecsNodes).filter(r => r.nodes || r.wins).sort((a, b) => b.nodes - a.nodes);
+      const c = el('div', 'card glass');
+      c.appendChild(el('h3', '', '自己收集的節點'));
+      const w = cs.watch;
+      if (w && w.enabled) {
+        const down = (cs.down || []).map(d => d.ip);
+        c.appendChild(el('div', 'muted', `正在看 ${w.nodes} 個使用中的節點 · 節點故障、換成備用 ${nf.format(w.switched)} 次` + (down.length ? ` · 現在連不上：${down.join('、')}` : '')));
+      }
+      const t = el('table'); const box = el('div', o.rich ? 'tbl scroll kd-mt8' : 'tbl kd-mt8'); box.appendChild(t); c.appendChild(box);
+      table(t, rows, [
+        { h: 'CDN', v: r => r.label }, { h: '節點', v: r => nf.format(r.nodes), num: 1 }, { h: '最快 ms', v: r => r.bestMs ?? '—', num: 1 },
+        { h: '找到更近的', v: r => nf.format(r.wins) + ' 次', num: 1 }, { h: '狀態', v: r => r.paused ? tag('沒有更近的，先停') : tag('使用中', 'ok') }
+      ], '還沒有收集到節點');
+      wrap.appendChild(c);
+    }
+
     function loadPools() {
       if (!sec.poolCards) return Promise.resolve();
-      return Promise.all([A.pools(), A.v6nodes()]).then(([pools, v6]) => {
+      return Promise.all([A.pools(), A.v6nodes(), A.cdnStatus()]).then(([pools, v6, cs]) => {
         const wrap = sec.poolCards; wrap.textContent = '';
+        learnedCard(wrap, cs);
         Object.entries(pools).forEach(([name, d]) => {
           const c = el('div', 'card glass');
           c.appendChild(el('h3', '', `${LABEL[name] || name}`));

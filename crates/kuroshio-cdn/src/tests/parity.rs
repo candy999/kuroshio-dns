@@ -155,7 +155,9 @@ fn parity_rewrite_decisions() {
     let p = &c["pools"];
     let mk = |mode: &str| {
         let net = MockNet::new();
+        // 2.x 沒有「節點故障時立刻換備用」（3.7.0），關掉才比得到一樣的 TTL
         let cfg = json!({
+            "watch": false,
             "enabled": true, "trialTtl": 10, "v6Policy": "drop", "trialMode": mode, "twFirst": false,
             "providers": { "cloudflare": {"enabled": true}, "akamai": {"enabled": true, "ecs": true}, "fastly": {"enabled": true} },
             "ecs": { "twSubnets": [] }

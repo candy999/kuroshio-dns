@@ -688,6 +688,8 @@ pub struct Pools {
     pub low_pool: Vec<&'static str>,
     /// 節點池內容換過（`replace()`、`merge_shared()`）：放開狀態鎖時重算 E3 的 `reach`（3.5.0）
     pub reach_dirty: bool,
+    /// 正在用、但現在連不上的節點（3.7.0，`watch.rs`）：不給裝置，也不當驗證候選。平常是空的；不存檔
+    pub down: std::collections::HashSet<IpAddr>,
 }
 
 impl Pools {
@@ -705,6 +707,7 @@ impl Pools {
             zone_dirty: false,
             low_pool: Vec::new(),
             reach_dirty: true,
+            down: Default::default(),
         }
     }
 
@@ -1108,9 +1111,17 @@ impl Pools {
         providers::get(provider).map(|p| p.nearest).unwrap_or(false)
     }
 
+    /// 正在用、但現在連不上（3.7.0）
+    pub fn is_down(&self, ip: IpAddr) -> bool {
+        !self.down.is_empty() && self.down.contains(&ip)
+    }
+
     /// IP 仍在節點池且未被暫停
     pub fn usable(&self, provider: &str, ip: IpAddr) -> bool {
         let Some(d) = self.p.get(provider) else { return false };
+        if self.is_down(ip) {
+            return false;
+        }
         if self.octet_mode(provider) {
             if let Some(pf) = util::prefix24(ip) {
                 if self.bad24(provider, pf) || self.is_restricted(provider, ip) {
@@ -1280,7 +1291,7 @@ impl Pools {
             for &o in &octs {
                 for &pf in prefs {
                     let ip = util::ip_of(pf, o);
-                    if self.zone_hit(provider, ip) && !out.contains(&ip) {
+                    if self.zone_hit(provider, ip) && !out.contains(&ip) && !self.is_down(ip) {
                         out.push(ip);
                     }
                 }
@@ -1325,7 +1336,7 @@ impl Pools {
             let list: Vec<IpAddr> = order
                 .into_iter()
                 .map(|pf| util::ip_of(pf, o))
-                .filter(|ip| !self.is_restricted(provider, *ip))
+                .filter(|ip| !self.is_restricted(provider, *ip) && !self.is_down(*ip))
                 .collect();
             let take = if i == 0 { self.cfg.octet_search } else { 3 };
             out.extend(list.into_iter().take(take));
@@ -1444,7 +1455,12 @@ impl Pools {
     pub fn serve_ips(&self, provider: &str, family: u8) -> Vec<IpAddr> {
         let Some(d) = self.p.get(provider) else { return vec![] };
         let n = self.cfg.serve_count_of(provider);
-        let list: Vec<IpAddr> = d.pool(family).iter().filter(|x| !d.bad.contains_key(&x.ip)).map(|x| x.ip).collect();
+        let list: Vec<IpAddr> = d
+            .pool(family)
+            .iter()
+            .filter(|x| !d.bad.contains_key(&x.ip) && !self.is_down(x.ip))
+            .map(|x| x.ip)
+            .collect();
         let open: Vec<IpAddr> = list.iter().copied().filter(|ip| !self.is_restricted(provider, *ip)).collect();
         let mut out = if open.is_empty() { list } else { open };
         out.truncate(n);

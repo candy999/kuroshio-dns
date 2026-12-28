@@ -12,7 +12,7 @@ use crate::cdn::{normalize, Cdn, State, Task};
 use crate::config::EcsMode;
 use crate::db::{Domain, Policy, Strategy};
 use crate::pools::{Classifier, Cls, Pools};
-use crate::providers::{self, provider_by_cname};
+use crate::providers::{self, other_zone, provider_by_cname, OTHER};
 use crate::svcb::{self, Hint};
 use crate::util::{self, now_ms};
 use kuroshio_proto::logic::terminal_name;
@@ -330,7 +330,8 @@ impl Cdn {
             return res;
         }
         // 先用唯讀快照判斷是不是 CDN：不是（絕大多數的回應）就直接回去，不碰狀態鎖
-        let Some((provider, via)) = self.with_classifier(|c| Self::detect(c, msg)) else {
+        let hit = self.with_classifier(|c| Self::detect(c, msg));
+        let Some((provider, via)) = hit.or_else(|| self.other_cdn(msg, qname, qtype)) else {
             return res;
         };
         // 3.5.0 F11：內建一定通過的服務（時間同步、連線偵測、憑證撤銷、地震速報）不改寫——不驗證、不跨 CDN、不做 ECS，
@@ -436,6 +437,14 @@ impl Cdn {
                 tasks.retain(|t| !matches!(t, Task::Verify { name: n, .. } if *n == name));
                 st.stats.lite_waited += (before - tasks.len()) as u32;
             }
+            if res.rewritten.is_some() && st.watch.on {
+                // 換過去的節點壞了要能很快換掉（3.7.0，`watch.rs`）：記下正在用的（裝置多半用前面的），答案不讓裝置記太久
+                let v6 = self.net.v6_usable() != Some(false);
+                let ips = msg.answers.iter().filter_map(ip_of).filter(|ip| ip.is_ipv4() || v6).take(2);
+                st.watch.used(&name, ips, now_ms() / 1000);
+                let cap = crate::watch::SWITCH_TTL;
+                res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
+            }
             if let Some(r) = res.rewritten {
                 st.db.set_best(
                     &name,
@@ -449,6 +458,48 @@ impl Cdn {
         }
         self.schedule_from_apply(tasks, first_seen);
         res
+    }
+
+    /// 沒收錄的 CDN（3.7.0，`cdn.ecs.learn`）：CNAME 指到別的主網域、原本的節點量過而且慢的網站，也試著找更近的節點。
+    /// 有 CNAME 才會走到比對；多半在讀測速快取那一步就結束（原本就快、沒量過），不進資料庫
+    fn other_cdn(&self, msg: &Message, qname: &str, qtype: u16) -> Option<(&'static str, &'static str)> {
+        if qtype == rtype::HTTPS || self.cfg.ecs_mode(OTHER) == EcsMode::Off {
+            return None;
+        }
+        let cname = msg
+            .answers
+            .iter()
+            .rev()
+            .filter(|a| a.rtype == rtype::CNAME)
+            .find_map(|a| a.target())?;
+        other_zone(qname, cname)?;
+        let ip = msg.answers.iter().filter(|a| a.rtype == qtype).find_map(ip_of)?;
+        // 原本就快的不動；慢的才繼續。沒量過、或是 IPv6：之前換成功過的才照著換
+        let slow = match self.net.cached(ip).filter(|_| qtype == rtype::A) {
+            Some(c) if c.ok && c.ms < self.cfg.cross.min_orig_ms => return None,
+            Some(c) => c.ok,
+            None => false,
+        };
+        if !crate::ecs::is_public4(&ip) && qtype == rtype::A {
+            return None;
+        }
+        let name = normalize(qname);
+        let now = now_ms();
+        let st = self.state();
+        let e = st.db.get(&name);
+        // 平常在收錄的 CDN 上、這次剛好回了別的：照以前不處理
+        if e.is_some_and(|e| e.provider().is_some_and(|p| p != OTHER)) {
+            return None;
+        }
+        let go = match e.and_then(|e| e.ecs.as_ref()).filter(|x| x.until.unwrap_or(0) > now) {
+            // 試過了：有換成功才照著換
+            Some(x) => x.is("ok"),
+            None => {
+                let key = crate::ecs::node_key(&name, OTHER, cname)?;
+                slow && st.nodes.other_ready(&key, (now / 60_000) as u32)
+            }
+        };
+        go.then_some((OTHER, "cname"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -511,7 +562,8 @@ impl Cdn {
             return false;
         }
         // 多來源、或剛換業者還沒定下來：網站自己在多家之間選，不替它換到別家
-        let no_cross = touch.no_cross;
+        // 沒收錄的多半不在收錄的那幾家上，也不試
+        let no_cross = touch.no_cross || provider == OTHER;
 
         // 這個網站上次是跨 CDN 成功的：先用跨 CDN（規格 06 第 3.5 節）
         if best == Some(Strategy::Cross)
@@ -524,7 +576,13 @@ impl Cdn {
         }
 
         // ---------- IP 置換型（任播 CDN） ----------
-        if prov.map(|p| p.alias).unwrap_or(false) && st.pools.has(provider) {
+        // 節點池沒有台灣節點的（3.7.0）：跟只認得的 CDN 一樣，帶台灣、鄰近國家的網段去找
+        let no_tw = fam_q
+            && prov.is_some_and(|p| p.ecs_trial)
+            && st.pools.pool_size(provider, 4) == 0
+            && (qtype == rtype::A || st.pools.pool_size(provider, 6) == 0)
+            && self.cfg.ecs_mode(provider) != EcsMode::Off;
+        if prov.map(|p| p.alias).unwrap_or(false) && st.pools.has(provider) && !no_tw {
             // 蒐集候選節點：已經在台灣的 v4、所有 v6
             for ip in &ips4 {
                 if st.pools.classify(*ip).map(|c| c.cls == Cls::Tw).unwrap_or(false) {
@@ -583,7 +641,7 @@ impl Cdn {
                     .get(name)
                     .and_then(|e| e.ecs.as_ref())
                     .is_some_and(|e| e.until.unwrap_or(0) > now)
-                    || (qtype == rtype::A && self.ecs_trial_due(st, name, provider, &ips4, no_cross, now, tasks))
+                    || (qtype == rtype::A && self.ecs_trial_due(st, name, provider, cname, &ips4, no_cross, now, tasks))
             }
         };
         if ecs_go {
@@ -595,7 +653,22 @@ impl Cdn {
                         return true;
                     }
                     if e.is("ok") {
-                        let list = if qtype == rtype::A { e.ips4.clone() } else { e.ips6.clone() }.unwrap_or_default();
+                        let list: Vec<IpAddr> = if qtype == rtype::A {
+                            e.live4(&st.pools)
+                        } else {
+                            e.ips6.iter().flatten().copied().filter(|ip| !st.pools.is_down(*ip)).collect()
+                        };
+                        if list.is_empty() && qtype == rtype::A && e.ips4.as_ref().is_some_and(|l| !l.is_empty()) {
+                            // 選中的、備用的都連不上（3.7.0）：先回原本的答案，馬上重新找
+                            res.ttl_cap = Some(self.cfg.trial_ttl);
+                            res.check = Check::NoNode;
+                            res.tags.push(format!("{label}:節點連不上→原始"));
+                            tasks.push(Task::Ecs {
+                                name: name.to_string(),
+                                ips4: ips4.clone(),
+                                ips6: ips6.clone(),
+                            });
+                        }
                         if !list.is_empty() {
                             replace(msg, qtype, &list, |_| true);
                             res.rewritten = Some(Rewrite::Ecs);
@@ -637,13 +710,20 @@ impl Cdn {
         st: &State,
         name: &str,
         provider: &str,
+        cname: &str,
         ips4: &[IpAddr],
         no_cross: bool,
         now: u64,
         tasks: &mut Vec<Task>,
     ) -> bool {
         let Some(&ip) = ips4.first() else { return false };
-        if st.nodes.paused(provider, (now / 60_000) as u32) || kuroshio_net::comm::is_comm(name) {
+        let now = (now / 60_000) as u32;
+        let other = crate::ecs::node_key(name, provider, cname);
+        let ready = match &other {
+            Some(k) => st.nodes.other_ready(k, now),
+            None => !st.nodes.paused(provider, now),
+        };
+        if !ready || kuroshio_net::comm::is_comm(name) {
             return false;
         }
         match self.net.cached(ip) {
@@ -683,7 +763,7 @@ impl Cdn {
         let ips = x.ips.clone().unwrap_or_default().into_iter().filter(IpAddr::is_ipv4);
         let to = x.to.as_deref().unwrap_or("");
         let mut out: Vec<IpAddr> = if to == "akamai" {
-            ips.collect()
+            ips.filter(|ip| !pools.is_down(*ip)).collect()
         } else {
             ips.filter(|ip| pools.usable(to, *ip)).collect()
         };

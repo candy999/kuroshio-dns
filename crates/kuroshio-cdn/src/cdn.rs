@@ -176,6 +176,8 @@ pub struct State {
     pub v6: V6Store,
     /// 自己收集的 CDN 節點（3.7.0，`nodes.rs`）
     pub nodes: crate::nodes::Nodes,
+    /// 正在用的節點還連得上嗎（3.7.0，`watch.rs`）
+    pub watch: crate::watch::Watch,
     pub stats: Stats,
     pub cross_explored: u32,
     pub cross_ok: u32,
@@ -610,6 +612,7 @@ impl Cdn {
                 pools,
                 v6,
                 nodes,
+                watch: crate::watch::Watch::new(c.watch && c.enabled, c.lite),
                 stats: Stats::default(),
                 cross_explored: 0,
                 cross_ok: 0,
@@ -2172,7 +2175,7 @@ impl Cdn {
             (bg.verify.len(), bg.ecs.len(), bg.cross.len(), bg.deferred)
         };
         let mut v = json!({ "enabled": self.cfg.enabled, "lite": self.cfg.lite, "stats": self.stats_of(&st), "domains": st.db.domains.len(),
-                "background": { "verify": verify, "ecs": ecs, "cross": cross, "deferred": deferred } });
+                "background": { "verify": verify, "ecs": ecs, "cross": cross, "deferred": deferred }, "watch": st.watch.status() });
         drop(st);
         self.budget_json(&mut v);
         v["pace"] = self.pace_json();
@@ -2193,6 +2196,7 @@ impl Cdn {
             "enabled": self.cfg.enabled, "stats": self.stats_of(&st), "pools": st.pools.status(), "domains": st.db.domains.len(),
             "cross": { "explored": st.cross_explored, "ok": st.cross_ok },
             "ecsNodes": st.nodes.status((util::now_ms() / 60_000) as u32),
+            "watch": st.watch.status(), "down": st.watch.down_list(),
         });
         drop(st);
         // 3.5.1：筆數上限的淘汰統計（`/api/status` 的 `cdn` 也有）

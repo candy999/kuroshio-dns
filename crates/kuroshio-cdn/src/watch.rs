@@ -1,0 +1,387 @@
+//! 換過去的節點壞了，立刻換備用的（3.7.0，`cdn.watch`，規格 06 第 3.19 節）
+//!
+//! 節點池的健檢 30 分鐘一輪，自己收集的節點採用之後 6 小時才重新量。中間節點壞了，裝置會一直連不上。
+//! 這裡只看「現在有人在用、而且是黑潮換過去的」節點：每 [`TICK`] 秒每個節點一次 TCP 連線，壞了馬上不給，
+//! 改用同一個網站驗證過的備用節點；都沒有就照原本的答案。恢復之後自己回來。
+//!
+//! - **上限**：最多看 [`MAX_WATCH`] 個（小機器 [`MAX_WATCH_LITE`] 個）；[`IDLE_SECS`] 秒沒有人用就不看。不管多少人用，一個節點一次只連一條。
+//! - **不誤判**：連不上馬上再試一次；這一輪全部連不上時，先確認這條線路是通的（[`Cdn::line_ok`]），線路斷了不算節點的。
+//! - **不來回跳**：壞過的至少停 [`HOLD_SECS`] 秒，一天內反覆的加倍，最多 [`HOLD_MAX_SECS`] 秒；恢復要連續兩次連得上。
+//! - **網站在這個節點上壞了**（連得上、但憑證不對或 5xx）：每一輪挑一個網站做一次 HTTPS 檢查，
+//!   原本的節點正常才算是這個節點的問題，只換這個網站，不影響別的網站。
+//!
+//! 狀態只在記憶體裡，重新啟動就清空。
+
+use crate::cdn::{Cdn, Task};
+use crate::db::Strategy;
+use crate::util::{self, intern, now_ms};
+use kuroshio_net::probe::HttpsOpts;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// 多久看一輪（秒）；小機器加倍
+pub const TICK: u64 = 30;
+/// 換過去的答案最多讓裝置記多久（秒）：換備用時裝置才會很快跟著換
+pub const SWITCH_TTL: u32 = 60;
+pub const MAX_WATCH: usize = 64;
+pub const MAX_WATCH_LITE: usize = 24;
+/// 多久沒有人用就不看了
+const IDLE_SECS: u64 = 600;
+/// 壞過的至少停多久、最多停多久
+const HOLD_SECS: u64 = 300;
+const HOLD_MAX_SECS: u64 = 3600;
+/// 多久沒再壞就從頭算
+const FORGET_SECS: u64 = 86_400;
+/// 同一個節點多久做一次 HTTPS 檢查；小機器三倍
+const DEEP_SECS: u64 = 600;
+/// 網站在這個節點上壞了、又沒有備用的：多久之後再找
+const BROKEN_RETRY_MS: u64 = 30 * 60_000;
+
+#[derive(Debug, Clone)]
+struct Item {
+    /// 最近一次給裝置的時間（秒）
+    used: u64,
+    /// 用它的網站（HTTPS 檢查用；檢查過就清掉，換下一個來問的網站）
+    site: Option<Arc<str>>,
+    /// 上次 HTTPS 檢查（秒）
+    deep: u64,
+    /// 壞了：最早什麼時候可以恢復（秒）；0 = 正常
+    down: u64,
+    /// 一天內壞過幾次
+    times: u8,
+    last_down: u64,
+    /// 停著的時候連續連得上幾次
+    oks: u8,
+}
+
+/// 正在看的節點
+#[derive(Debug, Default)]
+pub struct Watch {
+    pub on: bool,
+    cap: usize,
+    items: HashMap<IpAddr, Item>,
+    /// 換成備用（或原本的答案）的次數
+    pub switched: u32,
+}
+
+/// 節點的狀態變了
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    None,
+    Down,
+    Up,
+}
+
+impl Watch {
+    pub fn new(on: bool, lite: bool) -> Watch {
+        Watch {
+            on,
+            cap: if lite { MAX_WATCH_LITE } else { MAX_WATCH },
+            ..Default::default()
+        }
+    }
+
+    /// 現在停著的節點
+    fn down_set(&self) -> HashSet<IpAddr> {
+        self.items.iter().filter(|(_, x)| x.down != 0).map(|(k, _)| *k).collect()
+    }
+
+    /// 剛把這些節點給了裝置。滿了：換掉沒有人用的，都有人用就不收
+    pub fn used(&mut self, site: &str, ips: impl IntoIterator<Item = IpAddr>, now: u64) {
+        if !self.on {
+            return;
+        }
+        for ip in ips {
+            if let Some(x) = self.items.get_mut(&ip) {
+                x.used = now;
+                if x.site.is_none() {
+                    x.site = Some(Arc::from(site));
+                }
+                continue;
+            }
+            if self.items.len() >= self.cap {
+                let old = self.items.iter().filter(|(_, x)| x.down == 0).min_by_key(|(_, x)| x.used);
+                match old.map(|(k, x)| (*k, x.used)) {
+                    Some((k, used)) if now.saturating_sub(used) > IDLE_SECS / 2 => self.items.remove(&k),
+                    _ => return,
+                };
+            }
+            self.items.insert(
+                ip,
+                Item {
+                    used: now,
+                    site: Some(Arc::from(site)),
+                    deep: now,
+                    down: 0,
+                    times: 0,
+                    last_down: 0,
+                    oks: 0,
+                },
+            );
+        }
+    }
+
+    /// 這一輪要看的節點；順便丟掉沒有人用的
+    fn due(&mut self, now: u64) -> Vec<IpAddr> {
+        self.items.retain(|_, x| now.saturating_sub(x.used) <= IDLE_SECS || x.down > now);
+        self.items.keys().copied().collect()
+    }
+
+    /// 一個節點這一輪的結果
+    fn result(&mut self, ip: IpAddr, ok: bool, now: u64) -> Change {
+        let Some(x) = self.items.get_mut(&ip) else { return Change::None };
+        match (x.down != 0, ok) {
+            (false, true) => Change::None,
+            (false, false) => {
+                x.times = if now.saturating_sub(x.last_down) > FORGET_SECS {
+                    1
+                } else {
+                    x.times.saturating_add(1)
+                };
+                x.last_down = now;
+                x.down = now + (HOLD_SECS << (x.times - 1).min(8)).min(HOLD_MAX_SECS);
+                x.oks = 0;
+                self.switched = self.switched.saturating_add(1);
+                Change::Down
+            }
+            (true, false) => {
+                x.oks = 0;
+                Change::None
+            }
+            (true, true) => {
+                x.oks = x.oks.saturating_add(1);
+                if x.oks < 2 || now < x.down {
+                    return Change::None;
+                }
+                x.down = 0;
+                Change::Up
+            }
+        }
+    }
+
+    /// 這一輪做 HTTPS 檢查的（最久沒檢查的一個）
+    fn deep(&mut self, now: u64, gap: u64) -> Option<(IpAddr, Arc<str>)> {
+        let (ip, x) = self
+            .items
+            .iter_mut()
+            .filter(|(_, x)| {
+                x.down == 0 && x.site.is_some() && now.saturating_sub(x.deep) >= gap && now.saturating_sub(x.used) <= IDLE_SECS
+            })
+            .min_by_key(|(_, x)| x.deep)?;
+        x.deep = now;
+        Some((*ip, x.site.take()?))
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// 狀態：開了沒、看幾個、停著幾個、換過幾次
+    pub fn status(&self) -> serde_json::Value {
+        serde_json::json!({ "enabled": self.on, "nodes": self.items.len(), "down": self.down_set().len(), "switched": self.switched })
+    }
+
+    /// 停著的節點（管理介面用）
+    pub fn down_list(&self) -> serde_json::Value {
+        self.items
+            .iter()
+            .filter(|(_, x)| x.down != 0)
+            .map(|(ip, x)| serde_json::json!({ "ip": ip, "since": x.last_down * 1000, "times": x.times }))
+            .collect::<Vec<_>>()
+            .into()
+    }
+}
+
+/// HTTPS 檢查的選項：只看憑證與狀態碼
+fn deep_opts() -> HttpsOpts {
+    HttpsOpts {
+        timeout: Duration::from_millis(4000),
+        ..Default::default()
+    }
+}
+
+impl Cdn {
+    /// 這條線路現在是通的嗎（IPv4、IPv6 分開看）：連得上任何一個公共 DNS 就算
+    async fn line_ok(&self, v6: bool) -> bool {
+        let list = if v6 {
+            ["2606:4700:4700::1111", "2001:4860:4860::8888", "2620:fe::fe"]
+        } else {
+            ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+        };
+        for ip in list {
+            let ip = ip.parse().unwrap();
+            if self.net.tcp_ping(ip, Duration::from_millis(1500), 1).await.ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 看一輪（主程式每 [`TICK`] 秒呼叫一次）
+    pub async fn watch_tick(self: &Arc<Self>) {
+        let now = now_ms() / 1000;
+        let list = self.with_state(|st| {
+            let l = st.watch.due(now);
+            st.pools.down = st.watch.down_set();
+            l
+        });
+        if list.is_empty() {
+            return;
+        }
+        let net = self.net.clone();
+        let out = crate::health::map_paced(list, 8, crate::health::HEALTH_NODES_PER_SEC, move |ip: IpAddr| {
+            let net = net.clone();
+            async move {
+                let mut ok = net.tcp_ping(ip, Duration::from_millis(1500), 1).await.ok;
+                if !ok {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    ok = net.tcp_ping(ip, Duration::from_millis(2000), 2).await.ok;
+                }
+                (ip, ok)
+            }
+        })
+        .await;
+        let mut out: Vec<(IpAddr, bool)> = out.into_iter().flatten().collect();
+        for v6 in [false, true] {
+            let (mut n, mut alive) = (0, 0);
+            for x in &out {
+                if x.0.is_ipv6() == v6 {
+                    n += 1;
+                    alive += x.1 as u32;
+                }
+            }
+            if n > 0 && alive == 0 && !self.line_ok(v6).await {
+                out.retain(|x| x.0.is_ipv6() != v6); // 線路斷了：不是節點的問題
+            }
+        }
+        let changes: Vec<(IpAddr, Change)> = self.with_state(|st| {
+            let c = out.iter().map(|(ip, ok)| (*ip, st.watch.result(*ip, *ok, now))).collect();
+            st.pools.down = st.watch.down_set();
+            c
+        });
+        for (ip, c) in changes {
+            match c {
+                Change::Down => warn!("節點 {ip} 連不上，正在用它的網站改用備用節點"),
+                Change::Up => info!("節點 {ip} 恢復，可以再用"),
+                Change::None => {}
+            }
+        }
+        self.watch_deep(now).await;
+    }
+
+    /// 挑一個網站做 HTTPS 檢查：節點連得上，但這個網站在上面壞了
+    async fn watch_deep(self: &Arc<Self>, now: u64) {
+        // 忙的時候不做
+        if self.locally_strained() {
+            return;
+        }
+        let gap = if self.cfg.lite { DEEP_SECS * 3 } else { DEEP_SECS };
+        let Some((ip, site)) = self.with_state(|st| st.watch.deep(now, gap)) else {
+            return;
+        };
+        let good = |r: &kuroshio_net::probe::ProbeResult| r.ok && r.status < 500;
+        if good(&self.net.https_probe(ip, &site, "/", deep_opts()).await) {
+            return;
+        }
+        // 原本的節點也不正常：是網站自己的問題，換了也沒有用
+        let orig = self.state().db.get(&site).and_then(|e| e.ips4.first().copied());
+        let Some(orig) = orig.filter(|o| *o != ip) else { return };
+        if !good(&self.net.https_probe(orig, &site, "/", deep_opts()).await) {
+            return;
+        }
+        self.site_broken(&site, ip);
+    }
+
+    /// 這個網站在這個節點上壞了：只換這個網站
+    pub(crate) fn site_broken(self: &Arc<Self>, site: &str, ip: IpAddr) {
+        let task = self.with_state(|st| {
+            let e = st.db.get(site)?;
+            match e.best? {
+                Strategy::Ecs => {
+                    let mut x = (**e.ecs.as_ref()?).clone();
+                    for l in [&mut x.ips4, &mut x.alt4].into_iter().flatten() {
+                        l.retain(|i| *i != ip);
+                    }
+                    if x.ips4.as_ref().is_none_or(Vec::is_empty) {
+                        x.ips4 = x.alt4.take();
+                        x.ips6 = None; // 跟壞掉的 IPv4 是同一個地方的
+                    }
+                    if x.ips4.as_ref().is_none_or(Vec::is_empty) {
+                        x.verdict = Some(intern("fail"));
+                        x.reason = Some("換過去的節點後來對這個網站出錯".into());
+                        x.until = Some(now_ms() + BROKEN_RETRY_MS);
+                    }
+                    st.db.set_ecs(site, x);
+                    None
+                }
+                Strategy::Alias => Some(Task::Verify {
+                    name: site.to_string(),
+                    provider: e.provider()?.to_string(),
+                    family: 4,
+                    orig: e.orig_ip(4),
+                }),
+                Strategy::Cross => {
+                    let mut x = (**e.cross4.as_ref()?).clone();
+                    if let Some(l) = x.ips.as_mut() {
+                        l.retain(|i| *i != ip);
+                    }
+                    if x.ips.as_ref().is_none_or(Vec::is_empty) {
+                        x.until = Some(now_ms() + util::HOUR_MS);
+                        x.verdict = Some(intern("fail"));
+                    }
+                    st.db.set_cross(site, x);
+                    None
+                }
+            }
+        });
+        self.with_state(|st| st.watch.switched = st.watch.switched.saturating_add(1));
+        info!("{site} 在節點 {ip} 上出錯（原本的節點正常），改用別的");
+        if let Some(t) = task {
+            self.schedule(t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(n: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, n])
+    }
+
+    #[test]
+    fn down_and_back_with_growing_hold() {
+        let mut w = Watch::new(true, false);
+        let is_down = |w: &Watch, n: u8| w.down_set().contains(&ip(n));
+        w.used("a.example.com", [ip(1)], 1000);
+        assert_eq!(w.result(ip(1), true, 1000), Change::None);
+        assert_eq!(w.result(ip(1), false, 1030), Change::Down);
+        assert!(is_down(&w, 1) && !is_down(&w, 2));
+        assert_eq!(w.result(ip(1), true, 1060), Change::None, "至少停 5 分鐘");
+        assert_eq!(w.result(ip(1), false, 1300), Change::None);
+        assert_eq!(w.result(ip(1), true, 1330), Change::None, "要連續兩次");
+        assert_eq!(w.result(ip(1), true, 1360), Change::Up);
+        assert!(!is_down(&w, 1));
+        assert_eq!(w.result(ip(1), false, 1390), Change::Down);
+        w.result(ip(1), true, 1700);
+        assert_eq!(w.result(ip(1), true, 1730), Change::None, "第二次停 10 分鐘");
+        assert_eq!(w.result(ip(1), true, 1990), Change::Up);
+    }
+
+    #[test]
+    fn bounded_and_forgets_idle_nodes() {
+        let mut w = Watch::new(true, true);
+        w.used("a.example.com", (1..=30).map(ip), 1000);
+        assert_eq!(w.items.len(), MAX_WATCH_LITE, "都有人用：滿了不收");
+        w.used("b.example.com", [ip(99)], 1000 + IDLE_SECS);
+        assert!(w.items.contains_key(&ip(99)), "換掉沒有人用的");
+        assert_eq!(w.due(1001 + IDLE_SECS), [ip(99)]);
+        let mut off = Watch::new(false, false);
+        off.used("a.example.com", [ip(1)], 0);
+        assert!(off.due(0).is_empty(), "關掉就什麼都不看");
+    }
+}

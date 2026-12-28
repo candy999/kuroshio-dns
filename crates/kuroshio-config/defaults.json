@@ -361,6 +361,7 @@
     "slowerFallback": true,
     "twFirst": true,
     "v6SlowSkip": true,
+    "watch": true,
     "dbFile": "./state/cdn-domains.json",
     "maxEntries": 200000,
     "dbDiskBudgetKB": "auto",

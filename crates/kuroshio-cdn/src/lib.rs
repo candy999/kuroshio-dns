@@ -31,6 +31,7 @@ pub mod twfirst;
 pub mod util;
 pub mod v6store;
 pub mod verifier;
+pub mod watch;
 
 #[cfg(test)]
 mod tests;

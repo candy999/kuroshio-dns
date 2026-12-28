@@ -272,10 +272,10 @@ async fn verify_and_rewrite_end_to_end() {
         assert_eq!(e.base.as_ref().unwrap().pop.as_deref(), Some("NRT"));
         assert!(!st.pools.zone_hit("cloudflare", ip("127.0.0.3")));
     }
-    // 驗證通過：換成台灣節點、原始 TTL
+    // 驗證通過：換成台灣節點，TTL 最多 60 秒（3.7.0）
     let mut m = mk();
     let r = c.apply(&mut m, "site.test", 1);
-    assert_eq!(r.ttl_cap, None);
+    assert_eq!(r.ttl_cap, Some(kuroshio_cdn::watch::SWITCH_TTL));
     assert_eq!(kuroshio_proto::logic::ips_of(&m, 1), vec![ip("127.0.0.2")]);
     // 管理介面的立即驗證
     let (res, entry) = c.verify_now("SITE.test.", 4).await.unwrap();
