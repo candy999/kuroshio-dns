@@ -477,9 +477,9 @@ async fn stale_if_error_when_all_upstreams_down() {
     assert_eq!(m.rcode, 2);
 }
 
-/// 等開機預熱做完（最多 20 秒）
+/// 等開機預熱做完（最多 40 秒）：預熱等路徑檢查決定要不要串接才開始，單執行緒時檢查是錯開做的（多約 5 秒）
 async fn wait_warm(r: &kuroshio::resolver::Resolver) {
-    for _ in 0..200 {
+    for _ in 0..400 {
         if r.warm.json(json!([]))["state"] == "done" {
             return;
         }
