@@ -1868,6 +1868,7 @@ impl AppState {
         if let Some((anon, file, shmem)) = crate::sysinfo::rss_parts_kb() {
             v["rssParts"] = json!({ "anonKB": anon, "fileKB": file, "shmemKB": shmem });
         }
+        v["peak"] = crate::mempeak::status();
         v["tasks"] = json!(tokio::runtime::Handle::try_current().map(|h| h.metrics().num_alive_tasks()).ok());
         // 背景工作：執行中的是哪一個；每日評測另外有手上的原始答案與開著的連線（結束後就沒有）
         if let Some(s) = &self.scheduler {
@@ -2374,7 +2375,10 @@ fn spawn_monitor(reserve: crate::memgov::Reserve, gov: Option<Arc<crate::memgov:
         let mut note_up = crate::memgov::FutileNote::default();
         // 3.5.0 F12：每 10 秒量一次黑潮自己用掉的 CPU（佔整台機器），交給 CDN 驗證的節流依 CPU 調整速率
         let mut cpu = sysinfo::CpuMeter::new(kuroshio_config::Host::detect().cores);
+        // 3.7.1：最高值變高時記下當時在做什麼
+        let mut peak = crate::mempeak::Meter::default();
         loop {
+            peak.tick();
             let r = match &gov {
                 Some(g) => g.read(),
                 None => Reading::now(),

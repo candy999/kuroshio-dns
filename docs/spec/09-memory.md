@@ -286,6 +286,7 @@ Windows 3.5.0 前後對照（以前是 max(512 MB, min(10%, 4 GB))）：
 | `simulated` | 測試開關（3.5.0，第 11 節）：`{ availMB, until, remainingSec }`，沒開是 null |
 | `queries` | 3.6.6（第 17 節）：`{ running, cap, pressure, max, rejected, serving }`：正在問上游的工作數、現在的上限、上限跟的壓力訊號（`normal`／`low`／`critical`）、寬裕時的上限、到了上限直接回 SERVFAIL 的累計、讀進來還沒回的查詢數 |
 | `rssParts` | 3.6.6：`{ anonKB, fileKB, shmemKB }`：RSS 分成匿名（堆積、堆疊）、檔案（執行檔本身等，可以回收）、共享記憶體（執行檔放在 tmpfs 時在這裡）；Linux 以外沒有這個欄位 |
+| `peak` | 3.7.1（`mempeak.rs`，Linux）：開機 10 分鐘之後，實體記憶體的最高值比上次記的多 8 MB 以上時記一次：`{ at, fromKB, peakKB, during }`（`during` 是當時正在做或剛做完的大工作），日誌同時一行「記憶體最高值從 N 升到 M MB」；還沒發生過是 null。更新過濾清單時新舊兩份並存，預設清單會短暫多用約 13 MB，做完就還 |
 | `tasks` | 3.6.6：tokio 執行中的任務數 |
 | `allocator` | 用 mimalloc 時（3.6.0，第 15 節；3.6.1 起 Linux 的預設）：`{ name, purgeDelayMs, lastCollectAt, baseAt, lastReleasedBytes, releasedTotalBytes }`（`baseAt` 3.6.1：`allocatorRetainedBytes` 的基準是什麼時候定的，還沒有是 null）；系統的配置器（Windows、`sysalloc`）沒有這個欄位 |
 

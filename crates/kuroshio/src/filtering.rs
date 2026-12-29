@@ -341,6 +341,7 @@ impl BgBuild {
         let (tx, rx) = tokio::sync::mpsc::channel(BUILD_QUEUE);
         let done = tokio::task::spawn_blocking(move || {
             let _low = crate::app::LowPriority::enter();
+            crate::mempeak::begin("建置過濾清單");
             let f = bg_main(opts, reserve, rx);
             // 3.6.1：解析、解壓縮、排序的暫存都在這條執行緒上放掉，做完整理一次（mimalloc 只整理呼叫的那一條）
             crate::allocator::collect_thread("建置過濾清單");

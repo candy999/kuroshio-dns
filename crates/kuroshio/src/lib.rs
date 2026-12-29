@@ -37,6 +37,7 @@ pub mod listensock;
 pub mod logring;
 pub mod manifest;
 pub mod memgov;
+pub mod mempeak;
 pub mod memplan;
 pub mod neigh;
 pub mod netif;

@@ -58,6 +58,20 @@ pub fn rss_parts_kb() -> Option<(u64, u64, u64)> {
     }
 }
 
+/// 自己的常駐記憶體：（現在，最高）（KB；Linux 的 VmRSS、VmHWM，其他平台是 None）。3.7.1
+pub fn rss_peak_kb() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let t = std::fs::read_to_string("/proc/self/status").ok()?;
+        let f = |k: &str| t.lines().find(|l| l.starts_with(k))?.split_whitespace().nth(1)?.parse::<u64>().ok();
+        Some((f("VmRSS:")?, f("VmHWM:")?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// `/proc/self/status` 的 RssAnon、RssFile、RssShmem（KB）
 pub fn rss_parts_from(status: &str) -> Option<(u64, u64, u64)> {
     let f = |k: &str| {

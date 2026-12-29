@@ -130,6 +130,7 @@ pub fn collect() {
 /// 不在查詢路徑上、不在迴圈裡每筆呼叫。前後各讀一次 RSS（`/proc/self/statm`）量效果：
 /// 還了 1 MB 以上記一行 info；量到的累計在 [`thread_released_bytes`]（`memory.allocator.threadReleasedTotalBytes`）
 pub fn collect_thread(what: &str) {
+    crate::mempeak::done(what);
     #[cfg(kuroshio_mimalloc)]
     if can_return_memory() {
         // tokio 的工作執行緒（下載、轉交在那裡做）下次閒下來時也各自整理一次（[`on_worker_park`]）
@@ -148,8 +149,6 @@ pub fn collect_thread(what: &str) {
             }
         }
     }
-    #[cfg(not(kuroshio_mimalloc))]
-    let _ = what;
 }
 
 /// 要求工作執行緒閒下來時整理的次數（[`collect_thread`] 每次加一；32 位元，繞回也沒關係：只比「跟上次看到的一不一樣」）
