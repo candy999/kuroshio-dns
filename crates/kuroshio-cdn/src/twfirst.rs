@@ -216,7 +216,7 @@ pub fn refused_note(v4: Option<&crate::db::Verdict>, v6: Option<&crate::db::Verd
         (None, None) => return None,
     };
     Some(format!(
-        "黑潮檢查節點時，{side}收到網站回的 {c}：連得到、節點也對，是網站擋下自動檢查（例如要瀏覽器才過得了的檢查頁），不代表用瀏覽器開不了。"
+        "黑潮檢查節點時，{side}收到網站回的 {c}：連得到、節點也對，不是壞掉。常見的是圖片、檔案伺服器的首頁本來就不給看（圖片照樣開得了），或網站擋下自動檢查。網頁與圖片看得到就不用處理。"
     ))
 }
 
