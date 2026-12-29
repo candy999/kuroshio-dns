@@ -172,6 +172,27 @@ fn replace(msg: &mut Message, rt: u16, ips: &[IpAddr], is_target: impl Fn(IpAddr
     }
 }
 
+/// 照原本的答案回時，拿掉已經確定連不上的節點（3.7.1，`watch.rs`）：上游給的答案常常本來就含有黑潮選中的那個。
+/// 至少留一個：全部都連不上就照原樣。回傳有沒有拿掉。平常沒有停著的節點，什麼都不做
+fn drop_down(msg: &mut Message, qtype: u16, pools: &Pools) -> bool {
+    if pools.down.is_empty() || (qtype != rtype::A && qtype != rtype::AAAA) {
+        return false;
+    }
+    let is_down = |a: &Record| a.rtype == qtype && ip_of(a).is_some_and(|ip| pools.is_down(ip));
+    let (mut bad, mut good) = (false, false);
+    for a in msg.answers.iter().filter(|a| a.rtype == qtype) {
+        if is_down(a) {
+            bad = true;
+        } else {
+            good = true;
+        }
+    }
+    if bad && good {
+        msg.answers.retain(|a| !is_down(a));
+    }
+    bad && good
+}
+
 fn drop_provider(msg: &mut Message, rt: u16, pools: &Pools, provider: &str) {
     msg.answers.retain(|a| {
         !(a.rtype == rt
@@ -372,6 +393,11 @@ impl Cdn {
             }
             let dropped_before = st.stats.v6dropped;
             let eligible = self.apply_locked(st, msg, &name, qtype, provider, via, &cname, c1, &mut res, &mut tasks);
+            if eligible && res.rewritten.is_none() && drop_down(msg, qtype, &st.pools) {
+                let cap = crate::watch::SWITCH_TTL;
+                res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
+                res.tags.push(format!("{}:拿掉連不上的節點", label_of(provider)));
+            }
             // 積極台灣節點（3.5.2）：只有 AAAA／HTTPS、只有走到改寫流程的 CDN 網域（手動「不換」、App 自選節點、
             // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。關掉時只多讀兩個設定
             let tw_first = prefs.tw_first.unwrap_or(self.cfg.tw_first);
@@ -474,12 +500,16 @@ impl Cdn {
             .find_map(|a| a.target())?;
         other_zone(qname, cname)?;
         let ip = msg.answers.iter().filter(|a| a.rtype == qtype).find_map(ip_of)?;
-        // 原本就快的不動；慢的才繼續。沒量過、或是 IPv6：之前換成功過的才照著換
-        let slow = match self.net.cached(ip).filter(|_| qtype == rtype::A) {
-            Some(c) if c.ok && c.ms < self.cfg.cross.min_orig_ms => return None,
-            Some(c) => c.ok,
-            None => false,
+        // 原本就快的不動；慢的才繼續。沒量過、或是 IPv6：之前換成功過的才照著換。
+        // 有節點停著時先不急著走（3.7.1）：這個「快」可能是壞掉之前量的
+        let down = self.any_down.load(std::sync::atomic::Ordering::Relaxed);
+        let (fast, slow) = match self.net.cached(ip).filter(|_| qtype == rtype::A) {
+            Some(c) => (c.ok && c.ms < self.cfg.cross.min_orig_ms, c.ok),
+            None => (false, false),
         };
+        if fast && !down {
+            return None;
+        }
         if !crate::ecs::is_public4(&ip) && qtype == rtype::A {
             return None;
         }
@@ -491,9 +521,15 @@ impl Cdn {
         if e.is_some_and(|e| e.provider().is_some_and(|p| p != OTHER)) {
             return None;
         }
-        let go = match e.and_then(|e| e.ecs.as_ref()).filter(|x| x.until.unwrap_or(0) > now) {
-            // 試過了：有換成功才照著換
-            Some(x) => x.is("ok"),
+        let ecs = e.and_then(|e| e.ecs.as_ref()).filter(|x| x.until.unwrap_or(0) > now);
+        // 換過去的節點停著：剛壞、還沒重找，或重找過在等它恢復
+        let waiting = down && (st.watch.holding(&name) || ecs.is_some_and(|x| x.is("ok") && x.live4(&st.pools).is_empty()));
+        if fast && !waiting {
+            return None;
+        }
+        let go = match ecs {
+            // 試過了：有換成功才照著換；在等壞掉的節點恢復的也要處理（答案不能讓裝置記太久）
+            Some(x) => x.is("ok") || waiting,
             None => {
                 let key = crate::ecs::node_key(&name, OTHER, cname)?;
                 slow && st.nodes.other_ready(&key, (now / 60_000) as u32)

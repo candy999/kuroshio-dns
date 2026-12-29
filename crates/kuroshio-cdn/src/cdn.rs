@@ -360,6 +360,8 @@ pub struct Cdn {
     cdn_dir_kb: AtomicU32,
     /// 積極台灣節點（3.5.2）：各家 IPv4 台灣節點量過了沒、很塞嗎（每一輪健檢結束時更新；查詢路徑只讀）
     pub(crate) tw_flags: crate::twfirst::Flags,
+    /// 有沒有停著的節點（`Pools::down` 不是空的；3.7.1）：查詢路徑平常只讀這一個，不必為了它拿狀態鎖
+    pub(crate) any_down: std::sync::atomic::AtomicBool,
     /// 網域資料庫已經交給下一輪（3.6.0 F2，[`Cdn::hand_over_db`]）：這一輪不再寫網域資料庫的快照。
     /// 只在狀態鎖裡設定與讀取（寫快照、寫分片的時候）；查詢路徑不看
     db_handed: std::sync::atomic::AtomicBool,
@@ -602,6 +604,7 @@ impl Cdn {
             essential_kept: AtomicU32::new(0),
             aaaa_slow: AtomicU32::new(0),
             tw_flags: Default::default(),
+            any_down: Default::default(),
             bg_started: Default::default(),
             bg_done: Default::default(),
             ecs_sem: Arc::new(Semaphore::new(c.ecs.concurrency.max(1))),

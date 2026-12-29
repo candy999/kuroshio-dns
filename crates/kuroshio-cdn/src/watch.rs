@@ -8,6 +8,8 @@
 //! - **不誤判**：連不上馬上再試一次；這一輪全部連不上時，先確認這條線路是通的（[`Cdn::line_ok`]），線路斷了不算節點的。
 //! - **不來回跳**：壞過的至少停 [`HOLD_SECS`] 秒，一天內反覆的加倍，最多 [`HOLD_MAX_SECS`] 秒；恢復要連續兩次連得上。
 //!   沒有確認恢復就不給：一直壞著的改成每 [`SLOW_SECS`] 秒看一次，最多看 [`GONE_SECS`] 秒。
+//! - **節點池也在暫停的**（多個網站都連不上、健檢沒過）：恢復時拿當初連不上的網站（或業者自己的網站）確認一次，
+//!   都正常就提早結束暫停，不用等 30 分鐘到 8 小時。每一輪最多確認 [`CONFIRM_PER_TICK`] 個，沒過就照原本的時間等。
 //! - **恢復就用回**：沒有備用節點的網站，原本成功的結果留在 [`Watch`] 裡，節點恢復時放回去，不必重新探測。
 //! - **網站在這個節點上壞了**（連得上、但憑證不對或 5xx）：每一輪挑一個網站做一次 HTTPS 檢查，
 //!   原本的節點正常才算是這個節點的問題，只換這個網站，不影響別的網站。
@@ -16,10 +18,12 @@
 
 use crate::cdn::{Cdn, Task};
 use crate::db::{Ecs, Strategy};
+use crate::pools::Paused;
 use crate::util::{self, intern, now_ms};
 use kuroshio_net::probe::HttpsOpts;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -44,6 +48,8 @@ const GONE_SECS: u64 = 6 * 3600;
 const FORGET_SECS: u64 = 86_400;
 /// 同一個節點多久做一次 HTTPS 檢查；小機器三倍
 const DEEP_SECS: u64 = 600;
+/// 每一輪最多確認幾個「節點池也在暫停」的節點（每個最多兩個網站）
+const CONFIRM_PER_TICK: usize = 2;
 /// 網站在這個節點上壞了、又沒有備用的：多久之後再找
 const BROKEN_RETRY_MS: u64 = 30 * 60_000;
 
@@ -81,6 +87,8 @@ pub struct Watch {
     cap: usize,
     items: HashMap<IpAddr, Item>,
     held: HashMap<String, Held>,
+    /// 連得上了、節點池還在暫停：等著確認能不能提早恢復
+    confirm: Vec<IpAddr>,
     /// 換成備用（或原本的答案）的次數
     pub switched: u32,
 }
@@ -253,6 +261,7 @@ impl Watch {
     pub fn clear(&mut self) {
         self.items.clear();
         self.held.clear();
+        self.confirm.clear();
     }
 
     /// 狀態：開了沒、看幾個、停著幾個、換過幾次
@@ -281,8 +290,11 @@ fn deep_opts() -> HttpsOpts {
 
 /// 節點恢復時的日誌。同一個節點可能另外被節點池暫停（多個網站都連不上、健檢沒過），那時不會馬上回到答案：
 /// 寫清楚，免得以為已經用回來了
-fn up_text(ip: IpAddr, paused_ms: Option<u64>) -> String {
-    match paused_ms.map(|ms| ms.div_ceil(60_000)) {
+fn up_text(ip: IpAddr, paused: Option<&Paused>) -> String {
+    if paused.is_some_and(|p| p.can_check) {
+        return format!("節點 {ip} 連得上了；節點池還在暫停它，先確認能不能提早恢復");
+    }
+    match paused.map(|p| p.left_ms.div_ceil(60_000)) {
         None => format!("節點 {ip} 恢復，可以再用"),
         Some(0) => format!("節點 {ip} 連得上了；節點池還在暫停它，下次健檢通過就會再用"),
         Some(m) => format!("節點 {ip} 連得上了；節點池還在暫停它，至少再 {m} 分鐘，之後健檢通過就會再用"),
@@ -315,10 +327,11 @@ impl Cdn {
         let list = self.with_state(|st| {
             let l = st.watch.due(now);
             st.pools.down = st.watch.down_set();
+            self.any_down.store(!st.pools.down.is_empty(), Relaxed);
             l
         });
         if list.is_empty() {
-            return;
+            return self.watch_confirm(now_ms()).await;
         }
         let net = self.net.clone();
         let out = crate::health::map_paced(list, 8, crate::health::HEALTH_NODES_PER_SEC, move |ip: IpAddr| {
@@ -346,12 +359,18 @@ impl Cdn {
                 out.retain(|x| x.0.is_ipv6() != v6); // 線路斷了：不是節點的問題
             }
         }
-        let changes: Vec<(IpAddr, Change, Option<u64>)> = self.with_state(|st| {
-            let c: Vec<_> = out
-                .iter()
-                .map(|(ip, ok)| (*ip, st.watch.result(*ip, *ok, now), st.pools.paused_ms(*ip, now_ms())))
-                .collect();
+        let changes: Vec<(IpAddr, Change, Option<Paused>)> = self.with_state(|st| {
+            let mut c: Vec<(IpAddr, Change, Option<Paused>)> = Vec::with_capacity(out.len());
+            for (ip, ok) in &out {
+                let ch = st.watch.result(*ip, *ok, now);
+                let paused = if ch == Change::Up { st.pools.paused(*ip, now_ms()) } else { None };
+                if paused.as_ref().is_some_and(|p| p.can_check) && st.watch.confirm.len() < st.watch.cap {
+                    st.watch.confirm.push(*ip);
+                }
+                c.push((*ip, ch, paused));
+            }
             st.pools.down = st.watch.down_set();
+            self.any_down.store(!st.pools.down.is_empty(), Relaxed);
             for (ip, ..) in c.iter().filter(|x| x.1 == Change::Up) {
                 for (site, h) in st.watch.release(*ip) {
                     let cur = st.db.get(&site).and_then(|e| e.ecs.as_deref());
@@ -363,14 +382,51 @@ impl Cdn {
             }
             c
         });
-        for (ip, c, left) in changes {
+        for (ip, c, paused) in changes {
             match c {
                 Change::Down => warn!("節點 {ip} 連不上，正在用它的網站改用備用節點"),
-                Change::Up => info!("{}", up_text(ip, left)),
+                Change::Up => info!("{}", up_text(ip, paused.as_ref())),
                 Change::None => {}
             }
         }
+        self.watch_confirm(now_ms()).await;
         self.watch_deep(now).await;
+    }
+
+    /// 節點連得上了、節點池還在暫停：確認能不能提早恢復
+    async fn watch_confirm(self: &Arc<Self>, now: u64) {
+        for _ in 0..CONFIRM_PER_TICK {
+            // 忙的時候不做，下一輪再說
+            if self.state().watch.confirm.is_empty() || self.locally_strained() {
+                return;
+            }
+            let next = self.with_state(|st| {
+                let ip = st.watch.confirm.remove(0);
+                // 這段時間又壞了、已經恢復了的不用確認
+                let p = st.pools.paused(ip, now).filter(|p| p.can_check && !st.pools.is_down(ip))?;
+                Some((ip, p))
+            });
+            let Some((ip, p)) = next else { continue };
+            let ok = if p.left_ms == 0 {
+                self.node_healthy(p.provider, ip, &p.pop).await
+            } else {
+                let mut ok = true;
+                for site in &p.sites {
+                    let r = self.net.https_probe(ip, site, "/", deep_opts()).await;
+                    ok = ok && r.ok && r.status < 500;
+                    if !ok {
+                        break;
+                    }
+                }
+                ok
+            };
+            if ok {
+                self.with_state(|st| st.pools.unpause(p.provider, ip, now));
+                info!("節點 {ip} 確認正常，提早結束暫停，可以再用");
+            } else {
+                info!("節點 {ip} 確認還有問題，照原本的時間繼續暫停");
+            }
+        }
     }
 
     /// 挑一個網站做 HTTPS 檢查：節點連得上，但這個網站在上面壞了
@@ -453,9 +509,17 @@ mod tests {
     #[test]
     fn up_text_tells_remaining_pause() {
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let p = |left_ms, can_check| Paused {
+            provider: "cloudflare",
+            left_ms,
+            can_check,
+            sites: vec![],
+            pop: String::new(),
+        };
         assert_eq!(up_text(ip, None), "節點 192.0.2.1 恢復，可以再用");
-        assert!(up_text(ip, Some(0)).contains("下次健檢通過"));
-        assert!(up_text(ip, Some(24 * 60_000 + 1)).contains("至少再 25 分鐘"));
+        assert!(up_text(ip, Some(&p(0, false))).contains("下次健檢通過"));
+        assert!(up_text(ip, Some(&p(24 * 60_000 + 1, false))).contains("至少再 25 分鐘"));
+        assert!(up_text(ip, Some(&p(24 * 60_000, true))).contains("先確認"));
     }
 
     fn ip(n: u8) -> IpAddr {

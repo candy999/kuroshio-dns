@@ -87,6 +87,31 @@ enum HStatus {
     Dead,
 }
 
+/// 用業者自己的網站檢查一個節點：（狀態，機房，延遲，原因）。定時健檢與節點恢復時的確認共用
+async fn probe_node(net: &dyn crate::net::Net, prov: &providers::Provider, ip: IpAddr, old_pop: &str) -> (HStatus, String, f64, String) {
+    let Some((host, path)) = prov.probe else {
+        return (HStatus::Dead, String::new(), f64::INFINITY, String::new());
+    };
+    let r = net.http_probe(ip, host, path, Duration::from_millis(3000)).await;
+    let pop = if r.ok { prov.pop(&r.headers, &r.body) } else { String::new() };
+    let lat = net.tcp_ping(ip, Duration::from_millis(1500), 2).await;
+    let p3 = |s: &str| s.chars().take(3).collect::<String>();
+    let same_near = prov.nearest && !pop.is_empty() && !old_pop.is_empty() && p3(&pop) == p3(old_pop);
+    let status = if r.ok && lat.ok && (is_tw_pop(&pop) || same_near) {
+        HStatus::Tw
+    } else if r.ok && !pop.is_empty() {
+        HStatus::NotTw
+    } else {
+        HStatus::Dead
+    };
+    let reason = if r.ok {
+        format!("POP={}", if pop.is_empty() { "?" } else { &pop })
+    } else {
+        r.error.clone().unwrap_or_else(|| "DEAD".into())
+    };
+    (status, pop, lat.ms, reason)
+}
+
 struct HResult {
     ip: IpAddr,
     status: HStatus,
@@ -119,13 +144,23 @@ pub(crate) fn order_pool(
 }
 
 impl Cdn {
+    /// 這個節點現在還是可用的台灣節點嗎（節點恢復時確認用，`watch.rs`）
+    pub(crate) async fn node_healthy(&self, provider: &str, ip: IpAddr, old_pop: &str) -> bool {
+        match providers::get(provider) {
+            Some(prov) => probe_node(&*self.net, prov, ip, old_pop).await.0 == HStatus::Tw,
+            None => false,
+        }
+    }
+
     /// 定時健檢：確認池內 IP 仍是台灣 POP、仍可連線，並依延遲重新排序。回傳是否有變動
     pub async fn health_check(self: &Arc<Self>) -> bool {
         let mut changed = false;
         let names: Vec<&'static str> = self.state().pools.p.keys().copied().collect();
         for name in names {
             let Some(prov) = providers::get(name) else { continue };
-            let Some((host, path)) = prov.probe else { continue };
+            if prov.probe.is_none() {
+                continue;
+            }
             let nearest = prov.nearest;
             // 積極台灣節點（3.5.2）：這一輪 IPv4、IPv6 台灣節點的結果（兩個家族都量完才判斷塞不塞）
             let mut rounds: [Option<crate::twfirst::FamRound>; 2] = [None, None];
@@ -142,29 +177,13 @@ impl Cdn {
                 let results = map_paced(list, 16, HEALTH_NODES_PER_SEC, move |(ip, old_pop): (IpAddr, String)| {
                     let net = net.clone();
                     async move {
-                        let r = net.http_probe(ip, host, path, Duration::from_millis(3000)).await;
-                        let pop = if r.ok { prov.pop(&r.headers, &r.body) } else { String::new() };
-                        let lat = net.tcp_ping(ip, Duration::from_millis(1500), 2).await;
-                        let p3 = |s: &str| s.chars().take(3).collect::<String>();
-                        let same_near = nearest && !pop.is_empty() && !old_pop.is_empty() && p3(&pop) == p3(&old_pop);
-                        let status = if r.ok && lat.ok && (is_tw_pop(&pop) || same_near) {
-                            HStatus::Tw
-                        } else if r.ok && !pop.is_empty() {
-                            HStatus::NotTw
-                        } else {
-                            HStatus::Dead
-                        };
-                        let reason = if r.ok {
-                            format!("POP={}", if pop.is_empty() { "?" } else { &pop })
-                        } else {
-                            r.error.clone().unwrap_or_else(|| "DEAD".into())
-                        };
+                        let (status, pop, ms, reason) = probe_node(&*net, prov, ip, &old_pop).await;
                         HResult {
                             ip,
                             status,
                             pop,
                             old_pop,
-                            ms: lat.ms,
+                            ms,
                             reason,
                         }
                     }

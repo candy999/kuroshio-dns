@@ -2139,6 +2139,120 @@ async fn held_result_never_overwrites_a_newer_one() {
     }
 }
 
+/// 退回原本的答案時（3.7.1）：答案裡剛好有壞掉的那個節點就拿掉；只剩壞的照原樣；恢復後照舊
+#[tokio::test(start_paused = true)]
+async fn broken_node_is_left_out_of_the_original_answer() {
+    let (c, net) = lone_node().await;
+    let ask = |list: &[&str]| {
+        let mut m = msg("x.rsc.cdn77.org", 1, list, vec![cname("a.test", "x.rsc.cdn77.org", 600)]);
+        let r = c.apply(&mut m, "a.test", 1);
+        (answer_ips(&m, 1), r.ttl_cap)
+    };
+    let t = now_ms() / 1000;
+    let cap = Some(crate::watch::SWITCH_TTL);
+    only_bad(&net, "198.51.100.1");
+    c.watch_tick_at(t).await;
+    let both = ["198.51.100.1", "198.51.100.9"];
+    let good = vec!["198.51.100.9".to_string()];
+    // 剛壞、還沒重找
+    let (l, ttl) = ask(&both);
+    assert_eq!(l, good);
+    assert!(ttl.is_some_and(|x| x <= crate::watch::SWITCH_TTL));
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert_eq!(ask(&both), (good, cap), "重找過、等恢復");
+    assert_eq!(ask(&["198.51.100.1"]), (vec!["198.51.100.1".to_string()], cap), "只有壞的：照原樣");
+    only_bad(&net, "");
+    ticks(&c, t + 30, t + 390).await;
+    assert_eq!(ask(&both).0, ["198.51.100.1"], "恢復就用回");
+}
+
+/// 沒收錄的 CDN 也一樣（3.7.1）：等節點恢復時答案最多記 60 秒，壞的節點拿掉，不會一直重找
+#[tokio::test(start_paused = true)]
+async fn unlisted_cdn_waiting_for_recovery_is_short_lived() {
+    let (c, net) = learn_setup_with(json!({ "ecs": { "nearSubnets": [] } }));
+    net.set_cached("198.51.100.9", 120.0);
+    net.set_cached("198.51.100.1", 5.0);
+    net.on_https(|_, _| resp(200, &[], "<title>x</title>"));
+    let ask = |list: &[&str]| {
+        let mut m = msg(
+            "a.cdn.example.net",
+            1,
+            list,
+            vec![cname("www.example.com", "a.cdn.example.net", 600)],
+        );
+        let r = c.apply(&mut m, "www.example.com", 1);
+        (answer_ips(&m, 1), r.ttl_cap)
+    };
+    c.with_state(|st| {
+        st.db.touch("www.example.com", "other", "cname", &ips(&["198.51.100.9"]), &[], None);
+        let e = crate::db::Ecs {
+            verdict: Some("ok".into()),
+            ips4: Some(ips(&["198.51.100.1"])),
+            until: Some(now_ms() + 3_600_000),
+            ..Default::default()
+        };
+        st.db.set_ecs("www.example.com", e);
+    });
+    assert_eq!(ask(&["198.51.100.9"]).0, ["198.51.100.1"]);
+    let t = now_ms() / 1000;
+    only_bad(&net, "198.51.100.1");
+    c.watch_tick_at(t).await;
+    // 壞的那個以前量過很快、又排第一：不能因此當成「原本就快」略過
+    let both = ["198.51.100.1", "198.51.100.9"];
+    assert_eq!(ask(&both).0, ["198.51.100.9"]);
+    c.ecs_probe("www.example.com", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(!ecs_of(&c, "www.example.com").is("ok"));
+    c.take_tasks();
+    assert_eq!(ask(&both), (vec!["198.51.100.9".to_string()], Some(crate::watch::SWITCH_TTL)));
+    assert!(!c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })), "不會一直重找");
+    only_bad(&net, "");
+    ticks(&c, t + 30, t + 390).await;
+    assert_eq!(ask(&["198.51.100.9"]).0, ["198.51.100.1"], "恢復就用回");
+}
+
+/// 節點池也在暫停的節點恢復了（3.7.1）：拿當初連不上的網站確認一次，都正常就提早用回；沒過照原本的時間等，不重複試
+#[tokio::test(start_paused = true)]
+async fn paused_node_comes_back_early_only_after_a_check() {
+    for good in [true, false] {
+        let (c, net) = setup(json!({}));
+        let a = ip("192.0.2.1");
+        c.with_state(|st| {
+            st.pools.p.get_mut("cloudflare").unwrap().pool4 = vec![PoolNode::new(a)];
+            st.watch.used("a.example.com", [a], now_ms() / 1000);
+        });
+        let t = now_ms() / 1000;
+        only_bad(&net, "192.0.2.1");
+        c.watch_tick_at(t).await;
+        c.with_state(|st| {
+            st.pools.note_conn_fail("cloudflare", a, "a.example.com", "x");
+            assert!(st.pools.note_conn_fail("cloudflare", a, "b.example.com", "x"));
+        });
+        let bad = || c.state().pools.p["cloudflare"].bad.contains_key(&a);
+        only_bad(&net, "");
+        net.on_https(move |_, site| resp(if good || site == "a.example.com" { 200 } else { 502 }, &[], ""));
+        let before = net.calls("https 192.0.2.1").len();
+        ticks(&c, t + 30, t + 270).await;
+        assert!(bad(), "還沒確認恢復");
+        assert_eq!(net.calls("https 192.0.2.1").len(), before, "還沒恢復不試");
+        ticks(&c, t + 300, t + 390).await;
+        assert_eq!(bad(), !good);
+        assert_eq!(net.calls("https 192.0.2.1").len(), before + 2, "每個網站只試一次");
+        ticks(&c, t + 420, t + 570).await;
+        assert_eq!(net.calls("https 192.0.2.1").len(), before + 2, "不重複試");
+        let n = c.state().pools.p["cloudflare"].strikes[&a].n;
+        assert_eq!(n, 1, "次數留著");
+        if good {
+            // 提早恢復之後健檢也照常算好的；再壞一次就加倍
+            assert!(c.state().pools.paused(a, now_ms()).is_none());
+            c.with_state(|st| st.pools.mark_bad("cloudflare", a, "x"));
+            let st = c.state();
+            assert_eq!(st.pools.p["cloudflare"].strikes[&a].hold_ms(), 60 * 60_000);
+            // 別的原因標壞的：不知道要拿什麼確認，照原本的時間
+            assert!(!st.pools.paused(a, now_ms()).unwrap().can_check);
+        }
+    }
+}
+
 /// 探測途中節點就恢復了：照原本成功的，不寫成沒找到
 #[tokio::test]
 async fn recovery_during_the_probe_keeps_the_good_result() {

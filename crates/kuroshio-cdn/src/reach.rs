@@ -965,6 +965,7 @@ impl Cdn {
             st.nodes.wan_changed();
             st.watch.clear();
             st.pools.down.clear();
+            self.any_down.store(false, std::sync::atomic::Ordering::Relaxed);
         });
         self.tw_flags.clear_v6_worse();
         info!("WAN 變動：這條線到得了哪些台灣機房等下一輪定時健檢重新量（照原本的排程，不提前、不另外探測）；機房切換的連續計數與暫緩清掉");

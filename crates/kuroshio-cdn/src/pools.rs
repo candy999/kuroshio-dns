@@ -694,16 +694,50 @@ pub struct Pools {
     pub reach_dirty: bool,
     /// 正在用、但現在連不上的節點（3.7.0，`watch.rs`）：不給裝置，也不當驗證候選。平常是空的；不存檔
     pub down: std::collections::HashSet<IpAddr>,
+    /// 因為幾個網站都連不上而暫停的節點 → 那幾個網站（3.7.1）：節點恢復時拿它們確認。只在記憶體裡，最多 [`STRIKE_CAP`] 個
+    paused_by: HashMap<IpAddr, Vec<Box<str>>>,
+}
+
+/// 節點池暫停一個節點的情形（[`Pools::paused`]）
+#[derive(Debug, Clone)]
+pub(crate) struct Paused {
+    pub provider: &'static str,
+    /// 還要多久才可能恢復（毫秒）；0 = 等下次健檢
+    pub left_ms: u64,
+    /// 可以提早確認能不能恢復
+    pub can_check: bool,
+    /// 當初連不上的網站
+    pub sites: Vec<Box<str>>,
+    pub pop: String,
 }
 
 impl Pools {
-    /// 節點池正在暫停這個節點嗎：Some(還要多久才可能恢復，毫秒；0 = 等下次健檢)、沒有暫停是 None
-    pub(crate) fn paused_ms(&self, ip: IpAddr, now: u64) -> Option<u64> {
-        self.p
-            .values()
-            .filter(|d| d.bad.contains_key(&ip))
-            .map(|d| d.strikes.get(&ip).map_or(0, |s| s.left_ms(now)))
-            .max()
+    /// 節點池正在暫停這個節點嗎（3.7.1）
+    pub(crate) fn paused(&self, ip: IpAddr, now: u64) -> Option<Paused> {
+        let (&provider, d) = self.p.iter().find(|(_, d)| d.bad.contains_key(&ip))?;
+        let left_ms = d.strikes.get(&ip).map_or(0, |s| s.left_ms(now));
+        let sites = self.paused_by.get(&ip).cloned().unwrap_or_default();
+        let node = d.pool4.iter().chain(&d.pool6).find(|x| x.ip == ip);
+        Some(Paused {
+            provider,
+            left_ms,
+            // 品質檢查標的由品質檢查解除；別的原因標壞、還沒到時間的，不知道要拿什麼確認
+            can_check: !d.bad[&ip].quality && node.is_some() && (left_ms == 0 || !sites.is_empty()),
+            sites,
+            pop: node.map(|x| x.pop_str().to_string()).unwrap_or_default(),
+        })
+    }
+
+    /// 確認過可以用了：提早結束暫停。次數留著，一天內再壞照樣加倍
+    pub(crate) fn unpause(&mut self, provider: &str, ip: IpAddr, now: u64) {
+        self.paused_by.remove(&ip);
+        let Some(d) = self.p.get_mut(provider) else { return };
+        d.bad.remove(&ip);
+        if let Some(s) = d.strikes.get_mut(&ip) {
+            s.at = s.at.min(now.saturating_sub(s.hold_ms()));
+        }
+        self.dirty = true;
+        self.reach_dirty = true;
     }
 
     pub fn empty(cfg: Arc<CdnConfig>) -> Pools {
@@ -721,6 +755,7 @@ impl Pools {
             low_pool: Vec::new(),
             reach_dirty: true,
             down: Default::default(),
+            paused_by: HashMap::new(),
         }
     }
 
@@ -1513,6 +1548,7 @@ impl Pools {
                 }
             }
         }
+        self.paused_by.remove(&ip);
         let s = d.strike(ip, now);
         d.bad.insert(
             ip,
@@ -1572,6 +1608,16 @@ impl Pools {
             ip,
             &format!("{reason}（1 小時內 {n} 個網站都連不上：{}）", sites_text(&c.sites, n)),
         );
+        // 保留最後一段的 CDN 整個網段一起算，不提早恢復
+        if !octet {
+            if self.paused_by.len() >= STRIKE_CAP {
+                let p = &self.p;
+                self.paused_by.retain(|ip, _| p.values().any(|d| d.bad.contains_key(ip)));
+            }
+            if self.paused_by.len() < STRIKE_CAP {
+                self.paused_by.insert(ip, c.sites);
+            }
+        }
         true
     }
 
