@@ -10,3 +10,5 @@ legacy-node/state/cdn/*
 .uci-config.test.js
 .claude/worktrees/
 docker/bin/
+# 瀏覽器測試的截圖（openwrt/tools/luci-e2e.js、tools/*-e2e.js）
+/screenshots*/
