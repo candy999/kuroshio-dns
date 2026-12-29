@@ -2,6 +2,8 @@ name: Kuroshio DNS (Rust)
 
 # 推送：測試 + 所有 CPU 的執行檔 + Windows + x86_64 的 OpenWrt 套件與實機測試
 # v3.* 標籤或手動執行（full = true）：所有 CPU 的 OpenWrt 套件，標籤時建立 Release 並推送容器映像檔
+# 3.7.1 起：推 main 或標籤時，同一個 commit 已經有成功的完整 CI（full = true）就沿用它的結果與產物，不重跑；
+# 找不到就照常全部測試（下面的 gate）。流程：docs/building.md「發布時的 CI」
 # 3.6.2 起：測試、網頁端對端測試、執行檔、Windows 同時開始（以前執行檔要等測試跑完）；
 # 發布 job 照樣要等全部通過。OpenWrt 用正式版的 SDK 容器，SDK 從 OpenWrt 的 CDN 下載（openwrt/tools/ci-sdk-build.sh）
 on:
@@ -12,9 +14,14 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: 編譯所有 CPU 的 OpenWrt 套件
+        description: 編譯所有 CPU 的 OpenWrt 套件（最終版要打勾；開發中不用）
         type: boolean
-        default: true
+        default: false
+
+# dev/* 推了新的 commit 再派 CI，舊的就不用跑完；main 與標籤不取消
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,8 +40,43 @@ env:
   OPENWRT_SDK_2512: '25.12.6'
 
 jobs:
+  gate:
+    name: 找測過的結果
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      # 只認這個 repo 手動執行、整次成功、同一個完整 commit SHA、20 個 OpenWrt 套件都還在的 CI。
+      # 查詢失敗、產物過期、數量不對都當成沒有：照常全部測試
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          id=""
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            runs=$(gh api "repos/$REPO/actions/workflows/rust.yml/runs?head_sha=$SHA&event=workflow_dispatch&status=success&per_page=20" \
+              --jq ".workflow_runs[] | select(.head_repository.full_name == \"$REPO\" and .head_sha == \"$SHA\") | .id") || runs=""
+            for c in $runs; do
+              n=$(gh api "repos/$REPO/actions/runs/$c/artifacts?per_page=100" \
+                --jq '[.artifacts[] | select(.expired | not) | .name | select(startswith("kuroshio-openwrt-"))] | unique | length') || n=0
+              if [ "$n" = 20 ]; then id=$c; break; fi
+            done
+          fi
+          echo "run_id=$id" >> "$GITHUB_OUTPUT"
+          if [ -n "$id" ]; then
+            echo "沿用測過的結果：[CI $id]($GITHUB_SERVER_URL/$REPO/actions/runs/$id)（commit $SHA）" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "沒有可以沿用的結果，照常全部測試" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   test:
     name: 測試
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -86,6 +128,8 @@ jobs:
   # 設定頁、公開頁的端對端測試（debug 執行檔 + Playwright）：跟「測試」同時跑
   web:
     name: 網頁端對端測試
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -137,6 +181,8 @@ jobs:
 
   binaries:
     name: 執行檔 ${{ matrix.target }}${{ matrix.suffix }}
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run_id == '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -265,6 +311,8 @@ jobs:
 
   windows:
     name: Windows
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run_id == '' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -520,6 +568,8 @@ jobs:
 
   plan:
     name: 套件清單
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run_id == '' }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
@@ -656,10 +706,17 @@ jobs:
 
   release:
     name: 發布
-    if: startsWith(github.ref, 'refs/tags/v3.')
-    needs: [ test, web, smoke, luci, windows, docker ]
+    needs: [ gate, test, web, smoke, luci, windows, docker ]
+    # 沿用時前面的工作都是跳過，所以要自己寫條件。寫了 !cancelled() 之後前面失敗不會自動擋住：
+    # 沒有沿用的話每一項都要是 success，以後加測試工作時這裡也要加
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v3.') && needs.gate.result == 'success' &&
+      (needs.gate.outputs.run_id != '' ||
+      (needs.test.result == 'success' && needs.web.result == 'success' && needs.smoke.result == 'success' &&
+      needs.luci.result == 'success' && needs.windows.result == 'success' && needs.docker.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read        # 讀另一次 CI 的產物
       contents: write      # 上傳 Release
       packages: write      # 推送 ghcr.io 映像檔
       id-token: write      # 建置來源證明（attestation）
@@ -669,6 +726,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: art
+          run-id: ${{ needs.gate.outputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
       - name: 整理
         run: |
           mkdir -p dist
@@ -686,6 +745,11 @@ jobs:
           sh tools/source-package.sh "${GITHUB_REF_NAME#v}" dist
           ( cd dist && sha256sum * > SHA256SUMS )
           ls -la dist
+          # 20 個 OpenWrt、5 個 Linux、5 個單獨執行檔、Windows、原始碼包、SHA256SUMS。加減附件時一起改
+          n=$(find dist -type f | wc -l)
+          if [ "$n" != 33 ]; then echo "::error::附件應該是 33 個，實際 $n 個"; exit 1; fi
+          # 沿用時，來源證明記的是標籤這次 CI，實際編譯在另一次（同一個 commit）
+          echo "執行檔與套件來自 CI ${{ needs.gate.outputs.run_id || github.run_id }}（commit $GITHUB_SHA）" >> "$GITHUB_STEP_SUMMARY"
       # 驗證：gh attestation verify <檔案> --repo candy999/kuroshio-dns
       - uses: actions/attest-build-provenance@v4
         with:

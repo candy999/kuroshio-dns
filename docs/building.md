@@ -61,6 +61,18 @@ cargo run -- query example.com -s 192.168.1.1
 
 測試、網頁端對端測試、執行檔、Windows 同時開始；發布要等全部通過。
 
+### 發布時的 CI
+
+同一個 commit 只完整測一次（3.7.1 起）：
+
+1. **開發中**：推到 `dev/<版本>`，手動執行 workflow，`full` 不勾。所有 CPU 的執行檔照編照測，OpenWrt 只打包 x86_64。同一個 `dev/*` 分支再執行一次時，還沒跑完的舊 CI 會取消。
+2. **最終版**：程式、文件、發布說明都放進同一個 commit，推到 `dev/<版本>`，`full` 打勾執行一次，等全部成功。
+3. 把**同一個 commit** 推到 `main`、打標籤。「找測過的結果」會找到第 2 步那次 CI，其他測試跳過，標籤直接用那次的產物發布，所以發布的就是測過的那一份執行檔。
+
+找不到（commit 不同、沒有勾 `full`、有一項失敗、產物過期）就照常全部測試，不會直接發布。發布前會檢查附件剛好 33 個。用了哪一次 CI 寫在「發布」工作的摘要裡；來源證明（attestation）記的是標籤那次。
+
+失敗時：程式或測試寫錯就修好再推；看起來是機器忙造成的，只重跑失敗的項目一次（`gh run rerun <編號> --failed`），再失敗就當成真的問題。
+
 QEMU 測試會真的查詢 DoT / DoH / DoQ / DoH3 上游、啟動伺服器查自己、下載預設的訂閱清單，確認 TLS、QUIC 在每種 CPU 上都能用。
 
 每個執行檔產生兩種成品：
@@ -134,6 +146,6 @@ qemu-mips-static    target/mips-unknown-linux-musl/release/kuroshio run -c /tmp/
 
 2. 改 `.github/workflows/rust.yml` 開頭的 `MIPS_NIGHTLY_FALLBACK`（只有這一個地方），連同註解裡的 rustc 版本，推送。平常不用動它；最新的 nightly 編不過（日誌出現「改用 nightly-…」的警告）而且備用日期太舊時再更新。
 3. 確認「執行檔 mipsel-unknown-linux-musl」「執行檔 mips-unknown-linux-musl」兩個工作都通過（編譯、QEMU 實際執行）。
-4. 再跑一次完整的 OpenWrt 打包與實機測試（手動執行 workflow，`full` 打勾）比較保險。
+4. 再跑一次完整的 OpenWrt 打包與實機測試（手動執行 workflow，`full` 打勾；預設沒有勾）比較保險。
 
 `nightly-YYYY-MM-DD` 是 rustup 發布的日期，裡面的 rustc 版本字串通常是前一天的 commit 日期（例如 `nightly-2026-11-13` 是 `rustc 1.102.0-nightly (8eb778d04 2026-11-12)`）。
