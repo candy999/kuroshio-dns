@@ -26,6 +26,10 @@ let pass = 0, fail = 0;
 const ok = m => { pass++; console.log(`  ✔ ${m}`); };
 const bad = m => { fail++; console.log(`  ✘ ${m}`); };
 const check = (cond, m, detail) => (cond ? ok(m) : bad(detail ? `${m}\n     ${detail}` : m));
+// 等到條件成立（最多 8 秒）再檢查：CI 主機忙的時候，固定等零點幾秒會來不及
+const soon = async (cond, ms = 8000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await Promise.resolve().then(cond).catch(() => false)) return;
+};
 // 3.5.3：外來的文字（路上 DNS 回答的版本、好友回的錯誤原因、上游名稱）放 HTML，要當純文字顯示、不能被執行
 const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
 const XSS_TEXT = '<img src=x onerror=';
@@ -1164,7 +1168,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         // 3.6.7：沒有關係的紀錄可以更改位址（之後「加好友」帶上埠號）、整筆刪除
         page.once('dialog', dl => dl.accept('8443'));
         await page.click(`${card('blocked.example.net')} button:has-text("更改位址")`);
-        await page.waitForTimeout(300);
+        await soon(async () => lastPost().name === 'address' && /（手動）/.test(await page.textContent(card('blocked.example.net'))));
         check(lastPost().name === 'address' && lastPost().domain === 'blocked.example.net' && lastPost().address === '8443', '更改位址：送出網域與位址', JSON.stringify(lastPost()));
         check(/位址https:\/\/blocked\.example\.net:8443（手動）/.test(await page.textContent(card('blocked.example.net'))), '更改位址後卡片顯示手動指定的位址', await page.textContent(card('blocked.example.net')));
         page.once('dialog', dl => dl.accept());
@@ -1181,6 +1185,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.fill('#community-add-input', 'xss.example.com');
         await page.press('#community-add-input', 'Enter');
         await page.waitForFunction(t => (document.getElementById('community-add-result') || {}).textContent.includes(t), '對方回應 403 ' + XSS_TEXT, { timeout: 5000 }).catch(() => {});
+        await soon(async () => (await page.textContent('#community-add-result')).includes('對方回應 403 '));
         await page.waitForTimeout(300);
         check((await page.textContent('#community-add-result')).includes('對方回應 403 ' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
             '新增好友失敗：對方回的原因裡的 HTML 當純文字（3.5.3）', await page.textContent('#community-add-result'));
@@ -1388,6 +1393,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             await sp.goto(`${BASE}/#dashboard`);
             await sp.waitForSelector('#dash-root .tiles .tile');
             await sp.waitForSelector('#dash-root #kd-live .rank-row');
+            await soon(async () => /已驗證可加速網站/.test(await sp.textContent('#dash-root')) && await sp.locator('#kd-overview .chart svg').count() === 1 && await sp.locator('#kd-live .chart svg').count() === 1);
             await sp.waitForTimeout(1500);
             const dt = await sp.textContent('#dash-root');
             check(/DNS 查詢/.test(dt) && /拉回台灣/.test(dt) && /已驗證可加速網站/.test(dt), '儀表板：總覽', dt.slice(0, 200));
@@ -1400,18 +1406,18 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             // 3.7.0：數字點下去直接打開篩選好的查詢紀錄（滑鼠、鍵盤都可以）
             const qf = () => sp.evaluate(() => ({ tab: !document.getElementById('tab-log').hidden, r: document.getElementById('qlog-result').value, n: document.getElementById('qlog-name').value }));
             await sp.locator('#kd-overview .tile', { hasText: '攔截' }).first().click();
-            await sp.waitForTimeout(300);
+            await soon(async () => { const f = await qf(); return f.tab && f.r === 'blocked'; });
             const f1 = await qf();
             check(f1.tab && f1.r === 'blocked' && f1.n === '', '儀表板：點「攔截」打開擋掉的查詢紀錄', JSON.stringify(f1));
             await sp.goBack();
             await sp.waitForSelector('#dash-root #kd-live .rank-row');
             await sp.locator('#kd-live .rank-row', { hasText: 'doubleclick.net' }).first().press('Enter');
-            await sp.waitForTimeout(300);
+            await soon(async () => { const f = await qf(); return f.tab && f.n === 'doubleclick.net'; });
             const f2 = await qf();
             check(f2.tab && f2.r === 'blocked' && f2.n === 'doubleclick.net', '儀表板：被擋網域按 Enter 帶網域篩選', JSON.stringify(f2));
             await sp.goto(`${BASE}/#status`);
             await sp.locator('#tab-status a.tile-log', { hasText: '解析失敗' }).click();
-            await sp.waitForTimeout(300);
+            await soon(async () => { const f = await qf(); return f.tab && f.r === 'fail' && f.n === ''; });
             const f3 = await qf();
             check(f3.tab && f3.r === 'fail' && f3.n === '', '狀態：點「解析失敗」打開失敗的查詢紀錄，之前的條件清掉', JSON.stringify(f3));
             await sp.goto(`${BASE}/#dashboard`);
@@ -1460,7 +1466,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
             await sp.waitForSelector('#kd-filter pre:not(:empty)');
             check(/不會被擋|過濾|失敗/.test(await sp.textContent('#kd-filter pre')), '儀表板：規則檢查有結果');
             await sp.click('#dash-root .kd-seg button[data-range="7d"]');
-            await sp.waitForTimeout(800);
+            await soon(async () => /近 7 天共/.test(await sp.textContent('#kd-live')));
             check(/近 7 天共/.test(await sp.textContent('#kd-live')), '儀表板：切換 7 天');
             await sp.screenshot({ path: path.join(SHOTS, '13-dashboard.png'), fullPage: true });
             await sp.setViewportSize({ width: 390, height: 844 });

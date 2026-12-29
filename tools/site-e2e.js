@@ -23,6 +23,10 @@ let pass = 0, fail = 0;
 const ok = m => { pass++; console.log(`  ✔ ${m}`); };
 const bad = m => { fail++; console.log(`  ✘ ${m}`); };
 const check = (cond, m, detail) => (cond ? ok(m) : bad(detail ? `${m}\n     ${detail}` : m));
+// 等到條件成立（最多 8 秒）再檢查：CI 主機忙的時候，固定等零點幾秒會來不及
+const soon = async (cond, ms = 8000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await Promise.resolve().then(cond).catch(() => false)) return;
+};
 // 3.5.3：外來的文字（網域名稱、上游名稱）放 HTML，要當純文字顯示、不能被執行
 const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
 const XSS_TEXT = '<img src=x onerror=';
@@ -140,6 +144,7 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             console.log(`公開頁（${tag}）`);
             await page.goto(`${BASE}/`);
             await page.waitForSelector('#siteRank .rank-row', { timeout: 20000 });
+            await soon(async () => await page.getAttribute('#doh', 'data-v') && await page.textContent('#dohUrl') === `${BASE}/dns-query`);
             await page.waitForTimeout(1500);
             const doh = await page.getAttribute('#doh', 'data-v');
             check(doh === `${BASE}/dns-query` && (await page.textContent('#doh')).includes(`${HOST}:${port}/dns-query`), '首頁的 DoH 網址帶埠號', doh);
@@ -187,6 +192,7 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             await page.goto(`${BASE}${DP}/`);
             await page.waitForSelector('#overview .tiles .tile', { timeout: 20000 });
             await page.waitForSelector('#pools .card', { timeout: 20000 });
+            await soon(async () => /DNS 查詢[^]*127\.0\.0\.1/.test(await page.locator('main').textContent()));
             await page.waitForTimeout(1000);
             const dt = await page.locator('main').textContent();
             check(/DNS 查詢/.test(dt) && /上游/.test(dt) && /udp:\/\/127\.0\.0\.1:9|127\.0\.0\.1/.test(dt), '詳細頁：總覽、上游');
@@ -195,6 +201,7 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
                 '詳細頁：節點池；對外開放時沒有 CDN 網域資料庫區塊');
             check(/過濾規則/.test(dt) && /排程工作/.test(dt) && /追蹤網域/.test(dt), '詳細頁：過濾、工作、追蹤');
             await page.click('.seg button[data-range="7d"]');
+            await soon(async () => await page.getAttribute('.seg button[data-range="7d"]', 'aria-pressed') === 'true');
             await page.waitForTimeout(800);
             check(await page.getAttribute('.seg button[data-range="7d"]', 'aria-pressed') === 'true', '詳細頁：切換 7 天');
             const dsw = await page.evaluate(() => document.documentElement.scrollWidth);
@@ -227,13 +234,15 @@ const fetchSite = (port, p) => new Promise((resolve, reject) => {
             }));
             await page.goto(`${BASE}/`);
             await page.waitForSelector('#siteRank .rank-row', { timeout: 20000 });
-            await page.waitForTimeout(1000);
+            await soon(async () => (await page.textContent('#siteRank')).includes('xss.example.com/'));
+            await page.waitForTimeout(300);
             check((await page.textContent('#siteRank')).includes('xss.example.com/' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
                 '公開頁：熱門網站的網域名稱裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
             await page.goto(`${BASE}${DP}/`);
             await page.waitForSelector('#overview .tiles .tile', { timeout: 20000 });
             await page.waitForFunction(() => (document.querySelector('main') || document.body).textContent.includes('xss.example.com'), null, { timeout: 20000 });
-            await page.waitForTimeout(1000);
+            await soon(async () => { const t = await page.locator('main').textContent(); return t.includes('https://xss.example.net/') && t.includes('xss.example.com'); });
+            await page.waitForTimeout(300);
             const dt = await page.locator('main').textContent();
             check(dt.includes('https://xss.example.net/' + XSS_TEXT) && dt.includes('xss.example.com' + XSS_TEXT) && !(await page.evaluate(() => window.__xss)),
                 '詳細頁：上游名稱、網域排行裡的 HTML 當純文字', `__xss = ${await page.evaluate(() => window.__xss)}`);
