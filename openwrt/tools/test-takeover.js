@@ -38,9 +38,9 @@ else if (cmd !== 'commit' && cmd !== 'changes') process.exit(1);
 
 function setup(uci, files) {
     const r = fs.mkdtempSync(path.join(os.tmpdir(), 'kuroshio-takeover-'));
-    const put = (f, text, mode) => { const p = path.join(r, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text, { mode: mode || 0o644 }); };
+    const put = (f, text, mode) => { const p = path.join(r, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text, { mode: mode || 0o755 }); };
     const reroot = t => t.replace(/(^|[\s"'=(])\/(etc|usr|tmp)\//gm, (m, a, b) => `${a}${r}/${b}/`);
-    for (const f of ['takeover.sh', 'lan.sh']) put('usr/libexec/kuroshio/' + f, reroot(fs.readFileSync(path.join(FILES, f), 'utf-8')));
+    for (const f of ['takeover.sh', 'lan.sh', 'guard.sh']) put('usr/libexec/kuroshio/' + f, reroot(fs.readFileSync(path.join(FILES, f), 'utf-8')));
     put('bin/uci', FAKE_UCI, 0o755);
     for (const c of ['ubus', 'jsonfilter', 'logger']) put('bin/' + c, '#!/bin/sh\nexit 1\n', 0o755);
     put('etc/init.d/dnsmasq', '#!/bin/sh\n# append_bool "$cfg" stripsubnet "--strip-subnet"\n', 0o755);
@@ -57,6 +57,7 @@ function setup(uci, files) {
             assert.strictEqual(p.stderr, '');
         },
         root: r,
+        env: { ...process.env, FAKE_UCI: db, PATH: `${r}/bin:${process.env.PATH}` },
         greps: () => fs.readFileSync(db + '.grep', 'utf-8'),
         why: () => ((fs.existsSync(path.join(r, 'etc/kuroshio/.applied')) && fs.readFileSync(path.join(r, 'etc/kuroshio/.applied'), 'utf-8').match(/^client_info=(.*)$/m)) || [])[1],
         done: () => fs.rmSync(r, { recursive: true, force: true })
@@ -152,6 +153,35 @@ t('韌體的 dnsmasq 沒有 strip 選項：不附（裝置可以冒充別台）'
     assert.strictEqual(x.why(), 'unsupported');
     assert.deepStrictEqual(picked(x.get()), {});
 });
+// 3.7.1：啟動之後才多了別的上游
+t('附上之後使用者加了別的上游：看得出來，重新套用就不再附', {}, {}, x => {
+    const leaks = () => spawnSync('sh', [path.join(x.root, 'usr/libexec/kuroshio/takeover.sh'), 'client-info-leaks'], { env: x.env }).status;
+    x.run('apply');
+    assert.strictEqual(leaks(), 1);
+    x.set({ [D + 'server']: [].concat(x.get()[D + 'server'], '192.0.2.1') });
+    assert.strictEqual(leaks(), 0);
+    x.run('apply');
+    assert.strictEqual(x.why(), 'other-dns');
+    assert.strictEqual(leaks(), 1, '不附了就不會一直重新載入');
+});
+// 守護程式：備援（還原）→ 恢復（重新接管）之後，附不附裝置資訊變了就要重新載入本程式一次；沒變不重新載入
+for (const [name, after, want] of [['變了', 'other-dns', 1], ['沒變', '1', 0]])
+    t(`備援恢復後裝置資訊的狀態${name}：重新載入 ${want} 次`, {}, {
+        'bin/sleep': '#!/bin/sh\necho >> "$FAKE_UCI.n"\n[ $(wc -l < "$FAKE_UCI.n") -gt 12 ] && kill $PPID\nexit 0\n',
+        // 前 4 圈程式不在，之後回來
+        'bin/pidof': '#!/bin/sh\n[ $(wc -l < "$FAKE_UCI.n") -gt 4 ]\n',
+        'usr/bin/kuroshio': '#!/bin/sh\nexit 0\n',
+        'etc/kuroshio/.applied': 'client_info=1\n',
+        'etc/init.d/kuroshio': '#!/bin/sh\necho "$1" >> "$FAKE_UCI.reload"\n'
+    }, x => {
+        const guard = path.join(x.root, 'usr/libexec/kuroshio/guard.sh');
+        fs.writeFileSync(path.join(x.root, 'usr/libexec/kuroshio/takeover.sh'),
+            `#!/bin/sh\ncase $1 in revert) rm -f ${x.root}/etc/kuroshio/.applied ;; apply) echo client_info=${after} > ${x.root}/etc/kuroshio/.applied ;; *) exit 1 ;; esac\n`, { mode: 0o755 });
+        spawnSync('sh', [guard], { env: x.env, timeout: 20000 });
+        const f = x.env.FAKE_UCI + '.reload';
+        assert.strictEqual(x.why(), after);
+        assert.strictEqual(fs.existsSync(f) ? fs.readFileSync(f, 'utf-8').trim().split('\n').length : 0, want);
+    });
 
 console.log(`接管腳本：${pass} 通過、${fail} 失敗`);
 process.exit(fail ? 1 : 0);

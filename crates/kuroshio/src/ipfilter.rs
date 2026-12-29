@@ -816,16 +816,19 @@ pub fn request_check(r: &crate::resolver::Resolver, path: &str, doh_path: &str, 
     Some(site_ok)
 }
 
-/// 背景工作：每 10 分鐘重新讀本機網卡的網段。
+/// 背景工作：重新讀本機網卡的網段（開機後 1 分鐘一次，之後每 10 分鐘）。全開放時也要讀（3.7.1）：自訂網域對應
+/// 靠它認出用公網 IPv6 的區網裝置，IPv6 前綴可能比本程式晚拿到、也會變。
 /// （台灣 IP 清單的更新是排程工作 `tw-ip`，在本機慢慢產生，見 `kuroshio_jobs::twip`；不從任何伺服器下載）
 pub fn spawn_tasks(a: Arc<Access>) {
-    if a.settings.mode == Mode::Open {
-        return;
-    }
+    let a = Arc::downgrade(&a);
     tokio::spawn(async move {
+        let mut wait = 60;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-            a.refresh_local();
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            wait = 600;
+            // 讀網卡可能要等，不佔查詢用的執行緒
+            let Some(a) = a.upgrade() else { return };
+            a.refresh_local_in_background();
         }
     });
 }

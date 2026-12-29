@@ -440,10 +440,13 @@ impl Clients {
         rt.spawn(async move {
             let base = Instant::now();
             let mut last: Option<Instant> = None;
+            let mut gap = NEIGH_MIN_GAP;
             loop {
                 let Some(c) = me.upgrade() else { return };
-                if last.is_none_or(|t| t.elapsed() >= NEIGH_EVERY) || c.neigh_wake.load(Relaxed) {
+                let since = last.map_or(NEIGH_EVERY, |t| t.elapsed());
+                if since >= NEIGH_EVERY || (since >= gap && c.neigh_wake.load(Relaxed)) {
                     let fresh = tokio::task::spawn_blocking(crate::neigh::read).await.unwrap_or_default();
+                    gap = c.next_gap(&fresh, gap);
                     c.merge_neigh(fresh, base.elapsed().as_secs() as u32);
                     c.neigh_wake.store(false, Relaxed);
                     last = Some(Instant::now());
@@ -452,6 +455,17 @@ impl Clients {
                 tokio::time::sleep(NEIGH_MIN_GAP).await;
             }
         });
+    }
+
+    /// 有認不出的來源時，多久後才再讀（3.7.1）：這次讀到新的位址就照最短的；沒有新的就加倍，最多跟平常一樣。
+    /// 外面連進來的、隔著另一台路由器的來源永遠不會出現在鄰居表裡，不能為了它一直重讀
+    fn next_gap(&self, fresh: &HashMap<IpAddr, Mac>, gap: Duration) -> Duration {
+        let old = self.neigh.read().unwrap();
+        if fresh.keys().any(|ip| !old.contains_key(ip)) {
+            NEIGH_MIN_GAP
+        } else {
+            (gap * 2).min(NEIGH_EVERY)
+        }
     }
 
     /// 新的表換掉舊的；剛從系統表裡消失的再留一陣子，總數不超過 [`crate::neigh::MAX`]
@@ -709,6 +723,11 @@ mod tests {
         c.merge_neigh(HashMap::from([(ip("2001:db8::7"), TV)]), 10);
         assert_eq!(name(&from(&c, "udp", "2001:db8::7", &plain())), "電視");
         assert_eq!(c.name_of(ip("2001:db8::7")).as_deref(), Some("電視"));
+        // 沒讀到新的位址：慢慢拉長再讀的間隔；有新的就恢復
+        let seen = HashMap::from([(ip("2001:db8::7"), TV)]);
+        assert_eq!(c.next_gap(&seen, NEIGH_MIN_GAP), NEIGH_MIN_GAP * 2);
+        assert_eq!(c.next_gap(&seen, NEIGH_EVERY), NEIGH_EVERY);
+        assert_eq!(c.next_gap(&HashMap::from([(ip("2001:db8::8"), TV)]), NEIGH_EVERY), NEIGH_MIN_GAP);
         // 系統忘掉它之後再留一陣子，久了才拿掉
         c.merge_neigh(HashMap::new(), 20);
         assert!(c.mac_of(ip("2001:db8::7")).is_some());

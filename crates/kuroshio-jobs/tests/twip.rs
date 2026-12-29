@@ -251,6 +251,30 @@ async fn unchanged_content_is_not_written_and_young_list_skips() {
     let _ = clk.now_ms();
 }
 
+/// 3.7.1：state 在記憶體：開機後的補跑不重抓（清單多舊都一樣），排定的時間、手動照跑；自己改過天數的照設定
+#[tokio::test]
+async fn ram_state_does_not_refetch_on_boot() {
+    let (shared, src) = mock(small_fixture(10)).await;
+    let e = env(None);
+    let first = TwIpJob::new(src.clone(), hooks(&e, |_| None));
+    first.run(ctx("手動 (測試)", cfg(json!({})), &clock("2026-10-01"))).await.unwrap();
+    let mut h = hooks(&e, |_| None);
+    h.state_in_ram = true;
+    let job = TwIpJob::new(src, h);
+    let clk = clock("2027-06-01");
+    let sent = || shared.lock().unwrap().log.len();
+    let before = sent();
+    job.run(ctx("補跑（上次成功 無紀錄）", cfg(json!({})), &clk)).await.unwrap();
+    assert_eq!(sent(), before, "不送任何請求");
+    assert_eq!(job.status_json()["state"], "skipped");
+    let own = cfg(json!({ "minAgeDays": 30 }));
+    job.run(ctx("補跑（上次成功 無紀錄）", own, &clk)).await.unwrap();
+    assert!(sent() > before, "自己改過的照設定");
+    let before = sent();
+    job.run(ctx("排程", cfg(json!({})), &clk)).await.unwrap();
+    assert!(sent() > before, "排定的時間照跑");
+}
+
 #[tokio::test]
 async fn yields_to_other_queued_jobs() {
     let (_shared, src) = mock(small_fixture(10)).await;

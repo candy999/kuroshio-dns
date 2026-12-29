@@ -196,7 +196,6 @@
     "failTtlSec": 120,
     "concurrency": "auto"
   },
-  "clients": [],
   "filter": {
     "enabled": true,
     "protectComm": true,

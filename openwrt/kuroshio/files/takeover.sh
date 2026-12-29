@@ -359,9 +359,18 @@ revert() {
 	commit_if_changed firewall reload_fw
 }
 
+# 裝置資訊還附著，但 dnsmasq 後來多了別的上游（使用者自己加的）：回 0，要重新套用才不會外流（3.7.1；guard.sh 每分鐘看一次）
+client_info_leaks() {
+	grep -qx 'client_info=1' "$APPLIED" 2>/dev/null || return 1
+	local port
+	port=$(get main.dns_port)
+	other_upstream "127.0.0.1#${port:-5335}" >/dev/null
+}
+
 case "$1" in
 apply) apply ;;
 revert) revert ;;
+client-info-leaks) client_info_leaks; exit $? ;;
 *) echo "用法：$0 apply|revert" >&2; exit 1 ;;
 esac
 # 設定已經寫入；dnsmasq / 防火牆重新載入失敗不算這個腳本失敗（init 腳本才不會因此中止）

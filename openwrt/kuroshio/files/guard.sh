@@ -34,7 +34,11 @@ answering() {
 	"$BIN" health --uci --timeout 800 >/dev/null 2>&1
 }
 
+# dnsmasq 有沒有附上裝置資訊（takeover.sh 寫的）；本程式啟動時拿到的是同一個值
+client_info() { sed -n 's/^client_info=//p' /etc/kuroshio/.applied 2>/dev/null; }
+
 fallback=0
+info=
 bad=0
 n=0
 while :; do
@@ -50,11 +54,21 @@ while :; do
 	fi
 	if [ "$fallback" = 0 ] && [ "$bad" -ge 3 ]; then
 		logger -t kuroshio "DNS 備援：本程式沒有回答，暫時由 dnsmasq 直接轉送（沒有過濾）"
+		info=$(client_info)
 		"$T" revert
 		fallback=1
 	elif [ "$fallback" = 1 ] && [ "$bad" = 0 ]; then
 		logger -t kuroshio "DNS 備援：本程式恢復回答，重新接管 DNS"
 		"$T" apply
 		fallback=0
+		# 備援期間 dnsmasq 的上游變了，附不附裝置資訊也跟著變（3.7.1）：本程式要用新的值重新啟動，
+		# 不然會繼續相信 dnsmasq 已經不再清掉的位址，裝置就能冒充別台
+		if [ "$(client_info)" != "$info" ]; then
+			logger -t kuroshio "dnsmasq 附上裝置資訊的狀態變了，重新載入"
+			/etc/init.d/kuroshio reload
+		fi
+	elif [ "$fallback" = 0 ] && [ $((n % 60)) = 0 ] && "$T" client-info-leaks; then
+		logger -t kuroshio "dnsmasq 多了別的上游：重新套用，不再附上裝置的 IP 與 MAC"
+		/etc/init.d/kuroshio reload
 	fi
 done

@@ -1370,6 +1370,53 @@ async fn slow_ipv6_is_skipped_per_site() {
     }
 }
 
+static V4_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 同 `dual_stack`，但 A 的 TTL 只有 1 秒、`V4_GONE` 之後沒有 A
+fn dual_stack_v4_goes_away(name: &str, t: u16) -> (u16, Vec<Record>, u32) {
+    let (rcode, mut answers, _) = dual_stack(name, t);
+    if t == rtype::A {
+        answers.iter_mut().for_each(|r| r.ttl = 1);
+        if V4_GONE.load(Ordering::SeqCst) {
+            answers.clear();
+        }
+    }
+    (rcode, answers, 60)
+}
+
+/// 3.7.1：判斷 IPv6 比較慢之後，網站的 IPv4 沒有了 → 馬上恢復回 IPv6，不能兩邊都沒有位址
+#[tokio::test]
+async fn slow_ipv6_comes_back_when_ipv4_is_gone() {
+    use kuroshio::iprank::Latency;
+    let (up, _) = upstream(0, dual_stack_v4_goes_away).await;
+    let c = cfg(
+        &[up],
+        json!({ "resolver": { "rankIps": true, "fastPath": false, "minTtl": 1, "serveStaleSec": 0, "prefetch": false } }),
+    );
+    let r = kuroshio::app::build_resolver(&c).unwrap();
+    let _cdn = recording_cdn(&r, &c, "v6slow-gone");
+    for n in 1..=2 {
+        r.iprank
+            .insert(format!("192.0.2.{n}").parse().unwrap(), Latency { ok: true, ms: 1.0 });
+        r.iprank
+            .insert(format!("2001:db8::{n}").parse().unwrap(), Latency { ok: true, ms: 151.0 });
+    }
+    let ask = |id: u16, t: u16| {
+        let r = r.clone();
+        async move {
+            let m = Message::parse(&r.handle(&q(id, "www.example.com", t), &CTX).await.unwrap()).unwrap();
+            m.answers.len()
+        }
+    };
+    ask(1, rtype::AAAA).await;
+    assert_eq!(ask(2, rtype::A).await, 2);
+    assert_eq!(ask(3, rtype::AAAA).await, 0, "IPv6 比較慢：先不回");
+    V4_GONE.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(ask(4, rtype::A).await, 0);
+    assert_eq!(ask(5, rtype::AAAA).await, 2, "沒有 IPv4 可以用了");
+}
+
 // ---------------------------------------------------------------- 串接上游的 SERVFAIL／擋掉：下游自己再解析一次（3.4.3）
 
 fn servfail(_name: &str, _t: u16) -> (u16, Vec<Record>, u32) {

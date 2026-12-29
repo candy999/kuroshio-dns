@@ -244,14 +244,15 @@ fn is_zero(x: &u64) -> bool {
 
 impl Peer {
     /// 曾經是好友、因為長期連不上被自動刪除（不是我手動刪的、不是資料品質太低刪的、沒有封鎖）：
-    /// 對方用同一把金鑰回來就自動恢復。3.6.6 以前刪的沒有 `lost_at`，用「最後一次是連線錯誤」判斷
+    /// 對方用同一把金鑰回來就自動恢復。3.6.6 以前刪的沒有 `lost_at`，用「最後一次是連線錯誤」判斷；
+    /// 對方刪除過我的（`auto_req_pair` 有值）不算：之後重送請求連不上，也會留下連線錯誤（3.7.1）
     pub fn is_lost(&self) -> bool {
         self.rel == Rel::None
             && self.deleted_at == 0
             && self.friend_since > 0
             && !self.my_block
             && !self.their_block
-            && (self.lost_at > 0 || self.last_error.is_some())
+            && (self.lost_at > 0 || (self.last_error.is_some() && self.auto_req_pair.is_none()))
     }
 
     pub fn blank(domain: &str, now: u64) -> Peer {
@@ -1304,6 +1305,9 @@ mod tests {
         p.lost_at = 0;
         p.last_error = Some("Connection refused".into());
         assert!(p.is_lost(), "3.6.6 以前自動刪的：最後一次是連線錯誤");
+        p.auto_req_pair = Some("p1".into());
+        assert!(!p.is_lost(), "對方刪除我的，之後連不上：不是失聯，要照自動規則審核");
+        p.auto_req_pair = None;
         p.rel = Rel::Friend;
         assert!(!p.is_lost(), "還是好友");
     }

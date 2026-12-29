@@ -27,6 +27,8 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 const RECENT: usize = 8;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// 重新載入時，新的一輪多久看一次舊的結束了沒
+const HANDOVER: Duration = Duration::from_secs(5);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static MAX_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_MS: AtomicU32 = AtomicU32::new(0);
@@ -166,12 +168,23 @@ pub fn set_context(f: impl Fn() -> String + Send + Sync + 'static) {
     *context_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
 }
 
-/// 開始量（整個程式只開一次；重新載入不重開）
-pub fn spawn() {
-    if STARTED.swap(true, Ordering::Relaxed) {
-        return;
+/// 正在量的記號；工作結束（重新載入時跟著舊的執行環境一起結束）就放掉
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        STARTED.store(false, Ordering::Relaxed);
     }
+}
+
+/// 開始量（同時只有一個在量）。每次重新載入都要呼叫：新的一輪等舊的結束再接手。3.7.0 以前只開一次，
+/// 重新載入之後就沒有人在量了
+pub fn spawn() {
     tokio::spawn(async {
+        while STARTED.swap(true, Ordering::Relaxed) {
+            tokio::time::sleep(HANDOVER).await;
+        }
+        let _running = Running;
         let mut last_log: Option<Instant> = None;
         // 上一行日誌之後、還沒寫出的幾次：（Unix 秒，毫秒），最多留 RECENT 次
         let mut held: Vec<(u32, u32)> = Vec::new();

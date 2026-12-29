@@ -698,6 +698,28 @@ impl Resolver {
     /// 同 `entry_blocked`，另外看裝置（3.7.0）。共用快取裡只有不看裝置的結果；有 `$client`／`$ctag` 規則時，
     /// 帶 CNAME 的答案在回答這一刻依裝置重新判斷，結果不寫回快取，不影響別台
     fn entry_blocked_for(&self, e: &Entry, qname: &str, qtype: u16, client: IpAddr, who: &crate::clients::Who) -> Option<&'static str> {
+        let cat = self.entry_blocked_by(e, qname, qtype, client, who)?;
+        // 暫時放行（3.7.1）：放行的是這個名稱，或擋到它的 CNAME 目標都放行了。只有已經判斷要擋時才看
+        if self.temp_allow_on.load(Ordering::Relaxed) && (self.temp_allowed(qname) || self.targets_allowed(e, qtype, client, who)) {
+            return None;
+        }
+        Some(cat)
+    }
+
+    /// 這筆答案裡會被擋的 CNAME 目標是不是都在暫時放行中
+    fn targets_allowed(&self, e: &Entry, qtype: u16, client: IpAddr, who: &crate::clients::Who) -> bool {
+        let Some(f) = self.filter.read().unwrap().clone() else {
+            return true;
+        };
+        let who = who.as_filter();
+        !logic::cname_targets_of(&e.answers).any(|t| {
+            !self.temp_allowed(&t)
+                && f.check_target(&t, qtype, Some(&who))
+                    .is_some_and(|v| v.block && !(v.bypass && self.bypass_exempt(client, &t)))
+        })
+    }
+
+    fn entry_blocked_by(&self, e: &Entry, qname: &str, qtype: u16, client: IpAddr, who: &crate::clients::Who) -> Option<&'static str> {
         let f = self.filter.read().unwrap().clone().filter(|f| f.device_rules());
         let Some(f) = f.filter(|_| e.class == Class::Ok) else {
             return self.entry_blocked(e, Some(client));
@@ -2179,7 +2201,9 @@ impl Resolver {
     /// 結果記在 AAAA（與 HTTPS）項目的旗標上。延遲用排序時（[`Resolver::merge_rank`]）量過的，**不另外測**：
     /// 沒量過（例如只有一個位址、只問一台上游）就是不知道，照常回 IPv6。只在問過上游之後做，命中快取的路徑不會走到
     fn compare_v6(&self, qname: &str, qtype: u16, e: &Entry) {
-        if !matches!(qtype, rtype::A | rtype::AAAA | rtype::HTTPS) || e.class != Class::Ok || e.chained {
+        // IPv4 變成沒有答案時也要往下走（3.7.1）：把之前「IPv6 比較慢」的旗標清掉，不然兩邊都沒有位址可以用
+        let ok = e.class == Class::Ok && !e.chained;
+        if !matches!(qtype, rtype::A | rtype::AAAA | rtype::HTTPS) || !(ok || qtype == rtype::A) {
             return;
         }
         // 時間同步、連線偵測這類內建服務不動（同 CDN 改寫）

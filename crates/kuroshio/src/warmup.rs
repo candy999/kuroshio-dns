@@ -215,8 +215,10 @@ pub async fn run(r: Arc<Resolver>, keys: Vec<String>, rate: u32, delay: Duration
                     gone.insert(item.key);
                 }
                 Warmed::Failed(Why::Lost | Why::Slow | Why::Refused) | Warmed::Unfit => {
-                    if r.upstreams.background().iter().all(|u| u.bg_probing()) {
-                        // 每一台都不通：不是這個名稱的問題，放回去等恢復（整體有時間上限）
+                    if bad != Some(Why::Refused) && r.upstreams.background().iter().all(|u| u.bg_probing()) {
+                        // 每一台都不通：不是這個名稱的問題，放回去等恢復（整體有時間上限）。
+                        // 有回答、只是回失敗（SERVFAIL、REFUSED）的不算（3.7.1）：那多半是這個網域自己壞了，
+                        // 一直放回去就永遠只問它，預熱做不完、上游也一直被當成很忙
                         queue.push_back(item);
                     } else if item.tried.is_none() {
                         retried += 1;
