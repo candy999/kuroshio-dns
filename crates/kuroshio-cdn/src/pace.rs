@@ -187,7 +187,9 @@ impl Pace {
             // GCRA：每 `step` 放 1 個、最多存 `burst` 個；`tat` 比現在早 = 桶是滿的（存量不會超過上限）
             let step = 60_000 / u64::from(r.max(1));
             let room = step.saturating_mul(u64::from(burst_of(r) - 1));
-            let tat = self.tat.max(now);
+            // 系統時間往回跳時 `tat` 會停在很久以後：最多只欠一整桶，不然要等到時間追上才放行（3.7.1）
+            let tat = self.tat.clamp(now, now + room + step);
+            self.tat = tat;
             if tat - now > room {
                 self.spaced = self.spaced.saturating_add(1);
                 return (false, t);
@@ -288,6 +290,10 @@ mod tests {
         assert_eq!(n(&mut p, T0 + 40_000), 3, "安靜了半分多鐘：存量還是最多 3 個，不會一次放出 20 個");
         assert_eq!(p.capped, 0, "沒到上限：不算排不進");
         assert!(!p.paced && p.spaced > 0, "還沒輪到：不進減量");
+        // 系統時間往回跳 3 小時：幾秒後照常放
+        let back = T0 - 180 * MIN;
+        n(&mut p, back);
+        assert!(n(&mut p, back + 10_000) >= 1, "不用等 3 小時");
         // 一直有新網域（每 100 ms 一個、3 分鐘）：每分鐘接近 30 個，換分鐘時不會一次放出一批
         let mut p = Pace::new(30);
         let mut per_min = [0u32; 3];

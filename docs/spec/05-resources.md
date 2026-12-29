@@ -171,7 +171,7 @@ Flash 的每個區塊能抹寫的次數有限：NOR 約 10 萬次，便宜的 SP
   空間（`freeBytes`、`minFreeBytes`（＝保留量）、`lowSpace`、`freedBytes`、`skipped`、`space`（第 5.6 節）），以及每個檔的 `files.{名稱}.{lastWrite, pendingSince, countersOnly, size, compressed}`。
   設定頁與 LuCI 的狀態分頁顯示「最久未存」。
   寫入器正在用（寫快照、移出 CDN 冷資料時拿著鎖寫 Flash）時不等鎖，只回 `{"busy": true}`（平常是 `busy: false` 加上面這些；3.6.6）：`/api/status` 在查詢用的工作執行緒上跑，等鎖會讓 DNS 跟著停住。
-- **工作執行緒延遲**（3.6.7，`/api/status` 的 `system.workerLag`）：每 250 毫秒排一次計時器，晚到 1 秒以上記一次：
+- **工作執行緒延遲**（3.6.7，`/api/status` 的 `system.workerLag`；重新載入設定之後由新的一輪接著量，3.7.1）：每 250 毫秒排一次計時器，晚到 1 秒以上記一次：
   `{"stalls": 次數, "maxMs": 最長, "lastMs": 最近一次, "lastAt": 最近一次的 Unix 秒, "recent": [{"at": Unix 秒, "ms": 毫秒}]（最近 8 次）}`（還沒發生過時 `lastMs`、`lastAt` 是 `null`、`recent` 是空的；都是 32 位元）。
   日誌每分鐘最多一行「工作執行緒延遲 x 秒」，附正在問上游的工作數、上限、記憶體壓力與 tokio 進行中的任務數；
   併成一行時列出各次的時間（UTC）與長度（最多 8 次，再多的寫「…」）。

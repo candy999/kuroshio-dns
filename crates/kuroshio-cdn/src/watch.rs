@@ -7,7 +7,7 @@
 //! - **上限**：最多看 [`MAX_WATCH`] 個（小機器 [`MAX_WATCH_LITE`] 個）；[`IDLE_SECS`] 秒沒有人用就不看。不管多少人用，一個節點一次只連一條。
 //! - **不誤判**：連不上馬上再試一次；這一輪全部連不上時，先確認這條線路是通的（[`Cdn::line_ok`]），線路斷了不算節點的。
 //! - **不來回跳**：壞過的至少停 [`HOLD_SECS`] 秒，一天內反覆的加倍，最多 [`HOLD_MAX_SECS`] 秒；恢復要連續兩次連得上。
-//!   沒有確認恢復就不給：一直壞著的改成每 [`SLOW_SECS`] 秒看一次，最多看 [`GONE_SECS`] 秒。
+//!   沒有確認恢復就不給：一直壞著的改成每 [`SLOW_SECS`] 秒看一次（久了每 [`SLOWER_SECS`] 秒），最多看 [`GONE_SECS`] 秒。
 //! - **節點池也在暫停的**（多個網站都連不上、健檢沒過）：恢復時拿當初連不上的網站（或業者自己的網站）確認一次，
 //!   都正常就提早結束暫停，不用等 30 分鐘到 8 小時。每一輪最多確認 [`CONFIRM_PER_TICK`] 個，沒過就照原本的時間等。
 //! - **恢復就用回**：沒有備用節點的網站，原本成功的結果留在 [`Watch`] 裡，節點恢復時放回去，不必重新探測。
@@ -41,9 +41,12 @@ const HOLD_SECS: u64 = 300;
 const HOLD_MAX_SECS: u64 = 3600;
 /// 停著的節點：快到可以恢復的時候（秒）才開始看
 const PRE_SECS: u64 = 120;
-/// 過了可以恢復的時間 [`IDLE_SECS`] 秒還是壞的：改成多久看一次、最多看多久（自己收集的結果也是 6 小時重找）
+/// 過了可以恢復的時間 [`IDLE_SECS`] 秒還是壞的：改成多久看一次；壞了 [`LONG_SECS`] 秒以上再放慢
 const SLOW_SECS: u64 = 300;
-const GONE_SECS: u64 = 6 * 3600;
+const LONG_SECS: u64 = 6 * 3600;
+const SLOWER_SECS: u64 = 1800;
+/// 最多看多久：跟留得最久的結果（跨 CDN，3 天）一樣長。太早不看，還壞著的又會給裝置（3.7.1；以前是 6 小時）
+const GONE_SECS: u64 = 3 * 86_400;
 /// 多久沒再壞就從頭算
 const FORGET_SECS: u64 = 86_400;
 /// 同一個節點多久做一次 HTTPS 檢查；小機器三倍
@@ -128,17 +131,13 @@ impl Watch {
                 }
                 continue;
             }
-            if self.items.len() >= self.cap {
-                // 先換沒有人用的，再換一直沒恢復的
-                let idle = |x: &Item| match x.down {
-                    0 => now.saturating_sub(x.used) > IDLE_SECS / 2,
-                    d => now > d + IDLE_SECS,
-                };
+            // 停著的不佔名額、也不拿來換（3.7.1）：換掉等於沒確認恢復就當成好的。它們另外算，見 `trim_down`
+            if self.items.len() >= self.cap && self.items.values().filter(|x| x.down == 0).count() >= self.cap {
                 let old = self
                     .items
                     .iter()
-                    .filter(|(_, x)| idle(x))
-                    .min_by_key(|(_, x)| (x.down != 0, x.used));
+                    .filter(|(_, x)| x.down == 0 && now.saturating_sub(x.used) > IDLE_SECS / 2)
+                    .min_by_key(|(_, x)| x.used);
                 let Some(k) = old.map(|(k, _)| *k) else { return };
                 self.items.remove(&k);
             }
@@ -158,12 +157,29 @@ impl Watch {
         }
     }
 
+    /// 停著的最多跟名額一樣多：超過就放掉壞最久的
+    fn trim_down(&mut self) {
+        let mut down: Vec<(u64, IpAddr)> = self
+            .items
+            .iter()
+            .filter(|(_, x)| x.down != 0)
+            .map(|(k, x)| (x.last_down, *k))
+            .collect();
+        if down.len() > self.cap {
+            down.sort_unstable();
+            for (_, ip) in &down[..down.len() - self.cap] {
+                self.items.remove(ip);
+            }
+        }
+    }
+
     /// 這一輪要看的節點；順便丟掉沒有人用的。停著的不因為沒有人用就丟掉，不然等於沒確認恢復就當成好的
     fn due(&mut self, now: u64) -> Vec<IpAddr> {
         self.items.retain(|_, x| match x.down {
             0 => now.saturating_sub(x.used) <= IDLE_SECS,
             _ => now.saturating_sub(x.last_down) <= GONE_SECS,
         });
+        self.trim_down();
         let items = &self.items;
         self.held
             .retain(|_, h| h.ecs.nodes4().any(|ip| items.get(&ip).is_some_and(|x| x.down != 0)));
@@ -172,7 +188,10 @@ impl Watch {
             let go = match x.down {
                 0 => true,
                 d if now + PRE_SECS < d => false,
-                d if now > d + IDLE_SECS && x.oks == 0 => now.saturating_sub(x.seen) >= SLOW_SECS,
+                d if now > d + IDLE_SECS && x.oks == 0 => {
+                    let long = now.saturating_sub(x.last_down) > LONG_SECS;
+                    now.saturating_sub(x.seen) >= if long { SLOWER_SECS } else { SLOW_SECS }
+                }
                 _ => true,
             };
             if go {
@@ -445,7 +464,11 @@ impl Cdn {
             return;
         }
         // 原本的節點也不正常：是網站自己的問題，換了也沒有用
-        let orig = self.state().db.get(&site).and_then(|e| e.ips4.first().copied());
+        let orig = self
+            .state()
+            .db
+            .get(&site)
+            .and_then(|e| if ip.is_ipv6() { e.ips6.first() } else { e.ips4.first() }.copied());
         let Some(orig) = orig.filter(|o| *o != ip) else { return };
         if !good(&self.net.https_probe(orig, &site, "/", deep_opts()).await) {
             return;
@@ -455,11 +478,17 @@ impl Cdn {
 
     /// 這個網站在這個節點上壞了：只換這個網站
     pub(crate) fn site_broken(self: &Arc<Self>, site: &str, ip: IpAddr) {
+        let family = if ip.is_ipv6() { 6 } else { 4 };
         let task = self.with_state(|st| {
             let e = st.db.get(site)?;
             match e.best? {
                 Strategy::Ecs => {
                     let mut x = (**e.ecs.as_ref()?).clone();
+                    // IPv6 的壞了只拿掉 IPv6 的（3.7.1）：以前沒有處理，日誌說換了、實際上一直給壞的
+                    if let Some(l) = x.ips6.as_mut() {
+                        l.retain(|i| *i != ip);
+                    }
+                    x.ips6 = x.ips6.filter(|l| !l.is_empty());
                     for l in [&mut x.ips4, &mut x.alt4].into_iter().flatten() {
                         l.retain(|i| *i != ip);
                     }
@@ -478,8 +507,8 @@ impl Cdn {
                 Strategy::Alias => Some(Task::Verify {
                     name: site.to_string(),
                     provider: e.provider()?.to_string(),
-                    family: 4,
-                    orig: e.orig_ip(4),
+                    family,
+                    orig: e.orig_ip(family),
                 }),
                 Strategy::Cross => {
                     let mut x = (**e.cross4.as_ref()?).clone();
@@ -554,6 +583,28 @@ mod tests {
         w.used("b.example.com", [ip(99)], 1000 + IDLE_SECS);
         assert!(w.items.contains_key(&ip(99)), "換掉沒有人用的");
         assert_eq!(w.due(1001 + IDLE_SECS), [ip(99)]);
+        // 停著的不會被擠掉，也不佔名額（3.7.1）；一直壞著的看 3 天、放慢看
+        let mut w = Watch::new(true, true);
+        w.used("a.example.com", [ip(200)], 1000);
+        w.result(ip(200), false, 1000);
+        let later = 1000 + LONG_SECS + 600;
+        w.used("a.example.com", (1..=30).map(ip), later);
+        assert_eq!(w.items.len(), MAX_WATCH_LITE + 1);
+        assert!(w.down_set().contains(&ip(200)));
+        assert!(w.due(later).contains(&ip(200)));
+        w.result(ip(200), false, later);
+        assert!(!w.due(later + SLOW_SECS).contains(&ip(200)));
+        assert!(w.due(later + SLOWER_SECS).contains(&ip(200)));
+        w.due(1001 + GONE_SECS);
+        assert!(w.down_set().is_empty());
+        // 停著的也有上限
+        for n in 0..(MAX_WATCH_LITE as u8 + 5) {
+            w.used("a.example.com", [ip(n)], u64::from(n));
+            w.result(ip(n), false, u64::from(n));
+        }
+        w.due(100);
+        assert_eq!(w.down_set().len(), MAX_WATCH_LITE);
+        assert!(!w.down_set().contains(&ip(0)), "先放掉壞最久的");
         let mut off = Watch::new(false, false);
         off.used("a.example.com", [ip(1)], 0);
         assert!(off.due(0).is_empty(), "關掉就什麼都不看");

@@ -19,6 +19,7 @@ use kuroshio_proto::logic::ips_of;
 use kuroshio_proto::message::rtype;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
@@ -196,13 +197,22 @@ impl Cdn {
         if key != provider {
             self.with_state(|st| st.nodes.other_start(&key, now));
         }
-        let not_down = |l: &mut Vec<IpAddr>| l.retain(|ip| !down.contains(ip));
+        // 這次有沒有因為節點停著而少試（正在用的停著，或問到的停著）：只有這種「沒找到」才要早點重找（3.7.1）。
+        // 以前只要有任何節點停著，每個網站的「沒找到」都改成 30 分鐘就重問，跟它沒有關係的也一樣
+        let hit_down = AtomicBool::new(used.iter().any(|ip| down.contains(ip)));
+        let not_down = |l: &mut Vec<IpAddr>| {
+            let n = l.len();
+            l.retain(|ip| !down.contains(ip));
+            if l.len() != n {
+                hit_down.store(true, Relaxed);
+            }
+        };
         let learn = cfg.learn && !provider.is_empty();
         let trial = self.cfg.ecs_mode(&provider) == EcsMode::Trial;
         // 結論：記到網域上，也記「這一家試了有沒有用」
         let set = |mut e: Ecs, near: Option<&str>| {
             let ok = e.is("ok");
-            if !ok && !down.is_empty() {
+            if !ok && hit_down.load(Relaxed) {
                 e.until = e.until.map(|u| u.min(now_ms() + DOWN_RETRY_MS));
             }
             self.with_state(|st| {

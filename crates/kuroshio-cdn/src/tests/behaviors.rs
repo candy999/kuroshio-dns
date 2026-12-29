@@ -2411,6 +2411,61 @@ async fn site_broken_on_a_working_node_moves_only_that_site() {
     assert!(ecs_of(&c, "b.test").is("ok"));
 }
 
+/// 3.7.1：壞的是 IPv6 節點：拿掉的是 IPv6 的，IPv4 照舊；節點池型重新驗證 IPv6
+#[tokio::test]
+async fn site_broken_on_an_ipv6_node_drops_only_ipv6() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    c.apply(&mut cdn77_answer(), "a.test", 1);
+    c.with_state(|st| {
+        let mut e = (**st.db.get("a.test").unwrap().ecs.as_ref().unwrap()).clone();
+        e.ips6 = Some(ips(&["2001:db8::1", "2001:db8::2"]));
+        st.db.set_ecs("a.test", e);
+    });
+    c.site_broken("a.test", ip("2001:db8::1"));
+    let e = ecs_of(&c, "a.test");
+    assert!(e.is("ok"));
+    assert_eq!((e.ips4, e.ips6), (Some(ips(&["198.51.100.1"])), Some(ips(&["2001:db8::2"]))));
+    c.site_broken("a.test", ip("2001:db8::2"));
+    assert_eq!(ecs_of(&c, "a.test").ips6, None);
+    c.take_tasks();
+    c.with_state(|st| {
+        st.db.touch(
+            "p.test",
+            "cloudflare",
+            "cname",
+            &ips(&["198.51.100.9"]),
+            &ips(&["2001:db8::9"]),
+            None,
+        );
+        st.db.get_mut("p.test").unwrap().best = Some(crate::db::Strategy::Alias);
+    });
+    c.site_broken("p.test", ip("2001:db8::1"));
+    let t = c.take_tasks();
+    assert!(
+        t.iter()
+            .any(|t| matches!(t, Task::Verify { family: 6, orig: Some(o), .. } if *o == ip("2001:db8::9"))),
+        "{t:?}"
+    );
+}
+
+/// 3.7.1：別的網站的節點停著，跟這個網站沒關係：「沒找到」照平常的時間，不會每 30 分鐘重問
+#[tokio::test]
+async fn unrelated_down_node_does_not_shorten_negative_results() {
+    let (c, net) = learn_setup_with(json!({ "ecs": { "nearSubnets": [] } }));
+    net.set_cached("198.51.100.1", 100.0);
+    net.set_cached("198.51.100.9", 100.0);
+    let left = |c: &Arc<Cdn>| ecs_of(c, "a.test").until.unwrap() - now_ms();
+    c.with_state(|st| st.pools.down.insert(ip("203.0.113.7")));
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(!ecs_of(&c, "a.test").is("ok") && left(&c) > 5 * 3_600_000, "{}", left(&c));
+    // 問到的那個節點停著：早點重找
+    c.with_state(|st| st.pools.down.insert(ip("198.51.100.1")));
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(left(&c) <= 30 * 60_000);
+}
+
 /// 任播型的節點池沒有台灣節點：也帶網段去找，找到鄰近的就用；有台灣節點時照舊
 #[tokio::test]
 async fn anycast_cdn_without_taiwan_nodes_uses_a_neighbour() {

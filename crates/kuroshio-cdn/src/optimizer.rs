@@ -490,7 +490,7 @@ impl Cdn {
     }
 
     /// 沒收錄的 CDN（3.7.0，`cdn.ecs.learn`）：CNAME 指到別的主網域、原本的節點量過而且慢的網站，也試著找更近的節點。
-    /// 有 CNAME 才會走到比對；多半在讀測速快取那一步就結束（原本就快、沒量過），不進資料庫
+    /// 有 CNAME 才會走到比對；A 多半在讀測速快取那一步就結束（原本就快），AAAA 與沒量過的要查一次資料庫（跟收錄的 CDN 一樣）
     fn other_cdn(&self, msg: &Message, qname: &str, qtype: u16) -> Option<(&'static str, &'static str)> {
         if qtype == rtype::HTTPS || self.cfg.ecs_mode(OTHER) == EcsMode::Off {
             return None;
