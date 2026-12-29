@@ -844,8 +844,10 @@ fn config_api(st: &Arc<AppState>, req: &Req) -> Response {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(|| json!({}));
         let mut effective = kuroshio_config::build(&user);
-        // API Token 之類的密碼不送到瀏覽器：換成遮罩，存檔時遮罩 = 沒改
         let mut user = user;
+        kuroshio_config::renew_tw_subnets_in(&mut user);
+        kuroshio_config::renew_tw_subnets_in(&mut effective);
+        // API Token 之類的密碼不送到瀏覽器：換成遮罩，存檔時遮罩 = 沒改
         crate::webui::mask_secrets(&mut user);
         crate::webui::mask_secrets(&mut effective);
         return ok(json!({

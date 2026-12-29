@@ -400,6 +400,34 @@ pub fn load_file(path: &Path) -> Result<Value> {
     Ok(with_overrides(&read_user_file(path)?))
 }
 
+/// 舊的預設台灣網段：其實是 Google 雲端的位址，CDN 多半當成美國（3.7.0 換掉）
+pub const OLD_TW_SUBNET: &str = "35.229.0.0/24";
+/// 換成台灣大哥大的網段
+pub const NEW_TW_SUBNET: &str = "175.96.0.0/24";
+
+/// 台灣網段清單裡舊的預設值換成新的，重複的只留一個，順序不變
+pub fn renew_tw_subnets(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for s in list {
+        let s = if s == OLD_TW_SUBNET { NEW_TW_SUBNET.to_string() } else { s };
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// 設定頁要顯示實際使用的網段：`cdn.ecs.twSubnets` 裡舊的預設值換成新的（沒有舊的就不動）
+pub fn renew_tw_subnets_in(cfg: &mut Value) {
+    let Some(a) = cfg.pointer_mut("/cdn/ecs/twSubnets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if a.iter().any(|x| x.as_str() == Some(OLD_TW_SUBNET)) {
+        let l = a.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        *a = renew_tw_subnets(l).into_iter().map(Value::from).collect();
+    }
+}
+
 /// 用 `a.b.c` 路徑取值
 pub fn get<'a>(cfg: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(cfg, |v, k| v.get(k))
@@ -409,6 +437,18 @@ pub fn get<'a>(cfg: &'a Value, path: &str) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn old_tw_subnet_is_shown_as_new() {
+        let mut v = json!({ "cdn": { "ecs": { "twSubnets": ["192.0.2.0/24", OLD_TW_SUBNET, NEW_TW_SUBNET] } } });
+        renew_tw_subnets_in(&mut v);
+        assert_eq!(v["cdn"]["ecs"]["twSubnets"], json!(["192.0.2.0/24", NEW_TW_SUBNET]));
+        for mut v in [json!({}), json!({ "cdn": { "ecs": { "twSubnets": ["192.0.2.0/24"] } } })] {
+            let before = v.clone();
+            renew_tw_subnets_in(&mut v);
+            assert_eq!(v, before);
+        }
+    }
 
     #[test]
     fn defaults_are_valid_and_private() {

@@ -51,6 +51,26 @@ done
 uci -q get kuroshio.system.profile >/dev/null || uci set kuroshio.system.profile='auto'
 uci commit kuroshio
 
+# 3.7：舊的預設台灣網段其實是 Google 雲端的位址，換成台灣大哥大的（程式讀設定時本來就會換，
+# 這裡讓 LuCI 顯示的跟實際用的一樣）。順序不變、不重複；規則跟 uci_migrate.rs 的 renew_tw_subnet 一樣
+OLD_TW_SUBNET='35.229.0.0/24'
+NEW_TW_SUBNET='175.96.0.0/24'
+_nets=$(uci -q get kuroshio.ecs.tw_subnet)
+case " $_nets " in
+*" $OLD_TW_SUBNET "*)
+	uci -q delete kuroshio.ecs.tw_subnet
+	_done=' '
+	for _n in $_nets; do
+		[ "$_n" = "$OLD_TW_SUBNET" ] && _n=$NEW_TW_SUBNET
+		case "$_done" in *" $_n "*) continue ;; esac
+		_done="$_done$_n "
+		uci add_list "kuroshio.ecs.tw_subnet=$_n"
+	done
+	uci commit kuroshio
+	logger -t kuroshio "台灣網段 $OLD_TW_SUBNET 其實是 Google 雲端，換成 $NEW_TW_SUBNET"
+	;;
+esac
+
 # 過濾清單的遷移規則跟 `kuroshio uci-migrate`（crates/kuroshio-config/src/uci_migrate.rs，給沒有 uci 指令的第三方韌體用）
 # 是同一套，改這裡要一起改那邊（測試：crates/kuroshio-config/tests/uci_migrate.rs 比對遷移結果跟這一版的預設設定）。
 # 3.2：預設過濾清單更新。/etc/config/kuroshio 升級時會保留舊的，所以在這裡搬：

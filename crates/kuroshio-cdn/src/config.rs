@@ -152,19 +152,6 @@ pub enum EcsMode {
     Always,
 }
 
-/// 舊的預設網段 `35.229.0.0/24` 是 Google 雲端的位址，CDN 多半當成美國（2026-12-25 實測：台灣答案跟美國不同的 135 個網站，
-/// 有 72 個用它問會拿到美國那一組）。舊設定檔裡還寫著它的，換成台灣大哥大的網段
-fn tw_subnets(list: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(list.len());
-    for s in list {
-        let s = if s == "35.229.0.0/24" { "175.96.0.0/24".to_string() } else { s };
-        if !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
-}
-
 fn num(v: &Value, k: &str) -> Option<f64> {
     kuroshio_config::get(v, k).and_then(Value::as_f64)
 }
@@ -268,7 +255,7 @@ impl CdnConfig {
                 } else {
                     resolvers
                 },
-                tw_subnets: tw_subnets(strs(kuroshio_config::get(c, "ecs.twSubnets"))),
+                tw_subnets: kuroshio_config::renew_tw_subnets(strs(kuroshio_config::get(c, "ecs.twSubnets"))),
                 near_subnets: strs(kuroshio_config::get(c, "ecs.nearSubnets")),
                 learn: lite_value(kuroshio_config::get(c, "ecs.learn")) != Some(false),
                 min_gain_ms: nn(c, "ecs.minGainMs", 8.0),

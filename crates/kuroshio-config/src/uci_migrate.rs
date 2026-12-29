@@ -8,6 +8,9 @@
 //! - **3.3**（`lists_version` 比 3.3 舊時）：最後加上四份預設不勾選的大清單（同網址不重複加）；
 //!   其中 HaGeZi `doh-vpn-proxy-bypass` 那一份帶 `option bypass '1'`（3.4.0 的「繞過防護」標記）
 //!
+//! - **3.7**（不看 `lists_version`）：`ecs` 區段的 `tw_subnet` 還是舊的預設台灣網段就換成新的（程式本來就會換，
+//!   這裡讓設定頁看到的跟實際用的一樣）
+//!
 //! 做過的版本記在 `main.lists_version`，之後不再重做（使用者刪掉的清單不會被加回來）。版本號拆成「主.次」比大小，
 //! 降版或之後的版本號（3.10、4.0）不會重做；看不懂的版本號（例如 `abc`）什麼都不動，只在 log 記一筆。
 //! 跟 uci 一樣：`config kuroshio 'main'` 寫了好幾段當成同一段、同一個選項寫了好幾次取最後一個。
@@ -181,8 +184,55 @@ pub struct Migrated {
     pub log: Vec<String>,
 }
 
-/// 依 `main.lists_version` 套用還沒做過的遷移
+/// 套用還沒做過的遷移：過濾清單（依 `main.lists_version`）、舊的預設台灣網段
 pub fn migrate(text: &str) -> Result<Migrated> {
+    let mut m = migrate_lists(text)?;
+    if let Some(t) = renew_tw_subnet(&m.text) {
+        m.text = t;
+        m.log.push(format!(
+            "台灣網段 {} 其實是 Google 雲端，換成 {}",
+            crate::OLD_TW_SUBNET,
+            crate::NEW_TW_SUBNET
+        ));
+    }
+    Ok(m)
+}
+
+/// `ecs` 區段的 `tw_subnet`：舊的換成新的，已經有新的就刪掉舊的那一行；其他行原樣保留。沒有舊的 = None
+fn renew_tw_subnet(text: &str) -> Option<String> {
+    let mut in_ecs = false;
+    let mut kind = Vec::new(); // 每一行：Some(true) = 舊的、Some(false) = 新的
+    for l in text.lines() {
+        let mut it = l.trim_start_matches('\u{feff}').trim().splitn(3, char::is_whitespace);
+        let (kw, k, v) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+        if kw == "config" {
+            in_ecs = unq(k) == "ecs";
+        }
+        let v = (in_ecs && kw == "list" && unq(k) == "tw_subnet").then(|| unq(v));
+        kind.push(match v.as_deref() {
+            Some(crate::OLD_TW_SUBNET) => Some(true),
+            Some(crate::NEW_TW_SUBNET) => Some(false),
+            _ => None,
+        });
+    }
+    if !kind.contains(&Some(true)) {
+        return None;
+    }
+    let mut have = false;
+    let mut out = String::with_capacity(text.len());
+    for (l, k) in text.split_inclusive('\n').zip(kind) {
+        if k.is_some() && std::mem::replace(&mut have, true) {
+            continue; // 重複的只留第一個（跟程式讀設定時一樣）
+        }
+        match k {
+            Some(true) => out.push_str(&l.replace(crate::OLD_TW_SUBNET, crate::NEW_TW_SUBNET)),
+            _ => out.push_str(l),
+        }
+    }
+    Some(out)
+}
+
+fn migrate_lists(text: &str) -> Result<Migrated> {
     // 記事本存的檔：去掉 BOM、CRLF 換成 LF（寫回去一律 LF）
     let orig = text;
     let norm = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");

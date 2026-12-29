@@ -279,6 +279,10 @@ impl Strike {
     pub fn hold_ms(&self) -> u64 {
         (STRIKE_BASE_MS << self.n.saturating_sub(1).min(8)).min(STRIKE_MAX_MS)
     }
+    /// 還要暫停多久（毫秒）；沒有在暫停是 0
+    pub fn left_ms(&self, now: u64) -> u64 {
+        self.at.saturating_add(self.hold_ms()).saturating_sub(now)
+    }
     /// 還在暫停中
     pub fn held(&self, now: u64) -> bool {
         now < self.at.saturating_add(self.hold_ms())
@@ -693,6 +697,15 @@ pub struct Pools {
 }
 
 impl Pools {
+    /// 節點池正在暫停這個節點嗎：Some(還要多久才可能恢復，毫秒；0 = 等下次健檢)、沒有暫停是 None
+    pub(crate) fn paused_ms(&self, ip: IpAddr, now: u64) -> Option<u64> {
+        self.p
+            .values()
+            .filter(|d| d.bad.contains_key(&ip))
+            .map(|d| d.strikes.get(&ip).map_or(0, |s| s.left_ms(now)))
+            .max()
+    }
+
     pub fn empty(cfg: Arc<CdnConfig>) -> Pools {
         Pools {
             cfg,
@@ -1712,6 +1725,14 @@ pub fn cidr(list: &[&str]) -> Arc<CidrSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strike_left_counts_down() {
+        let s = Strike { n: 1, at: 1_000 };
+        assert_eq!(s.left_ms(1_000), STRIKE_BASE_MS);
+        assert_eq!(s.left_ms(1_000 + STRIKE_BASE_MS), 0);
+        assert!(!s.held(1_000 + STRIKE_BASE_MS));
+    }
 
     fn n(ip: &str, ms: f64) -> PoolNode {
         let mut x = PoolNode::new(ip.parse().unwrap());

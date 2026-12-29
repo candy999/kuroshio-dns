@@ -6,11 +6,14 @@ use kuroshio_config::uci_migrate::migrate;
 fn lf(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
+const OLD_NET: &str = "list tw_subnet '35.229.0.0/24'";
+const NEW_NET: &str = "list tw_subnet '175.96.0.0/24'";
 fn v310() -> String {
-    lf(include_str!("fixtures/kuroshio-3.1.0.config"))
+    lf(include_str!("fixtures/kuroshio-3.1.0.config")).replace(OLD_NET, NEW_NET)
 }
+/// 台灣網段先換成新的：這裡大多在測過濾清單，舊網段另外測（`old_tw_subnet_is_replaced`）
 fn v320() -> String {
-    lf(include_str!("fixtures/kuroshio-3.2.0.config"))
+    lf(include_str!("fixtures/kuroshio-3.2.0.config")).replace(OLD_NET, NEW_NET)
 }
 fn now() -> String {
     lf(include_str!("../../../openwrt/kuroshio/files/kuroshio.config"))
@@ -94,6 +97,26 @@ fn from_3_1_and_3_2_defaults_matches_current_default() {
     let m = migrate(&crlf).unwrap();
     assert_eq!(lists(&m.text), lists(&now), "{:?}", m.log);
     assert!(!m.text.contains('\r'));
+}
+
+/// 舊的預設台灣網段換成新的：其他行不動、不重複、再跑一次不動；看不懂 lists_version 也照換
+#[test]
+fn old_tw_subnet_is_replaced() {
+    let new = now();
+    let old = new.replace(NEW_NET, OLD_NET);
+    assert_ne!(old, new);
+    let m = migrate(&old).unwrap();
+    assert_eq!(m.text, new);
+    assert_eq!(m.log.len(), 1, "{:?}", m.log);
+    assert!(migrate(&m.text).unwrap().log.is_empty());
+    // 新的已經在：舊的那一行刪掉
+    let both = new.replace(NEW_NET, &format!("{NEW_NET}\n\t{OLD_NET}"));
+    assert_eq!(migrate(&both).unwrap().text, new);
+    let ver = |t: &str| t.replace("option lists_version '3.3'", "option lists_version 'abc'");
+    assert_eq!(migrate(&ver(&old)).unwrap().text, ver(&new));
+    // 別的區段、使用者自己的網段不動
+    let t = new.clone() + "\nconfig other 'x'\n\tlist tw_subnet '35.229.0.0/24'\n";
+    assert_eq!(migrate(&t).unwrap().text, t);
 }
 
 #[test]

@@ -66,6 +66,16 @@ uci commit kuroshio
 check "種子資料已打包" test -f /usr/share/kuroshio/seed/meta.json
 check "CDN 官方範圍已打包" test -d /usr/share/kuroshio/cdn
 sh /etc/uci-defaults/90-kuroshio 2>/dev/null || true
+# 3.7.0：舊的預設台灣網段換成新的，順序不變、不重複；跑完還原
+nets=$(uci -q get kuroshio.ecs.tw_subnet)
+uci -q delete kuroshio.ecs.tw_subnet
+for n in 192.0.2.0/24 35.229.0.0/24 198.51.100.0/24 175.96.0.0/24; do uci add_list "kuroshio.ecs.tw_subnet=$n"; done
+uci commit kuroshio
+sh /etc/uci-defaults/90-kuroshio 2>/dev/null || true
+eq "舊的台灣網段換成新的" "$(uci -q get kuroshio.ecs.tw_subnet)" "192.0.2.0/24 175.96.0.0/24 198.51.100.0/24"
+uci -q delete kuroshio.ecs.tw_subnet
+for n in $nets; do uci add_list "kuroshio.ecs.tw_subnet=$n"; done
+uci commit kuroshio
 eq "uci-defaults 補齊區段" "$(uci -q get kuroshio.system)" "system"
 eq "預設不啟用" "$(uci -q get kuroshio.main.enabled)" "0"
 eq "預設不帶入任何網域" "$(uci -q get kuroshio.tls.domain)" ""

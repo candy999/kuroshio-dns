@@ -279,6 +279,16 @@ fn deep_opts() -> HttpsOpts {
     }
 }
 
+/// 節點恢復時的日誌。同一個節點可能另外被節點池暫停（多個網站都連不上、健檢沒過），那時不會馬上回到答案：
+/// 寫清楚，免得以為已經用回來了
+fn up_text(ip: IpAddr, paused_ms: Option<u64>) -> String {
+    match paused_ms.map(|ms| ms.div_ceil(60_000)) {
+        None => format!("節點 {ip} 恢復，可以再用"),
+        Some(0) => format!("節點 {ip} 連得上了；節點池還在暫停它，下次健檢通過就會再用"),
+        Some(m) => format!("節點 {ip} 連得上了；節點池還在暫停它，至少再 {m} 分鐘，之後健檢通過就會再用"),
+    }
+}
+
 impl Cdn {
     /// 這條線路現在是通的嗎（IPv4、IPv6 分開看）：連得上任何一個公共 DNS 就算
     async fn line_ok(&self, v6: bool) -> bool {
@@ -336,10 +346,13 @@ impl Cdn {
                 out.retain(|x| x.0.is_ipv6() != v6); // 線路斷了：不是節點的問題
             }
         }
-        let changes: Vec<(IpAddr, Change)> = self.with_state(|st| {
-            let c: Vec<_> = out.iter().map(|(ip, ok)| (*ip, st.watch.result(*ip, *ok, now))).collect();
+        let changes: Vec<(IpAddr, Change, Option<u64>)> = self.with_state(|st| {
+            let c: Vec<_> = out
+                .iter()
+                .map(|(ip, ok)| (*ip, st.watch.result(*ip, *ok, now), st.pools.paused_ms(*ip, now_ms())))
+                .collect();
             st.pools.down = st.watch.down_set();
-            for (ip, _) in c.iter().filter(|x| x.1 == Change::Up) {
+            for (ip, ..) in c.iter().filter(|x| x.1 == Change::Up) {
                 for (site, h) in st.watch.release(*ip) {
                     let cur = st.db.get(&site).and_then(|e| e.ecs.as_deref());
                     let same = cur.is_some_and(|x| !x.is("ok") && x.at == Some(h.at));
@@ -350,10 +363,10 @@ impl Cdn {
             }
             c
         });
-        for (ip, c) in changes {
+        for (ip, c, left) in changes {
             match c {
                 Change::Down => warn!("節點 {ip} 連不上，正在用它的網站改用備用節點"),
-                Change::Up => info!("節點 {ip} 恢復，可以再用"),
+                Change::Up => info!("{}", up_text(ip, left)),
                 Change::None => {}
             }
         }
@@ -436,6 +449,14 @@ impl Cdn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_text_tells_remaining_pause() {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(up_text(ip, None), "節點 192.0.2.1 恢復，可以再用");
+        assert!(up_text(ip, Some(0)).contains("下次健檢通過"));
+        assert!(up_text(ip, Some(24 * 60_000 + 1)).contains("至少再 25 分鐘"));
+    }
 
     fn ip(n: u8) -> IpAddr {
         IpAddr::from([192, 0, 2, n])
