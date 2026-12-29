@@ -314,6 +314,10 @@ Cloudflare 66 筆「錯誤 1xxx（試了 1 個網段）」。「不服務這個�
 - `unknown` 的重試（這裡與其他「暫時無法判定」共用，`Cdn::unsure`）：10 分鐘後有人查再驗證，連續幾次就加倍（10、20、40、80、160 分鐘，
   `UNSURE_RETRY_MS`、`UNSURE_MAX_SHIFT`；次數記在驗證結果的 `extra.unsure`），驗證有結論（通過或失敗）時歸零。
   以前固定 10 分鐘：一直分不出來的網站每 10 分鐘重驗一次。
+- **節點自己的拒絕頁（3.7.1）**：Cloudflare 節點不服務某個網站時，有的不回錯誤 1xxx，而是內建的 4xx 頁面（最後一行 `<center>cloudflare</center>`，429 除外）。
+  網站首頁本來就回 403 時，只比狀態碼分不出來。`verifier::edge_refused_only`：換過去的是這種頁面、原本的不是 → 照「不服務這個網站」處理、試下一個；
+  兩邊都是 → 網站的設定，照舊。原本的節點連不上時沒得比，不記到節點上。跨 CDN 的比對（`same_site`）與守望的抽查（`watch_deep`）用同一個判斷。
+  舊版（`algo` 2 以下）記的 Cloudflare「通過」、狀態碼 4xx 的，有人查時當成還沒驗證，重驗一次（`stale_refused`），之後記 `algo` 3。
 
 **M5：explain 跟查詢路徑一致**（`explain.rs` 的 `decide` 照 `alias_family()` 的順序判斷，共用 `Cdn::nearest_gain`、`Cdn::verified_ips`）：
 

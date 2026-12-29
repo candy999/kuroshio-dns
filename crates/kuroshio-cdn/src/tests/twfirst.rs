@@ -520,7 +520,12 @@ fn explain_says_no_v6_when_upstream_has_none() {
 /// 網站自己不讓 IPv6 進來（IPv6 回 403、IPv4 正常，3.7.0）：先不回 IPv6；IPv6 好了、關掉開關 → 照常回
 #[test]
 fn site_that_refuses_v6_uses_v4() {
-    let status = |c: &Cdn, fam: u8, s: f64| c.with_state(|st| st.db.set_verdict(SITE, fam, |x| x.status = Num::V(s)));
+    let status = |c: &Cdn, fam: u8, s: f64| {
+        c.with_state(|st| {
+            st.db
+                .set_verdict(SITE, fam, |x| (x.status, x.algo) = (Num::V(s), Some(crate::verifier::VERIFY_ALGO)))
+        })
+    };
     let ready = |over: Value| {
         let (c, _) = setup(over);
         v4_ok(&c, SITE);

@@ -439,7 +439,8 @@ impl Cdn {
         let Some((ip, site)) = self.with_state(|st| st.watch.deep(now, gap)) else {
             return;
         };
-        let good = |r: &kuroshio_net::probe::ProbeResult| r.ok && r.status < 500;
+        // 節點自己的拒絕頁也算壞了（3.7.1）：以前只看 5xx，網站在這個節點上整個打不開也抓不到
+        let good = |r: &kuroshio_net::probe::ProbeResult| r.ok && r.status < 500 && !crate::verifier::edge_refused(r);
         if good(&self.net.https_probe(ip, &site, "/", deep_opts()).await) {
             return;
         }

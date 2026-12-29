@@ -244,6 +244,9 @@ impl Cdn {
         if let Some(v) = e.verdict(family) {
             if v.valid(now) {
                 if v.is("ok") {
+                    if crate::verifier::stale_refused(v, e.provider()) {
+                        return VState::Trial;
+                    }
                     return VState::Ok;
                 }
                 if v.is("fail") {

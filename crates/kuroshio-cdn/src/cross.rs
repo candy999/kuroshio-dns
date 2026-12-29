@@ -83,6 +83,9 @@ pub fn same_site(base: &ProbeResult, r: &ProbeResult) -> Option<String> {
     if base.status / 100 != r.status / 100 {
         return Some(format!("狀態不同（原 {}／{}）", base.status, r.status));
     }
+    if crate::verifier::edge_refused_only(Some(base), r) {
+        return Some(format!("節點自己拒絕（HTTP {}）", r.status));
+    }
     if (300..400).contains(&base.status) && loc_of(&base.headers) != loc_of(&r.headers) {
         return Some("轉址目的地不同".into());
     }

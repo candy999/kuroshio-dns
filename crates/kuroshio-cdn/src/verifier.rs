@@ -95,6 +95,28 @@ pub fn looks_broken(provider: &str, status: u16, headers: &providers::Headers, b
     None
 }
 
+/// Cloudflare 節點自己回的拒絕頁（3.7.1）：4xx，內容是節點內建的那一頁（最後一行 `<center>cloudflare</center>`）。
+/// 網站自己回的 403 是網站的頁面（例如 `nginx`），狀態碼一樣、意思完全不同：前者連網站都沒到，每一個網址都打不開。
+/// 429 是暫時限速，不算
+pub fn edge_refused(r: &ProbeResult) -> bool {
+    (400..500).contains(&r.status) && r.status != 429 && lower(&r.body).contains("<center>cloudflare</center>")
+}
+
+/// 換過去的節點自己拒絕、原本的節點沒有：這個節點不服務這個網站。原本的也是同一種頁面就是網站的設定，不算。
+/// 以前只比狀態碼，首頁本來就回 403 的網站（圖片伺服器）會把這種節點當成「跟原本一樣」
+pub fn edge_refused_only(base: Option<&ProbeResult>, r: &ProbeResult) -> bool {
+    edge_refused(r) && !base.is_some_and(|b| b.ok && edge_refused(b))
+}
+
+/// 驗證結果的版本（`algo`）：2 = 保留最後一段的 CDN 會試多個網段；3 = 分得出節點自己的拒絕頁（3.7.1）
+pub const VERIFY_ALGO: u32 = 3;
+
+/// 舊版記的「通過」是不是要重新驗證一次（3.7.1）：Cloudflare、狀態碼 4xx，當時分不出是網站還是節點拒絕的。
+/// 先比整數：重新驗證過的不會走到浮點數比較
+pub(crate) fn stale_refused(v: &crate::db::Verdict, provider: Option<&str>) -> bool {
+    v.algo.unwrap_or(0) < VERIFY_ALGO && matches!(v.status, Num::V(s) if (400.0..500.0).contains(&s)) && provider == Some("cloudflare")
+}
+
 pub fn looks_broken_r(provider: &str, r: &ProbeResult) -> Option<String> {
     looks_broken(provider, r.status, &r.headers, &r.body)
 }
@@ -687,6 +709,23 @@ impl Cdn {
                 last_reason = format!("節點漂移 {pop}");
                 continue;
             }
+            // 節點自己拒絕、原本的節點沒有（3.7.1）：換下一個節點試。原本的連不上時沒得比，不記到節點上
+            if edge_refused_only(base_ok, &r) {
+                let broken = format!("節點拒絕（Cloudflare 自己的 {} 頁面，沒有到網站）", r.status);
+                if base_ok.is_some() {
+                    self.with_state(|st| st.pools.zone_note_site(provider, ip, false, name));
+                    if !conn_out.zone.iter().any(|(x, _)| *x == ip) {
+                        conn_out.zone.push((ip, broken.clone()));
+                    }
+                }
+                zone_fail.get_or_insert(ZoneFail {
+                    reason: broken,
+                    pop: Some(pop),
+                    status: Some(r.status),
+                    ip,
+                });
+                continue;
+            }
             if let Some(broken) = looks_broken_r(provider, &r) {
                 let base_broken = base_ok.and_then(|b| looks_broken_r(provider, b));
                 if let (Some(b), Some(_)) = (base_ok, base_broken) {
@@ -1019,7 +1058,7 @@ impl Cdn {
                     v.verdict = Some(intern("fail"));
                     v.fails = Some(prev_fails);
                     v.until = Some(until);
-                    v.algo = Some(2);
+                    v.algo = Some(VERIFY_ALGO);
                     v.pop = Some(intern(pop));
                     v.ms = if b.ms > 0.0 { Num::V(util::round(b.ms, 1)) } else { Num::Null };
                     v.status = Num::V(b.status as f64);
@@ -1167,6 +1206,12 @@ impl Cdn {
         if !pop.is_empty() && !self.state().pools.accept_pop(provider, &pop) {
             return false;
         }
+        if edge_refused_only(base, &r) {
+            if base.is_some() {
+                self.with_state(|st| st.pools.zone_note_site(provider, ip, false, name));
+            }
+            return false;
+        }
         if let Some(broken) = looks_broken_r(provider, &r) {
             if zone_kind(&broken) {
                 self.with_state(|st| st.pools.zone_note_site(provider, ip, false, name));
@@ -1223,7 +1268,7 @@ impl Cdn {
                     v.verdict = Some(intern(if ok { "ok" } else { "fail" }));
                     v.fails = Some(fails);
                     v.until = Some(until);
-                    v.algo = Some(2);
+                    v.algo = Some(VERIFY_ALGO);
                     if let Some(p) = &d.pop {
                         v.pop = Some(intern(p));
                     }

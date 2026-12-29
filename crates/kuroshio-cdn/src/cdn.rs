@@ -805,7 +805,7 @@ impl Cdn {
             if !st.pools.octet_mode(p) {
                 continue;
             }
-            if e.v4.as_ref().map(|v| v.is("fail") && v.algo != Some(2)).unwrap_or(false) {
+            if e.v4.as_ref().map(|v| v.is("fail") && v.algo.unwrap_or(0) < 2).unwrap_or(false) {
                 e.v4 = None;
                 reset.push(e.name.clone());
             }

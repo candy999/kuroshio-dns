@@ -317,7 +317,7 @@ async fn verifier_ok_collects_all_passing_ips() {
     assert_eq!(v.ip, Some(ip("104.16.161.36")));
     assert_eq!(v.ips, Some(ips(&["104.16.161.36", "104.18.20.216"])));
     assert_eq!(v.pop.as_deref(), Some("TPE"));
-    assert_eq!((v.algo, v.fails, v.tried), (Some(2), Some(0), Some(1)));
+    assert_eq!((v.algo, v.fails, v.tried), (Some(3), Some(0), Some(1)));
     let b = e.base.as_ref().unwrap();
     assert_eq!((b.pop.as_deref(), b.ok), (Some("NRT"), Some(true)), "基準記下原本的 POP");
     assert!(st.pools.zone_hit("cloudflare", ip("104.18.20.216")));
@@ -368,6 +368,81 @@ async fn verifier_error_1034_then_fail_and_backoff() {
     assert!(c.state().pools.is_restricted("cloudflare", ip("104.16.161.36")));
     // 3 個候選都這樣：網站的問題，節點不暫停
     assert!(c.state().pools.usable("cloudflare", ip("104.16.161.36")));
+}
+
+fn page403(colo: &str, by: &str) -> ProbeResult {
+    resp(
+        403,
+        &[("cf-ray", &format!("8a-{colo}")), ("server", "cloudflare")],
+        &format!("<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n<hr><center>{by}</center>\r\n</body>\r\n</html>\r\n"),
+    )
+}
+
+/// 3.7.1：網站首頁本來就回 403（圖片伺服器），換過去的節點回的是 Cloudflare 自己的 403：狀態碼一樣，但每張圖都打不開
+#[tokio::test]
+async fn edge_403_is_not_the_same_as_site_403() {
+    let name = "img.example.com";
+    let orig = Some(ip("104.21.0.5"));
+    let (c, net) = setup(json!({}));
+    third_node(&c);
+    c.with_state(|st| {
+        st.db.touch(name, "cloudflare", "ip", &ips(&["104.21.0.5"]), &[], None);
+    });
+    // 第一個節點自己拒絕、其他的到得了網站 → 只用到得了的
+    net.on_https(|i, _| match i.to_string().as_str() {
+        "104.21.0.5" => page403("SIN", "nginx"),
+        "104.16.161.36" => page403("KHH", "cloudflare"),
+        _ => page403("KHH", "nginx"),
+    });
+    assert_eq!(c.verify(name, "cloudflare", 4, orig).await, Some("ok"));
+    let v = c.state().db.get(name).unwrap().v4.clone().unwrap();
+    let got = v.ips.clone().unwrap();
+    assert!(!got.is_empty() && !got.contains(&ip("104.16.161.36")), "{got:?}");
+    // 後面的候選自己拒絕：也不能混進去
+    net.on_https(|i, _| match i.to_string().as_str() {
+        "104.21.0.5" => page403("SIN", "nginx"),
+        "104.16.161.36" => page403("KHH", "nginx"),
+        _ => page403("KHH", "cloudflare"),
+    });
+    assert_eq!(c.verify(name, "cloudflare", 4, orig).await, Some("ok"));
+    let v = c.state().db.get(name).unwrap().v4.clone().unwrap();
+    assert_eq!(v.ips, Some(ips(&["104.16.161.36"])));
+    // 全部都自己拒絕 → 用原本的答案
+    net.on_https(|i, _| match i.to_string().as_str() {
+        "104.21.0.5" => page403("SIN", "nginx"),
+        _ => page403("KHH", "cloudflare"),
+    });
+    assert_eq!(c.verify(name, "cloudflare", 4, orig).await, Some("fail"));
+    let v = c.state().db.get(name).unwrap().v4.clone().unwrap();
+    assert!(v.reason.as_deref().unwrap().contains("節點拒絕"), "{:?}", v.reason);
+    // 原本的節點也是同一種頁面：網站的設定，照舊換
+    net.on_https(|i, _| match i.to_string().as_str() {
+        "104.21.0.5" => page403("SIN", "cloudflare"),
+        _ => page403("KHH", "cloudflare"),
+    });
+    assert_eq!(c.verify(name, "cloudflare", 4, orig).await, Some("ok"));
+}
+
+/// 3.7.1：舊版記的「通過、403」分不出是誰拒絕的 → 有人查時當成還沒驗證；其他的紀錄不動
+#[test]
+fn old_403_verdicts_are_verified_again() {
+    use crate::optimizer::VState;
+    let (c, _net) = setup(json!({}));
+    let state = |provider: &str, algo: u32, status: f64| {
+        c.with_state(|st| {
+            st.db.touch("old.example.com", provider, "ip", &ips(&["104.21.0.5"]), &[], None);
+            st.db.set_verdict("old.example.com", 4, |v| {
+                v.verdict = Some(intern("ok"));
+                v.until = Some(now_ms() + 3_600_000);
+                v.algo = Some(algo);
+                v.status = Num::V(status);
+            });
+            Cdn::vstate(&st.pools, st.db.get("old.example.com"), 4, now_ms())
+        })
+    };
+    assert!(state("cloudflare", 2, 403.0) == VState::Trial);
+    assert!(state("cloudflare", 3, 403.0) == VState::Ok, "重新驗證過");
+    assert!(state("cloudflare", 2, 200.0) == VState::Ok);
 }
 
 /// 3.5.1 M4：候選不到 3 個、都回「不服務這個網站」（421、錯誤 1xxx）：分不出是網站還是節點的問題 →
