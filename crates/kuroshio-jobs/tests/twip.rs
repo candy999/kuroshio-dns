@@ -40,6 +40,7 @@ fn hooks(env: &Env, mem: impl Fn(u32) -> Option<String> + Send + Sync + 'static)
             inst.lock().unwrap().push(b);
             Ok(())
         }),
+        state_in_ram: false,
     }
 }
 

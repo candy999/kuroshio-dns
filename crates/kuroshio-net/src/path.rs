@@ -961,27 +961,47 @@ fn cert_error_text(e: &anyhow::Error) -> Option<String> {
     s.contains("invalid peer certificate").then_some(s)
 }
 
-async fn probe_protocol(p: Proto, t: &Targets) -> ProtoResult {
+/// 單核心（單執行緒的執行環境）時，加密連線的探測隔多久開始下一個（3.7.1）
+const PROBE_GAP: Duration = Duration::from_millis(600);
+
+/// 第 `i` 個探測要晚多久開始。單核心時錯開：9 個交握的計算接連做完要 2.5 秒（MT7620），這段時間 DNS 都要等；
+/// 錯開之後中間輪得到查詢。每個探測自己的時限照舊，整個檢查最多多 5 秒
+fn probe_delay(workers: usize, i: usize) -> Duration {
+    if workers <= 1 {
+        PROBE_GAP * i as u32
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// `first`：這個協定的第一個探測是整個檢查的第幾個（單核心錯開用）
+async fn probe_protocol(p: Proto, t: &Targets, first: usize) -> ProtoResult {
     let mut set = tokio::task::JoinSet::new();
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    let wait = |i: usize| tokio::time::sleep(probe_delay(workers, first + i));
     let limit = t.tls_timeout;
     match p {
         Proto::Dot | Proto::Doh => {
             let list = if p == Proto::Dot { &t.dot } else { &t.doh };
-            for (addr, host) in list.clone() {
+            for (i, (addr, host)) in list.clone().into_iter().enumerate() {
+                let wait = wait(i);
                 let alpn: Vec<Vec<u8>> = if p == Proto::Dot {
                     vec![b"dot".to_vec()]
                 } else {
                     vec![b"h2".to_vec(), b"http/1.1".to_vec()]
                 };
                 set.spawn(async move {
+                    wait.await;
                     let a: Vec<&[u8]> = alpn.iter().map(|v| v.as_slice()).collect();
                     tls::connect_addrs(&host, &[addr], &a, limit).await.map(|_| ())
                 });
             }
         }
         Proto::Quic => {
-            for (addr, host, alpn) in t.quic.clone() {
+            for (i, (addr, host, alpn)) in t.quic.clone().into_iter().enumerate() {
+                let wait = wait(i);
                 set.spawn(async move {
+                    wait.await;
                     crate::quic::connect_addrs(&host, &[addr], &alpn, limit)
                         .await
                         .map(|c| c.close(0u32.into(), b""))
@@ -1024,9 +1044,9 @@ pub async fn check(t: &Targets) -> Report {
         let t = t.clone();
         tokio::spawn(async move {
             let (a, b, c) = tokio::join!(
-                probe_protocol(Proto::Dot, &t),
-                probe_protocol(Proto::Doh, &t),
-                probe_protocol(Proto::Quic, &t)
+                probe_protocol(Proto::Dot, &t, 0),
+                probe_protocol(Proto::Doh, &t, t.dot.len()),
+                probe_protocol(Proto::Quic, &t, t.dot.len() + t.doh.len())
             );
             vec![(Proto::Dot, a), (Proto::Doh, b), (Proto::Quic, c)]
         })
@@ -1177,6 +1197,15 @@ mod tests {
             ..Default::default()
         }
         .encode()
+    }
+
+    /// 3.7.1：單核心時 9 個加密連線一個一個開始，多核心照舊同時
+    #[test]
+    fn single_core_probes_are_spread_out() {
+        assert_eq!(probe_delay(4, 8), Duration::ZERO);
+        assert_eq!(probe_delay(1, 0), Duration::ZERO);
+        assert_eq!(probe_delay(1, 8), PROBE_GAP * 8);
+        assert!(probe_delay(1, 8) <= Duration::from_secs(5));
     }
 
     #[test]

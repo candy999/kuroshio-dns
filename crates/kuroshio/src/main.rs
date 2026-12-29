@@ -470,6 +470,18 @@ fn default_log_directives(level: &str) -> String {
     format!("{level},quinn_proto=error,quinn=warn,quinn_udp=error")
 }
 
+/// 日誌過濾：`KUROSHIO_LOG` 只寫等級（例如 `info`）時，QUIC 函式庫照預設只記錯誤（3.7.1）；
+/// 寫了模組（`warn,kuroshio=debug`）的整個照它的；沒寫、寫錯用設定的等級
+fn log_filter(env: Option<&str>, level: &str) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    let env = env.map(str::trim).filter(|v| !v.is_empty());
+    if let Some(l) = env.and_then(|v| v.parse::<tracing_subscriber::filter::LevelFilter>().ok()) {
+        return EnvFilter::new(default_log_directives(&l.to_string()));
+    }
+    env.and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(default_log_directives(level)))
+}
+
 /// 記錄到檔案（Windows 服務用）：超過 5 MB 時改名成 .old 再重新開始
 /// 程式錯誤（panic）的原因也寫進日誌：Windows 的服務模式、被包裝器接走輸出時，標準錯誤看不到
 /// （3.4.2 Windows 壓力測試：三次在啟動途中無聲結束，查不到原因）。原本的處理照舊
@@ -527,8 +539,7 @@ fn init_log_to(cfg: Option<&serde_json::Value>, file: Option<&std::path::Path>, 
         .to_string();
     // QUIC 函式庫（quinn-proto）的警告跟查詢結果無關，而且某些伺服器會讓它每十幾秒一行（例如 duplicate reset token），
     // 路由器的 syslog 很小，會把其他日誌洗掉：預設只記它的錯誤。KUROSHIO_LOG 可以整個覆寫
-    let filter = tracing_subscriber::EnvFilter::try_from_env("KUROSHIO_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_directives(&level)));
+    let filter = log_filter(std::env::var("KUROSHIO_LOG").ok().as_deref(), &level);
     let file = file.and_then(open_log_file);
     if !console {
         if let Some(f) = file {
@@ -1032,8 +1043,7 @@ fn main() {
     }
     // 每日評測的子程序：日誌寫到標準錯誤（不含時間，主程式逐行轉進自己的日誌）
     if let Cmd::JobBenchmark { state, base } = &cli.cmd {
-        let filter = tracing_subscriber::EnvFilter::try_from_env("KUROSHIO_LOG")
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_directives("info")));
+        let filter = log_filter(std::env::var("KUROSHIO_LOG").ok().as_deref(), "info");
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .without_time()
@@ -2660,6 +2670,16 @@ async fn shutdown_signal() -> StopReason {
 #[cfg(test)]
 mod tests {
     /// 3.6.6：`run --log-file`：不寫檔名 = 設定檔旁邊的 kuroshio.log；寫了照寫的；沒加 = 不寫檔
+    /// 3.7.1：`KUROSHIO_LOG=info` 以前會把 QUIC 的過濾蓋掉，`duplicate reset token` 洗版
+    #[test]
+    fn log_env_with_only_a_level_keeps_quic_quiet() {
+        let f = |e: Option<&str>| super::log_filter(e, "info").to_string();
+        assert!(f(Some("debug")).contains("quinn_proto=error") && f(Some("debug")).contains("debug"));
+        assert_eq!(f(Some("INFO")), f(None));
+        assert_eq!(f(Some("")), f(None));
+        assert!(!f(Some("warn,kuroshio=debug")).contains("quinn"), "寫了模組的照它的");
+    }
+
     #[test]
     fn run_log_file_flag() {
         use clap::Parser;

@@ -910,12 +910,19 @@ const XSS_TEXT = '<img src=x onerror=';
     if (NAME === 'kuroshio') {
         errors = [];
         const ruleKey = k => `${NAME}.@community_rule[-1].${k}`;
+        // 儲存並套用之後 LuCI 會自己重新整理，剛好撞上時再試一次
+        const setMode = async m => {
+            for (let i = 0; ; i++) {
+                try { return await page.evaluate(([n, v]) => localStorage.setItem(n + '-ui-mode', v), [NAME, m]); }
+                catch (e) { if (i >= 2) throw e; await page.waitForLoadState('networkidle').catch(() => {}); }
+            }
+        };
         const modalCheck = async opt => {
             const c = page.locator(`.modal [id$=".${opt}"] input[type=checkbox]`).first();
             if (!(await c.isChecked())) await c.evaluate(el => el.click());
         };
         try {
-            await page.evaluate((n) => localStorage.setItem(n + '-ui-mode', 'pro'), NAME);
+            await setMode('pro');
             await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/community`);
             await page.waitForLoadState('networkidle');
             await page.locator(`[id="cbi-${NAME}-community_rule"] .cbi-section-create .cbi-button-add`).first().click();
@@ -932,7 +939,7 @@ const XSS_TEXT = '<img src=x onerror=';
             const got = {};
             for (const k of ['name', 'require_ip_match', 'has_txt']) { try { got[k] = await uciGet(ruleKey(k)); } catch (e) { got[k] = `（${e.message.split('\n')[0]}）`; } }
             got.name === 'e2e 規則' && got.require_ip_match === '1' && got.has_txt === '1' ? ok('自動規則：require_ip_match、has_txt 寫進 UCI') : bad(`自動規則寫進 UCI 不對：${JSON.stringify(got)}`);
-            await page.evaluate((n) => localStorage.setItem(n + '-ui-mode', 'simple'), NAME);
+            await setMode('simple');
             await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/community`);
             await page.waitForLoadState('networkidle');
             await page.locator(`[id="cbi-${NAME}-community_rule"] .cbi-section-table-row .cbi-button-edit`).last().click();

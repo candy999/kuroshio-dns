@@ -73,6 +73,7 @@ async fn peak_memory_stays_small() {
             *inst.lock().unwrap() = Some(b);
             Ok(())
         }),
+        state_in_ram: false,
     };
     let job = TwIpJob::new(Sources::with_base(&format!("http://{addr}")), hooks);
     let cfg = Arc::new(json!({ "jobs": { "tw-ip": { "pauseSec": [0, 0] } } }));

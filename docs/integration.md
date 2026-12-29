@@ -249,7 +249,7 @@ CDN 網域資料庫（3.6.0 起）在重新載入時直接交給新的設定繼�
 | `NO_COLOR` | 有設定（任何值）就不輸出 ANSI 色碼（日誌交給 syslog、檔案時用） |
 | `KUROSHIO_PATH_TARGETS`、`KUROSHIO_CHAIN_TIMING` | **只給整合測試用，不是穩定介面**，以後可能改名或拿掉。前者把路徑檢查的保留位址、閘道換成本機的假伺服器；後者縮短串接的心跳與重試時間（JSON，毫秒）。正式環境不要設定 |
 
-`KUROSHIO_LOG` 沒設定時，QUIC 函式庫（`quinn_proto`）只記錯誤：它的警告（例如某些伺服器造成的 `duplicate reset token`，每十幾秒一行）跟查詢結果無關，會洗掉路由器很小的 syslog。要看的話設定 `KUROSHIO_LOG=info,quinn_proto=warn`。3.5.1 起 `quinn_udp`（UDP 送不出去，例如 Windows 的 `sendmsg error: ... 10040`）也只記錯誤：`KUROSHIO_LOG=info,quinn_udp=warn` 可以打開。DoQ／DoH3（用戶端與伺服器）3.5.1 起不做路徑 MTU 探測，封包固定在 1200 位元組以內：quinn 預設每 10 分鐘探測到 1452 位元組的 UDP 內容，IPv6 加標頭剛好 1500，PPPoE（MTU 1492）與 VPN 放不下，Windows 送出時回 WSAEMSGSIZE（10040）；DNS 的訊息幾乎都在 1200 位元組以內，探測沒有好處。
+`KUROSHIO_LOG` 沒設定、或只寫等級（例如 `info`，3.7.1）時，QUIC 函式庫（`quinn_proto`）只記錯誤：它的警告（例如某些伺服器造成的 `duplicate reset token`，每十幾秒一行）跟查詢結果無關，會洗掉路由器很小的 syslog。要看的話設定 `KUROSHIO_LOG=info,quinn_proto=warn`。3.5.1 起 `quinn_udp`（UDP 送不出去，例如 Windows 的 `sendmsg error: ... 10040`）也只記錯誤：`KUROSHIO_LOG=info,quinn_udp=warn` 可以打開。DoQ／DoH3（用戶端與伺服器）3.5.1 起不做路徑 MTU 探測，封包固定在 1200 位元組以內：quinn 預設每 10 分鐘探測到 1452 位元組的 UDP 內容，IPv6 加標頭剛好 1500，PPPoE（MTU 1492）與 VPN 放不下，Windows 送出時回 WSAEMSGSIZE（10040）；DNS 的訊息幾乎都在 1200 位元組以內，探測沒有好處。
 
 ### 寫入設定後的外部指令（`KUROSHIO_ON_CONFIG_WRITE`）
 

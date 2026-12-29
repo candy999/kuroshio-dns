@@ -754,6 +754,22 @@ pub struct Hooks {
     pub load: Arc<dyn Fn() -> Option<(f64, usize)> + Send + Sync>,
     /// 換上新清單（套用規則、經快照寫入器存檔、通知防火牆）
     pub install: Arc<dyn Fn(TwIp, Vec<u8>) -> Result<()> + Send + Sync>,
+    /// state 在記憶體（tmpfs）：重開機就沒有「上次成功」的紀錄與本機產生的清單（3.7.1）
+    pub state_in_ram: bool,
+}
+
+/// `minAgeDays` 的預設值
+const MIN_AGE_DAYS: i64 = 20;
+/// state 在記憶體而且 `minAgeDays` 沒改過時用的天數（3.7.1）：這種機器每次重開機都會補跑，
+/// 附的清單一超過 20 天就每次重抓 46 MB
+const MIN_AGE_DAYS_RAM: i64 = 60;
+
+fn min_age(set: i64, state_in_ram: bool) -> i64 {
+    if state_in_ram && set == MIN_AGE_DAYS {
+        MIN_AGE_DAYS_RAM
+    } else {
+        set
+    }
 }
 
 /// `/proc/loadavg` 的 1 分鐘平均負載與 CPU 核心數（Windows 沒有 → None）
@@ -806,7 +822,7 @@ impl Conf {
             max_failures: n("maxFailures", 6.0).max(1.0) as u32,
             max_mem_kb: n("maxMemKB", 2048.0) as u64,
             max_load_per_core: n("maxLoadPerCore", 2.0),
-            min_age_days: n("minAgeDays", 20.0) as i64,
+            min_age_days: n("minAgeDays", MIN_AGE_DAYS as f64) as i64,
             rir_timeout: n("rirTimeoutSec", 120.0).max(1.0),
             asn_timeout: n("asnTimeoutSec", 60.0).max(1.0),
         }
@@ -1008,7 +1024,7 @@ impl TwIpJob {
                         .as_ref()
                         .and_then(|t| age_days(&t.generated_at, now).map(|a| (t.generated_at.clone(), a)))
                     {
-                        if age < c.min_age_days {
+                        if age < min_age(c.min_age_days, self.inner.hooks.state_in_ram) {
                             let msg = format!("目前的清單（{date}）才 {age} 天，這次不必更新");
                             info!("台灣 IP 清單：{msg}");
                             self.set(|s| {
@@ -1425,6 +1441,12 @@ mod tests {
         assert_eq!(date_of(0), "1970-01-01");
         assert_eq!(age_days("2026-11-01", crate::time::parse_date_utc("2026-11-11").unwrap()), Some(10));
         assert_eq!(age_days("bad", 0), None);
+        assert_eq!(
+            (min_age(20, false), min_age(20, true)),
+            (20, 60),
+            "state 在記憶體：重開機不要每次重抓"
+        );
+        assert_eq!((min_age(7, true), min_age(90, true)), (7, 90), "自己改過的照設定");
     }
 
     #[test]

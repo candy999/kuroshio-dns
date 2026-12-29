@@ -367,6 +367,9 @@ async fn stream(
             }
             sink.chunk(d)?;
             sink.ready().await;
+            // 每收一段讓出一次（3.7.1，同 `probe::download_sample`）：資料一直到時，tokio 要用完一輪額度（128 次、約 2 MB）
+            // 才會讓，單核心機器下載台灣 IP 清單（46 MB）時 DNS 每次停 1.6～2.1 秒
+            tokio::task::yield_now().await;
             Ok(())
         }
         if header("transfer-encoding")
@@ -458,6 +461,50 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.7.1：單執行緒、資料早就都到了、處理每一段要 2 毫秒：下載期間別的工作（回答 DNS）不能等太久
+    #[test]
+    fn download_does_not_hog_a_single_thread() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0u8; 1024]);
+            let body = vec![7u8; 4 << 20];
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            let _ = s.write_all(&body);
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (longest, total) = rt.block_on(async {
+            use std::{cell::Cell, rc::Rc};
+            // 收了幾段；別的工作兩次輪到之間最多隔了幾段
+            let (chunks, longest) = (Rc::new(Cell::new(0u32)), Rc::new(Cell::new(0u32)));
+            let (c2, l2) = (chunks.clone(), longest.clone());
+            let other = async move {
+                let mut last = 0;
+                loop {
+                    tokio::task::yield_now().await;
+                    l2.set(l2.get().max(c2.get() - last));
+                    last = c2.get();
+                }
+            };
+            let url = format!("http://{addr}/big");
+            let prev = Validators::default();
+            let get = get(&url, &prev, 8 << 20, Duration::from_secs(20), |_| {
+                chunks.set(chunks.get() + 1);
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            });
+            let set = tokio::task::LocalSet::new();
+            set.spawn_local(other);
+            set.run_until(get).await.unwrap();
+            (longest.get(), chunks.get())
+        });
+        srv.join().unwrap();
+        assert!(total >= 200, "{total}");
+        assert!(longest <= 4, "收 {total} 段的期間，別的工作最久隔了 {longest} 段才輪到");
+    }
 
     #[test]
     fn urls() {

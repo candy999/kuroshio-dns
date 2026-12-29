@@ -18,7 +18,8 @@ async fn upstream(delay_ms: u64, answer: fn(&str, u16) -> (u16, Vec<Record>, u32
     tokio::spawn(async move {
         let mut buf = [0u8; 1500];
         loop {
-            let (len, peer) = s.recv_from(&mut buf).await.unwrap();
+            // Windows：回答送給已經關掉的 socket 之後，下一次收會回「連線重設」，不是真的壞了
+            let Ok((len, peer)) = s.recv_from(&mut buf).await else { continue };
             n2.fetch_add(1, Ordering::SeqCst);
             let q = Message::parse(&buf[..len]).unwrap();
             let (rcode, answers, soa_ttl) = answer(&q.questions[0].name, q.questions[0].qtype);

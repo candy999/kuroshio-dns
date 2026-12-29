@@ -1147,6 +1147,7 @@ fn register_twip_job(
     // 工作只留存取控制的弱參照：存取控制的 `update_status` 抓著這個工作，兩邊都用強參照就是一個循環，
     // 每次重新載入設定整份存取控制（台灣 IP 規則）都放不掉（3.5.1 測試版 D3 的重新載入 RSS）
     let (a1, a2, p2) = (Arc::downgrade(access), Arc::downgrade(access), persister.clone());
+    let state_in_ram = persister.lock().unwrap().policy().class == StorageClass::Ram;
     let hooks = Hooks {
         current: Arc::new(move || a1.upgrade().map_or((None, false), |a| a.data_and_origin())),
         memory_short: Arc::new(job_memory_short),
@@ -1161,6 +1162,7 @@ fn register_twip_job(
             tokio::spawn(crate::ipfilter::after_update(runtime.clone(), bytes));
             Ok(())
         }),
+        state_in_ram,
     };
     let job = TwIpJob::new(Sources::default(), hooks);
     let j2 = job.clone();
