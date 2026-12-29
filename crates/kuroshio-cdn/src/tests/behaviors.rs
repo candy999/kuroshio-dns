@@ -2013,6 +2013,201 @@ async fn broken_node_is_replaced_by_the_spare_at_once_and_comes_back() {
     assert!(c.state().pools.down.is_empty());
 }
 
+/// 只有一個節點、沒有備用、鄰近國家也沒有的網站
+async fn lone_node() -> (Arc<Cdn>, Arc<MockNet>) {
+    let (c, net) = learn_setup_with(json!({ "ecs": { "nearSubnets": [] } }));
+    net.set_cached("198.51.100.1", 5.0);
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert_eq!(ecs_of(&c, "a.test").alt4, None);
+    ask_a(&c);
+    c.take_tasks();
+    (c, net)
+}
+
+fn ask_a(c: &Arc<Cdn>) -> (Vec<String>, Option<u32>) {
+    let mut m = cdn77_answer();
+    let r = c.apply(&mut m, "a.test", 1);
+    (answer_ips(&m, 1), r.ttl_cap)
+}
+
+/// 除了 `bad`，其他都連得上
+fn only_bad(net: &MockNet, bad: &'static str) {
+    net.on_ping(move |i| {
+        if !bad.is_empty() && i == ip(bad) {
+            Latency {
+                ok: false,
+                ms: f64::INFINITY,
+            }
+        } else {
+            lat(5.0)
+        }
+    });
+}
+
+/// 從 `from` 秒起每 30 秒看一輪，看到 `to` 秒
+async fn ticks(c: &Arc<Cdn>, from: u64, to: u64) {
+    for t in (from..=to).step_by(30) {
+        c.watch_tick_at(t).await;
+    }
+}
+
+/// 節點壞了、也找不到別的：恢復後馬上用回原本成功的結果，不必再探測；第二次壞（停 10 分鐘）也一樣
+#[tokio::test(start_paused = true)]
+async fn lone_node_comes_back_as_soon_as_it_recovers() {
+    let (c, net) = lone_node().await;
+    let mut t = now_ms() / 1000;
+    for hold in [300, 600] {
+        only_bad(&net, "198.51.100.1");
+        c.watch_tick_at(t).await;
+        assert_eq!(ask_a(&c).0, ["198.51.100.9"]);
+        assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })), "馬上重新找");
+        c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+        assert!(!ecs_of(&c, "a.test").is("ok"));
+        assert_eq!(
+            ask_a(&c),
+            (vec!["198.51.100.9".to_string()], Some(crate::watch::SWITCH_TTL)),
+            "等恢復時不讓裝置記太久"
+        );
+        assert!(!c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })), "不會一直重找");
+        // 恢復：不能多問 DNS、也不能多做 HTTPS
+        only_bad(&net, "");
+        net.on_dns(|_, _, _, _| panic!("恢復不必再問 DNS"));
+        ticks(&c, t + 30, t + hold - 30).await;
+        assert_eq!(ask_a(&c).0, ["198.51.100.9"], "還沒停滿");
+        ticks(&c, t + hold, t + hold + 60).await;
+        assert_eq!(ask_a(&c).0, ["198.51.100.1"], "恢復就用回");
+        assert!(c.state().pools.down.is_empty());
+        c.take_tasks();
+        net.on_dns(|_, name, _, _| Some(msg(name, 1, &["198.51.100.1"], vec![])));
+        t += hold + 90;
+    }
+}
+
+/// 一直沒恢復：不放回去，也不因為沒有人用就當成好的；照常 30 分鐘內重找
+#[tokio::test(start_paused = true)]
+async fn dead_node_is_never_served_again_without_a_check() {
+    let (c, net) = lone_node().await;
+    let t = now_ms() / 1000;
+    only_bad(&net, "198.51.100.1");
+    c.watch_tick_at(t).await;
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "a.test").until.unwrap() <= now_ms() + 30 * 60_000);
+    ticks(&c, t + 30, t + 5 * 3600).await;
+    assert!(c.state().pools.is_down(ip("198.51.100.1")), "幾小時沒有人用也還是停著");
+    assert_eq!(ask_a(&c).0, ["198.51.100.9"]);
+    // 之後又重找一次還是沒有：繼續等
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    only_bad(&net, "");
+    ticks(&c, t + 5 * 3600 + 30, t + 5 * 3600 + 420).await;
+    assert_eq!(ask_a(&c).0, ["198.51.100.1"], "壞很久才恢復，也會用回");
+}
+
+/// 停著的時候找到別的、有別的結論、換了線路：恢復後不能被舊的蓋掉
+#[tokio::test(start_paused = true)]
+async fn held_result_never_overwrites_a_newer_one() {
+    for case in 0..3 {
+        let (c, net) = lone_node().await;
+        let t = now_ms() / 1000;
+        only_bad(&net, "198.51.100.1");
+        c.watch_tick_at(t).await;
+        c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+        assert!(c.state().watch.holding("a.test"));
+        let newer = |verdict: &str, node: &[&str]| crate::db::Ecs {
+            verdict: Some(verdict.into()),
+            ips4: Some(ips(node)),
+            until: Some(now_ms() + 3_600_000),
+            ..Default::default()
+        };
+        match case {
+            0 => {
+                // 重新找到別的
+                net.on_dns(|_, name, _, _| Some(msg(name, 1, &["198.51.100.7"], vec![])));
+                net.set_cached("198.51.100.7", 6.0);
+                c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+                assert_eq!(ecs_of(&c, "a.test").ips4, Some(ips(&["198.51.100.7"])));
+            }
+            1 => {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                c.with_state(|st| st.db.set_ecs("a.test", newer("fail", &[])));
+            }
+            _ => c.on_wan_changed(),
+        }
+        only_bad(&net, "");
+        ticks(&c, t + 30, t + 390).await;
+        assert_ne!(ecs_of(&c, "a.test").ips4, Some(ips(&["198.51.100.1"])), "情況 {case}");
+        assert!(!c.state().watch.holding("a.test"), "情況 {case}");
+    }
+}
+
+/// 探測途中節點就恢復了：照原本成功的，不寫成沒找到
+#[tokio::test]
+async fn recovery_during_the_probe_keeps_the_good_result() {
+    let (c, net) = lone_node().await;
+    only_bad(&net, "198.51.100.1");
+    c.watch_tick().await;
+    let c2 = Arc::downgrade(&c);
+    net.on_dns(move |_, name, _, _| {
+        if let Some(c) = c2.upgrade() {
+            c.with_state(|st| st.pools.down.clear());
+        }
+        Some(msg(name, 1, &["198.51.100.1"], vec![]))
+    });
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert_eq!(ecs_of(&c, "a.test").ips4, Some(ips(&["198.51.100.1"])));
+}
+
+/// 很多網站共用的節點壞了才重找：不算「這家試了沒有用」，不能因此停一週
+#[tokio::test]
+async fn node_failure_does_not_pause_the_provider() {
+    let (c, net) = learn_setup_with(json!({ "ecs": { "nearSubnets": [] } }));
+    net.set_cached("198.51.100.1", 5.0);
+    let names: Vec<String> = (0..70).map(|i| format!("s{i}.test")).collect();
+    for n in &names {
+        c.with_state(|st| {
+            st.db.touch(n, "cdn77", "cname", &ips(&["198.51.100.9"]), &[], None);
+        });
+        c.ecs_probe(n, &ips(&["198.51.100.9"]), &[]).await;
+    }
+    c.apply(&mut cdn77_answer(), "s0.test", 1);
+    only_bad(&net, "198.51.100.1");
+    c.watch_tick().await;
+    for n in &names {
+        c.ecs_probe(n, &ips(&["198.51.100.9"]), &[]).await;
+    }
+    let held = names.iter().filter(|n| c.state().watch.holding(n)).count();
+    assert_eq!(held, crate::watch::MAX_WATCH, "留著的有上限");
+    assert!(!c.state().nodes.paused("cdn77", (now_ms() / 60_000) as u32));
+}
+
+/// 帶台灣網段問到的也看延遲：穩定的慢＝鄰近國家；只有單次偏高＝台灣；線路本來就慢的門檻往上加
+#[tokio::test]
+async fn far_node_from_a_taiwan_subnet_is_not_called_taiwan() {
+    for (single, median, pool, near) in [
+        (26.0, 26.0, None, true),
+        (22.0, 3.0, None, false),
+        (30.0, 30.0, Some(25.0), false),
+        (60.0, 60.0, Some(25.0), true),
+    ] {
+        let (c, net) = learn_setup_with(json!({ "ecs": { "nearSubnets": [] }, "providers": { "cloudflare": { "enabled": true } } }));
+        net.set_cached("198.51.100.1", single);
+        net.on_quality(move |_| q(median, 0.0, 0.0));
+        c.with_state(|st| {
+            let pool4 = pool
+                .map(|ms| crate::pools::PoolNode {
+                    ms: crate::util::Num::V(ms),
+                    ..crate::pools::PoolNode::new(ip("104.16.0.1"))
+                })
+                .into_iter()
+                .collect();
+            st.pools.replace("cloudflare", pool4, vec![], Default::default());
+        });
+        c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+        let e = ecs_of(&c, "a.test");
+        assert!(e.is("ok"), "{e:?}");
+        assert_eq!(e.near == Some(true), near, "單次 {single}、中位數 {median}、節點池 {pool:?}");
+    }
+}
+
 /// 節點連得上，但這個網站在上面壞了（原本的節點正常）：只換這個網站
 #[tokio::test]
 async fn site_broken_on_a_working_node_moves_only_that_site() {

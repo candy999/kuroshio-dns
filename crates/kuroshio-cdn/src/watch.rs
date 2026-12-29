@@ -7,13 +7,15 @@
 //! - **上限**：最多看 [`MAX_WATCH`] 個（小機器 [`MAX_WATCH_LITE`] 個）；[`IDLE_SECS`] 秒沒有人用就不看。不管多少人用，一個節點一次只連一條。
 //! - **不誤判**：連不上馬上再試一次；這一輪全部連不上時，先確認這條線路是通的（[`Cdn::line_ok`]），線路斷了不算節點的。
 //! - **不來回跳**：壞過的至少停 [`HOLD_SECS`] 秒，一天內反覆的加倍，最多 [`HOLD_MAX_SECS`] 秒；恢復要連續兩次連得上。
+//!   沒有確認恢復就不給：一直壞著的改成每 [`SLOW_SECS`] 秒看一次，最多看 [`GONE_SECS`] 秒。
+//! - **恢復就用回**：沒有備用節點的網站，原本成功的結果留在 [`Watch`] 裡，節點恢復時放回去，不必重新探測。
 //! - **網站在這個節點上壞了**（連得上、但憑證不對或 5xx）：每一輪挑一個網站做一次 HTTPS 檢查，
 //!   原本的節點正常才算是這個節點的問題，只換這個網站，不影響別的網站。
 //!
 //! 狀態只在記憶體裡，重新啟動就清空。
 
 use crate::cdn::{Cdn, Task};
-use crate::db::Strategy;
+use crate::db::{Ecs, Strategy};
 use crate::util::{self, intern, now_ms};
 use kuroshio_net::probe::HttpsOpts;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +35,11 @@ const IDLE_SECS: u64 = 600;
 /// 壞過的至少停多久、最多停多久
 const HOLD_SECS: u64 = 300;
 const HOLD_MAX_SECS: u64 = 3600;
+/// 停著的節點：快到可以恢復的時候（秒）才開始看
+const PRE_SECS: u64 = 120;
+/// 過了可以恢復的時間 [`IDLE_SECS`] 秒還是壞的：改成多久看一次、最多看多久（自己收集的結果也是 6 小時重找）
+const SLOW_SECS: u64 = 300;
+const GONE_SECS: u64 = 6 * 3600;
 /// 多久沒再壞就從頭算
 const FORGET_SECS: u64 = 86_400;
 /// 同一個節點多久做一次 HTTPS 檢查；小機器三倍
@@ -55,6 +62,16 @@ struct Item {
     last_down: u64,
     /// 停著的時候連續連得上幾次
     oks: u8,
+    /// 上次連它（秒）
+    seen: u64,
+}
+
+/// 節點全部壞了、又沒找到別的網站：原本成功的結果，等節點恢復放回去
+#[derive(Debug)]
+struct Held {
+    ecs: Ecs,
+    /// 資料庫裡現在那筆「沒找到」的時間；不一樣就是之後有別的結論，不要蓋掉
+    at: u64,
 }
 
 /// 正在看的節點
@@ -63,6 +80,7 @@ pub struct Watch {
     pub on: bool,
     cap: usize,
     items: HashMap<IpAddr, Item>,
+    held: HashMap<String, Held>,
     /// 換成備用（或原本的答案）的次數
     pub switched: u32,
 }
@@ -103,11 +121,18 @@ impl Watch {
                 continue;
             }
             if self.items.len() >= self.cap {
-                let old = self.items.iter().filter(|(_, x)| x.down == 0).min_by_key(|(_, x)| x.used);
-                match old.map(|(k, x)| (*k, x.used)) {
-                    Some((k, used)) if now.saturating_sub(used) > IDLE_SECS / 2 => self.items.remove(&k),
-                    _ => return,
+                // 先換沒有人用的，再換一直沒恢復的
+                let idle = |x: &Item| match x.down {
+                    0 => now.saturating_sub(x.used) > IDLE_SECS / 2,
+                    d => now > d + IDLE_SECS,
                 };
+                let old = self
+                    .items
+                    .iter()
+                    .filter(|(_, x)| idle(x))
+                    .min_by_key(|(_, x)| (x.down != 0, x.used));
+                let Some(k) = old.map(|(k, _)| *k) else { return };
+                self.items.remove(&k);
             }
             self.items.insert(
                 ip,
@@ -119,15 +144,65 @@ impl Watch {
                     times: 0,
                     last_down: 0,
                     oks: 0,
+                    seen: 0,
                 },
             );
         }
     }
 
-    /// 這一輪要看的節點；順便丟掉沒有人用的
+    /// 這一輪要看的節點；順便丟掉沒有人用的。停著的不因為沒有人用就丟掉，不然等於沒確認恢復就當成好的
     fn due(&mut self, now: u64) -> Vec<IpAddr> {
-        self.items.retain(|_, x| now.saturating_sub(x.used) <= IDLE_SECS || x.down > now);
-        self.items.keys().copied().collect()
+        self.items.retain(|_, x| match x.down {
+            0 => now.saturating_sub(x.used) <= IDLE_SECS,
+            _ => now.saturating_sub(x.last_down) <= GONE_SECS,
+        });
+        let items = &self.items;
+        self.held
+            .retain(|_, h| h.ecs.nodes4().any(|ip| items.get(&ip).is_some_and(|x| x.down != 0)));
+        let mut out = Vec::new();
+        for (ip, x) in &mut self.items {
+            let go = match x.down {
+                0 => true,
+                d if now + PRE_SECS < d => false,
+                d if now > d + IDLE_SECS && x.oks == 0 => now.saturating_sub(x.seen) >= SLOW_SECS,
+                _ => true,
+            };
+            if go {
+                x.seen = now;
+                out.push(*ip);
+            }
+        }
+        out
+    }
+
+    /// 這個網站在等節點恢復嗎（查詢路徑用；平常是空的）
+    pub fn holding(&self, site: &str) -> bool {
+        !self.held.is_empty() && self.held.contains_key(site)
+    }
+
+    /// 重新找過、沒有別的可用：`ecs` 是原本成功的（給 None = 之前就留著的），`at` 是剛寫進資料庫那筆的時間。
+    /// 回傳有沒有留著
+    pub(crate) fn hold(&mut self, site: &str, ecs: Option<Ecs>, at: u64) -> bool {
+        match (self.held.get_mut(site), ecs) {
+            (Some(h), None) => h.at = at,
+            (None, None) => return false,
+            (old, Some(ecs)) => {
+                if old.is_none() && self.held.len() >= self.cap {
+                    return false;
+                }
+                self.held.insert(site.to_string(), Held { ecs, at });
+            }
+        }
+        true
+    }
+
+    pub(crate) fn unhold(&mut self, site: &str) {
+        self.held.remove(site);
+    }
+
+    /// 節點恢復了：拿出用它的網站
+    fn release(&mut self, ip: IpAddr) -> Vec<(String, Held)> {
+        self.held.extract_if(|_, h| h.ecs.nodes4().any(|x| x == ip)).collect()
     }
 
     /// 一個節點這一輪的結果
@@ -177,6 +252,7 @@ impl Watch {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.held.clear();
     }
 
     /// 狀態：開了沒、看幾個、停著幾個、換過幾次
@@ -222,7 +298,10 @@ impl Cdn {
 
     /// 看一輪（主程式每 [`TICK`] 秒呼叫一次）
     pub async fn watch_tick(self: &Arc<Self>) {
-        let now = now_ms() / 1000;
+        self.watch_tick_at(now_ms() / 1000).await;
+    }
+
+    pub(crate) async fn watch_tick_at(self: &Arc<Self>, now: u64) {
         let list = self.with_state(|st| {
             let l = st.watch.due(now);
             st.pools.down = st.watch.down_set();
@@ -258,8 +337,17 @@ impl Cdn {
             }
         }
         let changes: Vec<(IpAddr, Change)> = self.with_state(|st| {
-            let c = out.iter().map(|(ip, ok)| (*ip, st.watch.result(*ip, *ok, now))).collect();
+            let c: Vec<_> = out.iter().map(|(ip, ok)| (*ip, st.watch.result(*ip, *ok, now))).collect();
             st.pools.down = st.watch.down_set();
+            for (ip, _) in c.iter().filter(|x| x.1 == Change::Up) {
+                for (site, h) in st.watch.release(*ip) {
+                    let cur = st.db.get(&site).and_then(|e| e.ecs.as_deref());
+                    let same = cur.is_some_and(|x| !x.is("ok") && x.at == Some(h.at));
+                    if same && h.ecs.until.unwrap_or(0) > now_ms() {
+                        st.db.set_ecs(&site, h.ecs);
+                    }
+                }
+            }
             c
         });
         for (ip, c) in changes {

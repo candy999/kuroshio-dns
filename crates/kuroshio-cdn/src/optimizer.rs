@@ -644,6 +644,10 @@ impl Cdn {
                     || (qtype == rtype::A && self.ecs_trial_due(st, name, provider, cname, &ips4, no_cross, now, tasks))
             }
         };
+        if st.watch.holding(name) {
+            // 在等壞掉的節點恢復：不讓裝置把原本的答案記太久
+            res.ttl_cap = Some(crate::watch::SWITCH_TTL);
+        }
         if ecs_go {
             let ecs = st.db.get(name).and_then(|e| e.ecs.clone());
             match ecs {

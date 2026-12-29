@@ -455,6 +455,11 @@ impl Ecs {
         self.verdict.as_deref() == Some(v)
     }
 
+    /// 選中的與備用的 IPv4
+    pub fn nodes4(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.ips4.iter().chain(&self.alt4).flatten().copied()
+    }
+
     /// 現在要給裝置的 IPv4（3.7.0）：連得上的；選中的都連不上時換備用的
     pub fn live4(&self, pools: &crate::pools::Pools) -> Vec<IpAddr> {
         let live = |l: &Option<Vec<IpAddr>>| -> Vec<IpAddr> { l.iter().flatten().copied().filter(|ip| !pools.is_down(*ip)).collect() };

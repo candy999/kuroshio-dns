@@ -206,9 +206,27 @@ impl Cdn {
                 e.until = e.until.map(|u| u.min(now_ms() + DOWN_RETRY_MS));
             }
             self.with_state(|st| {
+                // 因為選中的、備用的都壞了才重找，又沒找到別的：原本成功的那筆留著，節點恢復就放回去（`watch.rs`）
+                let old = st.db.get(name).and_then(|d| d.ecs.as_deref()).filter(|x| {
+                    !ok && x.is("ok")
+                        && x.until.unwrap_or(0) > now_ms()
+                        && x.nodes4().next().is_some()
+                        && x.nodes4().all(|ip| down.contains(&ip))
+                });
+                if old.is_some_and(|x| x.nodes4().any(|ip| !st.pools.is_down(ip))) {
+                    return; // 探測途中就恢復了：照原本的
+                }
+                let old = old.cloned();
                 st.db.set_ecs(name, e);
-                // 只認得的 CDN 才算「連續沒有用」（算夠了停一週）；本來就走 ECS 的不停
-                if learn && (ok || trial) {
+                let waiting = if ok {
+                    st.watch.unhold(name);
+                    false
+                } else {
+                    let at = st.db.get(name).and_then(|d| d.ecs.as_ref()?.at).unwrap_or(0);
+                    st.watch.hold(name, old, at)
+                };
+                // 只認得的 CDN 才算「連續沒有用」（算夠了停一週）；本來就走 ECS 的不停。節點壞了才重找的不算
+                if learn && (ok || (trial && !waiting)) {
                     st.nodes.tried(&key, ok, near, now);
                 }
             })
@@ -321,6 +339,8 @@ impl Cdn {
             picks.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
 
+        let tw_far = self.tw_far_ms();
+
         // 驗證：快的先試。每一種來源最快的那個不通過就換下一種（只有台灣網段時同 2.x：直接判失敗）；
         // 其餘要回給用戶端的 IP 也逐一驗證，沒通過的不列入
         let mut base: Option<ProbeResult> = None;
@@ -396,8 +416,9 @@ impl Cdn {
             };
             let top = ms[&first];
             let near_net = subnet.as_deref().filter(|s| cfg.near_subnets.iter().any(|x| x == s));
-            // 換過去的不在台灣：鄰近網段問到的，或別的網站找到、延遲不像台灣的
-            let near = near_net.is_some() || (subnet.is_none() && top >= far);
+            // 換過去的不在台灣：鄰近網段問到的，或延遲不像台灣的（帶台灣網段去問，CDN 也可能給鄰近國家的節點）。
+            // 單次連線會偶爾偏高，再看連幾次的品質分數，取小的
+            let near = near_net.is_some() || (learn && top >= tw_far && top.min(self.node_quality(first, now).await) >= tw_far);
             let e = Ecs {
                 verdict: Some(intern("ok")),
                 reason: subnet.is_none().then(|| "同一家 CDN 其他網站找到的節點".to_string()),
@@ -459,6 +480,22 @@ impl Cdn {
             }
         }
         out
+    }
+
+    /// 多慢就不像在台灣（毫秒）：`cdn.cross.minOrigMs`；線路本來就慢的，照這條線到台灣節點池最快的往上加
+    fn tw_far_ms(&self) -> f64 {
+        let far = self.cfg.cross.min_orig_ms;
+        let st = self.state();
+        let tw = crate::providers::PROVIDERS
+            .iter()
+            .filter(|p| p.alias && !p.nearest)
+            .filter_map(|p| st.pools.best_ms(p.name, 4))
+            .fold(f64::INFINITY, f64::min);
+        if tw.is_finite() {
+            far.max(tw + far / 2.0)
+        } else {
+            far
+        }
     }
 
     /// 節點的品質分數（中位數＋2×抖動＋掉包懲罰，越低越好；同節點池的算法）。一小時內量過的不重量
