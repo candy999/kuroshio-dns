@@ -1751,6 +1751,31 @@ async fn upstream_that_never_answers_in_time_is_noted_and_sorted_last() {
     drop(hole);
 }
 
+/// 3.7.1：別台一下就答完、這台每次都被取消，但其實好好的 → 單獨問它一次，記成功，不會變成「異常 0%」
+#[tokio::test]
+async fn slower_but_healthy_upstream_is_not_marked_failed() {
+    let (fast, _) = upstream(0, answer).await;
+    let (slow, _) = upstream(150, answer).await;
+    let c = cfg(
+        &[fast, slow],
+        json!({ "resolver": { "fastPath": false, "parallel": 0, "timeoutMs": 1500, "collectWindowMs": 5 } }),
+    );
+    let r = kuroshio::app::build_resolver(&c).unwrap();
+    for i in 0..8u16 {
+        r.handle(&q(i, &format!("s{i}.example.com"), 1), &CTX).await.unwrap();
+    }
+    assert_eq!(up_json(&r, slow)["late"], 8);
+    for _ in 0..40 {
+        if up_json(&r, slow)["ok"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let j = up_json(&r, slow);
+    assert_eq!((j["ok"].clone(), j["fail"].clone()), (json!(1), json!(0)), "{j}");
+    assert!(j["avgMs"].as_f64().is_some_and(|ms| ms >= 140.0), "真的回應時間：{j}");
+}
+
 /// H7：大家都答不出來的網域（4 個死網域，每一台都等到逾時）不算任何一台失敗，記在 unanswered
 #[tokio::test]
 async fn round_where_nobody_answers_counts_no_failures() {

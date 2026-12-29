@@ -2088,8 +2088,16 @@ impl Resolver {
             // 來不及回答：已經送出、還沒回來就要被取消的（串接上游除外：它是唯一的主要上游，沒有「別台先答完」）
             let sent = list.len() - rest.len();
             for (i, up) in list.iter().enumerate().take(sent.min(LATE_TRACK)) {
-                if back & (1 << i) == 0 && up.role != Role::Chain {
-                    up.note_late(sent_at[i].elapsed().as_secs_f64() * 1000.0);
+                let late = back & (1 << i) == 0 && up.role != Role::Chain;
+                if late && up.note_late(sent_at[i].elapsed().as_secs_f64() * 1000.0) {
+                    // 一直來不及：單獨問一次、等到時限，分得出是比別台慢還是真的不通（3.7.1）
+                    let (up, q, t) = (up.clone(), q.to_vec(), timeout_for(p, up));
+                    tokio::spawn(async move {
+                        let t0 = Instant::now();
+                        let r = up.up.exchange(&q, t).await.ok().and_then(|b| Message::parse(&b).ok());
+                        let ok = r.is_some_and(|m| answered_ok(&up, logic::classify(&m, qtype)));
+                        up.fair_result(ok, t0.elapsed().as_secs_f64() * 1000.0);
+                    });
                 }
             }
         }

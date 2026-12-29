@@ -74,20 +74,26 @@ struct Stats {
     benched: bool,
     /// 來不及回答（別的上游先答完、這台被取消）的次數（3.5.0 F4，啟動後累計）
     late: u64,
-    /// 連續幾次來不及回答（成功一次歸零；到 [`LATE_STREAK_FAIL`] 算 1 次失敗、歸零）
+    /// 連續幾次來不及回答（成功一次歸零；到 [`LATE_STREAK_FAIL`] 單獨問一次、歸零）
     late_streak: u8,
+    /// 這個時間之前不再單獨問（3.7.1）
+    fair_after: Option<Instant>,
+    /// 平均延遲只是「被取消前等了多久」，不是真的回應時間（3.7.1）：第一次成功時直接換掉
+    floor: bool,
     /// 「到現在一次都沒答成功」的 INFO 寫過了（每台上游每次啟動一行；[`never_answered_line`]）
     late_logged: bool,
 }
 
-/// 連續幾次來不及回答（而且這段期間沒有成功過）算 1 次失敗（3.5.0 F4）：自動上游要 5 次失敗才暫停，
-/// 也就是連續 40 筆都來不及才會暫停
+/// 連續幾次來不及回答（而且這段期間沒有成功過）就單獨問一次、答不出來算 1 次失敗（3.5.0 F4、3.7.1）：
+/// 自動上游要 5 次失敗才暫停，也就是至少連續 40 筆都來不及、單獨問 5 次都沒答才會暫停
 pub const LATE_STREAK_FAIL: u8 = 8;
+/// 單獨問答得出來之後，多久內不再單獨問（每台最多每 5 分鐘多 1 筆查詢；3.7.1）
+const FAIR_REST: Duration = Duration::from_secs(300);
 
 /// 一直來不及回答、上線以來一次都沒成功的上游那一行 INFO（3.5.0 F4；D3 第 3 輪 D35 之後改成直接講「一次都沒答成功」：
 /// 這一行只在 `ok` 是 0 時寫，不是「慢」，是根本沒答成功過）
 fn never_answered_line(id: &str) -> String {
-    format!("{id} 到現在一次都沒答成功（每次都是別的上游先答完），先排到後面；可能是位址或協定不通")
+    format!("{id} 到現在一次都沒答成功（單獨問它也沒有回答），先排到後面；可能是位址或協定不通")
 }
 
 /// 從未成功的自動上游第幾次暫停時先不用（前兩次是 1、2 分鐘，合計已經失敗 15 筆）
@@ -449,7 +455,10 @@ impl Up {
 
     /// 開機預熱問到答案（3.7.0）：還沒有延遲紀錄的記一筆，成敗次數不動
     pub fn note_warm(&self, ms: f64) {
-        self.stats.lock().unwrap().ewma.get_or_insert(ms);
+        let mut s = self.stats.lock().unwrap();
+        if s.ewma.is_none() || s.floor {
+            (s.ewma, s.floor) = (Some(ms), false);
+        }
     }
 
     /// 這台現在很忙（背景工作先避開；一次原子讀取）
@@ -487,39 +496,58 @@ impl Up {
     /// 來不及回答（3.5.0 F4）：已經送出、還沒回來，別的上游先答完、這一輪結束時被取消。`ms` 是已經等了多久。
     /// 拿的是這台自己的 `stats` 鎖一次（它如果回來，本來就會在 `record()` 拿同一把鎖一次）。
     /// - 沒有延遲紀錄時把平均延遲設成 `ms`（下限）、有紀錄而且比它小時往上修：不再永遠排第一。
-    /// - 連續 [`LATE_STREAK_FAIL`] 次（中間沒有成功）算 1 次失敗（走一般的失敗規則：自動上游會暫停、從未成功的會先不用）。
-    /// - 第一次「連續 8 次來不及、上線以來沒有成功過」時寫一行 INFO「到現在一次都沒答成功」（每台上游每次啟動一行）
-    pub fn note_late(&self, ms: f64) {
-        self.note_late_at(ms, Instant::now());
+    /// - 連續 [`LATE_STREAK_FAIL`] 次（中間沒有成功），或先不用的試探被取消：回 `true`，呼叫端單獨問它一次、等到時限，
+    ///   結果交給 [`Up::fair_result`]（3.7.1）。被取消只代表別台比較快，不代表它壞了：以前直接算 1 次失敗，
+    ///   路由器快取幾毫秒就答完的環境裡，好好的上游會一路變成「從未成功、先不用」，下一次評測也不選
+    #[must_use]
+    pub fn note_late(&self, ms: f64) -> bool {
+        self.note_late_at(ms, Instant::now())
     }
 
-    fn note_late_at(&self, ms: f64, now: Instant) {
-        let mut notify = None;
-        let mut benched = false;
+    fn note_late_at(&self, ms: f64, now: Instant) -> bool {
+        let mut s = self.stats.lock().unwrap();
+        s.late += 1;
+        s.ewma = Some(match s.ewma {
+            None => {
+                s.floor = true;
+                ms
+            }
+            Some(e) if e < ms => e * 0.8 + ms * 0.2,
+            Some(e) => e,
+        });
+        s.late_streak = s.late_streak.saturating_add(1);
+        if (s.late_streak < LATE_STREAK_FAIL && !s.benched) || s.fair_after.is_some_and(|t| t > now) {
+            return false;
+        }
+        s.late_streak = 0;
+        // 結果回來之前不再問第二次（結果沒回來時，過了這段時間再說）
+        s.fair_after = Some(now + PROBE_HOLD);
+        true
+    }
+
+    /// 單獨問一次的結果（3.7.1，[`Up::note_late`] 回 `true` 之後）。答得出來：照一般的成功記，平均延遲是真的回應時間，
+    /// [`FAIR_REST`] 內不再單獨問；答不出來：算 1 次失敗（走一般的規則：自動上游會暫停、從未成功的會先不用）
+    pub fn fair_result(&self, ok: bool, ms: f64) {
+        self.fair_result_at(ok, ms, Instant::now());
+    }
+
+    fn fair_result_at(&self, ok: bool, ms: f64, now: Instant) {
         let mut log = false;
         {
             let mut s = self.stats.lock().unwrap();
-            s.late += 1;
-            s.ewma = Some(match s.ewma {
-                None => ms,
-                Some(e) if e < ms => e * 0.8 + ms * 0.2,
-                Some(e) => e,
-            });
-            s.late_streak = s.late_streak.saturating_add(1);
-            if s.late_streak < LATE_STREAK_FAIL {
-                return;
+            s.fair_after = ok.then(|| now + FAIR_REST);
+            if !ok {
+                s.ewma = Some(s.ewma.map_or(ms, |e| e.max(ms)));
+                if s.ok == 0 && !s.late_logged {
+                    s.late_logged = true;
+                    log = true;
+                }
             }
-            s.late_streak = 0;
-            if s.ok == 0 && !s.late_logged {
-                s.late_logged = true;
-                log = true;
-            }
-            self.record_locked(&mut s, false, ms, now, &mut notify, &mut benched);
         }
         if log {
             info!("{}", never_answered_line(&self.up.id));
         }
-        self.after_record(false, now, notify, benched);
+        self.record_at(ok, ms, now);
     }
 
     fn record_locked(&self, s: &mut Stats, ok: bool, ms: f64, now: Instant, notify: &mut Option<TroubleFn>, benched: &mut bool) {
@@ -540,7 +568,8 @@ impl Up {
             if s.open_until.is_none_or(|t| t + TRIP_RESET <= now) {
                 s.trips = 0;
             }
-            s.ewma = Some(s.ewma.map(|e| e * 0.8 + ms * 0.2).unwrap_or(ms));
+            let old = s.ewma.filter(|_| !std::mem::take(&mut s.floor));
+            s.ewma = Some(old.map(|e| e * 0.8 + ms * 0.2).unwrap_or(ms));
         } else {
             s.fail += 1;
             s.consec_fail += 1;
@@ -1602,6 +1631,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 來不及一次；要單獨問的話，它沒有回答
+    fn late(u: &Up, ms: f64, t: Instant) {
+        if u.note_late_at(ms, t) {
+            u.fair_result_at(false, ms, t);
+        }
+    }
+
+    /// 3.7.1：路由器快取 3 毫秒就答完，好好的候補每次都被取消 → 單獨問它答得出來，就不是失敗，延遲也是真的
+    #[test]
+    fn always_beaten_upstream_is_not_a_failure() {
+        let u = Up::new(Upstream::parse("tls://spare.example.net").unwrap(), Role::Auto);
+        let t = Instant::now();
+        let mut asked = 0;
+        for i in 0..400u64 {
+            let now = t + Duration::from_secs(i);
+            if u.note_late_at(3.4, now) {
+                asked += 1;
+                u.fair_result_at(true, 40.0, now);
+            }
+        }
+        let j = u.json();
+        assert_eq!(
+            (j["ok"].clone(), j["fail"].clone(), j["late"].clone()),
+            (json!(2), json!(0), json!(400))
+        );
+        assert_eq!(asked, 2, "400 秒裡只多問 2 次");
+        assert_eq!(u.ewma(), Some(40.0), "不是 3.4");
+        assert!(!u.paused(t + Duration::from_secs(400)));
+        // 結果還沒回來：不再問第二次
+        let t2 = t + Duration::from_secs(1000);
+        assert_eq!((0..30).filter(|_| u.note_late_at(3.4, t2)).count(), 1);
+    }
+
     /// 3.5.0 F4：連續 8 次來不及回答（中間沒有成功）算 1 次失敗、歸零；成功一次就重新算。平均延遲：沒有紀錄時設成等了多久，
     /// 有紀錄而且比較小時往上修，比較大時不動
     #[test]
@@ -1609,30 +1671,30 @@ mod tests {
         let u = Up::new(Upstream::parse("tls://dns.example.net").unwrap(), Role::Auto);
         let t = Instant::now();
         for _ in 0..7 {
-            u.note_late_at(100.0, t);
+            late(&u, 100.0, t);
         }
         assert_eq!((u.json()["fail"].clone(), u.json()["late"].clone()), (json!(0), json!(7)));
         assert_eq!(u.ewma(), Some(100.0), "沒有延遲紀錄：設成等了多久");
-        u.note_late_at(100.0, t);
-        assert_eq!(u.json()["fail"], 1, "第 8 次算 1 次失敗");
+        late(&u, 100.0, t);
+        assert_eq!(u.json()["fail"], 1, "第 8 次單獨問、沒答：算 1 次失敗");
         assert_eq!(u.json()["late"], 8);
         // 成功一次就歸零
         for _ in 0..7 {
-            u.note_late_at(100.0, t);
+            late(&u, 100.0, t);
         }
         u.record_at(true, 100.0, t);
         for _ in 0..7 {
-            u.note_late_at(100.0, t);
+            late(&u, 100.0, t);
         }
         assert_eq!(u.json()["fail"], 1, "中間成功過：重新算");
-        u.note_late_at(100.0, t);
+        late(&u, 100.0, t);
         assert_eq!(u.json()["fail"], 2);
         // 平均延遲
         let v = Up::new(Upstream::parse("tls://dns2.example.net").unwrap(), Role::Auto);
-        v.note_late_at(100.0, t);
-        v.note_late_at(50.0, t);
+        late(&v, 100.0, t);
+        late(&v, 50.0, t);
         assert_eq!(v.ewma(), Some(100.0), "比平均小：不往下修");
-        v.note_late_at(200.0, t);
+        late(&v, 200.0, t);
         assert_eq!(v.ewma(), Some(120.0), "比平均大：ewma × 0.8 + ms × 0.2");
     }
 
@@ -1646,24 +1708,24 @@ mod tests {
             auto_by(&m, "tls://never.example.com:853"),
             auto_by(&m, "tls://good.example.net:853"),
         );
-        let late40 = |t: Instant| (0..40).for_each(|_| bad.note_late_at(150.0, t));
+        let late40 = |t: Instant| (0..40).for_each(|_| late(&bad, 150.0, t));
         let t0 = Instant::now();
         good.record_at(true, 5.0, t0);
-        (0..39).for_each(|_| bad.note_late_at(150.0, t0));
+        (0..39).for_each(|_| late(&bad, 150.0, t0));
         assert!(!bad.paused(t0), "39 筆還沒暫停");
-        bad.note_late_at(150.0, t0);
+        late(&bad, 150.0, t0);
         assert!(bad.paused(t0), "連續 40 筆來不及：暫停 1 分鐘");
         assert!(pause_left_at(&bad, t0) <= Duration::from_secs(60));
         assert!(bad.stats.lock().unwrap().late_logged, "寫過一次 INFO");
         // D35（D3 第 3 輪）：這一行只在上線以來沒成功過時寫，直接講「一次都沒答成功」
         assert_eq!(
             never_answered_line(&bad.up.id),
-            "tls://never.example.com:853 到現在一次都沒答成功（每次都是別的上游先答完），先排到後面；可能是位址或協定不通"
+            "tls://never.example.com:853 到現在一次都沒答成功（單獨問它也沒有回答），先排到後面；可能是位址或協定不通"
         );
         // 成功過的上游一直來不及：不寫這一行（只照常記失敗、排到後面）
         let v = Up::new(Upstream::parse("tls://ok.example.net").unwrap(), Role::Pinned);
         v.record_at(true, 5.0, t0);
-        (0..8).for_each(|_| v.note_late_at(150.0, t0));
+        (0..8).for_each(|_| late(&v, 150.0, t0));
         assert!(!v.stats.lock().unwrap().late_logged);
         let t1 = t0 + Duration::from_secs(61);
         good.record_at(true, 5.0, t1);
@@ -1685,7 +1747,7 @@ mod tests {
         let u = Up::new(Upstream::parse("https://192.0.2.1/dns-query").unwrap(), Role::Pinned);
         let t = Instant::now();
         for _ in 0..80 {
-            u.note_late_at(300.0, t);
+            late(&u, 300.0, t);
         }
         assert_eq!(u.json()["fail"], 10);
         assert_eq!(u.json()["paused"], false);
