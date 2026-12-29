@@ -71,7 +71,8 @@ nets=$(uci -q get kuroshio.ecs.tw_subnet)
 uci -q delete kuroshio.ecs.tw_subnet
 for n in 192.0.2.0/24 35.229.0.0/24 198.51.100.0/24 175.96.0.0/24; do uci add_list "kuroshio.ecs.tw_subnet=$n"; done
 uci commit kuroshio
-sh /etc/uci-defaults/90-kuroshio 2>/dev/null || true
+# 系統裝完套件就把 /etc/uci-defaults/90-kuroshio 刪掉了：跑原始碼裡的同一支
+check "升級腳本跑得完" sh /src/openwrt/kuroshio/files/kuroshio.uci-defaults
 eq "舊的台灣網段換成新的" "$(uci -q get kuroshio.ecs.tw_subnet)" "192.0.2.0/24 175.96.0.0/24 198.51.100.0/24"
 uci -q delete kuroshio.ecs.tw_subnet
 for n in $nets; do uci add_list "kuroshio.ecs.tw_subnet=$n"; done
