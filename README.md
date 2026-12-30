@@ -230,6 +230,13 @@ docker compose up -d
 - [規格](docs/spec/README.md)
 - [建置說明](docs/building.md)：開發、跨 CPU 編譯、資料夾結構
 
+## 交流與回報
+
+- **Telegram 群組**：[黑潮航海隊｜Kuroshio DNS](https://t.me/+BAa50uQjPh85Y2Rl)，使用問題、設定心得、新版消息都在這裡。
+- **回報問題**：開 [GitHub 問題](https://github.com/candy999/kuroshio-dns/issues)，附上黑潮的版本與日誌裡相關的幾行。
+
+貼截圖或日誌之前，請先遮掉公網 IP、網域、token 與除錯網址。
+
 ## 授權
 
 [GPL-3.0-or-later](LICENSE)
