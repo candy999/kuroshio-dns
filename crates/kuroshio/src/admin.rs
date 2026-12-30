@@ -1270,10 +1270,7 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 }
                 None => "disabled",
             };
-            // 線路感知（3.5.0 E3）：wanEpoch 加 1、reach 標成過期、清掉機房切換的連續計數與暫緩（不補跑健檢或掃描）
-            if let Some(c) = r.cdn() {
-                c.on_wan_changed();
-            }
+            crate::app::wan_changed(r);
             crate::app::spawn_wan_subnet(r.clone(), 0, true);
             // 串接（3.4.0）：立刻拿掉串接上游，接著的路徑檢查重新偵測、自動接回
             let chain = match crate::chain::current() {

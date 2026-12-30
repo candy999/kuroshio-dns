@@ -11,7 +11,9 @@
 
 use crate::bgpace::{Busy, Pace, Why};
 use crate::upstream::{Kind, Upstream};
+use kuroshio_net::uplink::Uplink;
 use serde_json::{json, Value};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -111,6 +113,8 @@ pub struct Pulse {
     /// 距 `base` 的秒數 + 1（0 = 還沒有）；32 位元原子（MT7621 沒有 64 位元原子操作）
     last_ok: AtomicU32,
     on_benched: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 自家線路的狀態（3.7.2）：線路斷的時候不把失敗算在上游頭上
+    uplink: Arc<Uplink>,
 }
 
 impl std::fmt::Debug for Pulse {
@@ -120,11 +124,12 @@ impl std::fmt::Debug for Pulse {
 }
 
 impl Pulse {
-    fn new() -> Arc<Pulse> {
+    fn new(uplink: Arc<Uplink>) -> Arc<Pulse> {
         Arc::new(Pulse {
             base: Instant::now(),
             last_ok: AtomicU32::new(0),
             on_benched: RwLock::new(None),
+            uplink,
         })
     }
 
@@ -210,12 +215,27 @@ impl UpHandoff {
     }
 }
 
-/// `select()` 看一個自動上游：可以用、先不用但這筆放出試探、暫停中（包括先不用）
+/// 誰在問「這台現在能不能用」（[`Up::verdict`]）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Avail {
+enum Ask {
+    /// 一般查詢：先不用的時間到了就放 1 筆試探（會改狀態）
+    Query,
+    /// 背景工作、狀態頁：不放試探、不改狀態
+    Quiet,
+}
+
+/// [`Up::verdict`] 的結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
     Ok,
+    /// 先不用，但這筆放出試探
     Probe,
-    Off,
+    /// 路徑不通（協定被擋、沒有 IPv6）
+    Path,
+    /// 暫停中（包括先不用、還沒到試探時間）
+    Paused,
+    /// 先不用，試探時間到了（只有 [`Ask::Quiet`] 會看到）
+    Benched,
 }
 
 /// `upstreams.json` 的 `source`：還沒評測、初始上游來自預設名單（3.5.0，見 `kuroshio_jobs::seed::initial_upstreams`）
@@ -256,6 +276,10 @@ impl Place {
 pub struct Up {
     pub up: Upstream,
     pub role: Role,
+    /// 位址是 IP 時（3.7.2：建立時解析一次，以前每筆查詢都重新解析字串）
+    addr: Option<IpAddr>,
+    /// 路徑檢查看的協定（[`kuroshio_net::path::Proto::bit`]）；一般 DNS、DNSCrypt 是 0
+    path_bit: u8,
     stats: Mutex<Stats>,
     /// 每日評測選上的原因（最快、覆蓋）
     reason: Mutex<Option<String>>,
@@ -283,6 +307,8 @@ impl Up {
 
     fn with_pulse(up: Upstream, role: Role, pulse: Option<Arc<Pulse>>) -> Arc<Up> {
         Arc::new(Up {
+            addr: up.host.parse().ok(),
+            path_bit: path_bit(up.kind),
             up,
             role,
             stats: Mutex::new(Stats::default()),
@@ -299,6 +325,8 @@ impl Up {
 
     fn new_chain(up: Upstream, trouble: Arc<Trouble>) -> Arc<Up> {
         Arc::new(Up {
+            addr: up.host.parse().ok(),
+            path_bit: path_bit(up.kind),
             up,
             role: Role::Chain,
             stats: Mutex::new(Stats::default()),
@@ -313,25 +341,32 @@ impl Up {
         })
     }
 
-    /// `select()` 用（一次上鎖）：暫停中（含先不用）是 Off；先不用、時間到了就放 1 筆試探，
-    /// 之後 [`PROBE_HOLD`] 內不再放（那筆沒被問到的話，時間過了再放）
-    fn avail(&self, now: Instant) -> Avail {
+    /// 這台現在能不能用：只在這裡判斷（3.7.2；以前查詢、「夠不夠用」各寫一份）。
+    /// 順序固定：路徑 → 暫停 → 先不用；路徑不通的不拿鎖，也不用掉先不用的試探名額。
+    /// 放出試探之後 [`PROBE_HOLD`] 內不再放（那筆沒被問到的話，時間過了再放）
+    fn verdict(&self, now: Instant, ask: Ask) -> Verdict {
+        if self.path_blocked() {
+            return Verdict::Path;
+        }
         let mut s = self.stats.lock().unwrap();
-        let open = s.open_until.is_some_and(|t| t > now);
-        if open {
-            return Avail::Off;
+        if s.open_until.is_some_and(|t| t > now) {
+            return Verdict::Paused;
         }
-        if s.benched {
-            s.open_until = Some(now + PROBE_HOLD);
-            return Avail::Probe;
+        match (s.benched, ask) {
+            (false, _) => Verdict::Ok,
+            (true, Ask::Quiet) => Verdict::Benched,
+            (true, Ask::Query) => {
+                s.open_until = Some(now + PROBE_HOLD);
+                Verdict::Probe
+            }
         }
-        Avail::Ok
     }
 
-    /// 現在能不能正常用（不放試探、不改狀態）：沒暫停、沒先不用、路徑沒擋
-    fn usable_now(&self, now: Instant) -> bool {
-        let s = self.stats.lock().unwrap();
-        !s.benched && !s.open_until.is_some_and(|t| t > now) && !self.path_blocked()
+    /// 本機剛剛回報沒有路由（這台走的那個位址家族）：很快就失敗的不一定是這台上游的問題（3.7.2）
+    pub fn line_suspect(&self) -> bool {
+        self.pulse
+            .as_ref()
+            .is_some_and(|p| p.uplink.suspect(self.addr.is_some_and(|a| a.is_ipv6())))
     }
 
     /// 上線以來從未成功、先不用中（3.5.0）
@@ -341,29 +376,14 @@ impl Up {
 
     /// 路徑檢查（3.3.6）判斷現在不能用：協定整條被擋、IPv6 位址但這台沒有 IPv6
     pub fn path_blocked(&self) -> bool {
-        use kuroshio_net::path::{self, Proto};
-        let proto = match self.up.kind {
-            Kind::Dot => Some(Proto::Dot),
-            Kind::Doh => Some(Proto::Doh),
-            Kind::Doq | Kind::Doh3 => Some(Proto::Quic),
-            _ => None,
-        };
-        if proto.is_some_and(path::blocked) {
-            return true;
-        }
-        matches!(self.up.host.parse::<std::net::IpAddr>(), Ok(ip) if !path::addr_usable(ip))
+        use kuroshio_net::path;
+        (self.path_bit != 0 && path::blocked_bits() & self.path_bit != 0) || self.addr.is_some_and(|ip| !path::addr_usable(ip))
     }
 
     /// 一般 DNS 而且路上有攔截者：實際回答的是攔截者，不是這台。
     /// 串接上游不算（它就是我們要的那台，`decide()` 不能把它的答案排到後面）
     pub fn via_interceptor(&self) -> bool {
-        self.role != Role::Chain
-            && is_plain(self.up.kind)
-            && self
-                .up
-                .host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(kuroshio_net::path::plain_intercepted_for)
+        self.role != Role::Chain && is_plain(self.up.kind) && self.addr.is_some_and(kuroshio_net::path::plain_intercepted_for)
     }
 
     fn paused(&self, now: Instant) -> bool {
@@ -583,7 +603,8 @@ impl Up {
                 s.consec_fail = 0;
                 // 上線以來從未成功、第 3 次暫停，而且同一段時間別的上游有成功（不是整台斷網）：先不用（3.5.0）
                 let peers_ok = self.pulse.as_ref().is_some_and(|p| p.ok_within(now, PEER_OK_WINDOW));
-                if s.ok == 0 && s.trips >= BENCH_TRIPS && peers_ok {
+                // 線路正斷著的也不算（3.7.2；斷線前別台才成功過，光看那個分不出來）
+                if s.ok == 0 && s.trips >= BENCH_TRIPS && peers_ok && !self.line_suspect() {
                     s.benched = true;
                     s.open_until = Some(now + BENCH_PAUSE);
                     *benched = true;
@@ -641,6 +662,16 @@ impl Up {
             "unanswered": self.unanswered.load(Ordering::Relaxed),
             "late": s.late,
         })
+    }
+}
+
+fn path_bit(k: Kind) -> u8 {
+    use kuroshio_net::path::Proto;
+    match k {
+        Kind::Dot => Proto::Dot.bit(),
+        Kind::Doh => Proto::Doh.bit(),
+        Kind::Doq | Kind::Doh3 => Proto::Quic.bit(),
+        Kind::Udp | Kind::Tcp | Kind::DnsCrypt => 0,
     }
 }
 
@@ -766,8 +797,13 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 
 impl Manager {
     pub fn new(cfg: &Value, state_file: PathBuf) -> Manager {
+        Manager::with_uplink(cfg, state_file, kuroshio_net::uplink::global().clone())
+    }
+
+    /// 自己指定線路狀態（測試用；全域那份會讓平行的測試互相影響）
+    pub fn with_uplink(cfg: &Value, state_file: PathBuf, uplink: Arc<Uplink>) -> Manager {
         let g = |k| kuroshio_config::get(cfg, k);
-        let pulse = Pulse::new();
+        let pulse = Pulse::new(uplink);
         let auto_max = g("upstream.autoMax").and_then(Value::as_u64).unwrap_or(6) as usize;
         let min_auto = g("benchmark.minAuto").and_then(Value::as_u64).unwrap_or(3) as usize;
         let m = Manager {
@@ -1036,20 +1072,11 @@ impl Manager {
         let mut usable = 0usize;
         // 加進這次的名單；回傳是不是正常可用（試探的不算）
         let take = |u: &Arc<Up>, auto: &mut Vec<Arc<Up>>| -> bool {
-            if u.path_blocked() || (!probe && u.benched()) {
-                return false;
+            let v = u.verdict(now, if probe { Ask::Query } else { Ask::Quiet });
+            if matches!(v, Verdict::Ok | Verdict::Probe) {
+                auto.push(u.clone());
             }
-            match u.avail(now) {
-                Avail::Ok => {
-                    auto.push(u.clone());
-                    true
-                }
-                Avail::Probe => {
-                    auto.push(u.clone());
-                    false
-                }
-                Avail::Off => false,
-            }
+            v == Verdict::Ok
         };
         for u in &a.list {
             usable += take(u, &mut auto) as usize;
@@ -1103,6 +1130,11 @@ impl Manager {
         self.chain.read().unwrap().clone()
     }
 
+    /// 有串接上游，而且沒有暫停
+    pub fn chain_live(&self) -> bool {
+        self.chain().is_some_and(|c| c.role == Role::Chain && !c.paused(Instant::now()))
+    }
+
     /// 串接上游連續失敗後的 30 秒暫停中
     pub fn chain_suspended(&self) -> bool {
         self.chain().is_some_and(|c| c.role == Role::Chain && c.paused(Instant::now()))
@@ -1143,7 +1175,12 @@ impl Manager {
         }
         let now = Instant::now();
         let a = self.auto.read().unwrap();
-        a.list.iter().chain(&a.spares).filter(|u| u.usable_now(now)).count() < self.auto_need
+        a.list
+            .iter()
+            .chain(&a.spares)
+            .filter(|u| u.verdict(now, Ask::Quiet) == Verdict::Ok)
+            .count()
+            < self.auto_need
     }
 
     /// 有自動上游先不用時呼叫（3.5.0；`app` 用它在可用的不夠時提早評測）
@@ -1554,7 +1591,7 @@ mod tests {
             "benchmark": { "minAuto": 3 }
         }));
         kuroshio_config::merge(&mut c, &extra);
-        (dir, Manager::new(&c, f))
+        (dir, Manager::with_uplink(&c, f, Arc::default()))
     }
 
     fn auto_by(m: &Manager, id: &str) -> Arc<Up> {
@@ -1774,14 +1811,18 @@ mod tests {
         let t0 = Instant::now();
         let t = three_trips(&bad, &good, true, t0);
         assert!(bad.benched());
-        assert_eq!(bad.avail(t + Duration::from_secs(3600)), Avail::Off, "6 小時內不問");
+        assert_eq!(
+            bad.verdict(t + Duration::from_secs(3600), Ask::Query),
+            Verdict::Paused,
+            "6 小時內不問"
+        );
         // 6 小時到了：只放 1 筆試探
         let p1 = t + BENCH_PAUSE + Duration::from_secs(1);
-        assert_eq!(bad.avail(p1), Avail::Probe);
-        assert_eq!(bad.avail(p1), Avail::Off, "同一段時間只放 1 筆");
+        assert_eq!(bad.verdict(p1, Ask::Query), Verdict::Probe);
+        assert_eq!(bad.verdict(p1, Ask::Query), Verdict::Paused, "同一段時間只放 1 筆");
         assert_eq!(
-            bad.avail(p1 + PROBE_HOLD + Duration::from_secs(1)),
-            Avail::Probe,
+            bad.verdict(p1 + PROBE_HOLD + Duration::from_secs(1), Ask::Query),
+            Verdict::Probe,
             "那筆沒被問到：過一下再放"
         );
         // 試探失敗：再等 6 小時（不必再累積 5 筆）
@@ -1790,10 +1831,10 @@ mod tests {
         assert!(pause_left_at(&bad, p1 + PROBE_HOLD + Duration::from_secs(2)) > BENCH_PAUSE - Duration::from_secs(5));
         // 下一次試探成功：恢復，照常使用
         let p2 = p1 + PROBE_HOLD + BENCH_PAUSE + Duration::from_secs(3);
-        assert_eq!(bad.avail(p2), Avail::Probe);
+        assert_eq!(bad.verdict(p2, Ask::Query), Verdict::Probe);
         bad.record_at(true, 8.0, p2);
         assert!(!bad.benched());
-        assert_eq!(bad.avail(p2), Avail::Ok);
+        assert_eq!(bad.verdict(p2, Ask::Query), Verdict::Ok);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1828,7 +1869,11 @@ mod tests {
             auto_by(&m2, "tls://half.example.org:853"),
         );
         assert!(bad2.benched());
-        assert_eq!(bad2.avail(t + Duration::from_secs(3600)), Avail::Off, "還在 6 小時內");
+        assert_eq!(
+            bad2.verdict(t + Duration::from_secs(3600), Ask::Query),
+            Verdict::Paused,
+            "還在 6 小時內"
+        );
         assert!(pause_left_at(&bad2, t) > BENCH_PAUSE - Duration::from_secs(5));
         assert!(!good2.benched() && pause_left_at(&good2, t) == Duration::ZERO, "成功過的重新算");
         // 暫停過一次的：下一次連續失敗是第 2 次（2 分鐘），不是從 1 分鐘重來
@@ -1838,7 +1883,7 @@ mod tests {
         assert!(pause_left_at(&half2, t2) > Duration::from_secs(61), "第 2 次暫停是 2 分鐘");
         // 先不用照 A7 的規則：6 小時到了放 1 筆試探，成功就恢復
         let p = t + BENCH_PAUSE + Duration::from_secs(1);
-        assert_eq!(bad2.avail(p), Avail::Probe);
+        assert_eq!(bad2.verdict(p, Ask::Query), Verdict::Probe);
         bad2.record_at(true, 8.0, p);
         assert!(!bad2.benched());
 
@@ -1892,6 +1937,70 @@ mod tests {
         assert!(bad.benched());
         for d in [dir, dir2, dir3] {
             std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// 3.7.2：本機回報沒有路由（自己的線路斷了）時，連續失敗不會變成「從未成功、先不用 6 小時」
+    #[test]
+    fn not_benched_while_own_line_is_down() {
+        let _g = NEVER_OK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, m) = manager_with("line", TWO, json!({}));
+        let (bad, other) = (
+            auto_by(&m, "tls://never.example.com:853"),
+            auto_by(&m, "tls://good.example.net:853"),
+        );
+        let line = m.pulse.uplink.clone();
+        line.note_no_route("1.1.1.1".parse().unwrap());
+        assert!(bad.line_suspect());
+        let t = three_trips(&bad, &other, true, Instant::now());
+        assert!(!bad.benched(), "線路斷：只照一般的暫停");
+        line.note_ok("1.1.1.1".parse().unwrap());
+        assert!(!bad.line_suspect());
+        let t = t + Duration::from_secs(300);
+        other.record_at(true, 5.0, t);
+        fail5_at(&bad, t);
+        assert!(bad.benched(), "線路好了還是一直失敗");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 3.7.2：「能不能用」只有一個地方判斷；路徑不通的不用掉先不用的試探名額
+    #[test]
+    fn verdict_table() {
+        use Verdict::*;
+        let t = Instant::now();
+        let later = Some(t + Duration::from_secs(60));
+        // （路徑不通、暫停到、先不用）→（一般查詢、背景）
+        for (path, open, benched, query, quiet) in [
+            (false, None, false, Ok, Ok),
+            (false, Some(t), false, Ok, Ok),
+            (false, later, false, Paused, Paused),
+            (false, later, true, Paused, Paused),
+            (false, Some(t), true, Probe, Benched),
+            (true, None, false, Path, Path),
+            (true, later, false, Path, Path),
+            (true, Some(t), true, Path, Path),
+        ] {
+            for (ask, want) in [(Ask::Quiet, quiet), (Ask::Query, query)] {
+                let spec = if path { "udp://[2001:db8::1]" } else { "udp://192.0.2.1" };
+                let u = Up::with_pulse(Upstream::parse(spec).unwrap(), Role::Auto, None);
+                if path {
+                    // 不動全域的路徑檢查結果（會影響別的測試）：這台有 IPv6 就略過這幾格
+                    if kuroshio_net::path::v6_usable() {
+                        continue;
+                    }
+                }
+                {
+                    let mut s = u.stats.lock().unwrap();
+                    (s.open_until, s.benched) = (open, benched);
+                }
+                assert_eq!(u.verdict(t, ask), want, "{path} {benched} {ask:?}");
+                let after = u.stats.lock().unwrap().open_until;
+                assert_eq!(
+                    after,
+                    if want == Probe { Some(t + PROBE_HOLD) } else { open },
+                    "只有放出試探會改狀態"
+                );
+            }
         }
     }
 

@@ -50,6 +50,8 @@ pub trait Net: Send + Sync {
     fn rank<'a>(&'a self, ips: &'a [IpAddr]) -> BoxFut<'a, Vec<(IpAddr, Latency)>>;
     /// 本機有沒有 IPv6（還不知道是 None）
     fn v6_usable(&self) -> Option<bool>;
+    /// 自家線路的狀態（3.7.2）：整個程式共用一份
+    fn uplink(&self) -> &kuroshio_net::uplink::Uplink;
     /// 向 `resolver`（`udp://8.8.8.8` 之類）查詢，可帶 ECS
     fn dns<'a>(
         &'a self,
@@ -179,6 +181,10 @@ impl Net for RealNet {
 
     fn v6_usable(&self) -> Option<bool> {
         self.iprank.v6_usable()
+    }
+
+    fn uplink(&self) -> &kuroshio_net::uplink::Uplink {
+        self.iprank.uplink()
     }
 
     fn dns<'a>(

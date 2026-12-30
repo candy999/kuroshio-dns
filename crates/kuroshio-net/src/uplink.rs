@@ -156,10 +156,10 @@ impl Uplink {
         t != 0 && t > mono_ds(Instant::now())
     }
 
-    /// `since` 之後有沒有連線成功過
+    /// `since` 之後有沒有連線成功過（同一個 0.1 秒內的不算：分不出先後）
     pub fn ok_since(&self, v6: bool, since: Instant) -> bool {
         let t = self.of(v6).ok_at.load(Relaxed);
-        t != 0 && t >= mono_ds(since)
+        t > mono_ds(since)
     }
 
     /// `since` 之後線路通不通：有連線成功過、或已經確認過就用那個結果；沒有才跑 `probe`（同時只跑一次）
@@ -175,7 +175,7 @@ impl Uplink {
         let at = f.checked_at.load(Relaxed);
         if at != 0 {
             let ok = f.checked_ok.load(Relaxed);
-            if at >= mono_ds(since) || (!ok && mono_ds(Instant::now()).saturating_sub(at) < self.neg_ds) {
+            if at > mono_ds(since) || (!ok && mono_ds(Instant::now()).saturating_sub(at) < self.neg_ds) {
                 return ok;
             }
         }
@@ -296,6 +296,7 @@ mod tests {
         assert!(!ask(true, Instant::now() + Duration::from_secs(1)).await);
         assert_eq!(n.load(Relaxed), 1);
         // 這一輪開始之後有連線成功：不用問
+        tokio::time::sleep(Duration::from_millis(120)).await;
         u.note_ok(ip("1.1.1.1"));
         assert!(ask(false, t).await);
         assert_eq!(n.load(Relaxed), 1);

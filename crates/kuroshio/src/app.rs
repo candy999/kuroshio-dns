@@ -80,7 +80,7 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
     }
     // 3.5.1 H2：沒填（"auto"）時依實體記憶體換算
     let cache_max = kuroshio_config::cache_max(cfg, crate::sysinfo::mem_bytes().0) as usize;
-    let iprank = Arc::new(IpRank::new(cfg, cache_max / 2));
+    let iprank = Arc::new(IpRank::with_uplink(cfg, cache_max / 2, kuroshio_net::uplink::global().clone()));
     // 區網網域交給本機 dnsmasq（OpenWrt 的 UCI 轉換會在需要時設定 resolver.localForward）
     let local = get(cfg, "resolver.localForward").and_then(|lf| {
         let server = lf.get("server")?.as_str()?;
@@ -1596,11 +1596,21 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
     Some(cdn)
 }
 
+/// WAN 變動時要重設的線路狀態（3.7.2：只寫在這裡；收到通知、自己偵測到換了線路都呼叫）
+pub fn wan_changed(r: &Resolver) {
+    kuroshio_net::uplink::global().reset();
+    kuroshio_net::path::forget_v6();
+    // 線路感知（3.5.0 E3）：wanEpoch 加 1、reach 標成過期、清掉機房切換的連續計數與暫緩（不補跑健檢或掃描）
+    if let Some(c) = r.cdn() {
+        c.on_wan_changed();
+    }
+}
+
 /// 偵測本機對外 IPv4（Cloudflare /cdn-cgi/trace），用它的 /24 當 ECS 子網路。
 /// 第一次在 `first_delay` 秒後，失敗再試 4 次（間隔漸長）；系統時間沒對時（TLS 驗不過）時先等，不算一次失敗。
 /// WAN 變動（`kuroshio notify wan-changed`）時用 `first_delay = 0` 重新偵測
 /// 偵測對外 IP 的 /24（ECS、3.5.0 E10 的 ISP 群組）。`notified`：WAN 變動的通知已經呼叫過
-/// `Cdn::on_wan_changed()`；不是通知來的（啟動時）而偵測到的子網路跟上一次不一樣，才在這裡呼叫（E3）
+/// [`wan_changed`]；不是通知來的（啟動時）而偵測到的子網路跟上一次不一樣，才在這裡呼叫（E3）
 pub fn spawn_wan_subnet(resolver: Arc<Resolver>, first_delay: u64, notified: bool) {
     tokio::spawn(async move {
         for attempt in 0..5u64 {
@@ -1625,9 +1635,9 @@ pub fn spawn_wan_subnet(resolver: Arc<Resolver>, first_delay: u64, notified: boo
             let prev = resolver.ecs_subnet.write().unwrap().replace(subnet);
             if let Some(c) = resolver.cdn() {
                 c.ecs_add_subnet(&format!("{net}/24"));
-                if !notified && prev.is_some_and(|p| p != subnet) {
-                    c.on_wan_changed();
-                }
+            }
+            if !notified && prev.is_some_and(|p| p != subnet) {
+                wan_changed(&resolver);
             }
             // 3.5.0 E10：ISP 群組跟著對外 IP 重算（只在這裡與台灣 IP 資料換新時做一次區間查找）
             crate::observe::set_isp_sources(Some(subnet), resolver.access.get().and_then(|a| a.data()));

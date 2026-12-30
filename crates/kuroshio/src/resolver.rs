@@ -443,6 +443,11 @@ impl Reply {
     }
 }
 
+/// 沒拿到回答的先不算失敗、看同一輪有沒有別台答得出來：等到逾時的（3.5.0 F4）、本機剛回報沒有路由的（3.7.2）
+fn wait_for_round(ms: f64, timeout_ms: f64, line_suspect: bool) -> bool {
+    line_suspect || ms >= timeout_ms * 0.9
+}
+
 impl Resolver {
     pub fn new(
         params: Params,
@@ -1384,7 +1389,7 @@ impl Resolver {
     /// 串接中（有串接上游、沒有暫停）：CDN 節點由上游處理，下游不改寫也不驗證（3.4.2：
     /// 串接之前存下的、或重新啟動時讀回來的快取也一樣，到期後由上游重新回答）
     pub fn chain_active(&self) -> bool {
-        self.upstreams.chain().is_some_and(|c| c.role == Role::Chain) && !self.upstreams.chain_suspended()
+        self.upstreams.chain_live()
     }
 
     /// 通訊類網域的預取：同時最多 [`COMM_PREFETCH_MAX`] 個
@@ -2086,10 +2091,11 @@ impl Resolver {
                         None => {
                             // 3.5.0 F4：等到逾時（`timeout_for()` 的 90% 以上）才失敗的，跟 SERVFAIL 一樣先收著，
                             // 這一輪有別的上游正常回答才算它失敗（大家都答不出來的網域不算個別上游的失敗）；
-                            // 很快就回來的錯誤（連線被拒、TLS 失敗、HTTP 4xx）照舊立刻記——那是這台自己的問題
+                            // 很快就回來的錯誤（連線被拒、TLS 失敗、HTTP 4xx）照舊立刻記——那是這台自己的問題。
+                            // 3.7.2：本機剛回報沒有路由時也先收著（重新撥號的空檔以前會把每一台上游都暫停，最多到 30 分鐘）
                             let timed_out = round_aware
                                 && up.role != Role::Chain
-                                && ms >= timeout_for(p, &up).as_secs_f64() * 1000.0 * 0.9;
+                                && wait_for_round(ms, timeout_for(p, &up).as_secs_f64() * 1000.0, up.line_suspect());
                             if (defer_silent && up.role != Role::Chain) || timed_out {
                                 servfails.push((up.clone(), ms, timed_out));
                             } else {
@@ -2778,6 +2784,13 @@ mod tests {
     use super::*;
 
     /// 3.7.0：上游用自訂網域對應把名稱指到內網位址時，下游不抽查憑證（一定不符，會冤枉上游、暫停串接）
+    #[test]
+    fn failures_wait_for_the_round() {
+        assert!(!wait_for_round(5.0, 1500.0, false), "很快就失敗：這台自己的問題");
+        assert!(wait_for_round(1400.0, 1500.0, false));
+        assert!(wait_for_round(5.0, 1500.0, true), "自己的線路斷了");
+    }
+
     #[test]
     fn audit_skips_private_answers() {
         let a = |ip: &str| Record::a("nas.example.com", 60, ip.parse().unwrap());

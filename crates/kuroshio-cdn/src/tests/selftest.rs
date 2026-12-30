@@ -41,7 +41,10 @@ pub fn base_cfg() -> Value {
 
 /// 同 2.x selftest 的 `opt`：Cloudflare 節點池與範圍固定，測試不受本機 state/ 影響
 pub fn setup(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
-    let net = MockNet::new();
+    setup_net(over, MockNet::new())
+}
+
+pub fn setup_net(over: Value, net: Arc<MockNet>) -> (Arc<Cdn>, Arc<MockNet>) {
     let mut cfg = base_cfg();
     kuroshio_config::merge(&mut cfg, &over);
     let c = cdn_with(cfg, paths_no_seed("selftest"), net.clone());

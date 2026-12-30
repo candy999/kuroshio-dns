@@ -2551,6 +2551,35 @@ async fn health_check_ignores_line_outage() {
     assert_eq!(c.state().pools.p["cloudflare"].bad.len(), 2, "只有節點連不上");
 }
 
+/// 3.7.2：線路斷的時候，一輪健檢不會每一家都去連公共 DNS；已經停著的節點再連不上也不用問
+#[tokio::test]
+async fn line_outage_is_confirmed_once_per_round() {
+    let mut net = MockNet::new();
+    Arc::get_mut(&mut net).unwrap().uplink = Default::default();
+    let (c, net) = super::selftest::setup_net(json!({}), net);
+    c.with_state(|st| {
+        assert!(st.pools.p.len() >= 2);
+        for (d, p) in st.pools.p.values_mut().zip(1..) {
+            d.pool4 = vec![PoolNode::new(ip(&format!("192.0.2.{p}")))];
+        }
+    });
+    let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let a2 = asked.clone();
+    net.on_ping(move |i| {
+        if i == ip("1.1.1.1") {
+            a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Latency {
+            ok: false,
+            ms: f64::INFINITY,
+        }
+    });
+    net.on_http(|_, _| fail("TIMEOUT"));
+    c.health_check().await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(c.state().pools.p.values().all(|d| d.bad.is_empty()));
+}
+
 /// 3.7.2：掃描換上新的節點池時，還在暫停的節點照舊暫停；其他的壞紀錄清掉
 #[tokio::test]
 async fn new_pool_keeps_held_nodes_out() {

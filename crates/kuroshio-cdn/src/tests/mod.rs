@@ -53,6 +53,7 @@ pub struct MockNet {
     pub v6: Mutex<Option<bool>>,
     /// 呼叫紀錄
     pub log: Mutex<Vec<String>>,
+    pub uplink: kuroshio_net::uplink::Uplink,
 }
 
 pub fn fail(e: &str) -> ProbeResult {
@@ -98,6 +99,7 @@ impl MockNet {
             hosts: Mutex::new(HashMap::new()),
             fetch: Mutex::new(HashMap::new()),
             v6: Mutex::new(None),
+            uplink: kuroshio_net::uplink::Uplink::new(Duration::ZERO),
             log: Mutex::new(Vec::new()),
         })
     }
@@ -200,6 +202,9 @@ impl Net for MockNet {
     }
     fn v6_usable(&self) -> Option<bool> {
         *self.v6.lock().unwrap()
+    }
+    fn uplink(&self) -> &kuroshio_net::uplink::Uplink {
+        &self.uplink
     }
     fn dns<'a>(
         &'a self,

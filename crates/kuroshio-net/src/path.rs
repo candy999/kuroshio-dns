@@ -255,7 +255,8 @@ impl Proto {
             Proto::Quic => "quic",
         }
     }
-    fn bit(self) -> u8 {
+    /// 在 [`blocked_bits`] 裡的位元
+    pub fn bit(self) -> u8 {
         match self {
             Proto::Dot => 1,
             Proto::Doh => 2,
@@ -280,6 +281,11 @@ static CURRENT: RwLock<Option<Report>> = RwLock::new(None);
 /// 這個協定是不是整條被擋（路徑檢查判斷的；沒檢查過 = 沒被擋）
 pub fn blocked(p: Proto) -> bool {
     BLOCKED.load(Ordering::Relaxed) & p.bit() != 0
+}
+
+/// 整條被擋的協定（[`Proto::bit`]）
+pub fn blocked_bits() -> u8 {
+    BLOCKED.load(Ordering::Relaxed)
 }
 
 /// 一般 DNS 是不是被接走（`v6` = IPv6 那條）

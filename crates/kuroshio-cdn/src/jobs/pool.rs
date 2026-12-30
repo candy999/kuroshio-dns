@@ -57,15 +57,6 @@ async fn measure(cdn: &Cdn, ip: IpAddr, n: u32) -> (f64, f64) {
     ((n - ok) as f64 / n as f64, if ok > 0 { sum / ok as f64 } else { f64::INFINITY })
 }
 
-async fn has_ipv6(cdn: &Cdn) -> bool {
-    for ip in ["2606:4700:4700::1111", "2001:4860:4860::8888"] {
-        if cdn.net().tcp_ping(ip.parse().unwrap(), Duration::from_millis(1500), 1).await.ok {
-            return true;
-        }
-    }
-    false
-}
-
 /// 帶各個台灣子網路查詢，收集所有 IP
 async fn ecs_resolve(cdn: &Cdn, name: &str, qtype: u16, subnets: &[String]) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
@@ -790,7 +781,7 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
     let jc = ctx.jobs_cfg();
     let pool_size = jc.pool_size.max(1);
     let subnets = cdn.ecs_subnets();
-    let v6ok = has_ipv6(&cdn).await;
+    let v6ok = cdn.line_ok(true, std::time::Instant::now()).await;
     info!(
         "本機 IPv6 連線：{}",
         if v6ok {

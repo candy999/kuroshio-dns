@@ -173,6 +173,7 @@ impl Cdn {
                 if list.is_empty() || (family == 6 && self.net.v6_usable() == Some(false)) {
                     continue;
                 }
+                let since = std::time::Instant::now();
                 let net = self.net.clone();
                 let results = map_paced(list, 16, HEALTH_NODES_PER_SEC, move |(ip, old_pop): (IpAddr, String)| {
                     let net = net.clone();
@@ -192,7 +193,7 @@ impl Cdn {
                 let results: Vec<HResult> = results.into_iter().flatten().collect();
                 // 整輪都連不上、連公共 DNS 也連不上（3.7.2）：是這台的線路斷了，不是節點壞了。
                 // 以前照樣整池標壞，線路恢復後最多 30 分鐘用不到台灣節點
-                if results.iter().all(|r| r.status == HStatus::Dead) && !self.line_ok(family == 6).await {
+                if results.iter().all(|r| r.status == HStatus::Dead) && !self.line_ok(family == 6, since).await {
                     info!("{} IPv{family} 健檢：線路目前不通，這一輪不算", prov.label);
                     continue;
                 }
@@ -263,7 +264,8 @@ impl Cdn {
                         }
                     }
                     if family == 6 && !nearest {
-                        // 永久紀錄：台灣 → 保存；POP 移出台灣 → 移除；連不上 → 累計（整輪都連不上視為本機網路問題，不計）
+                        // 永久紀錄：台灣 → 保存；POP 移出台灣 → 移除；連不上 → 累計（整輪都連不上保守一點，不計：
+                        // 線路是通的，但永久紀錄不因為一家業者一時全部連不上就刪掉）
                         let net_ok = results.iter().any(|r| r.status != HStatus::Dead);
                         let mut drop: Vec<IpAddr> = Vec::new();
                         for r in &results {

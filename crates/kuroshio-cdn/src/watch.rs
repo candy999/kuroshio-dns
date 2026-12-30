@@ -321,8 +321,13 @@ fn up_text(ip: IpAddr, paused: Option<&Paused>) -> String {
 }
 
 impl Cdn {
-    /// 這條線路現在是通的嗎（IPv4、IPv6 分開看）：連得上任何一個公共 DNS 就算
-    pub(crate) async fn line_ok(&self, v6: bool) -> bool {
+    /// `since`（這一輪開始）之後線路是通的嗎（IPv4、IPv6 分開看）：有別的連線成功過就算；
+    /// 沒有才連公共 DNS，連得上任何一個就算。判斷與「不通」留多久都在 [`kuroshio_net::uplink`]
+    pub(crate) async fn line_ok(&self, v6: bool, since: std::time::Instant) -> bool {
+        self.net.uplink().confirm(v6, since, || self.probe_line(v6)).await
+    }
+
+    async fn probe_line(&self, v6: bool) -> bool {
         let list = if v6 {
             ["2606:4700:4700::1111", "2001:4860:4860::8888", "2620:fe::fe"]
         } else {
@@ -352,6 +357,7 @@ impl Cdn {
         if list.is_empty() {
             return self.watch_confirm(now_ms()).await;
         }
+        let since = std::time::Instant::now();
         let net = self.net.clone();
         let out = crate::health::map_paced(list, 8, crate::health::HEALTH_NODES_PER_SEC, move |ip: IpAddr| {
             let net = net.clone();
@@ -367,14 +373,13 @@ impl Cdn {
         .await;
         let mut out: Vec<(IpAddr, bool)> = out.into_iter().flatten().collect();
         for v6 in [false, true] {
-            let (mut n, mut alive) = (0, 0);
-            for x in &out {
-                if x.0.is_ipv6() == v6 {
-                    n += 1;
-                    alive += x.1 as u32;
-                }
-            }
-            if n > 0 && alive == 0 && !self.line_ok(v6).await {
+            // 全部連不上才確認線路；已經停著的節點再連不上也不會變，只有它們的話不用問
+            let fam = || out.iter().filter(|x| x.0.is_ipv6() == v6);
+            let ask = fam().all(|x| !x.1) && {
+                let st = self.state();
+                fam().any(|x| !st.pools.down.contains(&x.0))
+            };
+            if ask && !self.line_ok(v6, since).await {
                 out.retain(|x| x.0.is_ipv6() != v6); // 線路斷了：不是節點的問題
             }
         }

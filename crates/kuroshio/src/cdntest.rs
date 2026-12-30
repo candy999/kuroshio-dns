@@ -22,6 +22,7 @@ pub struct TestNet {
     pub https: Mutex<HashMap<IpAddr, ProbeResult>>,
     pub http: Mutex<HashMap<IpAddr, ProbeResult>>,
     pub log: Mutex<Vec<String>>,
+    uplink: kuroshio_net::uplink::Uplink,
 }
 
 fn refused() -> ProbeResult {
@@ -80,6 +81,9 @@ impl Net for TestNet {
     }
     fn v6_usable(&self) -> Option<bool> {
         None
+    }
+    fn uplink(&self) -> &kuroshio_net::uplink::Uplink {
+        &self.uplink
     }
     fn dns<'a>(
         &'a self,
