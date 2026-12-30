@@ -223,6 +223,19 @@ impl Watch {
         true
     }
 
+    /// 排進「確認能不能提早恢復」（最多 `cap` 個）
+    fn queue_confirm(&mut self, ip: IpAddr) {
+        if self.confirm.len() < self.cap && !self.confirm.contains(&ip) {
+            self.confirm.push(ip);
+        }
+    }
+
+    pub(crate) fn recheck(&mut self, ips: Vec<IpAddr>) {
+        for ip in ips {
+            self.queue_confirm(ip);
+        }
+    }
+
     pub(crate) fn unhold(&mut self, site: &str) {
         self.held.remove(site);
     }
@@ -327,6 +340,12 @@ impl Cdn {
         self.net.uplink().confirm(v6, since, || self.probe_line(v6)).await
     }
 
+    /// 查詢路徑看的「連不上的節點」跟 `watch` 對齊（只有這裡寫）
+    pub(crate) fn sync_down(&self, st: &mut crate::cdn::State) {
+        st.pools.down = st.watch.down_set();
+        self.any_down.store(!st.pools.down.is_empty(), Relaxed);
+    }
+
     async fn probe_line(&self, v6: bool) -> bool {
         let list = if v6 {
             ["2606:4700:4700::1111", "2001:4860:4860::8888", "2620:fe::fe"]
@@ -350,8 +369,7 @@ impl Cdn {
     pub(crate) async fn watch_tick_at(self: &Arc<Self>, now: u64) {
         let list = self.with_state(|st| {
             let l = st.watch.due(now);
-            st.pools.down = st.watch.down_set();
-            self.any_down.store(!st.pools.down.is_empty(), Relaxed);
+            self.sync_down(st);
             l
         });
         if list.is_empty() {
@@ -388,13 +406,12 @@ impl Cdn {
             for (ip, ok) in &out {
                 let ch = st.watch.result(*ip, *ok, now);
                 let paused = if ch == Change::Up { st.pools.paused(*ip, now_ms()) } else { None };
-                if paused.as_ref().is_some_and(|p| p.can_check) && st.watch.confirm.len() < st.watch.cap {
-                    st.watch.confirm.push(*ip);
+                if paused.as_ref().is_some_and(|p| p.can_check) {
+                    st.watch.queue_confirm(*ip);
                 }
                 c.push((*ip, ch, paused));
             }
-            st.pools.down = st.watch.down_set();
-            self.any_down.store(!st.pools.down.is_empty(), Relaxed);
+            self.sync_down(st);
             for (ip, ..) in c.iter().filter(|x| x.1 == Change::Up) {
                 for (site, h) in st.watch.release(*ip) {
                     let cur = st.db.get(&site).and_then(|e| e.ecs.as_deref());
@@ -420,8 +437,9 @@ impl Cdn {
     /// 節點連得上了、節點池還在暫停：確認能不能提早恢復
     async fn watch_confirm(self: &Arc<Self>, now: u64) {
         for _ in 0..CONFIRM_PER_TICK {
-            // 忙的時候不做，下一輪再說
-            if self.state().watch.confirm.is_empty() || self.locally_strained() {
+            // 忙的時候、線路剛斷的時候不做，下一輪再說
+            let line = self.net.uplink();
+            if self.state().watch.confirm.is_empty() || self.locally_strained() || line.suspect(false) || line.suspect(true) {
                 return;
             }
             let next = self.with_state(|st| {

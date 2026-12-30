@@ -123,14 +123,13 @@ fn main_pop_hysteresis() {
     use crate::health::keep_pop;
     use crate::pools::PoolNode;
     use crate::util::Num;
-    use std::collections::HashMap;
     let node = |ip: &str, pop: &str, score: f64| {
         let mut n = PoolNode::new(ip.parse().unwrap());
         n.pop = Some(crate::util::intern(pop));
         n.score = Num::V(score);
         n
     };
-    let none = HashMap::new();
+    let none = crate::marks::Marks::default();
     // 重新排序後 ICN 30 分排第一，原本的 HKG 33 分：差不到 15% + 5 → 放回 HKG
     let mut p = vec![node("198.51.100.1", "ICN", 30.0), node("198.51.100.2", "HKG", 33.0)];
     keep_pop(&mut p, &none, Some("HKG"));
@@ -141,15 +140,8 @@ fn main_pop_hysteresis() {
     assert_eq!(p[0].pop_str(), "ICN");
     // HKG 被標成不能用：照新的排序
     let mut p = vec![node("198.51.100.1", "ICN", 30.0), node("198.51.100.2", "HKG", 31.0)];
-    let mut bad = HashMap::new();
-    bad.insert(
-        "198.51.100.2".parse().unwrap(),
-        crate::pools::Bad {
-            at: 0,
-            reason: "品質檢查連不上".into(),
-            quality: true,
-        },
-    );
+    let mut bad = crate::marks::Marks::default();
+    bad.set("198.51.100.2".parse().unwrap(), crate::marks::why::QUALITY, "品質檢查連不上", 0);
     keep_pop(&mut p, &bad, Some("HKG"));
     assert_eq!(p[0].pop_str(), "ICN");
 }

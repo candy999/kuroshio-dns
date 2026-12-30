@@ -191,7 +191,7 @@ fn parity_rewrite_decisions() {
                     n
                 })
                 .collect();
-            cf.bad.clear();
+            cf.marks.clear_all();
             cf.global = cs("cfGlobal");
             cf.tw = cs("cfTw");
             cf.dead = cs("cfDead");
@@ -201,7 +201,7 @@ fn parity_rewrite_decisions() {
             let f = st.pools.p.get_mut("fastly").unwrap();
             f.pool4 = p["fastlyPool4"].as_array().unwrap().iter().map(node).collect();
             f.pool6.clear();
-            f.bad.clear();
+            f.marks.clear_all();
             f.bad24.clear();
             f.prefixes = p["fastlyPrefixes"]
                 .as_object()

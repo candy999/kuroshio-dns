@@ -25,7 +25,7 @@ fn setup(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
         let cf = st.pools.p.get_mut("cloudflare").unwrap();
         cf.pool4 = vec![];
         cf.pool6 = vec![];
-        cf.bad.clear();
+        cf.marks.clear_all();
         cf.range4 = cidr(&["192.0.2.0/24", "198.51.100.0/24"]);
         cf.range6 = cidr(&["2001:db8::/32"]);
         cf.global = cidr(&[]);
@@ -35,7 +35,7 @@ fn setup(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
         let f = st.pools.p.get_mut("fastly").unwrap();
         f.pool4 = vec![];
         f.pool6 = vec![];
-        f.bad.clear();
+        f.marks.clear_all();
     });
     (c, net)
 }
@@ -258,7 +258,7 @@ async fn health_check_confirms_or_corrects_up_pop() {
     assert_eq!((up_pop(&c, "192.0.2.2"), pop_of(&c, "192.0.2.2")), (None, "KHH".to_string()));
     assert_eq!(up_pop(&c, "198.51.100.1"), None);
     assert_eq!(
-        c.state().pools.p["cloudflare"].bad[&ip("198.51.100.1")].reason,
+        c.state().pools.p["cloudflare"].marks.reason(ip("198.51.100.1")).unwrap(),
         "POP=HKG",
         "照既有的流程標壞"
     );
@@ -350,7 +350,7 @@ fn chained_pop_probe_uses_audit_slot_and_is_capped() {
     c.with_state(|st| st.line.age(crate::reach::AUDIT_GAP_MS));
     assert!(c.pop_audit_wanted(ip("198.51.100.1")).is_some());
     c.note_local_pop("cloudflare", ip("198.51.100.1"), "HKG");
-    assert!(c.state().pools.p["cloudflare"].bad.contains_key(&ip("198.51.100.1")));
+    assert!(c.state().pools.p["cloudflare"].is_bad(ip("198.51.100.1")));
     // 記憶體壓力、沒對時：不抽查
     c.import_shared(Some(&pools_json(&[("192.0.2.50", "KHH")])), None, 48).unwrap();
     c.with_state(|st| st.line.age(crate::reach::AUDIT_GAP_MS));
@@ -536,7 +536,7 @@ fn mismatch_never_counts_as_audit_suspicious() {
     let st = c.state();
     let d = &st.pools.p["cloudflare"];
     assert_eq!(d.pool4.len(), 6);
-    assert!(d.bad.is_empty());
+    assert!(d.marks.count() == 0);
     drop(st);
     let o = c.observe_json();
     assert_eq!(o["popAudit"]["mismatch"], 6);
@@ -1291,7 +1291,7 @@ async fn slower_does_not_mark_node_bad_or_bump_fails() {
     assert_eq!(verify(&c).await, Some("fail"));
     assert_eq!(v4(&c).fails, Some(2), "失敗次數不加");
     let st = c.state();
-    assert!(st.pools.p["cloudflare"].bad.is_empty(), "節點沒有壞");
+    assert!(st.pools.p["cloudflare"].marks.count() == 0, "節點沒有壞");
     assert!(st.pools.zone_hit("cloudflare", ip("192.0.2.1")), "這個節點服務得了這個網站");
 }
 

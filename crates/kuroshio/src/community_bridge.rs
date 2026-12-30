@@ -204,7 +204,7 @@ impl DataProvider for CdnData {
                     for (list, v6) in [(&d.pool4, false), (&d.pool6, true)] {
                         for x in list.iter() {
                             let pop = x.pop.as_deref().unwrap_or("");
-                            if d.bad.contains_key(&x.ip) || pop.is_empty() || pop == "seed" {
+                            if d.is_bad(x.ip) || pop.is_empty() || pop == "seed" {
                                 continue;
                             }
                             let n = if v6 { &mut n6 } else { &mut n4 };

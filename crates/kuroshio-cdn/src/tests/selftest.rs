@@ -52,14 +52,14 @@ pub fn setup_net(over: Value, net: Arc<MockNet>) -> (Arc<Cdn>, Arc<MockNet>) {
         let cf = st.pools.p.get_mut("cloudflare").unwrap();
         cf.pool4 = vec![node("104.16.161.36", 3.0), node("104.18.20.216", 4.0)];
         cf.pool6 = vec![];
-        cf.bad.clear();
+        cf.marks.clear_all();
         cf.global = cidr(&["104.21.0.0/24", "172.67.0.0/24"]);
         cf.tw = cidr(&["104.16.161.0/24"]);
         cf.range4 = cidr(&["104.16.0.0/13", "172.64.0.0/13"]);
         cf.range6 = cidr(&["2606:4700::/32"]);
         let f = st.pools.p.get_mut("fastly").unwrap();
         f.pool4 = vec![];
-        f.bad.clear();
+        f.marks.clear_all();
     });
     (c, net)
 }
@@ -352,7 +352,7 @@ pub(super) fn fastly_setup(opt: &Cdn) {
     opt.with_state(|st| {
         st.pools.zone.clear();
         let d = st.pools.p.get_mut("fastly").unwrap();
-        d.bad.clear();
+        d.marks.clear_all();
         d.bad24.clear();
         d.pool4 = vec![
             fnode("151.101.76.2", "HKG", 26.0, 1.0, 28.0, None),
@@ -972,7 +972,6 @@ fn fastly_pop_view_cache_follows_changes() {
             crate::pools::Bad {
                 at: now_ms() - crate::pools::BAD24_MS + 80,
                 reason: "測試".into(),
-                quality: false,
             },
         )
     });

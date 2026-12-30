@@ -485,7 +485,7 @@ async fn single_node_misdirected_is_not_recorded_on_site() {
         "104.21.0.5" => cf_ok("NRT"),
         _ => cf_ok("TPE"),
     });
-    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().bad.clear());
+    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().marks.clear_all());
     assert_eq!(c.verify("a.example.com", "cloudflare", 4, Some(ip("104.21.0.5"))).await, Some("ok"));
     let v = c.state().db.get("a.example.com").unwrap().v4.clone().unwrap();
     assert!(v.extra.get(crate::verifier::UNSURE).is_none());
@@ -515,7 +515,7 @@ async fn verifier_original_already_in_taiwan_is_not_replaced() {
             until > now_ms() + 5 * 3_600_000 && until <= now_ms() + 6 * 3_600_000 + 1000,
             "6 小時後再看"
         );
-        assert!(st.pools.p["cloudflare"].bad.is_empty(), "不標壞節點");
+        assert!(st.pools.p["cloudflare"].marks.count() == 0, "不標壞節點");
         assert!(st.pools.zone.is_empty(), "不記相容性");
     }
     let s = c.stats();
@@ -580,7 +580,7 @@ async fn verifier_network_failure_is_unknown_and_marks_bad() {
     assert!(v.is("unknown"));
     assert_eq!(v.reason.as_deref(), Some("連線失敗 ECONNRESET"));
     // 3.5.1 K2：只有一個網站連不上還不暫停（可能是那個網站的問題）；1 小時內第 2 個網站也連不上才暫停
-    assert!(st.pools.p["cloudflare"].bad.is_empty(), "一個網站還不暫停");
+    assert!(st.pools.p["cloudflare"].marks.count() == 0, "一個網站還不暫停");
     drop(st);
     c.with_state(|st| {
         st.db.touch("u2.test", "cloudflare", "ip", &ips(&["104.21.0.5"]), &[], None);
@@ -588,7 +588,7 @@ async fn verifier_network_failure_is_unknown_and_marks_bad() {
     assert_eq!(c.verify("u2.test", "cloudflare", 4, Some(ip("104.21.0.5"))).await, Some("unknown"));
     let st = c.state();
     assert!(
-        st.pools.p["cloudflare"].bad.contains_key(&ip("104.16.161.36")),
+        st.pools.p["cloudflare"].is_bad(ip("104.16.161.36")),
         "原站可以連、台灣節點對兩個網站都連不上 → 暫停"
     );
 }
@@ -606,7 +606,7 @@ async fn verifier_pop_drift_and_same_error() {
     });
     assert_eq!(c.verify("d.test", "cloudflare", 4, Some(ip("104.21.0.5"))).await, Some("ok"));
     let st = c.state();
-    assert!(st.pools.p["cloudflare"].bad[&ip("104.16.161.36")].reason.contains("HKG"));
+    assert!(st.pools.p["cloudflare"].marks.reason(ip("104.16.161.36")).unwrap().contains("HKG"));
     let v = st.db.get("d.test").unwrap().v4.clone().unwrap();
     assert_eq!(v.reason.as_deref(), Some("原站同樣錯誤"));
     assert_eq!(v.ip, Some(ip("104.18.20.216")));
@@ -900,7 +900,7 @@ async fn health_check_marks_and_sorts() {
     let d = &st.pools.p["cloudflare"];
     assert_eq!(d.pool4[0].ip, ip("104.16.161.36"), "可用的排前面");
     assert_eq!(d.pool4[0].ms, Num::V(2.5));
-    assert_eq!(d.bad[&ip("104.18.20.216")].reason, "POP=HKG");
+    assert_eq!(d.marks.reason(ip("104.18.20.216")).unwrap(), "POP=HKG");
     drop(st);
     assert_eq!(low.lock().unwrap().as_slice(), ["cloudflare"], "可用節點不足：通知重建節點池");
 }
@@ -923,13 +923,13 @@ async fn repeated_mark_bad_doubles_hold_and_health_respects_it() {
     let age = |c: &Cdn, min: u64| {
         c.with_state(|st| {
             let d = st.pools.p.get_mut("cloudflare").unwrap();
-            d.strikes.get_mut(&a).unwrap().at = now_ms() - min * 60_000;
+            d.marks.set_strike_at(a, now_ms() - min * 60_000);
         })
     };
-    let bad = |c: &Cdn| c.state().pools.p["cloudflare"].bad.contains_key(&a);
+    let bad = |c: &Cdn| c.state().pools.p["cloudflare"].is_bad(a);
     // 第 1 次：30 分鐘
     c.with_state(|st| st.pools.mark_bad("cloudflare", a, "驗證 www.example.com 時 TIMEOUT"));
-    assert_eq!(c.state().pools.p["cloudflare"].strikes[&a].hold_ms(), 30 * 60_000);
+    assert_eq!(c.state().pools.p["cloudflare"].marks.strike(a).hold_ms(), 30 * 60_000);
     age(&c, 10);
     c.health_check().await;
     assert!(bad(&c), "暫停中：健檢通過也不恢復");
@@ -938,7 +938,7 @@ async fn repeated_mark_bad_doubles_hold_and_health_respects_it() {
     assert!(!bad(&c), "過了 30 分鐘：健檢通過就恢復");
     // 第 2 次（24 小時內）：60 分鐘
     c.with_state(|st| st.pools.mark_bad("cloudflare", a, "驗證 www.example.com 時 TIMEOUT"));
-    assert_eq!(c.state().pools.p["cloudflare"].strikes[&a].n, 2);
+    assert_eq!(c.state().pools.p["cloudflare"].marks.strike(a).n, 2);
     age(&c, 31);
     c.health_check().await;
     assert!(bad(&c), "第 2 次要 60 分鐘");
@@ -947,22 +947,23 @@ async fn repeated_mark_bad_doubles_hold_and_health_respects_it() {
     assert!(!bad(&c));
     // 第 3 次：120 分鐘；別的節點不受影響
     c.with_state(|st| st.pools.mark_bad("cloudflare", a, "x"));
-    assert_eq!(c.state().pools.p["cloudflare"].strikes[&a].hold_ms(), 120 * 60_000);
-    assert!(!c.state().pools.p["cloudflare"].bad.contains_key(&b));
+    assert_eq!(c.state().pools.p["cloudflare"].marks.strike(a).hold_ms(), 120 * 60_000);
+    assert!(!c.state().pools.p["cloudflare"].is_bad(b));
     // 上限 8 小時
     let s = crate::pools::Strike { n: 30, at: 0 };
     assert_eq!(s.hold_ms(), crate::pools::STRIKE_MAX_MS);
     // 24 小時沒再發生：從 1 算
     age(&c, 25 * 60);
     c.with_state(|st| st.pools.mark_bad("cloudflare", a, "x"));
-    assert_eq!(c.state().pools.p["cloudflare"].strikes[&a].n, 1);
+    assert_eq!(c.state().pools.p["cloudflare"].marks.strike(a).n, 1);
     // 紀錄有上限
     c.with_state(|st| {
         let d = st.pools.p.get_mut("cloudflare").unwrap();
         for i in 0..400u32 {
-            d.strike(IpAddr::from(std::net::Ipv4Addr::from(0xC633_6400 + i)), now_ms());
+            d.marks.fail(IpAddr::from(std::net::Ipv4Addr::from(0xC633_6400 + i)), "x", now_ms());
         }
-        assert!(d.strikes.len() <= crate::pools::STRIKE_CAP);
+        d.prune_marks(now_ms());
+        assert!(d.marks.len() <= crate::pools::STRIKE_CAP);
     });
 }
 
@@ -987,20 +988,20 @@ async fn conn_fail_needs_two_sites_before_pausing() {
         let p = &mut st.pools;
         assert!(!p.note_conn_fail("cloudflare", cf, "a.example.com", "x"));
         assert!(!p.note_conn_fail("cloudflare", cf, "a.example.com", "x"), "同一個網站再一次不算");
-        assert!(p.p["cloudflare"].bad.is_empty());
+        assert!(p.p["cloudflare"].marks.count() == 0);
         assert!(p.note_conn_fail("cloudflare", cf, "b.example.com", "x"), "第 2 個網站：暫停");
-        assert!(p.p["cloudflare"].bad[&cf].reason.contains("2 個網站"));
+        assert!(p.p["cloudflare"].marks.reason(cf).unwrap().contains("2 個網站"));
         // 3.5.1：暫停的原因寫出是哪幾個網站（日誌與 `/api/cdn/pools` 的 `bad`）
         assert!(
-            p.p["cloudflare"].bad[&cf].reason.contains("a.example.com、b.example.com"),
+            p.p["cloudflare"].marks.reason(cf).unwrap().contains("a.example.com、b.example.com"),
             "{}",
-            p.p["cloudflare"].bad[&cf].reason
+            p.p["cloudflare"].marks.reason(cf).unwrap()
         );
         // Fastly：同一個 /24、不同最後一段（不同網站的憑證組）
         assert!(!p.note_conn_fail("fastly", ip("198.51.100.140"), "a.example.com", "x"));
-        assert!(p.p["fastly"].bad.is_empty() && p.p["fastly"].bad24.is_empty());
+        assert!(p.p["fastly"].marks.count() == 0 && p.p["fastly"].bad24.is_empty());
         assert!(p.note_conn_fail("fastly", ip("198.51.100.77"), "b.example.com", "x"));
-        assert!(p.p["fastly"].bad.contains_key(&node), "暫停網段裡節點池的節點");
+        assert!(p.p["fastly"].is_bad(node), "暫停網段裡節點池的節點");
         // 超過 1 小時的紀錄不算
         assert!(!p.note_conn_fail("fastly", ip("203.0.113.1"), "a.example.com", "x"));
         p.p.get_mut("fastly")
@@ -1029,7 +1030,7 @@ async fn site_failing_on_many_nodes_is_recorded_on_site_not_nodes() {
     {
         let st = c.state();
         let d = &st.pools.p["cloudflare"];
-        assert!(d.bad.is_empty() && d.conn_fails.is_empty(), "節點沒有被暫停、也沒有記");
+        assert!(d.marks.count() == 0 && d.conn_fails.is_empty(), "節點沒有被暫停、也沒有記");
         let v = st.db.get(name).unwrap().v4.clone().unwrap();
         assert!(v.is("fail"));
         assert_eq!(v.fails, Some(1));
@@ -1056,7 +1057,7 @@ async fn site_failing_on_many_nodes_is_recorded_on_site_not_nodes() {
     assert_eq!(c.verify(name, "cloudflare", 4, Some(ip("104.21.0.5"))).await, Some("ok"));
     let st = c.state();
     let d = &st.pools.p["cloudflare"];
-    assert!(d.bad.is_empty());
+    assert!(d.marks.count() == 0);
     assert_eq!(d.conn_fails.len(), 1);
 }
 
@@ -2302,7 +2303,7 @@ async fn paused_node_comes_back_early_only_after_a_check() {
             st.pools.note_conn_fail("cloudflare", a, "a.example.com", "x");
             assert!(st.pools.note_conn_fail("cloudflare", a, "b.example.com", "x"));
         });
-        let bad = || c.state().pools.p["cloudflare"].bad.contains_key(&a);
+        let bad = || c.state().pools.p["cloudflare"].is_bad(a);
         only_bad(&net, "");
         net.on_https(move |_, site| resp(if good || site == "a.example.com" { 200 } else { 502 }, &[], ""));
         let before = net.calls("https 192.0.2.1").len();
@@ -2314,14 +2315,14 @@ async fn paused_node_comes_back_early_only_after_a_check() {
         assert_eq!(net.calls("https 192.0.2.1").len(), before + 2, "每個網站只試一次");
         ticks(&c, t + 420, t + 570).await;
         assert_eq!(net.calls("https 192.0.2.1").len(), before + 2, "不重複試");
-        let n = c.state().pools.p["cloudflare"].strikes[&a].n;
+        let n = c.state().pools.p["cloudflare"].marks.strike(a).n;
         assert_eq!(n, 1, "次數留著");
         if good {
             // 提早恢復之後健檢也照常算好的；再壞一次就加倍
             assert!(c.state().pools.paused(a, now_ms()).is_none());
             c.with_state(|st| st.pools.mark_bad("cloudflare", a, "x"));
             let st = c.state();
-            assert_eq!(st.pools.p["cloudflare"].strikes[&a].hold_ms(), 60 * 60_000);
+            assert_eq!(st.pools.p["cloudflare"].marks.strike(a).hold_ms(), 60 * 60_000);
             // 別的原因標壞的：不知道要拿什麼確認，照原本的時間
             assert!(!st.pools.paused(a, now_ms()).unwrap().can_check);
         }
@@ -2545,10 +2546,10 @@ async fn health_check_ignores_line_outage() {
     });
     net.on_http(|_, _| fail("TIMEOUT"));
     c.health_check().await;
-    assert!(c.state().pools.p["cloudflare"].bad.is_empty(), "線路斷");
+    assert!(c.state().pools.p["cloudflare"].marks.count() == 0, "線路斷");
     line.store(true, std::sync::atomic::Ordering::SeqCst);
     c.health_check().await;
-    assert_eq!(c.state().pools.p["cloudflare"].bad.len(), 2, "只有節點連不上");
+    assert_eq!(c.state().pools.p["cloudflare"].marks.count(), 2, "只有節點連不上");
 }
 
 /// 3.7.2：線路斷的時候，一輪健檢不會每一家都去連公共 DNS；已經停著的節點再連不上也不用問
@@ -2577,7 +2578,59 @@ async fn line_outage_is_confirmed_once_per_round() {
     net.on_http(|_, _| fail("TIMEOUT"));
     c.health_check().await;
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(c.state().pools.p.values().all(|d| d.bad.is_empty()));
+    assert!(c.state().pools.p.values().all(|d| d.marks.count() == 0));
+}
+
+/// 3.7.2：健檢判定不能用的節點，品質檢查連得上也不放回來（以前會：品質檢查先標、健檢再標的那種）
+#[tokio::test]
+async fn quality_check_does_not_undo_health_check() {
+    let (c, net) = setup(json!({}));
+    let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+    c.with_state(|st| st.pools.p.get_mut("fastly").unwrap().pool4 = vec![PoolNode::new(a), PoolNode::new(b)]);
+    let q = |ok: bool| Quality {
+        ms: if ok { 20.0 } else { f64::INFINITY },
+        jitter: 0.0,
+        loss: if ok { 0.0 } else { 1.0 },
+        n: 1,
+    };
+    net.on_quality(move |i| q(i == b));
+    c.quality_check().await;
+    let bad = |i: IpAddr| c.state().pools.p["fastly"].is_bad(i);
+    assert!(bad(a) && !bad(b));
+    c.with_state(|st| {
+        st.pools
+            .p
+            .get_mut("fastly")
+            .unwrap()
+            .marks
+            .set(a, crate::marks::why::HEALTH, "x", now_ms())
+    });
+    net.on_quality(move |_| q(true));
+    c.quality_check().await;
+    assert!(bad(a), "健檢標的由健檢解除");
+}
+
+/// 3.7.2：換線路之後，被驗證暫停的節點排進確認：可以用就提早恢復，不行就照原本的時間
+#[tokio::test]
+async fn new_line_rechecks_paused_nodes() {
+    for good in [true, false] {
+        let (c, net) = setup(json!({}));
+        let a = ip("192.0.2.1");
+        c.with_state(|st| {
+            st.pools.p.get_mut("cloudflare").unwrap().pool4 = vec![PoolNode::new(a)];
+            st.pools.note_conn_fail("cloudflare", a, "a.example.com", "x");
+            assert!(st.pools.note_conn_fail("cloudflare", a, "b.example.com", "x"));
+        });
+        net.on_https(move |_, _| if good { resp(200, &[], "") } else { fail("TIMEOUT") });
+        c.watch_tick_at(now_ms() / 1000).await;
+        assert_eq!(net.calls("https 192.0.2.1").len(), 0, "沒換線路：照原本的時間");
+        c.on_wan_changed();
+        c.watch_tick_at(now_ms() / 1000).await;
+        assert_eq!(c.state().pools.p["cloudflare"].is_bad(a), !good);
+        let n = net.calls("https 192.0.2.1").len();
+        c.watch_tick_at(now_ms() / 1000).await;
+        assert_eq!(net.calls("https 192.0.2.1").len(), n, "只確認一次");
+    }
 }
 
 /// 3.7.2：掃描換上新的節點池時，還在暫停的節點照舊暫停；其他的壞紀錄清掉
@@ -2590,10 +2643,15 @@ async fn new_pool_keeps_held_nodes_out() {
         st.pools.p.get_mut("cloudflare").unwrap().pool4 = nodes();
         st.pools.mark_bad("cloudflare", a, "x");
         st.pools.mark_bad("cloudflare", b, "x");
-        st.pools.p.get_mut("cloudflare").unwrap().strikes.get_mut(&b).unwrap().at = now_ms() - 40 * 60_000;
+        st.pools
+            .p
+            .get_mut("cloudflare")
+            .unwrap()
+            .marks
+            .set_strike_at(b, now_ms() - 40 * 60_000);
         st.pools.replace("cloudflare", nodes(), vec![], Default::default());
-        let bad = &st.pools.p["cloudflare"].bad;
-        assert!(bad.contains_key(&a) && !bad.contains_key(&b));
+        let d = &st.pools.p["cloudflare"];
+        assert!(d.is_bad(a) && !d.is_bad(b));
     });
 }
 

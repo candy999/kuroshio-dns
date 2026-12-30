@@ -77,7 +77,7 @@ fn setup_unmeasured(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
         let cf = st.pools.p.get_mut("cloudflare").unwrap();
         cf.pool4 = vec![node(TW4, 3.0), node("198.51.100.11", 4.0)];
         cf.pool6 = vec![node(TW6, 3.0)];
-        cf.bad.clear();
+        cf.marks.clear_all();
         cf.range4 = cidr(&["198.51.100.0/24"]);
         cf.range6 = cidr(&["2001:db8::/33"]);
         cf.tw = cidr(&["198.51.100.0/25"]);
@@ -87,7 +87,7 @@ fn setup_unmeasured(over: Value) -> (Arc<Cdn>, Arc<MockNet>) {
         let f = st.pools.p.get_mut("fastly").unwrap();
         f.pool4 = vec![];
         f.pool6 = vec![];
-        f.bad.clear();
+        f.marks.clear_all();
         f.range4 = cidr(&["203.0.113.0/24"]);
         f.range6 = cidr(&["2001:db8:b000::/36"]);
         f.tw = cidr(&[]);
@@ -411,7 +411,7 @@ async fn health_round_sets_busy_flag() {
         .clone();
     assert_eq!(p["reason"], "loss");
     down.store(false, std::sync::atomic::Ordering::Relaxed);
-    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().bad.clear());
+    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().marks.clear_all());
     c.health_check().await;
     assert_eq!(c.tw_flags.get("cloudflare"), (true, true), "正常一輪還不恢復");
     c.health_check().await;

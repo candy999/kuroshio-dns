@@ -159,7 +159,7 @@ pub fn cdn(tag: &str, over: Value) -> (Arc<Cdn>, Arc<TestNet>) {
         let cf = st.pools.p.get_mut("cloudflare").unwrap();
         cf.pool4 = vec![];
         cf.pool6 = vec![];
-        cf.bad.clear();
+        cf.marks.clear_all();
         cf.range4 = cidr(&["192.0.2.0/24", "198.51.100.0/24"]);
         cf.range6 = cidr(&["2001:db8::/32"]);
         cf.global = cidr(&[]);

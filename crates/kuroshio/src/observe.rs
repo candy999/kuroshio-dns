@@ -947,7 +947,7 @@ fn find_inputs(st: &AppState, now: u64) -> FindInputs {
                 .p
                 .iter()
                 .filter(|(name, _)| kuroshio_cdn::providers::get(name).is_some_and(|p| !p.nearest))
-                .map(|(_, d)| d.pool4.iter().chain(&d.pool6).filter(|x| !d.bad.contains_key(&x.ip)).count())
+                .map(|(_, d)| d.pool4.iter().chain(&d.pool6).filter(|x| !d.is_bad(x.ip)).count())
                 .sum()
         }),
         cdn_pruned: cdn

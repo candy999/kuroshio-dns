@@ -1,7 +1,8 @@
 //! 節點池的網路檢查（對齊 2.x `pools.js` 的 `healthCheck` / `qualityCheck` / `tryV6`）
 
 use crate::cdn::Cdn;
-use crate::pools::{self, node_score, weighted_ms, weighted_qscore, Bad};
+use crate::marks::{why, Marks};
+use crate::pools::{self, node_score, weighted_ms, weighted_qscore};
 use crate::providers::{self, is_tw_pop};
 use crate::util::{self, now_ms, Num};
 use std::future::Future;
@@ -126,20 +127,20 @@ struct HResult {
 /// 接著（`spread` 有值時）調整前幾名讓網段分散（E6）。`held` 是 None、`spread` 是 None 時就是 3.4.x 的排序
 pub(crate) fn order_pool(
     pool: &mut [pools::PoolNode],
-    bad: &std::collections::HashMap<IpAddr, Bad>,
+    marks: &Marks,
     held: Option<&str>,
     key: &dyn Fn(&pools::PoolNode) -> f64,
     spread: Option<usize>,
 ) {
-    let is_held = |x: &pools::PoolNode| held.is_some_and(|h| !bad.contains_key(&x.ip) && pools::pop3_is(x.pop_str(), h));
+    let is_held = |x: &pools::PoolNode| held.is_some_and(|h| !marks.is_bad(x.ip) && pools::pop3_is(x.pop_str(), h));
     pool.sort_by(|a, b| {
-        (bad.contains_key(&a.ip) as u8)
-            .cmp(&(bad.contains_key(&b.ip) as u8))
+        (marks.is_bad(a.ip) as u8)
+            .cmp(&(marks.is_bad(b.ip) as u8))
             .then((is_held(a) as u8).cmp(&(is_held(b) as u8)))
             .then(key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal))
     });
     if let Some(n) = spread {
-        pools::spread_head(pool, &|x| bad.contains_key(&x.ip) || is_held(x), n, key);
+        pools::spread_head(pool, &|x| marks.is_bad(x.ip) || is_held(x), n, key);
     }
 }
 
@@ -248,21 +249,12 @@ impl Cdn {
                                 x.peak_ms = Num::V(util::round(r.ms, 2));
                                 x.peak_at = Some(now);
                             }
-                            // 驗證反覆標壞的節點（3.5.1 K2）：暫停時間還沒到，健檢通過也不恢復
-                            // （健檢連的是業者自己的網站，證明不了對那個網站可以用）
-                            let held = d.strikes.get(&r.ip).is_some_and(|s| s.held(now));
-                            if !held && d.bad.remove(&r.ip).is_some() {
-                                changed = true;
-                            }
-                        } else if let std::collections::hash_map::Entry::Vacant(e) = d.bad.entry(r.ip) {
-                            e.insert(Bad {
-                                at: now,
-                                reason: r.reason.clone(),
-                                quality: false,
-                            });
-                            changed = true;
+                            changed |= d.marks.health_ok(r.ip, now);
+                        } else {
+                            changed |= d.marks.set(r.ip, why::HEALTH, &r.reason, now);
                         }
                     }
+                    d.prune_marks(now);
                     if family == 6 && !nearest {
                         // 永久紀錄：台灣 → 保存；POP 移出台灣 → 移除；連不上 → 累計（整輪都連不上保守一點，不計：
                         // 線路是通的，但永久紀錄不因為一家業者一時全部連不上就刪掉）
@@ -327,11 +319,12 @@ impl Cdn {
                     };
                     // 最近節點型（Fastly）依品質分數排序；一般 CDN 依延遲（有尖峰時段量測時加權）。
                     // 3.5.0：暫緩的機房（E5）排在可用節點的最後，前幾名的網段分散（E6）
-                    let bad = d.bad.clone();
                     let key = |x: &pools::PoolNode| if nearest { node_score(x) } else { weighted_ms(x, w, now) };
-                    order_pool(d.pool_mut(family), &bad, held.as_deref(), &key, spread.then_some(serve_n));
+                    let mut pool = std::mem::take(d.pool_mut(family));
+                    order_pool(&mut pool, &d.marks, held.as_deref(), &key, spread.then_some(serve_n));
+                    *d.pool_mut(family) = pool;
                     let total = d.pool(family).len();
-                    let alive = d.pool(family).iter().filter(|x| !bad.contains_key(&x.ip)).count();
+                    let alive = d.pool(family).iter().filter(|x| !d.is_bad(x.ip)).count();
                     // 只有「有節點壞掉或被移出」才重建：節點本來就少（例如 Azure 在台灣只有 2 個 IPv6 節點）而且全部正常時，
                     // 重建也變不出更多節點，只會每輪重排一次節點池工作、白白耗 CPU（每天 05:30 的例行重建照常會找新節點）
                     if alive < min_pool && (alive < total || shrunk) && (family == 4 || v6_ok) {
@@ -418,34 +411,23 @@ impl Cdn {
                     let mut y = x.clone();
                     y.ms = if q.ms.is_finite() { Num::V(q.ms) } else { Num::Absent };
                     x.score = Num::V(util::round(weighted_qscore(&y, w, now), 1));
-                    let bad = d.bad.get(ip).cloned();
-                    if q.loss >= 1.0 {
-                        if bad.is_none() {
-                            d.bad.insert(
-                                *ip,
-                                Bad {
-                                    at: now,
-                                    reason: "品質檢查連不上".into(),
-                                    quality: true,
-                                },
-                            );
-                            changed = true;
-                        }
-                    } else if bad.map(|b| b.quality).unwrap_or(false) {
-                        d.bad.remove(ip);
-                        changed = true;
-                    }
+                    // 連得上只解除品質檢查自己標的（3.7.2）：以前也會把健檢判定不是台灣機房的放回來
+                    changed |= if q.loss >= 1.0 {
+                        d.marks.set(*ip, why::QUALITY, "品質檢查連不上", now)
+                    } else {
+                        d.marks.clear(*ip, why::QUALITY)
+                    };
                 }
-                let bad = d.bad.clone();
+                let marks = &d.marks;
                 d.pool4.sort_by(|a, b| {
-                    (bad.contains_key(&a.ip) as u8).cmp(&(bad.contains_key(&b.ip) as u8)).then(
+                    (marks.is_bad(a.ip) as u8).cmp(&(marks.is_bad(b.ip) as u8)).then(
                         a.score
                             .or(999.0)
                             .partial_cmp(&b.score.or(999.0))
                             .unwrap_or(std::cmp::Ordering::Equal),
                     )
                 });
-                keep_pop(&mut d.pool4, &bad, before.as_deref());
+                keep_pop(&mut d.pool4, marks, before.as_deref());
                 let after = st.pools.best_pop(name);
                 if after != before {
                     if let Some(top) = st.pools.p.get(name).and_then(|d| d.pool4.first()) {
@@ -521,11 +503,10 @@ impl Cdn {
             n.permanent = Some(true);
             n.checked_at = Some(now_ms());
             d.pool6.push(n);
-            let bad = d.bad.clone();
             // 同健檢的排序（3.5.0 E5 暫緩的機房在後、E6 網段分散）
             let held = st.line.held_pop(provider, 6, now_ms()).map(String::from);
             let spread = (self.cfg.spread_prefixes && !prov.nearest).then(|| self.cfg.serve_count_of(provider));
-            order_pool(&mut d.pool6, &bad, held.as_deref(), &|x| x.ms.or(999.0), spread);
+            order_pool(&mut d.pool6, &d.marks, held.as_deref(), &|x| x.ms.or(999.0), spread);
             let mut tw48 = (*d.tw48).clone();
             tw48.add(&util::subnet_key(ip));
             tw48.finalize();
@@ -543,18 +524,15 @@ impl Cdn {
 pub(crate) const POP_HYST_RATIO: f64 = 0.15;
 pub(crate) const POP_HYST_ABS: f64 = 5.0;
 
-pub(crate) fn keep_pop(pool: &mut Vec<pools::PoolNode>, bad: &std::collections::HashMap<IpAddr, Bad>, before: Option<&str>) {
+pub(crate) fn keep_pop(pool: &mut Vec<pools::PoolNode>, marks: &Marks, before: Option<&str>) {
     let Some(before) = before else { return };
-    let Some(top) = pool.iter().position(|x| !bad.contains_key(&x.ip)) else {
+    let Some(top) = pool.iter().position(|x| !marks.is_bad(x.ip)) else {
         return;
     };
     if pools::pop3_is(pool[top].pop_str(), before) {
         return;
     }
-    let Some(pos) = pool
-        .iter()
-        .position(|x| !bad.contains_key(&x.ip) && pools::pop3_is(x.pop_str(), before))
-    else {
+    let Some(pos) = pool.iter().position(|x| !marks.is_bad(x.ip) && pools::pop3_is(x.pop_str(), before)) else {
         return;
     };
     let (new, old) = (pool[top].score.or(999.0), pool[pos].score.or(999.0));

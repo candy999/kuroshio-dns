@@ -1292,8 +1292,8 @@ pub fn dashboard_stats(state: &AppState, range: &str, min_clients: u64, top: (us
         });
         let st = c.state();
         for d in st.pools.p.values() {
-            v4nodes += d.pool4.iter().filter(|x| !d.bad.contains_key(&x.ip)).count();
-            v6nodes += d.pool6.iter().filter(|x| !d.bad.contains_key(&x.ip)).count();
+            v4nodes += d.pool4.iter().filter(|x| !d.is_bad(x.ip)).count();
+            v6nodes += d.pool6.iter().filter(|x| !d.is_bad(x.ip)).count();
         }
         cs = cross.json();
     }

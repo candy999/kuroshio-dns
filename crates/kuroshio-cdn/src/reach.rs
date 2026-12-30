@@ -202,7 +202,7 @@ fn fam_reach(mut accs: Vec<Acc>) -> FamReach {
     }
 }
 
-/// 依節點池算 `reach`：只算本機確認過的台灣節點（不在 `bad`、是台灣機房、不是種子、沒有 `upPop`）。不發任何探測
+/// 依節點池算 `reach`：只算本機確認過的台灣節點（沒有被標壞、是台灣機房、不是種子、沒有 `upPop`）。不發任何探測
 pub fn compute_reach(pools: &Pools, now: u64) -> Reach {
     let mut r = Reach {
         at: now,
@@ -223,7 +223,7 @@ pub fn compute_reach(pools: &Pools, now: u64) -> Reach {
         }
         for family in [4u8, 6] {
             for x in d.pool(family) {
-                let bad = d.bad.contains_key(&x.ip);
+                let bad = d.is_bad(x.ip);
                 if x.up_pop().is_some() {
                     r.pending += 1;
                     if !bad {
@@ -964,8 +964,9 @@ impl Cdn {
             st.line.wan_changed();
             st.nodes.wan_changed();
             st.watch.clear();
-            st.pools.down.clear();
-            self.any_down.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.sync_down(st);
+            // 舊線路上連不上、機房變了的節點：換了線路可能就好了，排進確認（3.7.2；以前照原本的時間繼續停，最久 8 小時）
+            st.watch.recheck(st.pools.recheckable(now_ms()));
         });
         self.tw_flags.clear_v6_worse();
         info!("WAN 變動：這條線到得了哪些台灣機房等下一輪定時健檢重新量（照原本的排程，不提前、不另外探測）；機房切換的連續計數與暫緩清掉");
@@ -1330,22 +1331,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        cf.bad.insert(
-            "198.51.100.2".parse().unwrap(),
-            pools::Bad {
-                at: 0,
-                reason: "x".into(),
-                quality: false,
-            },
-        );
-        cf.bad.insert(
-            "192.0.2.4".parse().unwrap(),
-            pools::Bad {
-                at: 0,
-                reason: "x".into(),
-                quality: false,
-            },
-        );
+        cf.marks.set("198.51.100.2".parse().unwrap(), crate::marks::why::HEALTH, "x", 0);
+        cf.marks.set("192.0.2.4".parse().unwrap(), crate::marks::why::HEALTH, "x", 0);
         pools.p.insert("cloudflare", cf);
         let r = compute_reach(&pools, 1);
         assert_eq!(r.v4.pops.len(), 1);

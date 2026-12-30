@@ -5,6 +5,7 @@
 
 use crate::cidr::CidrSet;
 use crate::config::CdnConfig;
+use crate::marks::Marks;
 use crate::providers::{self, is_tw_pop};
 use crate::util::{self, de_ip, de_opt_arc, de_opt_bool, de_opt_u32, de_opt_u64, de_u64, now_ms, ser_opt_arc, Extra, Num};
 use crate::v6store::V6Store;
@@ -250,12 +251,11 @@ pub fn node_score(x: &PoolNode) -> f64 {
     x.score.get().unwrap_or_else(|| qscore(x))
 }
 
+/// 整個 /24 暫停（保留最後一段的 CDN）
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bad {
     pub at: u64,
     pub reason: String,
-    /// 品質檢查標記的（品質恢復就解除）
-    pub quality: bool,
 }
 
 /// 同一個位址反覆被驗證標成壞的（3.5.1 K2）：第 n 次暫停 [`STRIKE_BASE_MS`] × 2^(n−1)，最多 [`STRIKE_MAX_MS`]；
@@ -474,10 +474,9 @@ pub struct ProviderPools {
     pub tw48: Arc<CidrSet>,
     /// 最近節點型（Fastly）：每個 POP 的所有 /24（每日工作掃出來）
     pub prefixes: IndexMap<String, Vec<u32>>,
-    pub bad: HashMap<IpAddr, Bad>,
-    pub bad24: HashMap<u32, Bad>,
-    /// 驗證反覆標成壞的位址（3.5.1 K2，暫停時間逐次加倍）。換節點池（`replace()`）時不清，下次再失敗照樣加倍
-    pub strikes: HashMap<IpAddr, Strike>,
+    /// 哪些位址現在不能用、誰標的、標過幾次（3.7.2 合成一份）
+    pub marks: Marks,
+    pub(crate) bad24: HashMap<u32, Bad>,
     /// 驗證時連不上的節點（3.5.1 K2）：節點（保留最後一段的 CDN 是 /24）→ 第一次的時間與連不上的網站（雜湊）
     pub conn_fails: HashMap<IpAddr, ConnFail>,
     /// IPv6 即時發現：每個 /48 上次嘗試時間
@@ -511,21 +510,14 @@ impl ProviderPools {
         None
     }
 
-    /// 記一次（3.5.1 K2）：上一次超過 [`STRIKE_FORGET_MS`] 就從 1 算；有上限（丟掉最舊的）
-    pub fn strike(&mut self, ip: IpAddr, now: u64) -> Strike {
-        self.strikes.retain(|_, s| now.saturating_sub(s.at) <= STRIKE_FORGET_MS);
-        let n = self.strikes.get(&ip).map_or(0, |s| s.n);
-        if n == 0 && self.strikes.len() >= STRIKE_CAP {
-            if let Some(old) = self.strikes.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| *k) {
-                self.strikes.remove(&old);
-            }
-        }
-        let s = Strike {
-            n: n.saturating_add(1),
-            at: now,
-        };
-        self.strikes.insert(ip, s);
-        s
+    pub fn is_bad(&self, ip: IpAddr) -> bool {
+        self.marks.is_bad(ip)
+    }
+
+    /// 忘掉過期的紀錄、維持上限（不在查詢路徑上）
+    pub(crate) fn prune_marks(&mut self, now: u64) {
+        let (p4, p6) = (&self.pool4, &self.pool6);
+        self.marks.prune(|ip| p4.iter().chain(p6).any(|x| x.ip == ip), now);
     }
 
     /// 範圍與分類是不是同一份（比指標）
@@ -693,9 +685,7 @@ pub struct Pools {
     /// 節點池內容換過（`replace()`、`merge_shared()`）：放開狀態鎖時重算 E3 的 `reach`（3.5.0）
     pub reach_dirty: bool,
     /// 正在用、但現在連不上的節點（3.7.0，`watch.rs`）：不給裝置，也不當驗證候選。平常是空的；不存檔
-    pub down: std::collections::HashSet<IpAddr>,
-    /// 因為幾個網站都連不上而暫停的節點 → 那幾個網站（3.7.1）：節點恢復時拿它們確認。只在記憶體裡，最多 [`STRIKE_CAP`] 個
-    paused_by: HashMap<IpAddr, Vec<Box<str>>>,
+    pub(crate) down: std::collections::HashSet<IpAddr>,
 }
 
 /// 節點池暫停一個節點的情形（[`Pools::paused`]）
@@ -714,28 +704,30 @@ pub(crate) struct Paused {
 impl Pools {
     /// 節點池正在暫停這個節點嗎（3.7.1）
     pub(crate) fn paused(&self, ip: IpAddr, now: u64) -> Option<Paused> {
-        let (&provider, d) = self.p.iter().find(|(_, d)| d.bad.contains_key(&ip))?;
-        let left_ms = d.strikes.get(&ip).map_or(0, |s| s.left_ms(now));
-        let sites = self.paused_by.get(&ip).cloned().unwrap_or_default();
+        let (&provider, d) = self.p.iter().find(|(_, d)| d.is_bad(ip))?;
+        let left_ms = d.marks.left_ms(ip, now);
+        let sites = d.marks.sites(ip).to_vec();
         let node = d.pool4.iter().chain(&d.pool6).find(|x| x.ip == ip);
         Some(Paused {
             provider,
             left_ms,
             // 品質檢查標的由品質檢查解除；別的原因標壞、還沒到時間的，不知道要拿什麼確認
-            can_check: !d.bad[&ip].quality && node.is_some() && (left_ms == 0 || !sites.is_empty()),
+            can_check: d.marks.beyond_quality(ip) && node.is_some() && (left_ms == 0 || !sites.is_empty()),
             sites,
             pop: node.map(|x| x.pop_str().to_string()).unwrap_or_default(),
         })
     }
 
+    /// 被驗證暫停、而且有辦法確認能不能提早恢復的節點（換線路之後用，3.7.2）
+    pub(crate) fn recheckable(&self, now: u64) -> Vec<IpAddr> {
+        let all = self.p.values().flat_map(|d| d.marks.verify_marked());
+        all.filter(|ip| self.paused(*ip, now).is_some_and(|p| p.can_check)).collect()
+    }
+
     /// 確認過可以用了：提早結束暫停。次數留著，一天內再壞照樣加倍
     pub(crate) fn unpause(&mut self, provider: &str, ip: IpAddr, now: u64) {
-        self.paused_by.remove(&ip);
         let Some(d) = self.p.get_mut(provider) else { return };
-        d.bad.remove(&ip);
-        if let Some(s) = d.strikes.get_mut(&ip) {
-            s.at = s.at.min(now.saturating_sub(s.hold_ms()));
-        }
+        d.marks.release(ip, now);
         self.dirty = true;
         self.reach_dirty = true;
     }
@@ -755,7 +747,6 @@ impl Pools {
             low_pool: Vec::new(),
             reach_dirty: true,
             down: Default::default(),
-            paused_by: HashMap::new(),
         }
     }
 
@@ -930,15 +921,14 @@ impl Pools {
 
     /// 換掉某家 CDN 的節點池（節點池工作的結果）
     /// 串接拿到的節點池（3.4.3）：上游的節點在前、這台原本的節點接在後面（同一個 IP 只留一個），各家族最多 `max`；
-    /// 這台記的壞節點（`bad`、`bad24`）不清掉，壞節點也不放進來
+    /// 這台記的壞節點（`marks`、`bad24`）不清掉，壞節點也不放進來
     pub fn merge_shared(&mut self, name: &str, mut pool4: Vec<PoolNode>, mut pool6: Vec<PoolNode>, rest: Map<String, Value>, max: usize) {
         let Some(d) = self.p.get(name) else { return };
-        let (bad, old4, old6) = (d.bad.clone(), d.pool4.clone(), d.pool6.clone());
+        let (marks, old4, old6) = (d.marks.clone(), d.pool4.clone(), d.pool6.clone());
         let bad24 = d.bad24.clone();
         let now = now_ms();
         let is_bad = |ip: &IpAddr| {
-            bad.contains_key(ip)
-                || util::prefix24(*ip).is_some_and(|pf| bad24.get(&pf).is_some_and(|b| now.saturating_sub(b.at) <= BAD24_MS))
+            marks.is_bad(*ip) || util::prefix24(*ip).is_some_and(|pf| bad24.get(&pf).is_some_and(|b| now.saturating_sub(b.at) <= BAD24_MS))
         };
         pool4.retain(|x| !is_bad(&x.ip));
         pool6.retain(|x| !is_bad(&x.ip));
@@ -955,8 +945,9 @@ impl Pools {
         }
         self.replace(name, pool4, pool6, rest);
         if let Some(d) = self.p.get_mut(name) {
-            d.bad = bad;
+            d.marks = marks;
             d.bad24 = bad24;
+            d.prune_marks(now);
         }
     }
 
@@ -980,9 +971,8 @@ impl Pools {
         d.has_v6 = true;
         // 反覆標壞、暫停時間還沒到的留著（3.7.2）：掃描只量到業者自己的網站可以連，證明不了對那些網站可以用
         let now = now_ms();
-        let (strikes, p4, p6) = (&d.strikes, &d.pool4, &d.pool6);
-        d.bad
-            .retain(|ip, _| strikes.get(ip).is_some_and(|s| s.held(now)) && p4.iter().chain(p6).any(|x| x.ip == *ip));
+        let (p4, p6) = (&d.pool4, &d.pool6);
+        d.marks.new_pool(|ip| p4.iter().chain(p6).any(|x| x.ip == ip), now);
         d.bad24.clear();
         self.dirty = true;
         self.reach_dirty = true;
@@ -1182,7 +1172,7 @@ impl Pools {
                 return self.pop_view(provider).has_prefix(pf);
             }
         }
-        if d.bad.contains_key(&ip) {
+        if d.is_bad(ip) {
             return false;
         }
         d.pool(if ip.is_ipv6() { 6 } else { 4 }).iter().any(|x| x.ip == ip)
@@ -1239,7 +1229,7 @@ impl Pools {
         let Some(d) = self.p.get(provider) else { return vec![] };
         let mut best: IndexMap<String, (f64, bool)> = IndexMap::new();
         for x in &d.pool4 {
-            if d.bad.contains_key(&x.ip) {
+            if d.is_bad(x.ip) {
                 continue;
             }
             let pop = pop3(x.pop_str());
@@ -1273,7 +1263,7 @@ impl Pools {
         let d = self.p.get(provider)?;
         d.pool4
             .iter()
-            .filter(|x| pop3_is(x.pop_str(), pop) && !d.bad.contains_key(&x.ip))
+            .filter(|x| pop3_is(x.pop_str(), pop) && !d.is_bad(x.ip))
             .map(node_score)
             .reduce(f64::min)
     }
@@ -1285,7 +1275,7 @@ impl Pools {
         let from_pool = d
             .pool4
             .iter()
-            .filter(|x| pop3_is(x.pop_str(), pop) && !d.bad.contains_key(&x.ip))
+            .filter(|x| pop3_is(x.pop_str(), pop) && !d.is_bad(x.ip))
             .filter_map(|x| util::prefix24(x.ip));
         for pf in from_pool.chain(d.prefixes.get(pop).into_iter().flatten().copied()) {
             if !out.contains(&pf) {
@@ -1321,7 +1311,7 @@ impl Pools {
         let pop = self.pop_of_ip(provider, ip)?;
         d.pool4
             .iter()
-            .find(|p| pop3_is(p.pop_str(), &pop) && !d.bad.contains_key(&p.ip) && p.ms.truthy())
+            .find(|p| pop3_is(p.pop_str(), &pop) && !d.is_bad(p.ip) && p.ms.truthy())
             .and_then(|x| x.ms.get())
     }
 
@@ -1405,7 +1395,7 @@ impl Pools {
     /// 目前最佳 POP（節點池第一個可用節點的 POP）
     pub fn best_pop(&self, provider: &str) -> Option<String> {
         let d = self.p.get(provider)?;
-        d.pool4.iter().find(|x| !d.bad.contains_key(&x.ip)).map(|x| pop3(x.pop_str()))
+        d.pool4.iter().find(|x| !d.is_bad(x.ip)).map(|x| pop3(x.pop_str()))
     }
 
     /// 判斷 IP 屬於哪個 CDN 及其分類
@@ -1476,7 +1466,7 @@ impl Pools {
         let d = self.p.get(provider)?;
         d.pool(family)
             .iter()
-            .find(|p| !d.bad.contains_key(&p.ip) && p.ms.truthy())
+            .find(|p| !d.is_bad(p.ip) && p.ms.truthy())
             .and_then(|x| x.ms.get())
     }
 
@@ -1510,7 +1500,7 @@ impl Pools {
         let list: Vec<IpAddr> = d
             .pool(family)
             .iter()
-            .filter(|x| !d.bad.contains_key(&x.ip) && !self.is_down(x.ip))
+            .filter(|x| !d.is_bad(x.ip) && !self.is_down(x.ip))
             .map(|x| x.ip)
             .collect();
         let open: Vec<IpAddr> = list.iter().copied().filter(|ip| !self.is_restricted(provider, *ip)).collect();
@@ -1522,7 +1512,7 @@ impl Pools {
     pub fn pool_size(&self, provider: &str, family: u8) -> usize {
         self.p
             .get(provider)
-            .map(|d| d.pool(family).iter().filter(|x| !d.bad.contains_key(&x.ip)).count())
+            .map(|d| d.pool(family).iter().filter(|x| !d.is_bad(x.ip)).count())
             .unwrap_or(0)
     }
 
@@ -1542,7 +1532,6 @@ impl Pools {
                             Bad {
                                 at: now,
                                 reason: reason.to_string(),
-                                quality: false,
                             },
                         );
                         warn!("{provider} 網段 {}.0/24 暫停使用：{reason}", util::prefix24_str(pf));
@@ -1552,16 +1541,8 @@ impl Pools {
                 }
             }
         }
-        self.paused_by.remove(&ip);
-        let s = d.strike(ip, now);
-        d.bad.insert(
-            ip,
-            Bad {
-                at: now,
-                reason: reason.to_string(),
-                quality: false,
-            },
-        );
+        let s = d.marks.fail(ip, reason, now);
+        d.prune_marks(now);
         if s.n > 1 {
             warn!(
                 "{provider} 節點 {ip} 暫停使用（24 小時內第 {} 次，{} 分鐘內健檢通過也不恢復）：{reason}",
@@ -1614,12 +1595,8 @@ impl Pools {
         );
         // 保留最後一段的 CDN 整個網段一起算，不提早恢復
         if !octet {
-            if self.paused_by.len() >= STRIKE_CAP {
-                let p = &self.p;
-                self.paused_by.retain(|ip, _| p.values().any(|d| d.bad.contains_key(ip)));
-            }
-            if self.paused_by.len() < STRIKE_CAP {
-                self.paused_by.insert(ip, c.sites);
+            if let Some(d) = self.p.get_mut(provider) {
+                d.marks.set_sites(ip, c.sites);
             }
         }
         true
@@ -1655,11 +1632,12 @@ impl Pools {
                 pool.iter()
                     .map(|x| {
                         let mut v = serde_json::to_value(x).unwrap_or_default();
-                        if let (Some(b), Some(m)) = (d.bad.get(&x.ip), v.as_object_mut()) {
-                            m.insert("bad".into(), json!(b.reason));
+                        if let (Some(why), Some(m)) = (d.marks.reason(x.ip), v.as_object_mut()) {
+                            m.insert("bad".into(), json!(why));
                             // 24 小時內被驗證標壞的次數（3.5.1 K2）
-                            if let Some(s) = d.strikes.get(&x.ip) {
-                                m.insert("strikes".into(), json!(s.n));
+                            let n = d.marks.strike(x.ip).n;
+                            if n > 0 {
+                                m.insert("strikes".into(), json!(n));
                             }
                         }
                         v
@@ -1700,7 +1678,7 @@ pub const SPREAD_ABS_MS: f64 = 5.0;
 
 /// 同機房內的網段分散（3.5.0 E6）：健檢排序之後呼叫，讓回給裝置的前 `n` 個可用節點盡量來自不同的 /24（IPv6 /48）。
 ///
-/// - 只看可用的節點（`skip` 回 false 的：不在 `bad`、沒被 E5 暫緩），只調整前 `n` 個可用位置
+/// - 只看可用的節點（`skip` 回 false 的：沒有被標壞、沒被 E5 暫緩），只調整前 `n` 個可用位置
 /// - 由前往後：第 i 個位置跟前面已經放的同網段，就從後面找第一個「不同網段、不是 B1 判慢的、
 ///   延遲不超過這個位置原本節點的 [`SPREAD_RATIO`] 倍＋[`SPREAD_ABS_MS`] 毫秒」的節點換上來；找不到就不換
 /// - 其餘節點的相對順序不變；不新增、不移除節點，不發任何探測
