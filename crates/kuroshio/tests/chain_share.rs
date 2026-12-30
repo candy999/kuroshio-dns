@@ -348,6 +348,37 @@ async fn down(chain: bool, addr: SocketAddr) -> Down {
     Down { client, _dir: dir }
 }
 
+/// 3.7.2：這一輪結束時放掉快照寫入器；兩輪之間的變動不會不見，接上下一輪的寫入器時補存一次，沒有變動就不多寫
+#[tokio::test]
+async fn changes_between_generations_are_saved_later() {
+    let (_up, _d, s, _sink) = pair(src_basic()).await;
+    let recorder = || {
+        let v: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
+        let (v2, alive) = (v.clone(), Arc::downgrade(&v));
+        let f: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |b| v2.lock().unwrap().push(b));
+        (v, alive, f)
+    };
+    let (first, alive, f) = recorder();
+    s.set_persist(f);
+    let n = first.lock().unwrap().len();
+    s.detach();
+    s.note_own_run("dns-benchmark");
+    assert_eq!(first.lock().unwrap().len(), n, "結束之後不再寫進上一輪");
+    drop(first);
+    assert!(alive.upgrade().is_none(), "上一輪的寫入器放掉了");
+
+    let (second, _, f) = recorder();
+    s.set_persist(f);
+    let got = second.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "接上時補存一次");
+    let v: Value = serde_json::from_slice(&got[0]).unwrap();
+    assert!(v["own"]["dns-benchmark"].is_u64(), "{v}");
+    s.detach();
+    let (third, _, f) = recorder();
+    s.set_persist(f);
+    assert!(third.lock().unwrap().is_empty(), "沒有變動就不寫");
+}
+
 /// 兩邊都開、上游有評測結果與節點池
 async fn pair(src: Arc<FakeSource>) -> (Arc<Up>, Down, Arc<Syncer>, Arc<FakeSink>) {
     let (up, addr) = upstream(true, src, true).await;

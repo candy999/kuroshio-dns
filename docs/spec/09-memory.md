@@ -458,11 +458,14 @@ D3 的自動保留量約 25.6 MB（`kuroshio sysinfo` 的 `reserve`）。「不�
   （這一輪已經結束時公開頁的 API 回 503「重新載入中」）。
 - **共用結果同步抓著上一輪的 CDN 資料庫**：行程層級的 `chain::share::Syncer` 的匯入端抓著這一輪的 CDN 資料庫與上游管理，
   要等下一輪換上新的才放掉，新舊兩份 CDN 資料庫會同時在記憶體裡。現在這一輪結束時（寫完快照時）就換成不匯入的匯入端
-  （`Syncer::detach_sink`；兩輪之間收到的共用結果不匯入，下一次同步再拿）。
+  （`Syncer::detach`；兩輪之間收到的共用結果不匯入，下一次同步再拿）。
+  3.7.2 起連快照寫入器一起放掉：以前 `Syncer` 的存檔函式抓著上一輪的寫入器，結束時快照沒寫完（時限 10 秒）的話，
+  還登記著的 CDN 分片（要寫時才序列化）會把上一輪的 `Cdn` 也留到下一輪啟動。兩輪之間的變動記著，接上新的寫入器時補存一次。
 - **存取控制與台灣 IP 清單的工作互相抓著**：`Access::update_status` 抓著 `TwIpJob`，工作的 `current`／`install` 又抓著 `Access`，
   每一輪的存取控制（台灣 IP 規則）都放不掉。現在工作只留 `Access` 的弱參照（這一輪已經結束時 `install` 回錯誤，下一輪重新產生）。
 - 測試 `tests/reload.rs` 的 `ended_generation_is_dropped`：照正式執行的方式跑一輪（自己的 runtime、啟動、`shutdown`、關掉 runtime），
-  之後 `AppState`、`Resolver`、`FilterService`、CDN 資料庫、`Access` 的弱參照都要拿不到（修正前全部都還在）。
+  之後 `AppState`、`Resolver`、`FilterService`、CDN 資料庫、`Access`、快照寫入器的弱參照都要拿不到（修正前全部都還在）。
+  `unwritten_snapshots_do_not_keep_generation`：快照沒寫完時也一樣（3.7.2）。
 
 **過濾清單沒變就不重建**（`FilterService::hand_over_lists`／`adopt_lists`）：
 

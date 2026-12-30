@@ -2152,9 +2152,9 @@ fn flush_state(state: &AppState, budget: std::time::Duration) {
         Ok((n, bytes)) => info!("關機前寫出 {n} 份快照，{} KB，{ms} ms（{split}）", bytes.div_ceil(1024)),
         Err(e) => warn!("關機前寫出快照有失敗的：{e}（{ms} ms：{split}）"),
     }
-    // 行程層級的共用結果同步抓著這一輪的 CDN 資料庫：這一輪結束就放掉，不留到下一輪換上新的（3.5.1 測試版 D3）
+    // 行程層級的共用結果同步抓著這一輪的 CDN 資料庫與快照寫入器：這一輪結束就放掉，不留到下一輪換上新的（3.5.1 測試版 D3）
     if let Some(s) = crate::chain::syncer() {
-        s.detach_sink();
+        s.detach();
     }
 }
 

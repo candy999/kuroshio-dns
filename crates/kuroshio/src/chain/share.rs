@@ -691,6 +691,8 @@ pub struct Syncer {
     persist: Mutex<Option<PersistFn>>,
     on_stale: Mutex<Option<StaleFn>>,
     last_saved: Mutex<Vec<u8>>,
+    /// 沒有寫入器的期間（兩輪之間、剛建立時）有變動：接上下一個寫入器時補存（3.7.2）
+    unsaved: AtomicBool,
     timing: Mutex<ShareTiming>,
     wake: Notify,
     run: tokio::sync::Mutex<()>,
@@ -728,6 +730,7 @@ impl Syncer {
             persist: Mutex::new(None),
             on_stale: Mutex::new(None),
             last_saved: Mutex::new(saved.map(<[u8]>::to_vec).unwrap_or_default()),
+            unsaved: AtomicBool::new(false),
             timing: Mutex::new(ShareTiming::from_env()),
             wake: Notify::new(),
             run: tokio::sync::Mutex::new(()),
@@ -751,16 +754,24 @@ impl Syncer {
         *self.sink.write().unwrap() = sink;
     }
 
-    /// 這一輪結束（重新載入、程式結束）：放掉這一輪的匯入端（它抓著 CDN 資料庫與上游管理）。
+    /// 這一輪結束（重新載入、程式結束）：放掉這一輪的匯入端（它抓著 CDN 資料庫與上游管理）與快照寫入器
+    /// （沒寫完的 CDN 分片還登記在裡面，一樣抓著 CDN 資料庫；3.7.2）。
     /// 以前要等下一輪的 [`set_sink`](Self::set_sink) 才換掉：重新載入時舊的 CDN 資料庫跟新的一起留在記憶體裡（3.5.1 測試版 D3）。
     /// 兩輪之間收到的共用結果不匯入（下一次同步再拿）
-    pub fn detach_sink(&self) {
+    pub fn detach(&self) {
         *self.sink.write().unwrap() = Arc::new(Detached);
+        // 放開鎖之後才釋放（可能是最後一個參照）
+        let old = self.persist.lock().unwrap().take();
+        drop(old);
     }
 
     /// `chain-share.json` 的寫入（快照寫入器的 stage）
     pub fn set_persist(&self, f: PersistFn) {
-        *self.persist.lock().unwrap() = Some(f);
+        let old = self.persist.lock().unwrap().replace(f);
+        drop(old);
+        if self.unsaved.swap(false, Ordering::SeqCst) {
+            self.save();
+        }
     }
 
     /// 串接解除、手上的評測結果超過 48 小時：請排程器補跑評測
@@ -899,8 +910,17 @@ impl Syncer {
         saved_json(&st.kinds, &st.own, st.own_since)
     }
 
-    /// 內容有變才交給快照寫入器
+    /// 內容有變才交給快照寫入器；現在沒有寫入器就記著，接上時再存
     fn save(&self) {
+        let f = {
+            let p = self.persist.lock().unwrap();
+            let Some(f) = p.as_ref() else {
+                // 拿著鎖記：`set_persist` 換上之後才看這個旗標，不會漏掉
+                self.unsaved.store(true, Ordering::SeqCst);
+                return;
+            };
+            f.clone()
+        };
         let b = self.snapshot();
         {
             let mut last = self.last_saved.lock().unwrap();
@@ -909,10 +929,7 @@ impl Syncer {
             }
             *last = b.clone();
         }
-        let f = self.persist.lock().unwrap().clone();
-        if let Some(f) = f {
-            f(b);
-        }
+        f(b);
     }
 
     /// `/api/status` 的 `chain.shared`（沒啟用或沒串接是 null）

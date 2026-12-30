@@ -18,7 +18,7 @@
 //!
 //! - 監聽 socket：`listenbank`（每一輪拿複製品，`begin`／`sweep`；確認點是全部監聽建立之後）
 //! - 記憶體的壓力訊號、可不可以長大、好友資料上限：`memgov::begin_round`
-//! - 串接的下游狀態與共用結果同步：`chain`（每一輪 `set_sink`，結束時 `detach_sink`）
+//! - 串接的下游狀態與共用結果同步：`chain`（每一輪 `set_sink`，結束時 `detach`）
 //! - 檢查結果：`observe::reset_findings`；路徑檢查：`pathcheck::spawn` 每輪重新設定
 //! - 重新載入的紀錄 `integration::note_reload`、從未成功的自動上游 `upstreams`：刻意留著
 

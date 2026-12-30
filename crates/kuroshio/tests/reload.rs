@@ -93,9 +93,22 @@ struct Gen {
     filter: Option<Weak<kuroshio::filtering::FilterService>>,
     cdn: Option<Weak<kuroshio_cdn::Cdn>>,
     access: Option<Weak<kuroshio::ipfilter::Access>>,
+    /// 快照寫入器：還沒寫出去的 CDN 分片抓著 `Cdn`，它沒放掉、`Cdn` 就可能也放不掉（3.7.2）
+    persister: Weak<std::sync::Mutex<kuroshio::persist::Persister>>,
 }
 
 impl Gen {
+    fn of(s: &kuroshio::app::Started) -> Gen {
+        Gen {
+            state: Arc::downgrade(&s.state),
+            resolver: Arc::downgrade(&s.resolver),
+            filter: s.state.filter.as_ref().map(Arc::downgrade),
+            cdn: s.resolver.cdn.read().unwrap().as_ref().map(Arc::downgrade),
+            access: s.resolver.access.get().map(Arc::downgrade),
+            persister: Arc::downgrade(&s.persister),
+        }
+    }
+
     /// 還被誰抓著（空的 = 全部放掉了）
     fn alive(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
@@ -114,6 +127,9 @@ impl Gen {
         if self.access.as_ref().is_some_and(|w| w.upgrade().is_some()) {
             v.push("Access");
         }
+        if self.persister.upgrade().is_some() {
+            v.push("Persister");
+        }
         v
     }
 }
@@ -129,13 +145,7 @@ fn generation(cfg: &Value) -> Gen {
         let s = kuroshio::app::start(cfg).await.unwrap();
         // 讓背景工作（過濾清單載入、CDN、維護）都跑起來
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let g = Gen {
-            state: Arc::downgrade(&s.state),
-            resolver: Arc::downgrade(&s.resolver),
-            filter: s.state.filter.as_ref().map(Arc::downgrade),
-            cdn: s.resolver.cdn.read().unwrap().as_ref().map(Arc::downgrade),
-            access: s.resolver.access.get().map(Arc::downgrade),
-        };
+        let g = Gen::of(&s);
         assert!(s.resolver.site.get().is_some(), "公開頁開著（循環參照要有機會出現）");
         s.shutdown();
         g
@@ -175,6 +185,33 @@ fn ended_generation_is_dropped() {
     // 第二輪（重新載入）：上一輪交出的快取、工作、上游狀態接手之後，第二輪結束一樣全部放掉
     let second = generation(&cfg);
     assert_eq!(settle(&second), Vec::<&str>::new(), "第二輪結束後還被抓著");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 3.7.2：結束時快照來不及寫完（CI 的 Windows 第一輪要寫兩百多個檔），沒寫的 CDN 分片還登記在快照寫入器裡、
+/// 抓著 `Cdn`。以前行程層級的串接同步抓著上一輪的寫入器，要到下一輪啟動才換掉，整份 CDN 資料庫跟著留住
+#[test]
+fn unwritten_snapshots_do_not_keep_generation() {
+    let _g = serial();
+    let dir = tmp("unwritten");
+    let cfg = config(&dir, json!({}));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let g = rt.block_on(async {
+        let s = kuroshio::app::start(&cfg).await.unwrap();
+        let g = Gen::of(&s);
+        s.shutdown_within(Duration::ZERO);
+        assert!(
+            s.persister.lock().unwrap().is_pending(&kuroshio_cdn::db::shard_file(256, 0)),
+            "要有沒寫完的 CDN 分片，這個測試才有意義"
+        );
+        g
+    });
+    rt.shutdown_timeout(Duration::from_secs(3));
+    assert_eq!(settle(&g), Vec::<&str>::new(), "沒寫完的快照不能留住這一輪");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -895,13 +932,7 @@ fn generation_with_traffic(cfg: &Value, port: u16) -> (GenMore, Vec<std::net::Tc
         let dot = s.encrypted.dot.expect("DoT 有啟動");
         assert!(s.resolver.site.get().is_some(), "公開頁開著");
         let g = GenMore {
-            gen: Gen {
-                state: Arc::downgrade(&s.state),
-                resolver: Arc::downgrade(&s.resolver),
-                filter: s.state.filter.as_ref().map(Arc::downgrade),
-                cdn: s.resolver.cdn.read().unwrap().as_ref().map(Arc::downgrade),
-                access: s.resolver.access.get().map(Arc::downgrade),
-            },
+            gen: Gen::of(&s),
             server: Arc::downgrade(&s.server),
             memgov: s.state.memgov.as_ref().map(Arc::downgrade),
         };
