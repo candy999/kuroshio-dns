@@ -5,6 +5,7 @@
 
 use crate::cidr::CidrSet;
 use crate::config::CdnConfig;
+use crate::intake::{read_range_sets, RangeSets};
 use crate::marks::Marks;
 use crate::providers::{self, is_tw_pop};
 use crate::util::{self, de_ip, de_opt_arc, de_opt_bool, de_opt_u32, de_opt_u64, de_u64, now_ms, ser_opt_arc, Extra, Num};
@@ -759,19 +760,13 @@ impl Pools {
         for name in cfg.enabled_alias() {
             let prov = providers::get(name).unwrap();
             let pc = cfg.provider(name).unwrap();
-            let set = |rel: &str, extra: &[&str]| {
-                let mut s = CidrSet::new();
-                if let Some(t) = read(rel) {
-                    s.add_text(&t);
-                }
-                s.add_many(extra.iter().copied());
-                Arc::new(s.done())
-            };
-            let range4 = set(&format!("ranges/{name}-ipv4.txt"), prov.extra_v4);
-            let range6 = set(&format!("ranges/{name}-ipv6.txt"), prov.extra_v6);
-            let tw = set(&format!("scan/{name}-ipv4-TW.txt"), &[]);
-            let global = set(&format!("scan/{name}-ipv4-Global.txt"), &[]);
-            let dead = set(&format!("scan/{name}-ipv4-Dead.txt"), &[]);
+            let RangeSets {
+                range4,
+                range6,
+                tw,
+                global,
+                dead,
+            } = read_range_sets(read, prov);
             let saved = file.providers.shift_remove(name).unwrap_or_default();
             let (has_v4, has_v6) = (saved.v4.is_some(), saved.v6.is_some());
             let mut pool4 = saved.v4.unwrap_or_default();
@@ -862,20 +857,9 @@ impl Pools {
     /// 重新讀範圍與掃描檔（每週工作完成後），節點池與狀態不變
     pub fn reload_ranges(&mut self, read: RangeReader) {
         for (name, d) in self.p.iter_mut() {
-            let prov = providers::get(name).unwrap();
-            let set = |rel: &str, extra: &[&str]| {
-                let mut s = CidrSet::new();
-                if let Some(t) = read(rel) {
-                    s.add_text(&t);
-                }
-                s.add_many(extra.iter().copied());
-                Arc::new(s.done())
-            };
-            d.range4 = set(&format!("ranges/{name}-ipv4.txt"), prov.extra_v4);
-            d.range6 = set(&format!("ranges/{name}-ipv6.txt"), prov.extra_v6);
-            d.tw = set(&format!("scan/{name}-ipv4-TW.txt"), &[]);
-            d.global = set(&format!("scan/{name}-ipv4-Global.txt"), &[]);
-            d.dead = set(&format!("scan/{name}-ipv4-Dead.txt"), &[]);
+            let s = read_range_sets(read, providers::get(name).unwrap());
+            (d.range4, d.range6) = (s.range4, s.range6);
+            (d.tw, d.global, d.dead) = (s.tw, s.global, s.dead);
         }
     }
 

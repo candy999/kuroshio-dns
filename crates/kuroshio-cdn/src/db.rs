@@ -3066,6 +3066,12 @@ impl Db {
         }
     }
 
+    pub(crate) fn is_harvested(&self, provider: &str, ip: IpAddr) -> bool {
+        self.harvest
+            .get(provider)
+            .is_some_and(|h| if ip.is_ipv6() { &h.v6 } else { &h.v4 }.contains_key(&ip))
+    }
+
     /// 別人給的候選節點（好友同步、分享檔）：還有空位才放，不擠掉自己流量收集到的。回傳有沒有新增
     pub fn add_harvest_candidate(&mut self, provider: &str, ip: IpAddr) -> bool {
         let h = self.harvest.entry(provider.to_string()).or_default();

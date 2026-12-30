@@ -496,6 +496,10 @@ pub trait ShareSink: Send + Sync {
     fn pressure_ok(&self) -> bool;
 }
 
+fn pressure_normal() -> bool {
+    crate::app::pressure() == crate::sysinfo::Pressure::Normal
+}
+
 /// 兩輪之間（重新載入中）的匯入端：什麼都不匯入，記憶體壓力當成大（同步延後）
 struct Detached;
 
@@ -1396,7 +1400,7 @@ impl ShareSource for Live {
     }
 
     fn pressure_ok(&self) -> bool {
-        crate::app::pressure() == crate::sysinfo::Pressure::Normal
+        pressure_normal()
     }
 }
 
@@ -1474,7 +1478,7 @@ impl ShareSink for Live {
     }
 
     fn pressure_ok(&self) -> bool {
-        crate::app::pressure() == crate::sysinfo::Pressure::Normal
+        pressure_normal()
     }
 }
 

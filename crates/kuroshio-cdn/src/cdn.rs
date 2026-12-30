@@ -57,7 +57,24 @@ impl Paths {
 }
 
 /// 好友同步一次最多放進候選名單幾個節點（每家 CDN、每個家族；同分享檔）
-pub const FRIEND_MAX_NODES: usize = 500;
+pub const FRIEND_MAX_NODES: usize = crate::intake::CANDIDATE_BATCH_MAX;
+
+/// 候選名單：執行中的節點池與網域資料庫
+struct LiveCandidates<'a>(&'a mut State);
+
+impl crate::intake::CandidateStore for LiveCandidates<'_> {
+    fn in_ranges(&mut self, p: &str, ip: IpAddr) -> bool {
+        self.0.pools.in_ranges(p, ip)
+    }
+    fn known(&self, p: &str, ip: IpAddr) -> bool {
+        let fam = if ip.is_ipv6() { 6 } else { 4 };
+        let in_pool = self.0.pools.p.get(p).is_some_and(|d| d.pool(fam).iter().any(|x| x.ip == ip));
+        in_pool || self.0.db.is_harvested(p, ip)
+    }
+    fn add(&mut self, p: &str, ip: IpAddr) -> bool {
+        self.0.db.add_harvest_candidate(p, ip)
+    }
+}
 
 /// 社群提示：好友驗證過的 IP
 #[derive(Debug, Clone, PartialEq)]
@@ -911,7 +928,7 @@ impl Cdn {
         *self.on_low_pool.write().unwrap() = Some(Arc::new(f));
     }
 
-    /// 好友給的台灣節點（社群同步）：只當候選，跟分享檔的節點一樣處理——
+    /// 好友給的台灣節點（社群同步）：只當候選，跟分享檔的節點同一段程式（[`crate::intake`]）——
     /// 落在那家 CDN 官方範圍內、我的節點池還沒有的，放進節點池工作的候選名單（`cdn/harvest.json`），
     /// 每家、每個家族一次最多 [`FRIEND_MAX_NODES`] 個，候選名單滿了就不放（不擠掉自己收集的）。
     /// 不會直接寫進節點池：每日節點池工作在本機量測、確認是台灣節點後才會使用。回傳新增幾個
@@ -921,34 +938,7 @@ impl Cdn {
 
     /// 同 [`Cdn::add_friend_nodes`]，每家、每個家族一次最多 `cap` 個（呼叫端保證不超過 [`FRIEND_MAX_NODES`]）
     pub(crate) fn add_friend_nodes_upto<'a>(&self, nodes: impl IntoIterator<Item = (&'a str, IpAddr)>, cap: usize) -> usize {
-        let mut added = 0;
-        let mut taken: HashMap<(String, bool), usize> = HashMap::new();
-        self.with_state(|st| {
-            for (p, ip) in nodes {
-                let ip = crate::pools::unmap(ip);
-                if !st.pools.in_ranges(p, ip) {
-                    continue;
-                }
-                let v6 = ip.is_ipv6();
-                let in_pool = st
-                    .pools
-                    .p
-                    .get(p)
-                    .is_some_and(|d| d.pool(if v6 { 6 } else { 4 }).iter().any(|x| x.ip == ip));
-                if in_pool {
-                    continue;
-                }
-                let n = taken.entry((p.to_string(), v6)).or_default();
-                if *n >= cap {
-                    continue;
-                }
-                if st.db.add_harvest_candidate(p, ip) {
-                    *n += 1;
-                    added += 1;
-                }
-            }
-        });
-        added
+        self.with_state(|st| crate::intake::admit_candidates(&mut LiveCandidates(st), nodes, cap).added)
     }
 
     pub fn set_hints(&self, h: Option<Arc<dyn Hints>>) {

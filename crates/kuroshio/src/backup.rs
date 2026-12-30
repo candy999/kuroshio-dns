@@ -28,6 +28,7 @@ use kuroshio_config::get;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -1024,8 +1025,6 @@ fn merge_custom(local: Option<String>, incoming: &str, now: u64, it: &mut Item) 
 
 /// 分享檔一次最多帶進幾個新網域（匯出時依查詢次數排序，前面的是常用的）
 const SHARE_MAX_DOMAINS: usize = 5000;
-/// 分享檔每家 CDN、每個家族最多帶進幾個候選節點
-const SHARE_MAX_NODES: usize = 500;
 
 /// 正常的網域名稱（小寫、長度、字元）
 fn host_ok(n: &str) -> bool {
@@ -1099,75 +1098,86 @@ fn merge_share_domains(local: Option<Value>, incoming: &Value, now: u64, it: &mu
     base
 }
 
-/// 這家 CDN 的官方 IP 範圍（狀態目錄每週更新的優先，沒有就用程式附帶的；再加上內建的）
-fn official_ranges(loc: &Locations, provider: &str) -> Option<kuroshio_cdn::cidr::CidrSet> {
-    let prov = kuroshio_cdn::providers::get(provider).filter(|p| p.alias)?;
-    let paths = kuroshio_cdn::Paths::new(loc.state.clone(), &loc.data);
-    let mut s = kuroshio_cdn::cidr::CidrSet::new();
-    for fam in ["ipv4", "ipv6"] {
-        if let Some(t) = paths.read_cdn_text(&format!("ranges/{provider}-{fam}.txt")) {
-            s.add_text(&t);
+/// 候選名單：狀態檔（CDN 還沒啟動）。節點池與候選名單照磁碟上的格式讀寫
+struct FileCandidates<'a> {
+    loc: &'a Locations,
+    now: u64,
+    harvest: Value,
+    pools: Option<Value>,
+    /// 用到的業者才讀範圍（狀態目錄每週更新的優先，沒有就用程式附帶的；不認識的業者是 None）
+    ranges: HashMap<String, Option<kuroshio_cdn::intake::RangeSets>>,
+}
+
+fn fam_of(ip: IpAddr) -> &'static str {
+    if ip.is_ipv6() {
+        "v6"
+    } else {
+        "v4"
+    }
+}
+
+impl kuroshio_cdn::intake::CandidateStore for FileCandidates<'_> {
+    fn in_ranges(&mut self, p: &str, ip: IpAddr) -> bool {
+        let loc = self.loc;
+        self.ranges
+            .entry(p.to_string())
+            .or_insert_with(|| {
+                let prov = kuroshio_cdn::providers::get(p).filter(|p| p.alias)?;
+                let paths = kuroshio_cdn::Paths::new(loc.state.clone(), &loc.data);
+                Some(kuroshio_cdn::intake::read_range_sets(&|rel| paths.read_cdn_text(rel), prov))
+            })
+            .as_ref()
+            .is_some_and(|s| s.contains(ip))
+    }
+
+    fn known(&self, p: &str, ip: IpAddr) -> bool {
+        let (fam, key) = (fam_of(ip), ip.to_string());
+        let in_pool = self
+            .pools
+            .as_ref()
+            .and_then(|v| v.get("providers")?.get(p)?.get(fam)?.as_array())
+            .is_some_and(|a| a.iter().any(|n| n.get("ip").and_then(Value::as_str) == Some(&key)));
+        in_pool || self.harvest.get(p).and_then(|h| h.get(fam)?.get(&key)).is_some()
+    }
+
+    fn add(&mut self, p: &str, ip: IpAddr) -> bool {
+        let m = self
+            .harvest
+            .as_object_mut()
+            .and_then(|h| h.entry(p).or_insert_with(|| json!({})).as_object_mut())
+            .and_then(|h| h.entry(fam_of(ip)).or_insert_with(|| json!({})).as_object_mut());
+        match m {
+            Some(m) if m.len() < kuroshio_cdn::db::HARVEST_MAX => {
+                m.insert(ip.to_string(), json!(self.now));
+                true
+            }
+            _ => false,
         }
     }
-    s.add_many(prov.extra_v4.iter().copied());
-    s.add_many(prov.extra_v6.iter().copied());
-    let s = s.done();
-    (!s.is_empty()).then_some(s)
 }
 
 /// 分享檔的節點（節點池或永久 IPv6）：在官方範圍內的放進候選名單 `cdn/harvest.json`，其他丟掉。
 /// `nodes` 是（業者，IP 字串）；回傳要寫回的 harvest 內容（沒有新增時 None）
 fn merge_share_nodes(loc: &Locations, nodes: Vec<(String, String)>, now: u64, it: &mut Item) -> Option<Value> {
-    let hp = loc.state.join(HARVEST);
-    let mut harvest = read_json(&hp).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    // 本機節點池已經有的不必再當候選
-    let pools = read_json(&loc.state.join(POOLS));
-    let in_pool = |p: &str, fam: &str, ip: &str| {
-        pools
-            .as_ref()
-            .and_then(|v| v.get("providers")?.get(p)?.get(fam)?.as_array())
-            .is_some_and(|a| a.iter().any(|n| n.get("ip").and_then(Value::as_str) == Some(ip)))
+    let mut store = FileCandidates {
+        loc,
+        now,
+        harvest: read_json(&loc.state.join(HARVEST))
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({})),
+        pools: read_json(&loc.state.join(POOLS)),
+        ranges: HashMap::new(),
     };
-    let mut ranges: HashMap<String, Option<kuroshio_cdn::cidr::CidrSet>> = HashMap::new();
-    let mut taken: HashMap<(String, &'static str), usize> = HashMap::new();
-    for (p, raw) in nodes {
-        let set = ranges.entry(p.clone()).or_insert_with(|| official_ranges(loc, &p));
-        let ip = raw.parse::<std::net::IpAddr>().ok();
-        let Some(ip) = ip.filter(|ip| set.as_ref().is_some_and(|s| s.contains(*ip))) else {
-            it.skipped += 1;
-            continue;
-        };
-        let fam = if ip.is_ipv6() { "v6" } else { "v4" };
-        let key = ip.to_string();
-        if in_pool(&p, fam, &key) {
-            it.kept += 1;
-            continue;
-        }
-        let n = taken.entry((p.clone(), fam)).or_default();
-        let Some(m) = harvest
-            .as_object_mut()
-            .map(|h| h.entry(p.clone()).or_insert_with(|| json!({})))
-            .and_then(Value::as_object_mut)
-            .map(|h| h.entry(fam).or_insert_with(|| json!({})))
-            .and_then(Value::as_object_mut)
-        else {
-            it.skipped += 1;
-            continue;
-        };
-        if m.contains_key(&key) {
-            it.kept += 1;
-        } else if *n >= SHARE_MAX_NODES || m.len() >= kuroshio_cdn::db::HARVEST_MAX {
-            it.skipped += 1;
-        } else {
-            m.insert(key, json!(now));
-            *n += 1;
-            it.added += 1;
-        }
-    }
+    let good: Vec<(&str, IpAddr)> = nodes.iter().filter_map(|(p, raw)| Some((p.as_str(), raw.parse().ok()?))).collect();
+    let bad = nodes.len() - good.len();
+    let r = kuroshio_cdn::intake::admit_candidates(&mut store, good, kuroshio_cdn::intake::CANDIDATE_BATCH_MAX);
+    it.added += r.added as u64;
+    it.kept += r.known as u64;
+    it.skipped += (bad + r.out_of_range + r.over) as u64;
     if it.skipped > 0 || it.added > 0 {
         it.note = Some("分享檔的節點只當候選（限官方範圍內），每日節點池工作在本機測過才會使用".into());
     }
-    (it.added > 0).then_some(harvest)
+    (it.added > 0).then_some(store.harvest)
 }
 
 /// 分享檔裡的節點（業者，IP）
@@ -1928,6 +1938,32 @@ mod tests {
     }
 
     /// 分享檔是別人給的：裡面的驗證結果、節點、上游、黑名單都不能不經本機驗證就生效
+    /// 3.7.2：分享檔的節點跟好友給的同一段程式：掃描分類裡的也算在範圍內、IPv4-mapped 轉成 IPv4、每家每家族一批 500
+    #[test]
+    fn share_nodes_follow_friend_rules() {
+        let dst = tmp("sharenodes");
+        let loc = Locations::in_dir(&dst);
+        for d in ["ranges", "scan"] {
+            std::fs::create_dir_all(dst.join("cdn").join(d)).unwrap();
+        }
+        std::fs::write(dst.join("cdn/ranges/cloudflare-ipv4.txt"), "104.16.0.0/13\n").unwrap();
+        std::fs::write(dst.join("cdn/scan/cloudflare-ipv4-TW.txt"), "192.0.2.0/24\n").unwrap();
+        // 舊格式的候選名單：原本的留著
+        wj(&dst.join(HARVEST), json!({ "cloudflare": { "v4": { "104.16.0.9": 5 } } }));
+        let n = |ip: &str| ("cloudflare".to_string(), ip.to_string());
+        let mut nodes = vec![n("192.0.2.7"), n("::ffff:104.16.0.8"), n("104.16.0.9"), n("nope")];
+        nodes.extend((0..600).map(|i| n(&format!("104.17.{}.{}", i / 250, i % 250))));
+        let mut it = Item::new(POOLS);
+        let h = merge_share_nodes(&loc, nodes, 77, &mut it).unwrap();
+        assert_eq!((it.added, it.kept, it.skipped), (500, 1, 1 + 102));
+        let v4 = &h["cloudflare"]["v4"];
+        assert_eq!(
+            (&v4["104.16.0.9"], &v4["192.0.2.7"], &v4["104.16.0.8"]),
+            (&json!(5), &json!(77), &json!(77))
+        );
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
     #[test]
     fn share_import_is_untrusted() {
         let dst = tmp("evil");
