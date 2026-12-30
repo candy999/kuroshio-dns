@@ -353,18 +353,33 @@ pub fn normalize(cfg: &mut Value) {
     fill("ddns", "records", Value::Array(vec![Value::String(domain)]), Some("enabled"));
 }
 
-/// 讀使用者設定檔（只有使用者寫的欄位）；檔案不存在 → 空物件
+/// 讀使用者設定檔（只有使用者寫的欄位）；檔案不存在 → 空物件。
+/// 沒有權限看不到檔案時是錯誤，不當成「不存在」（3.7.2：以前會改用預設值，`status`、`url` 顯示錯的埠號）
 pub fn read_user_file(path: &Path) -> Result<Value> {
-    if !path.exists() {
-        return Ok(Value::Object(Default::default()));
+    match path.try_exists() {
+        Ok(true) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(no_permission(path)),
+        _ => return Ok(Value::Object(Default::default())),
     }
-    let text = std::fs::read_to_string(path).with_context(|| format!("讀不到設定檔 {}", path.display()))?;
+    let text = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(no_permission(path)),
+        r => r.with_context(|| format!("讀不到設定檔 {}", path.display()))?,
+    };
     let text = text.trim_start_matches('\u{feff}');
     let over: Value = serde_json::from_str(text).with_context(|| format!("設定檔不是有效的 JSON：{}", path.display()))?;
     if !over.is_object() {
         anyhow::bail!("設定檔最外層必須是物件：{}", path.display());
     }
     Ok(over)
+}
+
+fn no_permission(path: &Path) -> anyhow::Error {
+    let how = if cfg!(windows) {
+        "系統管理員身分"
+    } else {
+        "root（或 sudo）"
+    };
+    anyhow::anyhow!("沒有權限讀設定檔 {}，請用{how}執行", path.display())
 }
 
 /// 內建預設值
@@ -437,6 +452,30 @@ pub fn get<'a>(cfg: &'a Value, path: &str) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 沒有權限看不等於不存在：要說清楚，不能默默改用預設值（3.7.2）
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_is_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("kuroshio-cfg-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("config.json");
+        assert_eq!(read_user_file(&f).unwrap(), json!({}), "不存在：空物件");
+        std::fs::write(&f, r#"{"admin":{"port":8081}}"#).unwrap();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        // 資料夾進不去、檔案讀不到，兩種都要說（root 不受限制，照樣讀得到）
+        for (p, m, back) in [(&d, 0o000, 0o755), (&f, 0o000, 0o644)] {
+            mode(p, m);
+            let r = read_user_file(&f);
+            mode(p, back);
+            match r {
+                Ok(v) => assert_eq!(v["admin"]["port"], 8081),
+                Err(e) => assert!(format!("{e:#}").contains("沒有權限讀設定檔"), "{e:#}"),
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn old_tw_subnet_is_shown_as_new() {

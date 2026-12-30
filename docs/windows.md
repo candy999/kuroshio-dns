@@ -39,6 +39,10 @@ kuroshio\
 - **路徑用 `/`**（`D:/kuroshio/certs/cert.pem`），或把 `\` 寫成兩個（`D:\\kuroshio\\certs\\cert.pem`）。
 - 用記事本存檔時「存檔類型」選「所有檔案」，否則會存成 `config.json.txt`（檔案總管預設隱藏副檔名，看起來一樣）。編碼用 UTF-8。
 - 寫完檢查：`kuroshio.exe check-config config.json` 會印出合併後的完整設定；格式錯誤會直接告訴你哪一行。
+- **預設資料夾只有系統管理員能讀**（3.7.2 起）：`%ProgramData%\kuroshio` 裡有設定與金鑰，以服務或系統管理員執行過之後，其他帳號不能讀、也不能新增檔案。
+  - 要改 `config.json`、執行 `kuroshio status` 或 `kuroshio url`，請用「以系統管理員身分執行」。
+  - 要讓別的程式讀裡面的憑證，自己加一次權限就好，之後會留著（`service install` 會重新收緊，要再加一次）：`icacls "%ProgramData%\kuroshio" /grant "帳號名稱:(OI)(CI)R"`。這個帳號也會讀得到裡面的金鑰，比較好的做法是把憑證放到別的資料夾。
+  - 攜帶版與自己指定的資料夾不會動，不想讓別人讀的話請自己設定權限。
 - 設定檔不存在時程式照樣啟動、全部用預設值，並在開頭提示「設定檔不存在」。
 
 不想手寫也可以：先什麼都不寫直接執行，在視窗輸入 `url` 打開本機設定頁，在網頁上改，存檔就會寫回 `config.json`。

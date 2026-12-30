@@ -341,7 +341,7 @@ pub fn status_text(s: &Value) -> String {
 /// 只有設定檔不存在、而且預設設定存在時才複製；回傳來源
 pub fn init_config_source(config: &Path, init: Option<&str>) -> Option<PathBuf> {
     let src = PathBuf::from(init.map(str::trim).filter(|s| !s.is_empty())?);
-    (!config.exists() && src.is_file()).then_some(src)
+    (matches!(config.try_exists(), Ok(false)) && src.is_file()).then_some(src)
 }
 
 /// `KUROSHIO_INIT_CONFIG`：需要時建立上層目錄並複製。回傳複製了的來源（沒複製是 None）

@@ -111,6 +111,12 @@ mod imp {
                 if !config.exists() {
                     std::fs::write(&config, "{}\n")?;
                 }
+                // 服務以 SYSTEM 執行：預設資料夾裡的設定只能由系統管理員改（3.7.2）
+                if let Some((dir, r)) = kuroshio::winacl::secure(&[&config], kuroshio::winacl::Who::Install) {
+                    for (warning, line) in r.lines(&dir) {
+                        println!("{}{line}", if warning { "注意：" } else { "" });
+                    }
+                }
                 let info = ServiceInfo {
                     name: OsString::from(NAME),
                     display_name: OsString::from("黑潮 DNS（Kuroshio DNS）"),

@@ -2181,16 +2181,19 @@ pub fn portable_dir() -> Option<PathBuf> {
         .filter(|d| d.join("config.json").is_file())
 }
 
+/// Windows 的預設資料夾：`%ProgramData%\kuroshio`（權限由 [`crate::winacl`] 收緊）
+pub fn program_data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("kuroshio")
+}
+
 pub fn persist_dir(cfg: &Value) -> PathBuf {
     match get(cfg, "system.persistDir").and_then(Value::as_str) {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ if portable_dir().is_some() && cfg!(windows) => portable_dir().unwrap().join("state"),
-        _ if cfg!(windows) => {
-            let base = std::env::var_os("ProgramData")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-            base.join("kuroshio").join("state")
-        }
+        _ if cfg!(windows) => program_data_dir().join("state"),
         _ => PathBuf::from("/etc/kuroshio/state"),
     }
 }

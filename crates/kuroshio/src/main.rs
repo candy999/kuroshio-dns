@@ -454,10 +454,7 @@ fn default_config_path() -> PathBuf {
         return d.join("config.json");
     }
     if cfg!(windows) {
-        let base = std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("kuroshio").join("config.json")
+        kuroshio::app::program_data_dir().join("config.json")
     } else {
         PathBuf::from("/etc/kuroshio/config.json")
     }
@@ -631,6 +628,21 @@ pub async fn serve(
     );
     if let Some(line) = kuroshio::allocator::description() {
         info!("{line}");
+    }
+    // Windows 的預設資料夾：其他使用者不能讀設定與金鑰（3.7.2；其他平台什麼都不做）
+    let who = if service {
+        kuroshio::winacl::Who::Service
+    } else {
+        kuroshio::winacl::Who::Cmd
+    };
+    if let Some((dir, r)) = kuroshio::winacl::secure(&[&config, &kuroshio::app::persist_dir(&cfg)], who) {
+        for (warning, line) in r.lines(&dir) {
+            if warning {
+                warn!("{line}");
+            } else {
+                info!("{line}");
+            }
+        }
     }
     if let Some(w) = kuroshio::allocator::return_warning() {
         warn!("{w}");
@@ -1094,7 +1106,8 @@ fn user_config(config: &std::path::Path, uci: bool) -> Result<serde_json::Value>
     if uci {
         kuroshio_config::uci::load(&kuroshio_config::uci::Env::from_process()).with_context(|| "讀取 UCI 設定失敗")
     } else {
-        if !config.exists() {
+        // 沒有權限不等於不存在：那種情況由 read_user_file 說明（3.7.2）
+        if matches!(config.try_exists(), Ok(false)) {
             // 打錯路徑、記事本存成 config.json.txt 時，不提示的話只會看到「功能都沒開」
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("注意：設定檔 {} 不存在，全部使用預設值", config.display()));

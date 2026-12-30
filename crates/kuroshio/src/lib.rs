@@ -58,6 +58,7 @@ pub mod sysinfo;
 pub mod upstreams;
 pub mod warmup;
 pub mod webui;
+pub mod winacl;
 pub mod winsetup;
 
 // 網路層搬到 kuroshio-net；保留原本的路徑（kuroshio::upstream 等）
