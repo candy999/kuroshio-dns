@@ -1273,7 +1273,7 @@ impl Cdn {
     }
 
     /// 依價值淘汰到剩 `keep` 筆（同 [`db::Db::shrink_to`] 的規則），分批做（[`db::CapSweep`]）。回傳各組刪了幾筆
-    fn drop_cheapest_batched(&self, keep: usize) -> [u32; db::PRUNE_GROUPS] {
+    pub(crate) fn drop_cheapest_batched(&self, keep: usize) -> [u32; db::PRUNE_GROUPS] {
         let Some(mut sw) = self.state().db.cap_sweep(keep, now_ms()) else {
             return [0; db::PRUNE_GROUPS];
         };
@@ -1740,17 +1740,6 @@ impl Cdn {
         w.write_all(&head)?;
         self.dump_rest(keys, &mut |b| w.write_all(b))?;
         w.write_all(&tail)
-    }
-
-    /// 記憶體不足（規格 05 第 3.2 節的看門狗）：網域資料庫刪到剩 `keep_ratio`（例如 0.5）
-    /// 分批做（3.5.1，同 [`Cdn::prune_cap`]）；刪完把各片的表縮回去，也是一批一批
-    pub fn shrink(&self, keep_ratio: f64) {
-        let keep = (self.state().db.domains.len() as f64 * keep_ratio.clamp(0.0, 1.0)) as usize;
-        self.drop_cheapest_batched(keep);
-        self.in_batches(|st, r| {
-            r.for_each(|i| st.db.domains.shrink_shard(i));
-            true
-        });
     }
 
     /// 每週工作更新了範圍或分類檔之後重新讀取

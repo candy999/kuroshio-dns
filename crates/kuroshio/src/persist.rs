@@ -187,36 +187,29 @@ impl Policy {
 /// 記憶體狀況（記憶體監看量到的；保留量見規格 09）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mem {
-    pub total_mb: Option<u64>,
-    pub avail_mb: Option<u64>,
-    /// 系統記憶體保留量
-    pub reserve_mb: u64,
+    pub total: Option<u64>,
+    pub avail: Option<u64>,
+    /// 系統保留量（規格 09）
+    pub reserve: u64,
 }
 
 impl Mem {
     pub const UNKNOWN: Mem = Mem {
-        total_mb: None,
-        avail_mb: None,
-        reserve_mb: 0,
+        total: None,
+        avail: None,
+        reserve: 0,
     };
 
-    /// 依保留量：低於一半 → 不足；保留 + 遲滯以內 → 偏低（同 `memgov::pressure_of`）
+    /// 跟整個程式的壓力訊號同一條公式；刻意不看 PSI 與「於事無補」（不足時會跳過每日寫入上限，
+    /// 別的程式在等記憶體不該讓 Flash 多寫）
     pub fn pressure(&self) -> Pressure {
-        let Some(a) = self.avail_mb else { return Pressure::Normal };
-        let res = self.reserve_mb << 20;
-        let a = a << 20;
-        if a < res / 2 {
-            Pressure::Critical
-        } else if a < res + crate::memgov::margin(res) {
-            Pressure::Low
-        } else {
-            Pressure::Normal
-        }
+        self.avail
+            .map_or(Pressure::Normal, |a| crate::memgov::pressure_by_avail(a, self.reserve))
     }
 
     /// 保留量以上還有多少（MB）
     pub fn headroom_mb(&self) -> Option<u64> {
-        self.avail_mb.map(|a| a.saturating_sub(self.reserve_mb))
+        self.avail.map(|a| a.saturating_sub(self.reserve) >> 20)
     }
 }
 
@@ -1683,10 +1676,10 @@ mod tests {
     #[test]
     fn interval_follows_memory() {
         // 保留 16 MB（遲滯 8 MB）
-        let mem = |t, a| Mem {
-            total_mb: Some(t),
-            avail_mb: Some(a),
-            reserve_mb: 16,
+        let mem = |t: u64, a: u64| Mem {
+            total: Some(t << 20),
+            avail: Some(a << 20),
+            reserve: 16 << 20,
         };
         let flash = Policy::new(StorageClass::Flash, 0, 4096);
         let h = 3600;
@@ -1701,10 +1694,17 @@ mod tests {
         assert_eq!(effective_interval(&flash, mem(128, 20)), h, "保留 + 遲滯以內：最多 1 小時");
         assert_eq!(effective_interval(&flash, mem(1024, 7)), 0, "低於保留量一半：馬上寫");
         // 保留量大的機器（使用者設 512 MB）：同樣的可用量，間隔短一些
-        let big = |a| Mem {
-            total_mb: Some(4096),
-            avail_mb: Some(a),
-            reserve_mb: 512,
+        // 用 bytes 比（3.7.2）：以前先捨去成 MB，保留量 15 MB、可用 7.99 MB 會說成不足、跳過每日寫入上限
+        let near = Mem {
+            total: Some(128 << 20),
+            avail: Some((8 << 20) - 10_000),
+            reserve: 15 << 20,
+        };
+        assert_eq!(near.pressure(), Pressure::Low);
+        let big = |a: u64| Mem {
+            total: Some(4096 << 20),
+            avail: Some(a << 20),
+            reserve: 512 << 20,
         };
         assert_eq!(effective_interval(&flash, big(700)), h, "可用 700 MB 還在保留 + 遲滯（768 MB）以內");
         // 一律不超過最久未存上限
@@ -2648,9 +2648,9 @@ mod tests {
         let mut p = Persister::new(dir.clone(), Policy::new(StorageClass::Flash, 0, 64));
         p.set_free_probe(|_| Some(10 << 30));
         p.set_mem(Mem {
-            total_mb: Some(128),
-            avail_mb: Some(1),
-            reserve_mb: 40,
+            total: Some(128 << 20),
+            avail: Some(1 << 20),
+            reserve: 40 << 20,
         });
         let t = now_secs() + 10;
         let mut round = |now: u64, n: u32| {

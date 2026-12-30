@@ -1213,7 +1213,7 @@ fn baseline_and_route() {
 }
 
 #[test]
-fn recheck_and_shrink() {
+fn recheck_expiring_soon() {
     let (c, _) = setup(json!({}));
     c.with_state(|st| {
         for i in 0..10 {
@@ -1231,8 +1231,6 @@ fn recheck_and_shrink() {
         .take_tasks()
         .iter()
         .all(|t| matches!(t, Task::Verify { family: 4, orig: Some(o), .. } if *o == ip("104.21.0.5"))));
-    c.shrink(0.5);
-    assert_eq!(c.state().db.domains.len(), 5);
 }
 
 #[test]

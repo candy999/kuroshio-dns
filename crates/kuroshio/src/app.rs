@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -1786,11 +1786,9 @@ fn want_mac_for_rules(r: &Resolver) {
     }
 }
 
-/// `legacy` = 沒有記憶體控制（`system.memoryGovernor: false`）時，照舊在記憶體偏低時縮快取、刪 CDN 網域
-fn spawn_maintenance(r: Arc<Resolver>, legacy: bool) {
+fn spawn_maintenance(r: Arc<Resolver>) {
     tokio::spawn(async move {
         let mut tick = 0u64;
-        let mut was_critical = false;
         loop {
             want_mac_for_rules(&r);
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1798,27 +1796,6 @@ fn spawn_maintenance(r: Arc<Resolver>, legacy: bool) {
             r.upstreams.reload_auto();
             if tick.is_multiple_of(2) {
                 r.sweep();
-                // 記憶體偏低：快取縮到一半（規格 05 第 3.2 節）；於事無補（缺口是其他程式造成）時不縮
-                if legacy && pressure() != Pressure::Normal && !crate::memgov::futile() {
-                    let mut c = r.cache.lock().unwrap();
-                    let max = c.max;
-                    c.max = (max / 2).max(256);
-                    c.sweep(std::time::Instant::now(), 0);
-                    c.max = max;
-                }
-                // 記憶體不足：CDN 網域資料庫刪掉最少用的三成（進入不足狀態時一次）
-                let critical = legacy && pressure() == Pressure::Critical;
-                if critical && !was_critical {
-                    if let Some(c) = r.cdn() {
-                        // 3.5.1：分批淘汰、批與批之間會停一下讓查詢拿鎖：放在 blocking 執行緒上，不佔查詢的工作執行緒
-                        let _ = tokio::task::spawn_blocking(move || {
-                            c.shrink(0.7);
-                            crate::allocator::collect_thread("CDN 網域資料庫淘汰");
-                        })
-                        .await;
-                    }
-                }
-                was_critical = critical;
             }
         }
     });
@@ -2248,15 +2225,9 @@ impl Drop for HandOver<'_> {
     }
 }
 
-/// 目前的記憶體壓力（記憶體監看依系統保留量更新；離保留量近時每 2–3 秒）
-pub static PRESSURE: AtomicU8 = AtomicU8::new(0);
-
+/// 目前的記憶體壓力（[`crate::memgov::pressure`]）
 pub fn pressure() -> Pressure {
-    match PRESSURE.load(Ordering::Relaxed) {
-        2 => Pressure::Critical,
-        1 => Pressure::Low,
-        _ => Pressure::Normal,
-    }
+    crate::memgov::pressure()
 }
 
 /// 快照目錄（`system.persistDir`，空白 = 平台預設）
@@ -2425,11 +2396,10 @@ fn spawn_monitor(reserve: crate::memgov::Reserve, gov: Option<Arc<crate::memgov:
                 Some(g) => g.observe_futile(&r, now),
                 None => crate::memgov::observe_futile_standalone(&mut gate, &r, &reserve, now),
             };
-            crate::memgov::set_futile(futile);
             note.observe(futile);
             note_up.observe(futile);
             let p = crate::memgov::signal_pressure(pressure_of(&r, &reserve), futile);
-            PRESSURE.store(p as u8, Ordering::Relaxed);
+            crate::memgov::set_signal(p, futile);
             // 好友資料（社群共享）：解壓後不超過保留量以上可用空間的 1/4（至少 1 MB）
             let cap = crate::memgov::headroom(&r, &reserve).map_or(0, |h| ((h >> 20) / 4).clamp(1, u32::MAX as u64) as u32);
             kuroshio_community::config::set_memory_cap_mb(cap);
@@ -2743,11 +2713,11 @@ fn start_governor(
 
 /// 目前的記憶體狀況（給快照寫入器決定間隔）
 fn mem_now(reserve: &crate::memgov::Reserve) -> Mem {
-    let (total_mb, avail_mb) = sysinfo::meminfo();
+    let r = crate::memgov::Reading::now();
     Mem {
-        total_mb,
-        avail_mb,
-        reserve_mb: reserve.bytes >> 20,
+        total: r.total,
+        avail: r.avail,
+        reserve: reserve.bytes,
     }
 }
 
@@ -2952,7 +2922,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         let _ = resolver.presence.set(p);
     }
     let governor_on = get(cfg, "system.memoryGovernor").and_then(Value::as_bool).unwrap_or(true);
-    spawn_maintenance(resolver.clone(), !governor_on);
+    spawn_maintenance(resolver.clone());
     // 過濾：自訂規則與清單路徑以設定目錄（快照目錄的上一層）為基準。自訂規則很小，先載入；
     // 訂閱清單在背景下載 / 讀本機副本（載入期間照樣回答查詢）
     let base_dir = persist_dir(cfg)
@@ -3096,7 +3066,12 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     } else if crate::memgov::SIM.stop() {
         warn!("system.testHooks 關掉了：取消進行中的記憶體模擬");
     }
-    if governor_on || get(cfg, "system.memoryWatchdog").and_then(Value::as_bool).unwrap_or(true) {
+    let watched = governor_on || get(cfg, "system.memoryWatchdog").and_then(Value::as_bool).unwrap_or(true);
+    crate::memgov::begin_round(watched, governor_on);
+    if !governor_on {
+        info!("記憶體控制關掉了：記憶體不足時不會讓出快取、CDN 資料或過濾清單（最多延後背景工作、限制新的加密連線、提早寫快照）");
+    }
+    if watched {
         spawn_monitor(reserve.clone(), memgov.clone(), cdn.clone());
     }
     // 3.6.7：工作執行緒延遲 1 秒以上記一次（CR6608 第五輪分不出停頓是不是工作執行緒被佔住）

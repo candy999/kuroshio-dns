@@ -403,9 +403,9 @@ fn bulk_work_does_not_hold_the_state_lock() {
     assert!(worst.held() < STALL_LIMIT, "讀回：{worst}");
     flush(&c, true);
 
-    // 筆數上限淘汰（記憶體不足時的看門狗也走這裡）：刪到剩 8 成
+    // 筆數上限淘汰：刪到剩 8 成
     let before = c.state().db.domains.len();
-    let (_, _, worst) = with_probe(&c, || c.shrink(0.8));
+    let (_, _, worst) = with_probe(&c, || c.drop_cheapest_batched(before * 8 / 10));
     assert_eq!(c.state().db.domains.len(), before * 8 / 10);
     assert!(worst.held() < STALL_LIMIT, "筆數上限淘汰：{worst}");
     flush(&c, true);
@@ -664,7 +664,7 @@ fn batched_results_match_one_shot() {
 
     // 筆數上限淘汰（最後那一格挑最舊的，結果是確定的）
     let (a, b) = (load(), load());
-    a.shrink(0.6);
+    a.drop_cheapest_batched(18_000);
     {
         let mut st = b.state();
         let keep = st.db.domains.len() * 6 / 10;

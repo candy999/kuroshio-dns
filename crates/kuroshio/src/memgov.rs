@@ -39,7 +39,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
@@ -518,12 +518,21 @@ pub fn classify(r: &Reading, res: &Reserve) -> State {
 /// 偏低（可用 < 保留量 + 遲滯，或 PSI 有等待）→ 背景工作延後、記憶體結構不再長大
 pub fn pressure_of(r: &Reading, res: &Reserve) -> Pressure {
     let psi = r.psi.unwrap_or_default();
-    match r.avail {
-        Some(a) if a < res.bytes / 2 || psi.severe() => Pressure::Critical,
-        Some(a) if a < res.bytes + res.margin() || psi.stalled() => Pressure::Low,
-        None if psi.severe() => Pressure::Critical,
-        None if psi.stalled() => Pressure::Low,
-        _ => Pressure::Normal,
+    match r.avail.map_or(Pressure::Normal, |a| pressure_by_avail(a, res.bytes)) {
+        _ if psi.severe() => Pressure::Critical,
+        Pressure::Normal if psi.stalled() => Pressure::Low,
+        p => p,
+    }
+}
+
+/// 只看可用記憶體的判斷（bytes；3.7.2 起快照寫入器用同一條）：低於保留量一半 → 不足；保留 + 遲滯以內 → 偏低
+pub fn pressure_by_avail(avail: u64, reserve: u64) -> Pressure {
+    if avail < reserve / 2 {
+        Pressure::Critical
+    } else if avail < reserve + margin(reserve) {
+        Pressure::Low
+    } else {
+        Pressure::Normal
     }
 }
 
@@ -652,15 +661,41 @@ pub fn signal_pressure(p: Pressure, futile: bool) -> Pressure {
     }
 }
 
-/// 目前是不是「於事無補」（記憶體監看每一輪更新；給沒有記憶體控制時的舊做法與狀態頁的提醒）
+/// 目前的記憶體壓力（記憶體監看依系統保留量更新；離保留量近時每 2–3 秒）
+static PRESSURE: AtomicU8 = AtomicU8::new(0);
+
+pub fn pressure() -> Pressure {
+    match PRESSURE.load(Ordering::Relaxed) {
+        2 => Pressure::Critical,
+        1 => Pressure::Low,
+        _ => Pressure::Normal,
+    }
+}
+
+/// 記憶體監看每一輪更新
+#[doc(hidden)]
+pub fn set_signal(p: Pressure, futile: bool) {
+    PRESSURE.store(p as u8, Ordering::Relaxed);
+    FUTILE.store(futile, Ordering::Relaxed);
+}
+
+/// 新的一輪（啟動、重新載入）決定好有沒有記憶體監看、記憶體控制之後呼叫：這一輪沒有人會寫的旗標回到預設值。
+/// 這些旗標是整個行程共用的；以前在記憶體吃緊時關掉控制再重新載入，會一直停在上一輪的值（3.7.2）
+pub fn begin_round(watched: bool, governor: bool) {
+    if !watched {
+        set_signal(Pressure::Normal, false);
+        kuroshio_community::config::set_memory_cap_mb(0);
+    }
+    if !governor {
+        GROWTH.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 目前是不是「於事無補」（給狀態頁的提醒）
 static FUTILE: AtomicBool = AtomicBool::new(false);
 
 pub fn futile() -> bool {
     FUTILE.load(Ordering::Relaxed)
-}
-
-pub fn set_futile(on: bool) {
-    FUTILE.store(on, Ordering::Relaxed);
 }
 
 /// 記憶體控制關掉時，記憶體監看自己判斷（同一套規則與日誌）
@@ -1281,7 +1316,16 @@ impl Governor {
     /// 3.6.1：這一步上一次恢復之後很快又讓出（[`StepFlap`]）時，要等退避的時間過了；要的空間取估計與上一次失敗實際掉的較大的；
     /// 連續 [`FLAP_GIVE_UP`] 次失敗就不走這條路，等整體回到寬裕。擋住時 `waiting` 寫原因
     fn partial_restore(&self, i: &mut Inner, r: &Reading, now: u64, recovered: bool) -> Option<(usize, u64)> {
-        if now < i.next_restore_at || i.futile.on || !r.psi.is_none_or(|p| p.calm()) {
+        if i.futile.on || !r.psi.is_none_or(|p| p.calm()) {
+            return None;
+        }
+        if now < i.next_restore_at {
+            if i.waiting.is_none() && self.steps.iter().any(|s| s.is_shed()) {
+                i.waiting = Some(format!(
+                    "上一次恢復之後又吃緊：約 {} 分鐘後再恢復",
+                    (i.next_restore_at - now).div_ceil(60)
+                ));
+            }
             return None;
         }
         let k = self.steps.iter().rposition(|s| s.is_shed())?;
@@ -1802,7 +1846,7 @@ impl Governor {
                         i.last_restore_at = Some(now);
                         i.flaps[k].restored_at = Some(now);
                         i.flaps[k].avail_at_restore = r.avail;
-                        i.next_restore_at = now + ((self.gap * 6) << i.flap).min(MAX_BACKOFF);
+                        i.next_restore_at = now + ((self.gap * 6) << i.flap).min(RESTORE_BACKOFF_MAX);
                         if !s.is_shed() {
                             i.shed.retain(|x| x.key != s.key());
                         } else if let Some(p) = i.shed.iter().rposition(|x| x.key == s.key()) {
@@ -3740,9 +3784,9 @@ mod tests {
         assert_eq!(signal_pressure(pressure_of(&r, &g.reserve), g.is_futile()), Pressure::Low);
         // 快照：寫入器依自己的量測判斷（不看這個訊號），照樣是「不足」、下一輪就寫
         let mem = crate::persist::Mem {
-            total_mb: Some(1000),
-            avail_mb: Some(30),
-            reserve_mb: 100,
+            total: Some(1000 * MB),
+            avail: Some(30 * MB),
+            reserve: 100 * MB,
         };
         assert_eq!(mem.pressure(), Pressure::Critical);
         assert_eq!(
@@ -4469,6 +4513,70 @@ mod tests {
             g.status_json()["restoreBackoff"].as_array().unwrap().len(),
             0,
             "恢復之後穩定 30 分鐘：紀錄歸零"
+        );
+    }
+
+    /// 3.7.2：壓力訊號的判斷表（抽出 `pressure_by_avail` 前後一樣），剛好等於門檻的算比較寬的那一級
+    #[test]
+    fn pressure_table() {
+        let res = res100();
+        let m = res.margin();
+        let calm = None;
+        let psi = |some: f32, full: f32| {
+            Some(Psi {
+                some_avg10: some,
+                full_avg10: full,
+            })
+        };
+        let hard = psi(100.0, 100.0);
+        assert!(hard.unwrap().severe() && hard.unwrap().stalled());
+        for (avail, p, want) in [
+            (Some(50 * MB - 1), calm, Pressure::Critical),
+            (Some(50 * MB), calm, Pressure::Low),
+            (Some(100 * MB + m - 1), calm, Pressure::Low),
+            (Some(100 * MB + m), calm, Pressure::Normal),
+            (Some(900 * MB), hard, Pressure::Critical),
+            (None, calm, Pressure::Normal),
+            (None, hard, Pressure::Critical),
+        ] {
+            let r = Reading { avail, psi: p, ..rd(0) };
+            assert_eq!(pressure_of(&r, &res), want, "{avail:?} {p:?}");
+        }
+    }
+
+    /// 3.7.2：整體的恢復退避也最多 1 小時，擋住時狀態頁說得出在等什麼
+    #[tokio::test]
+    async fn overall_restore_backoff_is_capped_and_explained() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (g, mut now) = flap_rig(&log).await;
+        g.inner.lock().unwrap().flap = 8;
+        let mut restored = false;
+        for _ in 0..(3600 / 5) {
+            now += 5;
+            if g.tick(rd(300), now).await.is_some_and(|x| x.starts_with("restore")) {
+                restored = true;
+                break;
+            }
+        }
+        assert!(restored);
+        let mut i = g.inner.lock().unwrap();
+        assert!(i.next_restore_at <= now + RESTORE_BACKOFF_MAX, "{}", i.next_restore_at - now);
+        i.next_restore_at = now + 600;
+        i.waiting = None;
+        drop(i);
+        // 又不足、清單又停用：還在整體的退避裡
+        for _ in 0..200 {
+            now += 1;
+            g.tick(rd(49), now).await;
+            if g.steps[0].is_shed() {
+                break;
+            }
+        }
+        g.tick(rd(90), now + 1).await;
+        assert!(
+            g.status_json()["waiting"].as_str().unwrap_or("").contains("分鐘後再恢復"),
+            "{}",
+            g.status_json()
         );
     }
 

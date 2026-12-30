@@ -1019,6 +1019,32 @@ fn status_reload_at_after_reload() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 3.7.2：記憶體不足時把記憶體控制與看門狗都關掉再重新載入：沒有人會再寫的旗標要回到預設值
+/// （以前一直停在「不足」：新的加密連線全部拒絕、背景工作一直延後）
+#[test]
+fn reload_without_governor_resets_memory_flags() {
+    use kuroshio::memgov;
+    let _g = serial();
+    let dir = tmp("mem-flags");
+    let run = |on: bool| {
+        let over = json!({ "cdn": { "enabled": false }, "system": { "memoryGovernor": on, "memoryWatchdog": on } });
+        let cfg = cdn_config(&dir, over);
+        let rt = runtime();
+        let p = rt.block_on(async {
+            memgov::set_signal(kuroshio::sysinfo::Pressure::Critical, true);
+            let s = kuroshio::app::start(&cfg).await.unwrap();
+            let p = (memgov::pressure(), memgov::futile(), memgov::growth_allowed());
+            s.shutdown_reload().await;
+            p
+        });
+        rt.shutdown_timeout(Duration::from_secs(3));
+        p
+    };
+    run(true);
+    assert_eq!(run(false), (kuroshio::sysinfo::Pressure::Normal, false, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------- CDN 網域資料庫的交接（3.6.0 F2）----------------
 
 /// 一輪啟動之後的 CDN 網域資料庫
