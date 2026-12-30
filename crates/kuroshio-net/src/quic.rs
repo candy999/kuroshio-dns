@@ -195,29 +195,37 @@ pub async fn connect_addrs(host: &str, addrs: &[SocketAddr], alpn: &[u8], timeou
 
 #[derive(Default)]
 pub struct Doq {
-    conn: tokio::sync::Mutex<Option<(quinn::Connection, OpenGuard)>>,
+    conn: Arc<tokio::sync::Mutex<Option<(quinn::Connection, OpenGuard)>>>,
 }
 
 /// 最後一個持有者丟掉時就關閉連線（不等閒置逾時：keep-alive 會讓閒置逾時永遠不到）
 impl Drop for Doq {
     fn drop(&mut self) {
-        if let Some((c, _g)) = self.conn.get_mut().take() {
+        if let Some((c, _g)) = self.conn.try_lock().ok().and_then(|mut s| s.take()) {
             c.close(0u32.into(), b"");
         }
     }
 }
 
 impl Doq {
-    async fn get(&self, host: &str, port: u16, timeout: Duration, fresh: bool) -> Result<quinn::Connection> {
-        let mut slot = self.conn.lock().await;
-        if !fresh {
-            if let Some((c, _)) = slot.as_ref().filter(|(c, _)| c.close_reason().is_none()) {
-                return Ok(c.clone());
-            }
+    /// `bad`：剛剛失敗的那一條（`stable_id`），不再用它；別筆已經重新連好的照用
+    async fn get(&self, host: &str, port: u16, timeout: Duration, bad: Option<usize>) -> Result<quinn::Connection> {
+        let mut slot = self.conn.clone().lock_owned().await;
+        if let Some((c, _)) = slot
+            .as_ref()
+            .filter(|(c, _)| c.close_reason().is_none() && Some(c.stable_id()) != bad)
+        {
+            return Ok(c.clone());
         }
-        let (c, g) = connect(host, port, b"doq", timeout).await?;
-        *slot = Some((c.clone(), g));
-        Ok(c)
+        let host = host.to_string();
+        // 握手在背景做完，理由同 `tls::Dot::get`
+        tokio::spawn(async move {
+            let (c, g) = connect(&host, port, b"doq", timeout).await?;
+            *slot = Some((c.clone(), g));
+            Ok(c)
+        })
+        .await
+        .map_err(|_| anyhow!("DoQ 連線失敗"))?
     }
 
     /// 一筆查詢一條雙向串流：2 bytes 長度 + 訊息（id 必須是 0），送完關閉送出端
@@ -227,8 +235,10 @@ impl Doq {
         msg.extend_from_slice(q);
         msg[2..4].copy_from_slice(&[0, 0]);
         let mut last = anyhow!("DoQ 失敗");
-        for attempt in 0..2 {
-            let conn = self.get(host, port, timeout, attempt > 0).await?;
+        let mut bad = None;
+        for _ in 0..2 {
+            let conn = self.get(host, port, timeout, bad).await?;
+            bad = Some(conn.stable_id());
             let r = tokio::time::timeout(timeout, async {
                 let (mut send, mut recv) = conn.open_bi().await?;
                 send.write_all(&msg).await?;
@@ -280,37 +290,44 @@ type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 #[derive(Default)]
 pub struct Doh3 {
-    send: tokio::sync::Mutex<Option<(H3Send, quinn::Connection, OpenGuard)>>,
+    send: Arc<tokio::sync::Mutex<Option<(H3Send, quinn::Connection, OpenGuard)>>>,
 }
 
 impl Drop for Doh3 {
     fn drop(&mut self) {
-        if let Some((_, c, _g)) = self.send.get_mut().take() {
+        if let Some((_, c, _g)) = self.send.try_lock().ok().and_then(|mut s| s.take()) {
             c.close(0u32.into(), b"");
         }
     }
 }
 
 impl Doh3 {
-    async fn get(&self, host: &str, port: u16, timeout: Duration, fresh: bool) -> Result<H3Send> {
-        let mut slot = self.send.lock().await;
-        if !fresh {
-            if let Some((s, c, _)) = slot.as_ref() {
-                if c.close_reason().is_none() {
-                    return Ok(s.clone());
-                }
-            }
+    /// 同 [`Doq::get`]；另外回傳是哪一條連線
+    async fn get(&self, host: &str, port: u16, timeout: Duration, bad: Option<usize>) -> Result<(H3Send, usize)> {
+        let mut slot = self.send.clone().lock_owned().await;
+        if let Some((s, c, _)) = slot
+            .as_ref()
+            .filter(|(_, c, _)| c.close_reason().is_none() && Some(c.stable_id()) != bad)
+        {
+            return Ok((s.clone(), c.stable_id()));
         }
-        let (conn, guard) = connect(host, port, b"h3", timeout).await?;
-        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-            .await
-            .map_err(|e| anyhow!("HTTP/3 握手失敗：{e}"))?;
+        let host = host.to_string();
         tokio::spawn(async move {
-            let e = driver.wait_idle().await;
-            debug!("DoH3 連線結束：{e}");
-        });
-        *slot = Some((send.clone(), conn, guard));
-        Ok(send)
+            let (conn, guard) = connect(&host, port, b"h3", timeout).await?;
+            let (mut driver, send) = tokio::time::timeout(timeout, h3::client::new(h3_quinn::Connection::new(conn.clone())))
+                .await
+                .map_err(|_| anyhow!("DoH3 逾時"))?
+                .map_err(|e| anyhow!("HTTP/3 握手失敗：{e}"))?;
+            tokio::spawn(async move {
+                let e = driver.wait_idle().await;
+                debug!("DoH3 連線結束：{e}");
+            });
+            let id = conn.stable_id();
+            *slot = Some((send.clone(), conn, guard));
+            Ok((send, id))
+        })
+        .await
+        .map_err(|_| anyhow!("DoH3 連線失敗"))?
     }
 
     pub async fn exchange(&self, host: &str, port: u16, path: &str, q: &[u8], timeout: Duration) -> Result<Vec<u8>> {
@@ -320,8 +337,10 @@ impl Doh3 {
         let body = Bytes::from(body);
         let authority = if port == 443 { host.to_string() } else { format!("{host}:{port}") };
         let mut last = anyhow!("DoH3 失敗");
-        for attempt in 0..2 {
-            let mut send = self.get(host, port, timeout, attempt > 0).await?;
+        let mut bad = None;
+        for _ in 0..2 {
+            let (mut send, id) = self.get(host, port, timeout, bad).await?;
+            bad = Some(id);
             let r = tokio::time::timeout(timeout, async {
                 let req = doh3_request(&authority, path, body.len())?;
                 let mut stream = send.send_request(req).await?;
@@ -329,7 +348,7 @@ impl Doh3 {
                 stream.finish().await?;
                 let resp = stream.recv_response().await?;
                 if resp.status() != 200 {
-                    bail!("DoH3 HTTP {}", resp.status());
+                    return Err(crate::tls::HttpError(format!("DoH3 HTTP {}", resp.status())).into());
                 }
                 let mut out = Vec::new();
                 while let Some(mut chunk) = stream.recv_data().await? {
@@ -351,6 +370,7 @@ impl Doh3 {
                     return Ok(resp);
                 }
                 Ok(Ok(_)) => bail!("DoH3 回應太短"),
+                Ok(Err(e)) if e.is::<crate::tls::HttpError>() => return Err(e),
                 Ok(Err(e)) => {
                     debug!("DoH3 {host} 失敗，重新連線：{e}");
                     last = e;

@@ -383,6 +383,8 @@ pub enum Check {
     Valid(Kind, Box<WireRecord>),
     /// 已過期：不收，也不算錯
     Expired,
+    /// 不認得的種類：對方版本比較新，略過、不算錯（3.7.2；以前 20 筆就封鎖對方）
+    Unknown,
     /// 格式錯誤、私有 / 保留位址
     Invalid(Option<Kind>),
 }
@@ -457,7 +459,7 @@ fn check_upstream(r: &WireRecord) -> Option<()> {
 /// 檢查一筆收到的記錄，回傳正規化後的內容
 pub fn validate(r: &WireRecord, now: u64) -> Check {
     let Some(kind) = Kind::parse(&r.kind) else {
-        return Check::Invalid(None);
+        return Check::Unknown;
     };
     if r.exp <= now {
         return Check::Expired;
@@ -743,6 +745,9 @@ mod tests {
         wrong_key.key = "x/1.1.1.1".into();
         assert_eq!(validate(&wrong_key, now), Check::Invalid(Some(Kind::Node)));
         assert_eq!(validate(&good, now + 4 * DAY), Check::Expired);
+        let mut newer = good.clone();
+        newer.kind = "future-kind".into();
+        assert_eq!(validate(&newer, now), Check::Unknown, "新版本才有的種類：略過，不算錯");
         let site = to_wire(
             &LocalRecord::Site {
                 name: "Example.com".into(),

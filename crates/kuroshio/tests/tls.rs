@@ -177,6 +177,10 @@ async fn h1_server(cfg: Arc<rustls::ServerConfig>) -> (SocketAddr, Arc<AtomicUsi
                     if name.starts_with("slow") {
                         tokio::time::sleep(Duration::from_millis(150)).await;
                     }
+                    if name.starts_with("busy") {
+                        let _ = s.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy").await;
+                        continue;
+                    }
                     if name.starts_with("hang") {
                         std::future::pending::<()>().await;
                     }
@@ -344,4 +348,90 @@ async fn dot_reconnects_after_server_closes() {
         up.exchange(&q(i, "re.test"), Duration::from_secs(3)).await.unwrap();
     }
     assert_eq!(conns.load(Ordering::SeqCst), 3);
+}
+
+/// 3.7.2：上游回 HTTP 錯誤：連線是好的，不重新握手、也不再問一次
+#[tokio::test]
+async fn doh_http_error_keeps_connection() {
+    let (_, h1cfg) = cert(true);
+    let (addr, conns) = h1_server(h1cfg).await;
+    let up = Upstream::parse(&format!("https://{addr}/dns-query")).unwrap();
+    for i in 0..3 {
+        let e = up.exchange(&q(i, "busy.test"), Duration::from_secs(3)).await.unwrap_err();
+        assert!(e.to_string().contains("503"), "{e}");
+    }
+    up.exchange(&q(9, "a.test"), Duration::from_secs(3)).await.unwrap();
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+}
+
+/// 線路換了、舊連線沒有收到通知（第一條連線之後都不回）：幾秒內自己換新的連線，不用等系統十幾分鐘
+async fn silent_first_conn(cfg: Arc<rustls::ServerConfig>, h2: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let c2 = conns.clone();
+    // 真的伺服器在後面，前面這層照抄 TCP；第一條連線收到「斷線」之後兩邊都不再轉
+    let (inner, _) = if h2 { h2_server(cfg).await } else { dot_server(cfg).await };
+    tokio::spawn(async move {
+        loop {
+            let (mut a, _) = l.accept().await.unwrap();
+            let n = c2.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut b = tokio::net::TcpStream::connect(inner).await.unwrap();
+                let copy = tokio::io::copy_bidirectional(&mut a, &mut b);
+                if n == 0 {
+                    let _ = tokio::time::timeout(Duration::from_millis(700), copy).await;
+                    std::future::pending::<()>().await;
+                }
+                let _ = copy.await;
+            });
+        }
+    });
+    (addr, conns)
+}
+
+#[tokio::test]
+async fn dead_connection_is_replaced_in_seconds() {
+    let (h2cfg, _) = cert(true);
+    let mut c = (*h2cfg).clone();
+    c.alpn_protocols.clear();
+    let (dot, n1) = silent_first_conn(Arc::new(c), false).await;
+    let (doh, n2) = silent_first_conn(h2cfg, true).await;
+    let ups = [
+        (Upstream::parse(&format!("tls://{dot}")).unwrap(), n1),
+        (Upstream::parse(&format!("https://{doh}/dns-query")).unwrap(), n2),
+    ];
+    let t = Duration::from_millis(600);
+    for (up, _) in &ups {
+        up.exchange(&q(1, "a.test"), t).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    for (up, n) in &ups {
+        assert!(up.exchange(&q(2, "b.test"), t).await.is_err());
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    for (up, n) in &ups {
+        up.exchange(&q(3, "c.test"), t).await.unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// 別的上游先答完、這筆在握手途中被取消：連線照樣建好，下一筆直接用（以前慢的上游每一筆都重新握手、永遠連不上）
+#[tokio::test]
+async fn cancelled_handshake_still_yields_a_connection() {
+    let (h2cfg, _) = cert(true);
+    let mut c = (*h2cfg).clone();
+    c.alpn_protocols.clear();
+    let (dot, n1) = dot_server(Arc::new(c)).await;
+    let (doh, n2) = h2_server(h2cfg).await;
+    for (url, n) in [(format!("tls://{dot}"), n1), (format!("https://{doh}/dns-query"), n2)] {
+        let up = Upstream::parse(&url).unwrap();
+        for i in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_micros(300), up.exchange(&q(i, "x.test"), Duration::from_secs(3))).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        up.exchange(&q(7, "y.test"), Duration::from_secs(3)).await.unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 1, "{url}");
+    }
 }

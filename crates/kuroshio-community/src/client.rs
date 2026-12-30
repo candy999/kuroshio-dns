@@ -23,6 +23,8 @@ pub(crate) enum ReplyErr {
     Forged,
     /// 格式錯誤、超過上限
     Malformed(String),
+    /// 內容沒問題，但超過這台放得下的大小（3.7.2）
+    NoRoom(String),
     /// 不認得的金鑰（可能輪替了、還沒拿到）
     UnknownKey,
 }
@@ -33,6 +35,7 @@ impl std::fmt::Display for ReplyErr {
             ReplyErr::Status(s, c, _) => write!(f, "對方回應 {s} {c}"),
             ReplyErr::Forged => f.write_str("回應簽名不符"),
             ReplyErr::Malformed(e) => write!(f, "回應格式錯誤：{e}"),
+            ReplyErr::NoRoom(e) => write!(f, "對方的資料{e}，這台放不下，先不收"),
             ReplyErr::UnknownKey => f.write_str("回應的金鑰不認得"),
         }
     }
@@ -127,7 +130,8 @@ impl Community {
             let env = make();
             let name = channel_name(ep.scheme);
             match crate::transport::call(&*self.resolver, &ep, action, Some(&env), self.timeouts(max_wire)).await {
-                Ok(r) if r.status != 200 && Envelope::decode(&r.body).is_err() => {
+                // 3.7.2：回 200 的也算（埠被別的網站接走，回一頁 HTML）。以前當成好友的格式錯誤，3 次就永久封鎖
+                Ok(r) if Envelope::decode(&r.body).is_err() => {
                     tracing::debug!("社群 {domain} {action} 經 {ep}：HTTP {}，不是黑潮的回應，換下一個管道", r.status);
                     errs.push(format!("{name}：HTTP {}，不是黑潮的回應", r.status));
                     foreign.get_or_insert(r);
@@ -192,13 +196,22 @@ impl Community {
                 e.and_then(|e| e.pow_bits),
             ));
         }
-        let env = Envelope::decode(&r.body).map_err(|e| ReplyErr::Malformed(e.to_string()))?;
+        let Ok(env) = Envelope::decode(&r.body) else {
+            return Err(ReplyErr::Status(r.status, "不是黑潮的回應".into(), None));
+        };
         let kid = env.kid().ok_or_else(|| ReplyErr::Malformed("沒有 kid".into()))?;
-        let key = self.peer_key(domain, &kid, true).await.ok_or(ReplyErr::UnknownKey)?;
+        let key = self.peer_key(domain, &kid, true, false).await.ok_or(ReplyErr::UnknownKey)?;
         if !env.verify_with(action, &key) {
             return Err(ReplyErr::Forged);
         }
-        let plain = env.plain_body(max_plain).map_err(|e| ReplyErr::Malformed(e.to_string()))?;
+        let plain = env.plain_body(max_plain).map_err(|e| {
+            // 超過的是這台自己的上限（記憶體小，或 `maxBundleMB` 調低）：不是對方的錯
+            if e.is::<crate::envelope::TooBig>() {
+                ReplyErr::NoRoom(e.to_string())
+            } else {
+                ReplyErr::Malformed(e.to_string())
+            }
+        })?;
         let head: Head = from_cbor(&plain).map_err(|e| ReplyErr::Malformed(e.to_string()))?;
         if head.t != action || head.from != domain || head.to.as_deref() != Some(self.domain().as_str()) {
             return Err(ReplyErr::Malformed("回應的動作或收件者不符".into()));
@@ -724,6 +737,15 @@ impl Community {
                     self.note_malformed(domain, &e);
                     return fail(e);
                 }
+                Err(e @ ReplyErr::NoRoom(_)) => {
+                    // 以前算格式錯誤，小機器 3 次就把正常的好友永久封鎖。照退避重試；聯絡得上，不算失聯
+                    let (mut st, now) = (self.lock(), now_ms());
+                    st.store.note_failure(domain, &e.to_string(), now);
+                    if let Some(p) = st.store.get_mut(domain) {
+                        p.last_contact = now;
+                    }
+                    return fail(e);
+                }
                 Err(e) => {
                     self.note_error(domain, &e.to_string(), matches!(e, ReplyErr::Status(404, ..)))
                         .await;
@@ -841,6 +863,8 @@ impl Community {
         }
         let mut invalid: BTreeMap<Kind, u32> = BTreeMap::new();
         let mut invalid_total = 0u32;
+        // 格式正確的筆數（含超過上限沒收的）、不認得的種類（對方版本比較新）
+        let (mut well_formed, mut unknown) = (0u32, 0u32);
         let mut fresh = vec![];
         let mut counts: HashMap<Kind, usize> = Kind::ALL.iter().map(|k| (*k, remote.count(*k))).collect();
         let mut out_of_range = 0usize;
@@ -860,7 +884,9 @@ impl Community {
                 continue;
             };
             match validate(&r, now) {
+                Check::Unknown => unknown += 1,
                 Check::Valid(k, rec) => {
+                    well_formed += 1;
                     let rec = *rec;
                     let exists = remote.get(&rec.kind, &rec.key).is_some();
                     let c = counts.get_mut(&k).unwrap();
@@ -994,13 +1020,16 @@ impl Community {
                 .event(domain, "資料有問題", &format!("{invalid_total} 筆格式錯誤或私有位址"));
         }
         // 同一次同步裡 invalid ≥ 20 筆、而且超過有效筆數 → 封鎖（同 2.1.4）
-        if invalid_total >= 20 && invalid_total > valid {
+        if invalid_total >= 20 && invalid_total > well_formed {
             p_block(st, domain, &format!("同一次同步有 {invalid_total} 筆格式錯誤"));
             return Err(json!({ "ok": false, "status": "blocked", "reason": "資料格式錯誤太多，已封鎖" }));
         }
         let seq = remote_seq(st, domain);
         if over_budget > 0 {
             tracing::debug!("社群：{domain} 的資料超過存放上限（每個好友 {budget} 筆），{over_budget} 筆新記錄沒有收");
+        }
+        if unknown > 0 {
+            tracing::debug!("社群：{domain} 有 {unknown} 筆這個版本不認得的資料種類，略過");
         }
         let summary = json!({
             "ok": true, "status": "ok", "full": full, "upserts": valid, "deletes": batch.deleted.len(),

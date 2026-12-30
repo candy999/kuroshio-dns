@@ -122,6 +122,8 @@ pub(crate) struct State {
     pub rl_req_ip: RateLimit,
     pub rl_req_global: RateLimit,
     pub rl_callback: RateLimit,
+    /// 收到不認得的金鑰時重讀身分文件
+    pub rl_refresh: RateLimit,
     /// 帶邀請證明的請求：每 IP 每小時（同好友請求的上限）
     pub rl_invite_ip: RateLimit,
     /// 邀請碼自動同意：全域每小時
@@ -220,6 +222,7 @@ impl Community {
             rl_req_ip: RateLimit::new(t.requests_per_ip_hour, HOUR),
             rl_req_global: RateLimit::new(t.requests_global_hour, HOUR),
             rl_callback: RateLimit::new(t.callbacks_per_domain_hour, HOUR),
+            rl_refresh: RateLimit::new(2, HOUR),
             rl_invite_ip: RateLimit::new(t.requests_per_ip_hour, HOUR),
             rl_invite_accept: RateLimit::new(t.invite_accepts_hour, HOUR),
             id_cache: HashMap::new(),
@@ -678,7 +681,7 @@ impl Community {
     }
 
     /// 驗證對方訊息用的公鑰；不認得的 kid → 重新讀一次身分文件（可能剛輪替）
-    pub(crate) async fn peer_key(&self, domain: &str, kid: &[u8; 8], refresh: bool) -> Option<Vec<u8>> {
+    pub(crate) async fn peer_key(&self, domain: &str, kid: &[u8; 8], refresh: bool, inbound: bool) -> Option<Vec<u8>> {
         let now = now_ms();
         let find = |st: &State| {
             st.store
@@ -690,6 +693,11 @@ impl Community {
         }
         let known = self.lock().store.get(domain).map(|p| !p.keys.is_empty()).unwrap_or(false);
         if !refresh || !known {
+            return None;
+        }
+        // 3.7.2：簽名還沒驗過，寄件者可以亂寫：每個好友每小時最多為此重讀 2 次，
+        // 不讓陌生人用光回連的額度（真的換金鑰、換位址時就讀不到了）
+        if inbound && !self.lock().rl_refresh.take(domain, now) {
             return None;
         }
         self.refresh_identity(domain).await;
@@ -1106,7 +1114,7 @@ impl Community {
         let head = self.pre_check(env, "relation", now)?;
         let from = head.from.clone();
         let key = self
-            .peer_key(&from, &env.kid().unwrap(), true)
+            .peer_key(&from, &env.kid().unwrap(), true, true)
             .await
             .ok_or((401, "unknown-sender"))?;
         if !env.verify_with("relation", &key) {
@@ -1152,7 +1160,7 @@ impl Community {
             nonce: random_bytes::<12>().to_vec(),
             ..Default::default()
         };
-        let Some(key) = self.peer_key(&from, &env.kid().unwrap(), true).await else {
+        let Some(key) = self.peer_key(&from, &env.kid().unwrap(), true, true).await else {
             resp.status = "not-friend".into();
             return Ok(self.sealed("sync", to_cbor(&resp)));
         };
@@ -1206,7 +1214,7 @@ impl Community {
         let now = now_ms();
         let quiet = Ok((204, vec![]));
         let Ok(head) = self.pre_check(env, "poke", now) else { return quiet };
-        let Some(key) = self.peer_key(&head.from, &env.kid().unwrap(), false).await else {
+        let Some(key) = self.peer_key(&head.from, &env.kid().unwrap(), false, true).await else {
             return quiet;
         };
         if !env.verify_with("poke", &key) || self.take_nonce(&head, now).is_err() {

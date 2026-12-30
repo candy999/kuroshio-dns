@@ -348,8 +348,9 @@ pub async fn read_http_response<S: AsyncRead + Unpin>(s: &mut S, max: usize) -> 
             let p = rest.windows(2).position(|w| w == b"\r\n").unwrap();
             let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..p]).split(';').next().unwrap_or("").trim(), 16)?;
             rest.drain(..p + 2);
-            if out.len() + size > max {
-                return Err(TooLarge(out.len() + size).into());
+            // 長度是對方給的：不能先加再比（會繞回 0，後面照著切就當掉，3.7.2）
+            if size > max.saturating_sub(out.len()) {
+                return Err(TooLarge(out.len().saturating_add(size)).into());
             }
             while rest.len() < size + 2 {
                 if !read_more(s, &mut rest).await? {
@@ -488,5 +489,17 @@ mod tests {
         ] {
             assert!(Endpoint::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    /// 3.7.2：chunk 長度是對方給的，亂寫（加起來會繞回 0）只能是錯誤，不能當掉
+    #[tokio::test]
+    async fn absurd_chunk_size_is_an_error() {
+        for size in ["ffffffffffffffff", "fffffffffffffffe", "ffffffff", "fffffffe", "401"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n{size}\r\nabcdefgh\r\n");
+            assert!(read_http_response(&mut raw.as_bytes(), 1024).await.is_err(), "{size}");
+        }
+        let ok =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n3ff\r\n".to_string() + &"y".repeat(0x3ff) + "\r\n0\r\n\r\n";
+        assert_eq!(read_http_response(&mut ok.as_bytes(), 1024).await.unwrap().1.len(), 1024);
     }
 }

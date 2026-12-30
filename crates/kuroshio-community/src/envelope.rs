@@ -153,6 +153,16 @@ pub fn compress(b: &[u8]) -> Vec<u8> {
 }
 
 /// 解壓 zstd，超過 `max` 就中止（防壓縮炸彈：邊解邊數，不會先配置整塊記憶體）
+/// 解壓後超過這台自己的上限，但沒有超過協定的上限（[`MAX_RESPONSE_PLAIN`]）
+#[derive(Debug)]
+pub struct TooBig(pub usize);
+impl std::fmt::Display for TooBig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "解壓後超過 {} MB", self.0 / (1024 * 1024))
+    }
+}
+impl std::error::Error for TooBig {}
+
 pub fn decompress(b: &[u8], max: usize) -> Result<Vec<u8>> {
     let dec = zstd::stream::read::Decoder::new(b).map_err(|e| anyhow!("zstd：{e}"))?;
     let mut out = Vec::new();
@@ -165,6 +175,12 @@ pub fn decompress(b: &[u8], max: usize) -> Result<Vec<u8>> {
         }
         out.extend_from_slice(&buf[..n]);
         if out.len() > max {
+            // 超過這台的上限，但沒超過協定的上限：分開回報（只數大小、不留內容）
+            let over = MAX_RESPONSE_PLAIN.saturating_sub(max) as u64;
+            let left = std::io::copy(&mut lim.into_inner().take(over + 1), &mut std::io::sink()).unwrap_or(u64::MAX);
+            if left < over {
+                return Err(TooBig(max).into());
+            }
             bail!("解壓後超過 {} MB", max / (1024 * 1024));
         }
     }

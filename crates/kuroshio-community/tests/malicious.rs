@@ -182,6 +182,26 @@ async fn malicious_inputs() {
     }
     assert!(m.peer("n.test").my_block, "24 小時內 3 次格式錯誤 / 超過上限 → 封鎖");
 
+    // 3.7.2：不是對方的錯就不封鎖——資料超過這台自己的上限（沒超過協定的上限）、埠被別的網站接走（回 200 的網頁）
+    let z = node("z.test", &r, Spec::default()).await;
+    m.c.send_request(&z.input(), true).await;
+    z.c.decide("m.test", "accept").await;
+    wait_for("m 跟 z 同步過", || m.peer("z.test").last_sync_ok > 0).await;
+    let big =
+        z.c.seal_envelope("sync", compress(&vec![0u8; 12 * 1024 * 1024]), Some("zstd"))
+            .encode();
+    for (reply, why) in [(big, "放不下"), (b"<html>hello</html>".to_vec(), "不是黑潮的回應")] {
+        *z.faults.sync_reply.lock().unwrap() = Some(reply);
+        for _ in 0..4 {
+            let res = sync(&m, "z.test").await;
+            assert!(res["reason"].as_str().unwrap().contains(why), "{res}");
+        }
+        let p = m.peer("z.test");
+        assert!(!p.my_block && p.malformed.is_empty(), "{why}：不封鎖");
+    }
+    *z.faults.sync_reply.lock().unwrap() = None;
+    assert_eq!(sync(&m, "z.test").await["ok"], true);
+
     // 同一次同步裡 invalid ≥ 20 筆、而且超過有效筆數 → 封鎖；只有幾筆錯就只扣分
     let y = node("y.test", &r, Spec::default()).await;
     let mut recs = vec![node_rec("104.16.9.9")];

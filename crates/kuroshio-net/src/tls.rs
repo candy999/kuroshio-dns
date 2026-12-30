@@ -640,7 +640,31 @@ pub async fn connect_addrs(host: &str, addrs: &[SocketAddr], alpn: &[&[u8]], tim
 
 // ---------------- DoT：一條持久連線，同時送多筆查詢（RFC 7766 管線化） ----------------
 
+/// 同 [`connect`]，交給背景工作用。要裝箱：查主機名稱時可能又用到加密上游，型別會繞一圈回來
+fn connect_boxed(
+    host: String,
+    port: u16,
+    h2: bool,
+    timeout: Duration,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TlsStream<TcpStream>>> + Send>> {
+    Box::pin(async move { connect(&host, port, h2, timeout).await })
+}
+
 type Reply = oneshot::Sender<Result<Vec<u8>>>;
+
+/// 送出查詢之後，連線多久完全沒有收到東西就當成斷了（3.7.2）。重新撥號、路由器換 IP 之後，舊連線不會收到通知，
+/// 系統要十幾分鐘才會放棄；以前這段期間這個上游每一筆都逾時
+const STALL: Duration = Duration::from_secs(6);
+
+/// 上游回了 HTTP 錯誤（429、5xx…）：連線是好的，不重新連線、也不再送一次（3.7.2；以前每一筆都重新握手、問兩次）
+#[derive(Debug)]
+pub(crate) struct HttpError(pub(crate) String);
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for HttpError {}
 
 struct DotConn {
     tx: mpsc::Sender<(Vec<u8>, Reply)>,
@@ -648,36 +672,47 @@ struct DotConn {
 
 #[derive(Default)]
 pub struct Dot {
-    conn: tokio::sync::Mutex<Option<DotConn>>,
+    conn: Arc<tokio::sync::Mutex<Option<DotConn>>>,
 }
 
 impl Dot {
+    async fn get(&self, host: &str, port: u16, timeout: Duration) -> Result<mpsc::Sender<(Vec<u8>, Reply)>> {
+        let mut slot = self.conn.clone().lock_owned().await;
+        if let Some(c) = slot.as_ref().filter(|c| !c.tx.is_closed()) {
+            return Ok(c.tx.clone());
+        }
+        let host = host.to_string();
+        // 握手交給背景做完（3.7.2）：別的上游先答完、這筆被取消時，連線照樣留給下一筆用。
+        // 以前每一筆都重新握手、又被取消，慢一點的上游永遠連不上
+        tokio::spawn(async move {
+            let s = connect_boxed(host, port, false, timeout).await?;
+            let (tx, rx) = mpsc::channel(256);
+            tokio::spawn(dot_task(s, rx));
+            *slot = Some(DotConn { tx: tx.clone() });
+            Ok(tx)
+        })
+        .await
+        .map_err(|_| anyhow!("DoT 連線失敗"))?
+    }
+
     pub async fn exchange(&self, host: &str, port: u16, q: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         // 用舊連線送一次；失敗（對方已關閉）就重新連線再送一次
         for attempt in 0..2 {
-            let tx = {
-                let mut slot = self.conn.lock().await;
-                match slot.as_ref() {
-                    Some(c) if !c.tx.is_closed() => c.tx.clone(),
-                    _ => {
-                        let s = connect(host, port, false, timeout).await?;
-                        let (tx, rx) = mpsc::channel(256);
-                        tokio::spawn(dot_task(s, rx));
-                        *slot = Some(DotConn { tx: tx.clone() });
-                        tx
-                    }
-                }
-            };
+            let tx = self.get(host, port, timeout).await?;
             let (rtx, rrx) = oneshot::channel();
-            if tx.send((q.to_vec(), rtx)).await.is_err() {
-                continue;
-            }
-            match tokio::time::timeout(timeout, rrx).await {
-                Ok(Ok(Ok(r))) => return Ok(r),
-                Ok(Ok(Err(e))) if attempt == 0 => debug!("DoT {host} 連線中斷，重新連線：{e}"),
-                Ok(Ok(Err(e))) => return Err(e),
-                Ok(Err(_)) if attempt == 0 => {}
-                Ok(Err(_)) => bail!("DoT 連線中斷"),
+            let r = tokio::time::timeout(timeout, async {
+                if tx.send((q.to_vec(), rtx)).await.is_err() {
+                    return None;
+                }
+                rrx.await.ok()
+            })
+            .await;
+            match r {
+                Ok(Some(Ok(r))) => return Ok(r),
+                Ok(Some(Err(e))) if attempt == 0 => debug!("DoT {host} 連線中斷，重新連線：{e}"),
+                Ok(Some(Err(e))) => return Err(e),
+                Ok(None) if attempt == 0 => {}
+                Ok(None) => bail!("DoT 連線中斷"),
                 Err(_) => bail!("DoT 逾時"),
             }
         }
@@ -685,24 +720,34 @@ impl Dot {
     }
 }
 
-/// 連線的讀寫迴圈：每筆查詢換一個連線內不重複的 id，回應依 id 送回；閒置 30 秒關閉。
+/// 送出去還沒收到回應的一筆
+struct DotPending {
+    /// 原本的 id
+    orig: u16,
+    q: Vec<u8>,
+    reply: Reply,
+    at: tokio::time::Instant,
+}
+
+/// 連線的讀寫迴圈：每筆查詢換一個連線內不重複的 id，回應依 id 送回；閒置 30 秒關閉、[`STALL`] 沒回應當成斷線。
 /// id 對不上任何一筆、或 id 對上但問題不同的回應（偽造或錯置的）丟掉，那筆查詢繼續等（跟 UDP 一樣，等到逾時）
 async fn dot_task(s: TlsStream<TcpStream>, mut rx: mpsc::Receiver<(Vec<u8>, Reply)>) {
     let (mut rd, mut wr) = tokio::io::split(s);
-    // 連線內的 id →（原本的 id，送出的查詢，回覆）
-    let mut pending: HashMap<u16, (u16, Vec<u8>, Reply)> = HashMap::new();
+    let mut pending: HashMap<u16, DotPending> = HashMap::new();
     let mut next: u16 = 1;
     let idle = Duration::from_secs(30);
-    let mut len_buf = [0u8; 2];
-    let fail_all = |pending: &mut HashMap<u16, (u16, Vec<u8>, Reply)>, why: &str| {
-        for (_, (_, _, r)) in pending.drain() {
-            let _ = r.send(Err(anyhow!("{why}")));
-        }
-    };
-    loop {
+    // 收到的先放這裡再切（3.7.2）：以前在 select 裡直接讀滿 2 bytes，只收到一半時有新查詢進來，那一半就不見了
+    let mut buf: Vec<u8> = Vec::new();
+    // 從什麼時候開始等、一直沒收到任何東西
+    let mut waiting: Option<tokio::time::Instant> = None;
+    let why = 'conn: loop {
+        let timer = match waiting {
+            Some(t) => t + STALL,
+            None => tokio::time::Instant::now() + idle,
+        };
         tokio::select! {
             req = rx.recv() => {
-                let Some((mut q, reply)) = req else { break };
+                let Some((mut q, reply)) = req else { break "DoT 連線已關閉" };
                 if q.len() < 12 {
                     let _ = reply.send(Err(anyhow!("查詢太短")));
                     continue;
@@ -714,37 +759,54 @@ async fn dot_task(s: TlsStream<TcpStream>, mut rx: mpsc::Receiver<(Vec<u8>, Repl
                 q[..2].copy_from_slice(&next.to_be_bytes());
                 let mut frame = (q.len() as u16).to_be_bytes().to_vec();
                 frame.extend_from_slice(&q);
-                if let Err(e) = wr.write_all(&frame).await {
-                    let _ = reply.send(Err(e.into()));
-                    fail_all(&mut pending, "DoT 寫入失敗");
-                    break;
-                }
-                pending.insert(next, (orig, q, reply));
+                let at = tokio::time::Instant::now();
+                pending.insert(next, DotPending { orig, q, reply, at });
                 next = next.wrapping_add(1);
-            }
-            r = rd.read_exact(&mut len_buf) => {
-                if r.is_err() {
-                    fail_all(&mut pending, "DoT 連線被關閉");
-                    break;
-                }
-                let mut resp = vec![0u8; u16::from_be_bytes(len_buf) as usize];
-                if rd.read_exact(&mut resp).await.is_err() || resp.len() < 12 {
-                    fail_all(&mut pending, "DoT 回應不完整");
-                    break;
-                }
-                let id = u16::from_be_bytes([resp[0], resp[1]]);
-                if pending.get(&id).map(|p| kuroshio_proto::matches(&p.1, &resp)).unwrap_or(false) {
-                    let (orig, _, reply) = pending.remove(&id).unwrap();
-                    resp[..2].copy_from_slice(&orig.to_be_bytes());
-                    let _ = reply.send(Ok(resp));
-                } else {
-                    debug!("DoT 回應的 id / 問題對不上，丟掉");
+                waiting.get_or_insert(at);
+                if !matches!(tokio::time::timeout(STALL, wr.write_all(&frame)).await, Ok(Ok(()))) {
+                    break "DoT 寫入失敗";
                 }
             }
-            _ = tokio::time::sleep(idle), if pending.is_empty() => break,
+            r = rd.read_buf(&mut buf) => {
+                if !matches!(r, Ok(n) if n > 0) {
+                    break "DoT 連線被關閉";
+                }
+                let mut p = 0;
+                while buf.len() - p >= 2 {
+                    let len = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+                    if len < 12 {
+                        break 'conn "DoT 回應不完整";
+                    }
+                    if buf.len() - p < 2 + len {
+                        break;
+                    }
+                    let resp = &buf[p + 2..p + 2 + len];
+                    p += 2 + len;
+                    let id = u16::from_be_bytes([resp[0], resp[1]]);
+                    if pending.get(&id).is_some_and(|x| kuroshio_proto::matches(&x.q, resp)) {
+                        let x = pending.remove(&id).unwrap();
+                        let mut resp = resp.to_vec();
+                        resp[..2].copy_from_slice(&x.orig.to_be_bytes());
+                        let _ = x.reply.send(Ok(resp));
+                    } else {
+                        debug!("DoT 回應的 id / 問題對不上，丟掉");
+                    }
+                }
+                buf.drain(..p);
+                // 沒人在等、又過了很久的（上游不回那一題）不留著，連線才閒得下來
+                let now = tokio::time::Instant::now();
+                pending.retain(|_, x| !(x.reply.is_closed() && now.duration_since(x.at) > STALL));
+                waiting = (!pending.is_empty()).then_some(now);
+            }
+            _ = tokio::time::sleep_until(timer) => {
+                break if waiting.is_some() { "DoT 連線沒有回應" } else { "DoT 連線閒置" };
+            }
         }
-    }
+    };
     rx.close();
+    for (_, x) in pending.drain() {
+        let _ = x.reply.send(Err(anyhow!("{why}")));
+    }
     // 關閉後還在排隊的請求回錯誤，讓呼叫端重新連線
     while let Ok((_, r)) = rx.try_recv() {
         let _ = r.send(Err(anyhow!("DoT 連線已關閉")));
@@ -753,9 +815,19 @@ async fn dot_task(s: TlsStream<TcpStream>, mut rx: mpsc::Receiver<(Vec<u8>, Repl
 
 // ---------------- DoH：HTTP/2 多工；伺服器不支援 h2 時用 HTTP/1.1 keep-alive ----------------
 
+#[derive(Clone)]
 enum DohConn {
-    H2(h2::client::SendRequest<Bytes>),
+    H2(H2Conn),
     H1(H1Slot),
+}
+
+#[derive(Clone)]
+struct H2Conn {
+    send: h2::client::SendRequest<Bytes>,
+    /// 逾時的時候叫一下：背景送 PING 確認連線還在，沒回應就關掉（3.7.2，見 [`STALL`]）
+    check: Arc<tokio::sync::Notify>,
+    /// 連線還在（背景的工作結束就關閉）
+    alive: Arc<tokio::sync::Semaphore>,
 }
 
 /// HTTP/1.1 的連線：一次只能服務一筆。`None` = 上一筆沒有完整做完，連線丟掉了
@@ -763,39 +835,75 @@ type H1Slot = Arc<tokio::sync::Mutex<Option<TlsStream<TcpStream>>>>;
 
 #[derive(Default)]
 pub struct Doh {
-    conn: tokio::sync::Mutex<Option<DohConn>>,
+    conn: Arc<tokio::sync::Mutex<Option<DohConn>>>,
+}
+
+/// HTTP/2 連線的背景工作：收送資料；有人說逾時就送 PING，[`STALL`] 內沒回應就關掉
+async fn h2_drive(mut conn: h2::client::Connection<TlsStream<TcpStream>, Bytes>, check: Arc<tokio::sync::Notify>) {
+    let Some(mut ping) = conn.ping_pong() else { return };
+    let watch = async {
+        loop {
+            check.notified().await;
+            if !matches!(tokio::time::timeout(STALL, ping.ping(h2::Ping::opaque())).await, Ok(Ok(_))) {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        r = conn => {
+            if let Err(e) = r {
+                debug!("DoH HTTP/2 連線結束：{e}");
+            }
+        }
+        _ = watch => debug!("DoH HTTP/2 連線沒有回應，關掉"),
+    }
 }
 
 impl Doh {
     async fn get(&self, host: &str, port: u16, timeout: Duration) -> Result<DohConn> {
-        let mut slot = self.conn.lock().await;
-        {
-            match slot.as_ref() {
-                Some(DohConn::H2(s)) => return Ok(DohConn::H2(s.clone())),
-                // 正在用（鎖著）的當成還在；空的是上一筆沒做完、連線丟掉了：重新連
-                Some(DohConn::H1(s)) if s.try_lock().map(|c| c.is_some()).unwrap_or(true) => return Ok(DohConn::H1(s.clone())),
-                _ => {}
-            }
+        let mut slot = self.conn.clone().lock_owned().await;
+        match slot.as_ref() {
+            Some(c @ DohConn::H2(h)) if !h.alive.is_closed() => return Ok(c.clone()),
+            // 正在用（鎖著）的當成還在；空的是上一筆沒做完、連線丟掉了：重新連
+            Some(c @ DohConn::H1(s)) if s.try_lock().map(|c| c.is_some()).unwrap_or(true) => return Ok(c.clone()),
+            _ => {}
         }
-        let s = connect(host, port, true, timeout).await?;
-        let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
-        let c = if h2 {
-            let (send, conn) = h2::client::handshake(s).await?;
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    debug!("DoH HTTP/2 連線結束：{e}");
-                }
-            });
-            DohConn::H2(send)
-        } else {
-            DohConn::H1(Arc::new(tokio::sync::Mutex::new(Some(s))))
-        };
-        let out = match &c {
-            DohConn::H2(s) => DohConn::H2(s.clone()),
-            DohConn::H1(s) => DohConn::H1(s.clone()),
-        };
-        *slot = Some(c);
-        Ok(out)
+        let host = host.to_string();
+        // 握手在背景做完，理由同 [`Dot::get`]
+        tokio::spawn(async move {
+            let s = connect_boxed(host, port, true, timeout).await?;
+            let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
+            let c = if h2 {
+                let (send, conn) = tokio::time::timeout(timeout, h2::client::handshake(s))
+                    .await
+                    .map_err(|_| anyhow!("DoH 逾時"))??;
+                let (check, alive) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+                let h = H2Conn {
+                    send,
+                    check: check.clone(),
+                    alive: alive.clone(),
+                };
+                tokio::spawn(async move {
+                    h2_drive(conn, check).await;
+                    alive.close();
+                });
+                DohConn::H2(h)
+            } else {
+                DohConn::H1(Arc::new(tokio::sync::Mutex::new(Some(s))))
+            };
+            *slot = Some(c.clone());
+            Ok(c)
+        })
+        .await
+        .map_err(|_| anyhow!("DoH 連線失敗"))?
+    }
+
+    /// 這條 HTTP/2 連線壞了：不再用它。已經換成別條（別筆先重新連好）就不動
+    async fn drop_h2(&self, h: &H2Conn) {
+        let mut slot = self.conn.lock().await;
+        if matches!(slot.as_ref(), Some(DohConn::H2(x)) if Arc::ptr_eq(&x.alive, &h.alive)) {
+            *slot = None;
+        }
     }
 
     /// RFC 8484 POST；查詢 id 改成 0（方便 HTTP 快取），回應的 id 也必須是 0，再改回原本的 id
@@ -807,11 +915,10 @@ impl Doh {
         let mut last = anyhow!("DoH 失敗");
         for _ in 0..2 {
             let conn = self.get(host, port, timeout).await?;
-            let h2 = matches!(conn, DohConn::H2(_));
             let r = tokio::time::timeout(timeout, async {
-                match conn {
-                    DohConn::H2(send) => h2_post(send, host, path, body.clone()).await,
-                    DohConn::H1(s) => h1_exchange(s, host, path, body.clone(), timeout).await,
+                match &conn {
+                    DohConn::H2(h) => h2_post(h.send.clone(), host, path, body.clone()).await,
+                    DohConn::H1(s) => h1_exchange(s.clone(), host, path, body.clone(), timeout).await,
                 }
             })
             .await;
@@ -824,12 +931,18 @@ impl Doh {
                     return Ok(resp);
                 }
                 Ok(Ok(_)) => bail!("DoH 回應太短"),
+                Ok(Err(e)) if e.is::<HttpError>() => return Err(e),
                 Ok(Err(e)) => last = e,
-                Err(_) => bail!("DoH 逾時"),
+                Err(_) => {
+                    if let DohConn::H2(h) = &conn {
+                        h.check.notify_one();
+                    }
+                    bail!("DoH 逾時");
+                }
             }
-            // HTTP/1.1 的壞掉時自己就丟掉了；這裡再清會連別筆剛重新連好的一起丟
-            if h2 {
-                *self.conn.lock().await = None;
+            // HTTP/1.1 的壞掉時自己就丟掉了
+            if let DohConn::H2(h) = &conn {
+                self.drop_h2(h).await;
             }
         }
         Err(last)
@@ -849,7 +962,7 @@ async fn h2_post(send: h2::client::SendRequest<Bytes>, host: &str, path: &str, b
     stream.send_data(body, true)?;
     let resp = resp.await?;
     if resp.status() != 200 {
-        bail!("DoH HTTP {}", resp.status());
+        return Err(HttpError(format!("DoH HTTP {}", resp.status())).into());
     }
     let mut b = resp.into_body();
     let mut out = Vec::new();
@@ -876,11 +989,16 @@ async fn h1_exchange(slot: H1Slot, host: &str, path: &str, body: Bytes, timeout:
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let r = match tokio::time::timeout(timeout, h1_post(&mut s, &host, &path, &body)).await {
-            Ok(Ok((resp, keep))) => {
-                if keep && kuroshio_proto::matches(&body, &resp) {
+            Ok(Ok((status, resp, keep))) => {
+                let ok = status == 200;
+                if keep && (!ok || kuroshio_proto::matches(&body, &resp)) {
                     *guard = Some(s);
                 }
-                Ok(resp)
+                if ok {
+                    Ok(resp)
+                } else {
+                    Err(HttpError(format!("DoH HTTP {status}")).into())
+                }
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(anyhow!("DoH 逾時")),
@@ -891,8 +1009,8 @@ async fn h1_exchange(slot: H1Slot, host: &str, path: &str, body: Bytes, timeout:
     rx.await.map_err(|_| anyhow!("DoH 連線已關閉"))?
 }
 
-/// 送一筆、讀完整個回應；回（內容，連線還能不能用）
-async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u8]) -> Result<(Vec<u8>, bool)> {
+/// 送一筆、讀完整個回應；回（狀態碼，內容，連線還能不能用）
+async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>, bool)> {
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
@@ -975,11 +1093,8 @@ async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u
     } else {
         bail!("DoH 回應沒有長度");
     };
-    if status != 200 {
-        bail!("DoH HTTP {status}");
-    }
     let close = header("connection").is_some_and(|v| v.contains("close"));
-    Ok((body, !extra && !close))
+    Ok((status, body, !extra && !close))
 }
 
 #[cfg(test)]
