@@ -1026,7 +1026,8 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 "ownIp": null,
                 "upstreams": r.upstreams.list_json(),
                 // 路徑檢查：IPv6、一般 DNS 有沒有被接走（被誰）、「不存在」被改寫、被擋的協定、TLS 攔截
-                "network": { "path": path },
+                // uplink（3.7.2）：自己的對外線路（v4／v6 各自）——最近一次連線成功到現在幾秒、是不是懷疑斷了
+                "network": { "path": path, "uplink": uplink_json(kuroshio_net::uplink::global()) },
                 // 串接模式（3.4.0，規格 1.10）：下游與上游兩種角色
                 "chain": crate::chain::client::api_json(),
                 // source：chain（上游黑潮給的）／benchmark（自己評測的）
@@ -1781,6 +1782,12 @@ fn rdata_text(d: &kuroshio_proto::RData) -> String {
     }
 }
 
+/// `/api/status.network.uplink`
+fn uplink_json(u: &kuroshio_net::uplink::Uplink) -> Value {
+    let fam = |v6| json!({ "okAgoSec": u.ok_ago_sec(v6), "suspect": u.suspect(v6) });
+    json!({ "v4": fam(false), "v6": fam(true), "hasV6": u.has_v6() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2020,5 +2027,18 @@ mod tests {
         assert_eq!(safe_filename("kuroshio-full-20261111.kuroshio"), "kuroshio-full-20261111.kuroshio");
         assert_eq!(safe_filename("\"\r\n"), "___");
         assert_eq!(safe_filename(""), "download");
+    }
+
+    #[test]
+    fn uplink_json_shape() {
+        let u = kuroshio_net::uplink::Uplink::default();
+        let none = json!({ "okAgoSec": null, "suspect": false });
+        assert_eq!(uplink_json(&u), json!({ "v4": none, "v6": none, "hasV6": null }));
+        u.note_no_route("8.8.8.8".parse().unwrap());
+        u.note_ok("2001:4860:4860::8888".parse().unwrap());
+        assert_eq!(
+            uplink_json(&u),
+            json!({ "v4": { "okAgoSec": null, "suspect": true }, "v6": { "okAgoSec": 0, "suspect": false }, "hasV6": true })
+        );
     }
 }

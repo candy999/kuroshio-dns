@@ -156,6 +156,12 @@ impl Uplink {
         t != 0 && t > mono_ds(Instant::now())
     }
 
+    /// 狀態頁用：這個家族最近一次連線成功到現在幾秒（還沒有過是 `None`）
+    pub fn ok_ago_sec(&self, v6: bool) -> Option<u32> {
+        let t = self.of(v6).ok_at.load(Relaxed);
+        (t != 0).then(|| mono_ds(Instant::now()).saturating_sub(t) / 10)
+    }
+
     /// `since` 之後有沒有連線成功過（同一個 0.1 秒內的不算：分不出先後）
     pub fn ok_since(&self, v6: bool, since: Instant) -> bool {
         let t = self.of(v6).ok_at.load(Relaxed);

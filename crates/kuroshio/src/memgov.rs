@@ -4559,11 +4559,12 @@ mod tests {
             }
         }
         assert!(restored);
-        let mut i = g.inner.lock().unwrap();
-        assert!(i.next_restore_at <= now + RESTORE_BACKOFF_MAX, "{}", i.next_restore_at - now);
-        i.next_restore_at = now + 600;
-        i.waiting = None;
-        drop(i);
+        {
+            let mut i = g.inner.lock().unwrap();
+            assert!(i.next_restore_at <= now + RESTORE_BACKOFF_MAX, "{}", i.next_restore_at - now);
+            i.next_restore_at = now + 600;
+            i.waiting = None;
+        }
         // 又不足、清單又停用：還在整體的退避裡
         for _ in 0..200 {
             now += 1;

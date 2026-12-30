@@ -376,6 +376,8 @@ KUROSHIO_ON_CONFIG_WRITE="mtd_storage.sh save" kuroshio run --uci
 }
 ```
 
+3.7.2 起 `network` 多 `uplink`（自己的對外線路，IPv4、IPv6 分開）：`{ "v4": { "okAgoSec": 3, "suspect": false }, "v6": { "okAgoSec": null, "suspect": false }, "hasV6": null }`。`okAgoSec` 是黑潮的測速、節點檢查最近一次連上公網位址到現在幾秒（還沒有過是 `null`；數字大只表示最近沒有連，不代表斷線）；`suspect` 是這台機器剛回報「沒有路由」（最多 20 秒）；`hasV6` 還不知道時是 `null`。
+
 還沒檢查過時只有 `enabled`、`policy`、`checkedAt: null`、`ipv6`、`warnings: []`。有狀況時同樣的白話提醒也會放進 `/api/status` 的 `warnings`。
 
 `/api/status` 的 `upstreams[]` 多了：`reason`（每日評測選上的原因：最快、覆蓋）、`pathBlocked`（路徑檢查判斷現在不能用）、`via`（`"interceptor"`：一般 DNS 而且路上有攔截者）。3.4.0 起再多 `region`（上游所在地區，見下面「上游多樣性」），`role` 多一種 `chain`。
@@ -1221,7 +1223,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   - 管理：`GET /api/debug/keys`（不含金鑰）；`POST /api/debug/keys/add?name=&days=|until=&act=1`（`days` 天數或 `until` 毫秒，都沒有 = 無期限；`act=1` 可以操作）回 `{id, name, created, expires, act, key, path, url, qr}`，**金鑰只在這裡出現一次**，`url` 在找不到網域或 DoH 沒開時是 `null`，`qr` 是 SVG；`POST /api/debug/keys/revoke?id=`。最多 10 組；存在 `<狀態目錄>/debug-keys.json`（只存 SHA-256，0600）。
   - 除錯網址底下的 `api/<路徑>` 轉給管理 API，只開放：讀取 `status`、`querylog`、`querylog/marks`、`querylog/mark`、`filter/check`、`filter/allow-temp`、`cdn/explain`、`upstreams`、`log`；動作（POST）`querylog/enable`、`querylog/mark/*`、`cache/flush`、`cdn/policy`、`filter/allow-temp`。唯讀的金鑰只能做 `querylog/mark/*`。其他回 403。
   - 錯誤的金鑰：同一個來源一分鐘內錯 10 次就回 429 一分鐘。回應標頭 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex`、CSP。
-- **為什麼沒換到台灣**（3.5.0）：`GET /api/cdn/explain?name=example.com` 回這個網域哪家 CDN、換或不換台灣節點、為什麼，以及驗證結果（`steps`：`v4`、`v6`、`ecs`、`cross`）。只讀：不增加查詢次數、不排驗證、不連網路（要重新驗證用 `POST /api/cdn/verify`）。CDN 沒開時也回答（`cdn-disabled`）。`decision` 的代碼（介面依代碼顯示；`text` 是核心給的白話）：
+- **為什麼沒換到台灣**（3.5.0）：`GET /api/cdn/explain?name=example.com` 回這個網域哪家 CDN、換或不換台灣節點、為什麼，以及驗證結果（`steps`：`v4`、`v6`、`ecs`、`cross`）。只讀：不增加查詢次數、不排驗證、不連網路（要重新驗證用 `POST /api/cdn/verify`）。CDN 沒開時也回答（`cdn-disabled`）。`decision` 的代碼（介面依代碼顯示；`text` 是核心給的白話）。3.7.2 起跟實際查詢用同一份判斷，代碼沒有增減，只是同一個網域可能換成比較準的代碼與說明：
 
   | 代碼 | 意思 |
   |---|---|
