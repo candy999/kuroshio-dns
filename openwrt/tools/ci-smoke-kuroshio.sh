@@ -20,17 +20,23 @@ eq() { # eq <說明> <實際> <預期>
 }
 
 mkdir -p /var/lock /var/run /tmp/lock
+# 下載斷線時自動重試（pkg_update、pkg_add、pkg_fetch）
+. "$(dirname "$0")/ci-pkg.sh"
 
 echo "== 安裝套件（不需要 node）：用壓縮檔裡的一鍵安裝腳本，順便驗證它"
+pkg_update
 if [ -f /pkgs/install.sh ]; then
+	if command -v apk >/dev/null 2>&1; then
+		pkg_fetch /pkgs/kuroshio-[0-9]*.apk /pkgs/luci-app-kuroshio-*.apk || exit 1
+	else
+		pkg_fetch /pkgs/kuroshio_*.ipk /pkgs/luci-app-kuroshio_*.ipk || exit 1
+	fi
 	sh /pkgs/install.sh || exit 1
 	check "LuCI 介面也一起裝好" test -f /usr/share/luci/menu.d/luci-app-kuroshio.json
 elif command -v apk >/dev/null 2>&1; then
-	apk update >/dev/null
-	apk add --allow-untrusted /pkgs/kuroshio-[0-9]*.apk || exit 1
+	pkg_add /pkgs/kuroshio-[0-9]*.apk || exit 1
 else
-	opkg update >/dev/null
-	opkg install /pkgs/kuroshio_*.ipk || exit 1
+	pkg_add /pkgs/kuroshio_*.ipk || exit 1
 fi
 
 echo "== 安裝結果"

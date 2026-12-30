@@ -6,21 +6,23 @@ NAME=${1:-candydns}
 PKG=/pkgs/$NAME
 LUCI=/pkgs/luci-app-$NAME
 mkdir -p /var/lock /var/run /tmp/lock
+# 下載斷線時自動重試（pkg_update、pkg_add）
+. "$(dirname "$0")/ci-pkg.sh"
 if command -v apk >/dev/null 2>&1; then
-	apk update >/dev/null
+	pkg_update
 	# 映像裡的 uhttpd / libucode 可能比套件庫舊：先升級，免得新的 uhttpd-mod-ucode 載入失敗
-	apk upgrade >/dev/null 2>&1 || true
+	retry apk upgrade --cache-dir "$APK_CACHE" --cache-packages --cache-predownload >/dev/null || true
 	if [ "$NAME" = candydns ] && ! apk add --simulate node >/dev/null 2>&1; then
 		echo "::warning::這個 OpenWrt 版本的官方套件庫沒有 node，candydns 無法安裝，略過 LuCI 測試"
 		touch /src/.luci-skip
 		exit 0
 	fi
-	apk add luci-base luci-mod-admin-full luci-theme-bootstrap uhttpd uhttpd-mod-ubus uhttpd-mod-ucode ucode-mod-uloop ucode-mod-ubus rpcd-mod-luci rpcd-mod-file rpcd-mod-iwinfo luci-lib-base
-	apk add --allow-untrusted "$PKG"-[0-9]*.apk "$LUCI"-*.apk
+	pkg_add luci-base luci-mod-admin-full luci-theme-bootstrap uhttpd uhttpd-mod-ubus uhttpd-mod-ucode ucode-mod-uloop ucode-mod-ubus rpcd-mod-luci rpcd-mod-file rpcd-mod-iwinfo luci-lib-base
+	pkg_add "$PKG"-[0-9]*.apk "$LUCI"-*.apk
 else
-	opkg update >/dev/null
-	opkg install luci-base luci-mod-admin-full luci-theme-bootstrap uhttpd uhttpd-mod-ubus uhttpd-mod-ucode ucode-mod-uloop ucode-mod-ubus rpcd-mod-luci rpcd-mod-file
-	opkg install "$PKG"_*.ipk "$LUCI"_*.ipk
+	pkg_update
+	pkg_add luci-base luci-mod-admin-full luci-theme-bootstrap uhttpd uhttpd-mod-ubus uhttpd-mod-ucode ucode-mod-uloop ucode-mod-ubus rpcd-mod-luci rpcd-mod-file
+	pkg_add "$PKG"_*.ipk "$LUCI"_*.ipk
 fi
 sh "/etc/uci-defaults/90-$NAME" 2>/dev/null || true
 for f in /etc/uci-defaults/*luci* /etc/uci-defaults/*rpcd*; do [ -f "$f" ] && sh "$f" 2>/dev/null; done
