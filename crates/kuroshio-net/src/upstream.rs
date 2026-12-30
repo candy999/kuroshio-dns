@@ -228,7 +228,9 @@ async fn udp_exchange(addr: SocketAddr, q: &[u8]) -> Result<Vec<u8>> {
     }
     let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
     let sock = UdpSocket::bind(bind).await?;
-    sock.connect(addr).await?;
+    sock.connect(addr)
+        .await
+        .inspect_err(|e| crate::path::note_conn_error(addr.ip(), e))?;
     sock.send(q).await.inspect_err(|e| crate::path::note_conn_error(addr.ip(), e))?;
     // 上游查詢一律宣告 EDNS 1232（`logic::upstream_query`），守規矩的伺服器不會回更大的。以前每筆配 64 KB：
     // 配置器重用的記憶體要先清成 0，整塊都變成常駐。查詢一多（CR6608 洪水，3.6.6），光是這些緩衝就幾十 MB

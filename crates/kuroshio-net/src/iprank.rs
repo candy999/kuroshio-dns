@@ -1,5 +1,6 @@
 //! IP 測速（對齊 2.x `lib/iprank.js`）：TCP 443 連線延遲，以 IP 為鍵快取（跨網域共用）
 
+use crate::uplink::Uplink;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -24,8 +25,8 @@ pub struct IpRank {
     max_entries: usize,
     sem: Arc<Semaphore>,
     cache: Mutex<HashMap<IpAddr, (Latency, Instant)>>,
-    /// 本機有沒有 IPv6 連線能力（第一次 v6 測試後決定；同 2.x 的 `v6Usable`）
-    v6: Mutex<Option<bool>>,
+    /// 自家線路的狀態：測速的結果記在這裡，這台有沒有 IPv6 也問這裡（3.7.2）
+    uplink: Arc<Uplink>,
     /// [`IpRank::rank_now`] 因為名額用完而不排序的次數
     busy_skips: AtomicU32,
 }
@@ -51,10 +52,7 @@ async fn connect_once(ip: IpAddr, port: u16, timeout: Duration) -> (Latency, boo
             false,
         ),
         Ok(Err(e)) => {
-            let unreach = matches!(
-                e.kind(),
-                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::AddrNotAvailable
-            );
+            let unreach = crate::path::is_no_route(&e);
             (
                 Latency {
                     ok: false,
@@ -74,7 +72,12 @@ async fn connect_once(ip: IpAddr, port: u16, timeout: Duration) -> (Latency, boo
 }
 
 impl IpRank {
+    /// 自己帶一份線路狀態（測試、指令列工具）；服務用 [`IpRank::with_uplink`]
     pub fn new(cfg: &Value, max_entries: usize) -> IpRank {
+        IpRank::with_uplink(cfg, max_entries, Arc::default())
+    }
+
+    pub fn with_uplink(cfg: &Value, max_entries: usize, uplink: Arc<Uplink>) -> IpRank {
         let n = |k: &str, d: u64| kuroshio_config::get(cfg, k).and_then(Value::as_u64).unwrap_or(d);
         IpRank {
             port: n("iprank.port", 443) as u16,
@@ -84,7 +87,7 @@ impl IpRank {
             max_entries: max_entries.max(256),
             sem: Arc::new(Semaphore::new(n("iprank.concurrency", 64).max(1) as usize)),
             cache: Mutex::new(HashMap::new()),
-            v6: Mutex::new(None),
+            uplink,
             busy_skips: AtomicU32::new(0),
         }
     }
@@ -116,24 +119,30 @@ impl IpRank {
 
     /// 本機有沒有 IPv6 連線能力：還沒測過是 None
     pub fn v6_usable(&self) -> Option<bool> {
-        *self.v6.lock().unwrap()
+        self.uplink.has_v6()
     }
 
-    fn note_v6(&self, ip: IpAddr, l: &Latency, unreach: bool) {
-        if ip.is_ipv6() {
-            if l.ok {
-                *self.v6.lock().unwrap() = Some(true);
-            } else if unreach {
-                *self.v6.lock().unwrap() = Some(false);
+    pub fn uplink(&self) -> &Arc<Uplink> {
+        &self.uplink
+    }
+
+    /// 連一次並記下線路的狀況
+    async fn connect(&self, ip: IpAddr, port: u16, timeout: Duration) -> (Latency, bool) {
+        let (l, unreach) = connect_once(ip, port, timeout).await;
+        if l.ok {
+            self.uplink.note_ok(ip);
+        } else if unreach {
+            self.uplink.note_no_route(ip);
+            if ip.is_ipv6() {
+                self.uplink.note_no_v6();
             }
         }
+        (l, unreach)
     }
 
     async fn ping(&self, ip: IpAddr) -> Latency {
         let _permit = self.sem.acquire().await;
-        let (l, unreach) = connect_once(ip, self.port, self.timeout).await;
-        self.note_v6(ip, &l, unreach);
-        l
+        self.connect(ip, self.port, self.timeout).await.0
     }
 
     /// 連 `samples` 次取最好的一次（同 2.x `tcpPing`）；不經過快取，也不受同時數限制
@@ -143,17 +152,13 @@ impl IpRank {
             ms: f64::INFINITY,
         };
         for _ in 0..samples.max(1) {
-            let (l, unreach) = connect_once(ip, port, timeout).await;
+            let (l, unreach) = self.connect(ip, port, timeout).await;
             if l.ok && l.ms < best.ms {
                 best = l;
             }
             if !l.ok && unreach && ip.is_ipv6() {
-                *self.v6.lock().unwrap() = Some(false);
                 break;
             }
-        }
-        if best.ok && ip.is_ipv6() {
-            *self.v6.lock().unwrap() = Some(true);
         }
         best
     }
@@ -165,7 +170,7 @@ impl IpRank {
         let mut ms = Vec::with_capacity(n as usize);
         let mut lost = 0u32;
         for i in 0..n {
-            let (l, _) = connect_once(ip, self.port, timeout).await;
+            let (l, _) = self.connect(ip, self.port, timeout).await;
             if l.ok {
                 ms.push(l.ms);
             } else {
@@ -264,8 +269,7 @@ impl IpRank {
             for ip in need {
                 let me = self.clone();
                 set.spawn(async move {
-                    let (l, unreach) = connect_once(ip, me.port, me.timeout).await;
-                    me.note_v6(ip, &l, unreach);
+                    let (l, _) = me.connect(ip, me.port, me.timeout).await;
                     me.store(ip, l);
                     (ip, l)
                 });

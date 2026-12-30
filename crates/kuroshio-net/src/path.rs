@@ -184,6 +184,12 @@ fn in_backoff() -> bool {
     }
 }
 
+/// WAN 變動（3.7.2）：忘掉 IPv6 的路由檢查與暫停。以前重新撥號的空檔遇到一次失敗，線路回來了還要再等 10 分鐘
+pub fn forget_v6() {
+    *route_cache().lock().unwrap() = None;
+    *backoff().lock().unwrap() = None;
+}
+
 /// 現在能不能用 IPv6 連上游
 pub fn v6_usable() -> bool {
     match v6_mode() {
@@ -206,6 +212,9 @@ pub fn is_no_route(e: &std::io::Error) -> bool {
 
 /// 連線失敗時呼叫：IPv6 位址遇到「沒有路由」就暫停 IPv6（auto 模式）
 pub fn note_conn_error(ip: IpAddr, e: &std::io::Error) {
+    if is_no_route(e) {
+        crate::uplink::global().note_no_route(ip);
+    }
     if ip.is_ipv6() && v6_mode() == V6Mode::Auto && is_no_route(e) {
         let mut b = backoff().lock().unwrap();
         if b.map(|t| t <= Instant::now()).unwrap_or(true) {

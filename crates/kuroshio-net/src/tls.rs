@@ -591,6 +591,7 @@ async fn connect_with(
                 .await
                 .inspect_err(|e| crate::path::note_conn_error(ip, e))?;
             tcp_ok.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::uplink::global().note_ok(ip);
             tcp.set_nodelay(true)?;
             Ok::<_, anyhow::Error>(connector.connect(name.clone(), tcp).await?)
         })

@@ -12,4 +12,5 @@ pub mod probe;
 pub mod quic;
 pub mod text;
 pub mod tls;
+pub mod uplink;
 pub mod upstream;
