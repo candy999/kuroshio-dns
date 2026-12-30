@@ -11,6 +11,7 @@
 use crate::cdn::{normalize, Cdn, State, Task};
 use crate::config::EcsMode;
 use crate::db::{Domain, Policy, Strategy};
+use crate::plan::{AliasPlan, CrossReady, EcsOff, EcsPlan, Gate};
 use crate::pools::{Classifier, Cls, Pools};
 use crate::providers::{self, other_zone, provider_by_cname, OTHER};
 use crate::svcb::{self, Hint};
@@ -310,7 +311,7 @@ impl Cdn {
         self.served_ms_in(&st.pools, provider, ips)
     }
 
-    fn served_ms_in(&self, pools: &Pools, provider: &str, ips: &[IpAddr]) -> Option<f64> {
+    pub(crate) fn served_ms_in(&self, pools: &Pools, provider: &str, ips: &[IpAddr]) -> Option<f64> {
         let d = pools.p.get(provider);
         let mut best = f64::INFINITY;
         for ip in ips {
@@ -560,35 +561,32 @@ impl Cdn {
         let ips6: Vec<IpAddr> = msg.answers.iter().filter(|a| a.rtype == rtype::AAAA).filter_map(ip_of).collect();
         let touch = st.db.touch_at(name, provider, via, &ips4, &ips6, Some(cname), c1, now_ms());
         let Some(entry) = st.db.get(name) else { return false };
-        let policy = entry.policy();
-        if policy == Policy::Never {
+        let gate = self.gate(entry, provider, &ips4, &ips6);
+        if gate == Gate::Never {
             res.manual_off = true;
             res.tags.push("CDN-略過".into());
             return false;
         }
         let best = entry.best;
-        let prov = providers::get(provider);
         let label = label_of(provider);
         let fam_q = qtype == rtype::A || qtype == rtype::AAAA;
         if touch.invalidated {
             st.stats.src_invalidated += 1;
         }
-        // App 自己選節點的服務（3.5.0 B3）：只辨識與統計，不改寫、不 ECS、不跨 CDN。手動設成「一定換」的照使用者的
-        if self.cfg.app_layer && prov.is_some_and(|p| p.app_layer) && policy != Policy::Always {
-            res.tags.push(format!("{label}:App 自選節點→原始"));
-            st.stats.app_layer += 1;
-            return false;
-        }
-        // 台灣本地的 CDN（3.5.1，中華電信 HiNet CDN）：節點本來就在台灣，不換、不 ECS、不跨 CDN。手動設成「一定換」的照使用者的
-        if prov.is_some_and(|p| p.tw_native) && policy != Policy::Always {
-            res.tags.push(format!("{label}:已是台灣"));
-            return false;
-        }
-        // 業者專用 IP（3.5.1 K2，GitHub Pages）：別的節點不服務它，照原本的答案，不驗證、不跨 CDN。
-        // 只有有這種規則的業者（Fastly）才逐一比答案裡的 IP（幾個整數比較）
-        if providers::has_dedicated(provider) && policy != Policy::Always {
-            let mut ips = ips4.iter().chain(&ips6);
-            if (!ips4.is_empty() || !ips6.is_empty()) && ips.all(|ip| providers::dedicated_ip(provider, *ip)) {
+        match gate {
+            Gate::Go => {}
+            Gate::Never => return false,
+            // 只辨識與統計，不改寫、不 ECS、不跨 CDN
+            Gate::AppLayer => {
+                res.tags.push(format!("{label}:App 自選節點→原始"));
+                st.stats.app_layer += 1;
+                return false;
+            }
+            Gate::TwNative => {
+                res.tags.push(format!("{label}:已是台灣"));
+                return false;
+            }
+            Gate::Dedicated => {
                 res.tags.push(format!("{label}:業者專用 IP→原始"));
                 st.stats.dedicated = st.stats.dedicated.saturating_add(1);
                 return false;
@@ -615,13 +613,7 @@ impl Cdn {
         }
 
         // ---------- IP 置換型（任播 CDN） ----------
-        // 節點池沒有台灣節點的（3.7.0）：跟只認得的 CDN 一樣，帶台灣、鄰近國家的網段去找
-        let no_tw = fam_q
-            && prov.is_some_and(|p| p.ecs_trial)
-            && st.pools.pool_size(provider, 4) == 0
-            && (qtype == rtype::A || st.pools.pool_size(provider, 6) == 0)
-            && self.cfg.ecs_mode(provider) != EcsMode::Off;
-        if prov.map(|p| p.alias).unwrap_or(false) && st.pools.has(provider) && !no_tw {
+        if self.uses_pool(&st.pools, provider, qtype) {
             // 蒐集候選節點：已經在台灣的 v4、所有 v6
             for ip in &ips4 {
                 if st.pools.classify(*ip).map(|c| c.cls == Cls::Tw).unwrap_or(false) {
@@ -669,88 +661,70 @@ impl Cdn {
         }
 
         // ---------- ECS 突破型（DNS 分流 CDN） ----------
-        let mode = if fam_q { self.cfg.ecs_mode(provider) } else { EcsMode::Off };
         let now = now_ms();
-        // 只認得的 CDN（3.7.0）：有結果就照結果；沒有結果時，原本就慢、而且這一家沒有停著才排進去試
-        let ecs_go = match mode {
-            EcsMode::Off => false,
-            EcsMode::Always => true,
-            EcsMode::Trial => {
-                st.db
-                    .get(name)
-                    .and_then(|e| e.ecs.as_ref())
-                    .is_some_and(|e| e.until.unwrap_or(0) > now)
-                    || (qtype == rtype::A && self.ecs_trial_due(st, name, provider, cname, &ips4, no_cross, now, tasks))
-            }
-        };
+        let Some(entry) = st.db.get(name) else { return false };
+        let plan = self.ecs_plan(st, entry, name, provider, cname, qtype, &ips4, no_cross, now);
         if st.watch.holding(name) {
             // 在等壞掉的節點恢復：不讓裝置把原本的答案記太久
             res.ttl_cap = Some(crate::watch::SWITCH_TTL);
         }
-        if ecs_go {
-            let ecs = st.db.get(name).and_then(|e| e.ecs.clone());
-            // 結果過期（3.7.2）：重新檢查的這段時間先沿用上次找到的，不先回遠的節點再換回來。
-            // 最多再一個有效期，太久沒用的不沿用
-            let grace = (self.cfg.ecs.result_hours * util::HOUR_MS as f64) as u64;
-            let stale = ecs
-                .as_ref()
-                .is_some_and(|e| e.is("ok") && e.until.is_some_and(|u| u <= now && now - u < grace));
-            if stale && qtype == rtype::A && !ips4.is_empty() {
-                tasks.push(Task::Ecs {
-                    name: name.to_string(),
-                    ips4: ips4.clone(),
-                    ips6: ips6.clone(),
-                });
-                res.ttl_cap = Some(self.cfg.trial_ttl);
-            }
-            match ecs {
-                Some(e) if stale || e.until.unwrap_or(0) > now => {
-                    // ECS 找不到台灣節點：試試跨 CDN
-                    if !e.is("ok") && !no_cross && self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true) {
-                        return true;
-                    }
-                    if e.is("ok") {
-                        let list: Vec<IpAddr> = if qtype == rtype::A {
-                            e.live4(&st.pools)
-                        } else {
-                            e.ips6.iter().flatten().copied().filter(|ip| !st.pools.is_down(*ip)).collect()
-                        };
-                        if list.is_empty() && qtype == rtype::A && e.ips4.as_ref().is_some_and(|l| !l.is_empty()) {
-                            // 選中的、備用的都連不上（3.7.0）：先回原本的答案，馬上重新找
-                            res.ttl_cap = Some(self.cfg.trial_ttl);
-                            res.check = Check::NoNode;
-                            res.tags.push(format!("{label}:節點連不上→原始"));
-                            tasks.push(Task::Ecs {
-                                name: name.to_string(),
-                                ips4: ips4.clone(),
-                                ips6: ips6.clone(),
-                            });
-                        }
-                        if !list.is_empty() {
-                            replace(msg, qtype, &list, |_| true);
-                            res.rewritten = Some(Rewrite::Ecs);
-                            res.near = e.near == Some(true);
-                            res.check = Check::Ecs;
-                            res.gain_ms = e.gain_ms.get().filter(|g| *g != 0.0 && g.is_finite());
-                            res.tags.push(format!("{label}→ECS"));
-                            st.stats.ecs_rewrites += 1;
-                        }
-                    } else {
-                        res.check = if e.is("fail") { Check::Failed } else { Check::NoNode };
-                    }
-                }
-                _ => {
-                    res.check = Check::Pending;
-                    if qtype == rtype::A && !ips4.is_empty() {
-                        tasks.push(Task::Ecs {
-                            name: name.to_string(),
-                            ips4: ips4.clone(),
-                            ips6: ips6.clone(),
-                        });
-                    }
+        let probe = |tasks: &mut Vec<Task>| {
+            tasks.push(Task::Ecs {
+                name: name.to_string(),
+                ips4: ips4.clone(),
+                ips6: ips6.clone(),
+            })
+        };
+        match plan {
+            EcsPlan::Off(why) => {
+                if let EcsOff::Unmeasured(Some(ip)) = why {
+                    tasks.push(Task::Latency(ip));
                 }
             }
-            return true;
+            EcsPlan::Pending => {
+                res.check = Check::Pending;
+                if qtype == rtype::A && !ips4.is_empty() {
+                    probe(tasks);
+                }
+                return true;
+            }
+            EcsPlan::Negative { fail } => {
+                // ECS 找不到台灣節點：試試跨 CDN
+                if !no_cross && self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true) {
+                    return true;
+                }
+                res.check = if fail { Check::Failed } else { Check::NoNode };
+                return true;
+            }
+            EcsPlan::Found {
+                ips,
+                gone,
+                stale,
+                near,
+                gain_ms,
+            } => {
+                if stale && qtype == rtype::A && !ips4.is_empty() {
+                    probe(tasks);
+                    res.ttl_cap = Some(self.cfg.trial_ttl);
+                }
+                if gone {
+                    // 先回原本的答案，馬上重新找
+                    res.ttl_cap = Some(self.cfg.trial_ttl);
+                    res.check = Check::NoNode;
+                    res.tags.push(format!("{label}:節點連不上→原始"));
+                    probe(tasks);
+                }
+                if !ips.is_empty() {
+                    replace(msg, qtype, &ips, |_| true);
+                    res.rewritten = Some(Rewrite::Ecs);
+                    res.near = near;
+                    res.check = Check::Ecs;
+                    res.gain_ms = gain_ms;
+                    res.tags.push(format!("{label}→ECS"));
+                    st.stats.ecs_rewrites += 1;
+                }
+                return true;
+            }
         }
 
         // ---------- 只能用 CNAME 認出來的 CDN（Edgio、BunnyCDN、CDN77…）：原本就慢才試跨 CDN ----------
@@ -758,41 +732,6 @@ impl Cdn {
             self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true);
         }
         true
-    }
-
-    /// 只認得的 CDN 這次要不要排進 ECS 探測（3.7.0）：沒有停著、不是推播這類長連線、原本的節點量過而且慢
-    #[allow(clippy::too_many_arguments)]
-    fn ecs_trial_due(
-        &self,
-        st: &State,
-        name: &str,
-        provider: &str,
-        cname: &str,
-        ips4: &[IpAddr],
-        no_cross: bool,
-        now: u64,
-        tasks: &mut Vec<Task>,
-    ) -> bool {
-        let Some(&ip) = ips4.first() else { return false };
-        let now = (now / 60_000) as u32;
-        let other = crate::ecs::node_key(name, provider, cname);
-        let ready = match &other {
-            Some(k) => st.nodes.other_ready(k, now),
-            None => !st.nodes.paused(provider, now),
-        };
-        if !ready || kuroshio_net::comm::is_comm(name) {
-            return false;
-        }
-        match self.net.cached(ip) {
-            Some(c) => c.ok && c.ms >= self.cfg.cross.min_orig_ms,
-            None => {
-                // 還沒量過：先量（會走跨 CDN 的，那邊本來就會排一次）
-                if no_cross || !self.cfg.cross.enabled {
-                    tasks.push(Task::Latency(ip));
-                }
-                false
-            }
-        }
     }
 
     /// 跨 CDN 的狀態：none / ok / ok-recheck / wait
@@ -842,12 +781,7 @@ impl Cdn {
         tasks: &mut Vec<Task>,
         is_target: &dyn Fn(IpAddr) -> bool,
     ) -> bool {
-        if !self.cfg.cross.enabled || (qtype != rtype::A && qtype != rtype::AAAA) {
-            return false;
-        }
-        // 通訊類網域（推播，3.5.0）：不換到別家 CDN（長連線重連的代價高，換節點照常）。
-        // 只有可能走跨 CDN 的網域才比對（幾個後綴的字串比較，不配置）
-        if kuroshio_net::comm::is_comm(name) {
+        if (qtype != rtype::A && qtype != rtype::AAAA) || !self.cross_allowed(name) {
             return false;
         }
         let now = now_ms();
@@ -876,15 +810,9 @@ impl Cdn {
                 }
             }
         }
-        if s != "ok" && s != "ok-recheck" {
+        let Some(CrossReady { ips, to, orig_ms, ms }) = Self::cross_node(&st.pools, entry, now) else {
             return false;
-        }
-        let ips = Self::cross_serve_ips(&st.pools, entry);
-        if ips.is_empty() {
-            return false;
-        }
-        let x = entry.cross4.as_deref().unwrap();
-        let (to, orig_ms, ms) = (x.to.as_deref().unwrap_or("").to_string(), x.orig_ms.get(), x.ms.get());
+        };
         if qtype == rtype::A {
             if !msg
                 .answers
@@ -918,21 +846,16 @@ impl Cdn {
     /// HTTPS 記錄：跨 CDN 時 ipv4hint 換成新節點、ipv6hint 拿掉
     fn cross_svcb(&self, st: &mut State, msg: &mut Message, name: &str, label: &str, res: &mut ApplyResult) -> bool {
         let Some(entry) = st.db.get(name) else { return false };
-        let s = Self::cross_state(Some(entry), now_ms());
-        if s != "ok" && s != "ok-recheck" {
+        if !self.cross_allowed(name) {
             return false;
         }
-        let ips: Vec<Ipv4Addr> = Self::cross_serve_ips(&st.pools, entry)
+        let Some(CrossReady { ips, to, .. }) = Self::cross_node(&st.pools, entry, now_ms()) else {
+            return false;
+        };
+        let ips: Vec<Ipv4Addr> = ips
             .into_iter()
-            .filter_map(|ip| match ip {
-                IpAddr::V4(v) => Some(v),
-                _ => None,
-            })
+            .filter_map(|ip| if let IpAddr::V4(v) = ip { Some(v) } else { None })
             .collect();
-        if ips.is_empty() {
-            return false;
-        }
-        let to = entry.cross4.as_ref().and_then(|x| x.to.as_deref()).unwrap_or("").to_string();
         let mut changed = false;
         for a in msg.answers.iter_mut().filter(|a| is_svcb(a)) {
             if let RData::Raw(d) = &a.data {
@@ -966,105 +889,64 @@ impl Cdn {
         let rt = if family == 6 { rtype::AAAA } else { rtype::A };
         let now = now_ms();
         let recs: Vec<IpAddr> = msg.answers.iter().filter(|a| a.rtype == rt).filter_map(ip_of).collect();
-        let cls: Vec<Option<crate::Class>> = recs.iter().map(|ip| st.pools.classify(*ip)).collect();
-        let hits: Vec<usize> = (0..recs.len())
-            .filter(|&i| cls[i].map(|c| c.provider == provider).unwrap_or(false))
-            .collect();
-        if hits.is_empty() {
-            return;
-        }
-        // 只置換「Global（會被導去國外）」與「未掃描」的位址；已是台灣節點或 Dead 的不動
-        let needs: Vec<IpAddr> = hits
-            .iter()
-            .filter(|&&i| matches!(cls[i].unwrap().cls, Cls::Global | Cls::Unknown))
-            .map(|&i| recs[i])
-            .collect();
-        if needs.is_empty() {
-            res.tags.push(format!("{label}:已是台灣"));
-            return;
-        }
-        let pc_min_gain = self.cfg.nearest_min_gain_ms;
-        // 多家 CDN：同一個答案裡已經有別家而且更快，就不換節點，直接把這家較慢的 IP 拿掉
-        let others: Vec<IpAddr> = (0..recs.len()).filter(|i| !hits.contains(i)).map(|i| recs[i]).collect();
-        if !others.is_empty() {
-            let other_ms = self.served_ms_in(&st.pools, provider, &others);
-            let mine = [self.served_ms_in(&st.pools, provider, &needs), st.pools.best_ms(provider, family)]
-                .into_iter()
-                .flatten()
-                .fold(f64::INFINITY, f64::min);
-            if let Some(om) = other_ms {
-                if mine.is_finite() && om + pc_min_gain <= mine {
-                    drop_provider(msg, rt, &st.pools, provider);
-                    res.tags.push(format!("{label}:別家 CDN 更快（{}ms）", fmt0(om)));
-                    return;
-                }
-            }
-        }
-
-        let pool = st.pools.map_ips(provider, family, &needs);
-        let v6_policy = self.cfg.v6_policy_of(provider).to_string();
         let nearest = st.pools.is_nearest(provider);
-        // 保留最後一段的 CDN：這組憑證還沒找到可用網段時 pool 是空的，但仍要走驗證流程
-        let octet = st.pools.octet_mode(provider) && family == 4 && !st.pools.pop_view(provider).pops.is_empty();
-        if pool.is_empty() && !octet {
-            res.check = Check::NoNode;
-            // 沒有台灣 v6 節點：只有在這家 CDN 的 v4 正在被導向台灣時才丟棄 v6，避免用戶端走 v6 繞出國
-            if family == 6 && v6_policy == "drop" && st.pools.pool_size(provider, 4) > 0 {
-                // 最近節點型（Fastly）：只有這個網域的 v4 已驗證能換到好節點時才丟 v6
-                let nearest_ok = !nearest || Self::vstate(&st.pools, st.db.get(name), 4, now) == VState::Ok;
-                if nearest_ok {
-                    drop_provider(msg, rt, &st.pools, provider);
-                    res.tags.push(format!("{label}:V6丟棄"));
-                    st.stats.v6dropped += 1;
-                }
+        let trial_ttl = self.cfg.trial_ttl;
+        let verify = |orig: Option<IpAddr>| Task::Verify {
+            name: name.to_string(),
+            provider: provider.to_string(),
+            family,
+            orig,
+        };
+        let drop_v6 = |st: &mut State, msg: &mut Message, res: &mut ApplyResult| {
+            drop_provider(msg, rt, &st.pools, provider);
+            res.tags.push(format!("{label}:V6丟棄"));
+            st.stats.v6dropped += 1;
+        };
+        let s = match self.alias_plan(&st.pools, st.db.get(name), provider, family, &recs, now) {
+            AliasPlan::NotMine => return,
+            AliasPlan::AlreadyTw => {
+                res.tags.push(format!("{label}:已是台灣"));
+                return;
             }
-            return;
-        }
-        // 沒有台灣節點的 CDN（例如 Fastly）：只有在「最近節點」明顯比原本快時才換
-        if nearest {
-            let (enough, orig_known) = self.nearest_gain(&st.pools, provider, family, &needs, &pool);
-            if !enough {
-                if !orig_known {
-                    tasks.push(Task::Latency(needs[0]));
+            AliasPlan::OtherFaster(ms) => {
+                drop_provider(msg, rt, &st.pools, provider);
+                res.tags.push(format!("{label}:別家 CDN 更快（{}ms）", fmt0(ms)));
+                return;
+            }
+            AliasPlan::NoPool { drop_v6: drop } => {
+                res.check = Check::NoNode;
+                if drop {
+                    drop_v6(st, msg, res);
                 }
+                return;
+            }
+            AliasPlan::NotNearer(measure) => {
+                tasks.extend(measure.map(Task::Latency));
                 res.check = Check::NoNode;
                 res.tags.push(format!("{label}:已是最近節點"));
                 return;
             }
-        }
-        let state = Self::vstate(&st.pools, st.db.get(name), family, now);
-        if state == VState::Fail {
-            res.check = Check::Failed;
-            if family == 6 && v6_policy == "drop" && !nearest {
-                drop_provider(msg, rt, &st.pools, provider);
-                res.tags.push(format!("{label}:V6丟棄"));
-                st.stats.v6dropped += 1;
-            } else {
-                res.tags.push(format!("{label}:驗證失敗→原始"));
+            AliasPlan::Failed { drop_v6: drop } => {
+                res.check = Check::Failed;
+                if drop {
+                    drop_v6(st, msg, res);
+                } else {
+                    res.tags.push(format!("{label}:驗證失敗→原始"));
+                }
+                return;
             }
-            return;
+            AliasPlan::Swap(s) => s,
+        };
+        if s.lost {
+            tasks.push(verify(st.db.get(name).and_then(|e| e.orig_ip(family))));
         }
-        let orig_ip = needs[0];
-        let serve = self.serve_pool(st, provider, family, name, &pool, Some(&needs), tasks);
-        let trial_ttl = self.cfg.trial_ttl;
-        if state == VState::Trial {
+        if s.trial {
             // 第一次遇到、還沒驗證：先回「已知最快」的原始結果（TTL 10 秒），背景驗證；
             // 驗證通過後，下一次查詢才換成台灣節點（服務中斷比慢更傷體驗）
             res.ttl_cap = Some(trial_ttl);
             st.stats.trials += 1;
-            let pending = st
-                .db
-                .get(name)
-                .and_then(|e| e.verdict(family))
-                .map(|v| v.is("unknown") && v.valid(now))
-                .unwrap_or(false);
-            if !pending {
-                tasks.push(Task::Verify {
-                    name: name.to_string(),
-                    provider: provider.to_string(),
-                    family,
-                    orig: Some(orig_ip),
-                });
+            if !s.pending {
+                tasks.push(verify(Some(s.orig)));
             }
             if self.cfg.trial_original {
                 res.check = Check::Pending;
@@ -1078,42 +960,28 @@ impl Cdn {
             } else {
                 format!("{label}→TW")
             });
-            // 3.5.0 F9：上一次驗證握手比原本慢（`slow1`）、已經過了 10 分鐘（24 小時內）→ 照常回台灣節點，同時排一次驗證確認。
-            // 幾乎所有網域的 `extra` 是空的（一個指標比較）；排程有重複檢查與 F12 的名額，排不進就下一次查詢再排
-            if let Some(at) = st.db.get(name).and_then(|e| e.verdict(family)).and_then(crate::verifier::slow1_at) {
-                let age = now.saturating_sub(at);
-                if (crate::reach::SLOWER_CONFIRM_GAP_MS..=crate::reach::SLOWER_FIRST_TTL_MS).contains(&age) {
-                    tasks.push(Task::Verify {
-                        name: name.to_string(),
-                        provider: provider.to_string(),
-                        family,
-                        orig: Some(orig_ip),
-                    });
-                }
+            // 排程有重複檢查與 F12 的名額，排不進就下一次查詢再排
+            if s.reconfirm {
+                tasks.push(verify(Some(s.orig)));
             }
         }
-        if serve.is_empty() {
+        if s.serve.is_empty() {
             // 驗證過的網段所在 POP 變差了，或驗證過的 IP 都已不在節點池 → 重新驗證，先回原始結果
-            if state == VState::Ok {
+            if !s.trial {
                 res.ttl_cap = Some(trial_ttl);
-                tasks.push(Task::Verify {
-                    name: name.to_string(),
-                    provider: provider.to_string(),
-                    family,
-                    orig: Some(orig_ip),
-                });
+                tasks.push(verify(Some(s.orig)));
             }
             res.check = Check::NoNode;
             res.tags.push(format!("{label}:尚無可用網段→原始"));
             return;
         }
         let pools = &st.pools;
-        replace(msg, rt, &serve, |ip| {
+        replace(msg, rt, &s.serve, |ip| {
             pools.classify(ip).map(|c| c.provider == provider).unwrap_or(false)
         });
         st.stats.rewrites += 1;
         res.rewritten = Some(Rewrite::Alias);
-        res.check = Self::swapped_check(st.db.get(name), state == VState::Trial);
+        res.check = Self::swapped_check(st.db.get(name), s.trial);
     }
 
     /// 最近節點型（Fastly）：最近的節點有沒有明顯比原本的答案快（`cdn.nearestMinGainMs`）。回傳（夠不夠，原本的延遲量過沒有）。
@@ -1168,7 +1036,7 @@ impl Cdn {
         out
     }
 
-    /// 驗證通過時用的那個 IP 排第一（確定能服務這個網站），其餘接在後面當備援
+    /// [`Cdn::serve_of`]，順便排重新驗證（HTTPS 記錄用）
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn serve_pool(
         &self,
@@ -1181,26 +1049,16 @@ impl Cdn {
         tasks: &mut Vec<Task>,
     ) -> Vec<IpAddr> {
         let entry = st.db.get(name);
-        let v = entry.and_then(|e| e.verdict(family));
-        let Some(v) = v.filter(|v| v.is("ok")) else { return pool.to_vec() };
-        let mut verified = Self::verified_ips(&st.pools, provider, family, v, orig);
-        if st.pools.octet_mode(provider) && family == 4 {
-            verified.truncate(pool.len().max(1));
-            return verified;
+        let (serve, lost) = Self::serve_of(&st.pools, provider, family, entry.and_then(|e| e.verdict(family)), pool, orig);
+        if lost {
+            tasks.push(Task::Verify {
+                name: name.to_string(),
+                provider: provider.to_string(),
+                family,
+                orig: entry.and_then(|e| e.orig_ip(family)),
+            });
         }
-        if verified.is_empty() {
-            if v.ip.is_some() {
-                tasks.push(Task::Verify {
-                    name: name.to_string(),
-                    provider: provider.to_string(),
-                    family,
-                    orig: entry.and_then(|e| e.orig_ip(family)),
-                });
-            }
-            return vec![];
-        }
-        verified.truncate(if pool.is_empty() { 4 } else { pool.len() }.max(1));
-        verified
+        serve
     }
 
     /// HTTPS 記錄（type 65）的 ipv4hint / ipv6hint 也要同步改，不然瀏覽器會照提示連去國外

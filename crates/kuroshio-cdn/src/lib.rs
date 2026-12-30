@@ -21,6 +21,7 @@ pub mod net;
 pub mod nodes;
 pub mod optimizer;
 pub mod pace;
+mod plan;
 pub mod pools;
 pub mod providers;
 pub mod reach;
