@@ -32,6 +32,7 @@
 //! | `warnings` | array of string | 需要注意的事（data/ 不相容、時間沒對時、記憶體吃緊、清單被停用），沒有是 `[]` |
 //!
 //! 服務沒有回應（結束碼 1）或設定讀不到（結束碼 2）：`{"running": false, "error": "..."}`。
+//! 沒有權限讀設定檔（結束碼 2，3.7.2）：不知道有沒有在執行，`running` 是 `null`。
 //! 之後只會加欄位，不會改名或改型別。
 
 use crate::sysinfo::Pressure;

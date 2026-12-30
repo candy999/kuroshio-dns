@@ -373,13 +373,25 @@ pub fn read_user_file(path: &Path) -> Result<Value> {
     Ok(over)
 }
 
+/// 沒有權限讀設定檔：指令列用它分辨「不能讀」與「不存在、格式錯誤」（3.7.2）
+#[derive(Debug)]
+pub struct NoPermission(String);
+
+impl std::fmt::Display for NoPermission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = if cfg!(windows) {
+            "系統管理員身分"
+        } else {
+            "root（或 sudo）"
+        };
+        write!(f, "沒有權限讀設定檔 {}，請用{how}執行", self.0)
+    }
+}
+
+impl std::error::Error for NoPermission {}
+
 fn no_permission(path: &Path) -> anyhow::Error {
-    let how = if cfg!(windows) {
-        "系統管理員身分"
-    } else {
-        "root（或 sudo）"
-    };
-    anyhow::anyhow!("沒有權限讀設定檔 {}，請用{how}執行", path.display())
+    NoPermission(path.display().to_string()).into()
 }
 
 /// 內建預設值

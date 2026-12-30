@@ -1257,3 +1257,51 @@ mod reload {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 3.7.2：沒有權限讀設定檔時，不知道管理埠是哪一個，也不知道服務有沒有在執行：
+/// 不去問預設的 8054，不說「沒有在執行」，直接說要用什麼身分執行
+#[cfg(unix)]
+#[test]
+fn unreadable_config_does_not_guess_the_admin_port() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let dir = tmp("cli-no-permission");
+    let conf = dir.join("config.json");
+    write_cfg(&conf, &json!({ "admin": { "port": free_port() } }));
+    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let root_user = std::fs::read(&conf).is_ok();
+    let c = conf.to_str().unwrap();
+    for args in [
+        &["status", "-c", c][..],
+        &["status", "--json", "-c", c],
+        &["notify", "wan-changed", "-c", c],
+        &["chain", "status", "-c", c],
+        &["url", "-c", c],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kuroshio"));
+        cmd.args(args).env("NO_COLOR", "1").current_dir("/");
+        // root 什麼都讀得到：改用一般帳號執行
+        if root_user {
+            cmd.uid(65534).gid(65534);
+        }
+        let out = match cmd.output() {
+            Ok(o) => o,
+            Err(e) if root_user => {
+                eprintln!("一般帳號執行不了測試檔（{e}），略過");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let all = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(2), "{args:?}：{all}");
+        assert!(all.contains("沒有權限讀設定檔"), "{args:?}：{all}");
+        for bad in ["8054", "沒有在執行", "不存在"] {
+            assert!(!all.contains(bad), "{args:?} 不該出現「{bad}」：{all}");
+        }
+        if args.contains(&"--json") {
+            let v = one_line_json(&stdout);
+            assert!(v["running"].is_null() && v.get("running").is_some(), "{v}");
+        }
+    }
+    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+}

@@ -938,7 +938,10 @@ pub fn load_raw() -> Result<Value> {
         }
     }
     let path = file_path();
-    let text = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("讀不到 {path}：{e}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => crate::no_permission(std::path::Path::new(&path)),
+        _ => anyhow::anyhow!("讀不到 {path}：{e}"),
+    })?;
     parse_text(&text)
 }
 

@@ -1973,7 +1973,10 @@ async fn import_cmd(
 /// `kuroshio check-path`：在這個行程裡做一次完整的路徑檢查（不需要服務在跑）
 async fn check_path_cmd(config: &std::path::Path, uci: bool, as_json: bool) -> Result<()> {
     use kuroshio_net::path;
-    let cfg = config_for_cli(config, uci).unwrap_or_else(|_| kuroshio_config::build(&serde_json::json!({})));
+    let cfg = config_for_cli(config, uci).unwrap_or_else(|e| {
+        eprintln!("注意：設定讀不到（{e}）；用預設值檢查");
+        kuroshio_config::build(&serde_json::json!({}))
+    });
     kuroshio::tls::set_bootstrap(
         &kuroshio_config::get(&cfg, "upstream.bootstrap")
             .and_then(serde_json::Value::as_array)
@@ -2281,16 +2284,38 @@ fn implied_uci(config: &std::path::Path, uci: bool) -> bool {
         && !config.exists()
 }
 
+/// 指令列讀不到設定的原因
+enum CliConfigError {
+    /// 沒有權限：設定存在，但是不知道內容，不能當成「用預設值」（3.7.2）
+    NoPermission(String),
+    Other(String),
+}
+
+impl CliConfigError {
+    fn into_text(self) -> String {
+        match self {
+            Self::NoPermission(m) | Self::Other(m) => m,
+        }
+    }
+}
+
 /// 設定讀不到時：結束碼 2
 fn config_for_cli(config: &std::path::Path, uci: bool) -> std::result::Result<serde_json::Value, String> {
+    config_for_cli_kind(config, uci).map_err(CliConfigError::into_text)
+}
+
+fn config_for_cli_kind(config: &std::path::Path, uci: bool) -> std::result::Result<serde_json::Value, CliConfigError> {
     let uci = implied_uci(config, uci);
     user_config(config, uci).map(|u| kuroshio_config::build(&u)).map_err(|e| {
+        if let Some(p) = e.downcast_ref::<kuroshio_config::NoPermission>() {
+            return CliConfigError::NoPermission(p.to_string());
+        }
         let mut m = format!("{e:#}");
         // 第三方韌體直接執行 `--uci`：預設找 /etc/config/kuroshio（OpenWrt 的位置）
         if uci && std::env::var_os("KUROSHIO_UCI_FILE").is_none() && std::env::var_os("KUROSHIO_UCI_JSON").is_none() {
             m.push_str("。不是 OpenWrt 的話，請用環境變數 KUROSHIO_UCI_FILE 指定 UCI 設定檔的位置（跟啟動服務時一樣）");
         }
-        m
+        CliConfigError::Other(m)
     })
 }
 
@@ -2353,7 +2378,18 @@ async fn status_cmd(config: &std::path::Path, uci: bool, json: bool) -> i32 {
         }
         code
     };
-    let (cfg, why) = cli_config_or_default(config, uci, json);
+    let (cfg, why) = match cli_config_or_default(config, uci, json) {
+        Ok(x) => x,
+        // 不知道服務有沒有在執行：不說「沒有在執行」，JSON 的 running 是 null
+        Err(m) => {
+            if json {
+                println!("{}", serde_json::json!({ "running": null, "error": m }));
+            } else {
+                println!("無法查詢狀態：{m}");
+            }
+            return 2;
+        }
+    };
     let Some(mut ep) = admin_endpoint(&cfg) else {
         return fail(false, "管理 API 沒有開啟（admin.enabled = false），無法查詢狀態".into(), 1);
     };
@@ -2389,15 +2425,22 @@ async fn status_cmd(config: &std::path::Path, uci: bool, json: bool) -> i32 {
 
 /// 讀設定給只需要管理 API 的指令（notify、status、chain）：讀不到時改用預設的管理埠（127.0.0.1:8054、不帶 token），
 /// 第三方韌體沒有設 `KUROSHIO_UCI_FILE` 也查得到（3.4.1 起 status、chain 也這樣）。
-/// 回傳 (設定, 讀不到設定的原因)；有原因（備援）時呼叫端要把 token 拿掉，送不到時結束碼用 2（設定讀不到）
-fn cli_config_or_default(config: &std::path::Path, uci: bool, quiet: bool) -> (serde_json::Value, Option<String>) {
-    match config_for_cli(config, uci) {
-        Ok(c) => (c, None),
-        Err(e) => {
+/// 回傳 (設定, 讀不到設定的原因)；有原因（備援）時呼叫端要把 token 拿掉，送不到時結束碼用 2（設定讀不到）。
+///
+/// 沒有權限讀設定時是 `Err`（3.7.2）：真正的管理埠寫在讀不到的設定裡，去問預設的埠只會得到「沒有在執行」的錯誤結論
+fn cli_config_or_default(
+    config: &std::path::Path,
+    uci: bool,
+    quiet: bool,
+) -> std::result::Result<(serde_json::Value, Option<String>), String> {
+    match config_for_cli_kind(config, uci) {
+        Ok(c) => Ok((c, None)),
+        Err(CliConfigError::NoPermission(m)) => Err(m),
+        Err(CliConfigError::Other(e)) => {
             if !quiet {
                 eprintln!("注意：設定讀不到（{e}）；改用預設的管理埠 8054");
             }
-            (kuroshio_config::build(&serde_json::json!({})), Some(e))
+            Ok((kuroshio_config::build(&serde_json::json!({})), Some(e)))
         }
     }
 }
@@ -2427,7 +2470,13 @@ async fn notify_cmd(event: NotifyEvent) -> i32 {
     let path = path.as_str();
     // 讀不到設定也試一次預設的管理埠（127.0.0.1:8054，不帶 token）：通知送得到就好，不必知道其他設定。
     // 送不到時結束碼照樣是 2（設定讀不到）
-    let (cfg, why) = cli_config_or_default(&config, uci, false);
+    let (cfg, why) = match cli_config_or_default(&config, uci, false) {
+        Ok(x) => x,
+        Err(m) => {
+            eprintln!("無法通知服務：{m}");
+            return 2;
+        }
+    };
     let fallback = why.is_some();
     let fail_code = if fallback { 2 } else { 1 };
     let Some(mut ep) = admin_endpoint(&cfg) else {
@@ -2500,7 +2549,13 @@ async fn chain_cmd(action: ChainAction) -> i32 {
             (config, uci, "POST", path, false)
         }
     };
-    let (cfg, why) = cli_config_or_default(&config, uci, json);
+    let (cfg, why) = match cli_config_or_default(&config, uci, json) {
+        Ok(x) => x,
+        Err(m) => {
+            eprintln!("無法查詢或變更串接：{m}");
+            return 2;
+        }
+    };
     let fallback = why.is_some();
     let fail_code = if fallback { 2 } else { 1 };
     let Some(mut ep) = admin_endpoint(&cfg) else {
