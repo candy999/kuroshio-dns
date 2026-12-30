@@ -285,16 +285,27 @@ fn failed_reload_leaves_list_layer_for_previous_config() {
     let busy_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let busy = busy_udp.local_addr().unwrap().port();
     let _busy_tcp = std::net::TcpListener::bind(("127.0.0.1", busy)).ok();
-    let mut over = base.clone();
-    over["listen"]["plain"] = json!({ "binds": ["127.0.0.1"], "port": busy });
-    let rt = runtime();
-    let err = rt
-        .block_on(kuroshio::app::start(&config(&dir, over)))
-        .err()
-        .expect("埠被佔著：啟動失敗");
-    rt.shutdown_timeout(Duration::from_secs(3));
-    assert!(err.to_string().contains("沒有任何監聽位址"), "{err:#}");
-    assert!(kuroshio::filtering::lists_handoff_pending(), "失敗的那一輪沒有拿走交出的清單層");
+    // 3.7.2：連過濾也關掉、連快照目錄也換掉的新設定，失敗之後一樣要還原得回來
+    for extra in [
+        json!({}),
+        json!({ "filter": { "enabled": false } }),
+        json!({ "system": { "persistDir": dir.join("other").to_string_lossy() } }),
+    ] {
+        let mut over = base.clone();
+        kuroshio_config::merge(&mut over, &extra);
+        over["listen"]["plain"] = json!({ "binds": ["127.0.0.1"], "port": busy });
+        let rt = runtime();
+        let err = rt
+            .block_on(kuroshio::app::start(&config(&dir, over)))
+            .err()
+            .expect("埠被佔著：啟動失敗");
+        rt.shutdown_timeout(Duration::from_secs(3));
+        assert!(err.to_string().contains("沒有任何監聽位址"), "{err:#}");
+        assert!(
+            kuroshio::filtering::lists_handoff_pending(),
+            "失敗的那一輪沒有拿走交出的清單層（{extra}）"
+        );
+    }
 
     // 改回上一份設定：同一份清單層、沒有重建、沒有再問清單伺服器
     let (same, rebuilds) = generation_with(&cfg1, 4000, |s| {
@@ -307,6 +318,31 @@ fn failed_reload_leaves_list_layer_for_previous_config() {
     assert!(same, "改回上一份設定：沿用上一輪的同一份清單層");
     assert_eq!(rebuilds, 0, "沒有重建");
     assert_eq!(hits.load(Ordering::SeqCst), asked, "沒有再去問清單伺服器");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 3.7.2：上一次重新載入留下來、沒人接手的東西，下一次重新載入開始時清掉（例如快照目錄換過，背景工作一直沒人接）；
+/// 啟動成功之後，自動上游與清單的交接區是空的
+#[test]
+fn stale_handoffs_are_cleared_by_next_reload() {
+    use kuroshio::handoff;
+    let _g = serial();
+    let dir = tmp("stale");
+    let other = dir.join("elsewhere");
+    let job = kuroshio_jobs::scheduler::JobHandoff {
+        queued: vec![("tw-ip".into(), "測試".into(), false)],
+        running: None,
+    };
+    handoff::with(|x| x.jobs.give(&other, job));
+    handoff::with(|x| x.ups.give(&other, Default::default()));
+    let cfg = config(&dir, json!({ "cdn": { "enabled": false } }));
+    generation_with(&cfg, 0, |_| {
+        handoff::with(|x| {
+            assert!(x.jobs.is_some(), "快照目錄不同：不接手");
+            assert!(!x.ups.is_some(), "一般 DNS 綁好之後就清掉");
+        })
+    });
+    assert!(!kuroshio::app::job_handoff_pending(), "下一次重新載入開始時清掉");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -357,6 +393,7 @@ fn failed_reload_gives_dns_cache_back() {
     failing(json!({}));
     // 連解析的設定也改了：不接手，留給下一輪
     failing(json!({ "resolver": { "timeoutMs": 1400 } }));
+    failing(json!({ "system": { "persistDir": dir.join("other").to_string_lossy() } }));
     // 改回上一份設定：接手同一份快取，a.example.com 不用再問上游
     assert_eq!(
         round(&cfg),

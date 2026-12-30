@@ -364,6 +364,9 @@ pub struct Resolver {
     pub serving: crate::server::Serving,
     /// 這一輪接手了上一輪的 DNS 快取（重新載入；接手了就不重跑開機預熱，3.5.1）
     pub cache_adopted: std::sync::atomic::AtomicBool,
+    /// 接手的快取、查詢紀錄原本的交接資料（快取另外有答案與過濾設定的指紋）：啟動失敗時照原樣交回去
+    pub(crate) cache_from: Mutex<Option<(crate::handoff::From, String, String)>>,
+    pub(crate) qlog_from: Mutex<Option<crate::handoff::From>>,
     /// 上一次寫出（或開機時讀進來）的預熱名單：下一次寫出時跟它合併（3.5.1，`app::stage_hot_names`；背景用，不在查詢路徑上）
     pub hot_prev: Mutex<Vec<crate::cache::HotName>>,
     /// 通訊類網域預取中的數量（3.5.0）
@@ -484,6 +487,8 @@ impl Resolver {
             rewrites: std::sync::OnceLock::new(),
             serving: Default::default(),
             cache_adopted: Default::default(),
+            cache_from: Default::default(),
+            qlog_from: Default::default(),
             hot_prev: Default::default(),
             comm_prefetching: AtomicU32::new(0),
             warm: Default::default(),

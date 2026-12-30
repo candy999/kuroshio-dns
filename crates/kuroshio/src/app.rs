@@ -1,6 +1,7 @@
 //! 由設定組出整個服務
 
 use crate::acl::Acl;
+use crate::handoff;
 use crate::iprank::IpRank;
 use crate::persist::{Mem, Opts, Persister, Policy, Snapshot};
 use crate::resolver::{LocalForward, Params, Resolver};
@@ -121,8 +122,10 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
     let minutes = get(cfg, "log.queryLogMinutes")
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
         .unwrap_or(crate::querylog::KEEP_DEFAULT_MINUTES as u64);
-    if let Some(h) = take_qlog_handoff() {
+    let dir = persist_dir(cfg);
+    if let Ok((from, h)) = handoff::with(|x| x.qlog.take(&dir)) {
         r.querylog.adopt(h, crate::querylog::now());
+        *r.qlog_from.lock().unwrap() = Some(from);
     }
     r.querylog.configure(crate::querylog::Config::for_memory(
         ring,
@@ -131,18 +134,6 @@ pub fn build_resolver(cfg: &Value) -> Result<Arc<Resolver>> {
         crate::sysinfo::mem_bytes().0,
     ));
     Ok(r)
-}
-
-/// 重新載入設定時交給下一輪的 DNS 快取：（答案相關設定的指紋, 過濾設定的指紋, 交出的時間, 快取）
-type CacheHandoff = (String, String, Instant, crate::cache::Cache);
-static CACHE_HANDOFF: Mutex<Option<CacheHandoff>> = Mutex::new(None);
-
-/// 重新載入時交給下一輪的查詢紀錄與標記（3.6.8；跟設定無關，一律接手；1 分鐘內沒人接手就丟掉）
-static QLOG_HANDOFF: Mutex<Option<(crate::querylog::Handoff, Instant)>> = Mutex::new(None);
-
-fn take_qlog_handoff() -> Option<crate::querylog::Handoff> {
-    let (h, at) = QLOG_HANDOFF.lock().unwrap().take()?;
-    (at.elapsed() <= Duration::from_secs(60)).then_some(h)
 }
 
 /// `cdn` 裡只影響背景工作或觀測、不改變「這一筆查詢回什麼」的鍵（3.5.0 F5）：改了不清 DNS 快取
@@ -194,49 +185,14 @@ fn answer_fingerprint(cfg: &Value) -> String {
     json!([pick("upstream"), res, cdn, pick("domain"), pick("system.persistDir")]).to_string()
 }
 
-/// 重新載入設定時交給下一輪的背景工作（3.5.0 F14）：（快照目錄, 交出的時間, 排隊中與執行中的工作）。
-/// 快照目錄不同（另一個實例）不接手；60 秒內沒人接手就過期（下一輪接手時每一個都寫一行「取消」）
-type JobHandoffSlot = (PathBuf, Instant, kuroshio_jobs::scheduler::JobHandoff);
-static JOB_HANDOFF: Mutex<Option<JobHandoffSlot>> = Mutex::new(None);
-
-/// 重新載入設定時交給下一輪的自動上游狀態（3.5.0 J2：上線以來從未成功的暫停、先不用）：（快照目錄, 交出的時間, 狀態）。
-/// 跟背景工作一樣：只在重新載入時交（程式結束不交）、快照目錄不同不接、60 秒內沒人接手就過期
-type UpHandoffSlot = (PathBuf, Instant, crate::upstreams::UpHandoff);
-static UP_HANDOFF: Mutex<Option<UpHandoffSlot>> = Mutex::new(None);
-
-/// 新的一輪：接手上一輪交出的自動上游狀態（同一個 id 才接；設定裡沒有的丟掉）
-/// 3.6.3：先不拿走，這一輪全部啟動完才清掉（[`commit_handoffs`]）：新設定啟動失敗時，改回上一份設定的那一輪還接得到
+/// 新的一輪：接手上一輪交出的自動上游狀態（3.5.0 J2；同一個 id 才接，設定裡沒有的丟掉）。
+/// 先不拿走（3.6.3）：新設定啟動失敗時，改回上一份設定的那一輪還接得到
 fn adopt_upstreams(cfg: &Value, ups: &Manager) {
-    let slot = {
-        let g = UP_HANDOFF.lock().unwrap();
-        match g.as_ref() {
-            Some((dir, at, h)) if *dir == persist_dir(cfg) => Some((*at, h.clone())),
-            _ => None,
-        }
-    };
-    if let Some((at, h)) = slot {
-        ups.adopt(h, at.elapsed());
+    let dir = persist_dir(cfg);
+    if let Some((age, h)) = handoff::with(|x| x.ups.peek(&dir).map(|(f, h)| (f.age(), h.clone()))) {
+        ups.adopt(h, age);
     }
 }
-
-/// 新的一輪全部啟動完（3.6.3）：上一輪交出、還留著給「啟動失敗、改回上一份設定」用的（自動上游狀態、過濾清單）清掉
-fn commit_handoffs() {
-    UP_HANDOFF.lock().unwrap().take();
-    crate::filtering::commit_lists_handoff();
-}
-
-/// 重新載入設定時交給下一輪的 CDN 網域資料庫（3.6.0 F2）：快照目錄、交出的時間、資料庫本身，
-/// 與快照寫入器對這些檔的紀錄（上次什麼時候寫、多大）。下一輪接手就不讀檔（D3：每次重讀約 11 MB，musl 上每次多留約 0.45 MB）
-struct CdnHandoff {
-    dir: PathBuf,
-    at: Instant,
-    db: kuroshio_cdn::db::Db,
-    files: Vec<(String, crate::persist::Written)>,
-}
-static CDN_HANDOFF: Mutex<Option<CdnHandoff>> = Mutex::new(None);
-
-/// 交出的 CDN 網域資料庫多久沒人接手就丟掉（同快取、過濾清單的交接）
-const CDN_HANDOFF_TTL: Duration = Duration::from_secs(60);
 
 /// 網域資料庫的檔（分片、分片清單、舊版單一檔案、候選 IP）：跟著資料庫交給下一輪，下一輪不讀
 fn cdn_db_file(name: &str) -> bool {
@@ -244,34 +200,22 @@ fn cdn_db_file(name: &str) -> bool {
     name.strip_prefix(db::SHARD_DIR).is_some_and(|r| r.starts_with('/')) || name == db::FILE || name == db::HARVEST_FILE
 }
 
-/// 新的一輪：拿上一輪交出的 CDN 網域資料庫（同一個快照目錄、60 秒內才拿得到；其他情況丟掉）
-fn take_cdn_handoff(cfg: &Value) -> Option<CdnHandoff> {
-    let h = CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    if h.dir != persist_dir(cfg) {
-        info!("重新載入：快照目錄換了，上一輪的 CDN 網域資料庫不沿用");
-        return None;
-    }
-    if h.at.elapsed() > CDN_HANDOFF_TTL {
-        return None;
-    }
-    Some(h)
-}
-
-/// 新的一輪沒有開 CDN：上一輪交出的網域資料庫直接丟掉，不留在記憶體裡
-pub fn drop_cdn_handoff() {
-    CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take();
+/// 新的一輪沒有開 CDN、或剛合併過匯入的備份：上一輪交出的網域資料庫丟掉
+fn drop_cdn_handoff() {
+    let old = handoff::with(|x| std::mem::replace(&mut x.cdn, handoff::Slot::empty()));
+    drop(old);
 }
 
 /// 有沒有等下一輪接手的 CDN 網域資料庫（測試用）
 #[doc(hidden)]
 pub fn cdn_handoff_pending() -> bool {
-    CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    handoff::with(|x| x.cdn.is_some())
 }
 
 /// 有沒有等下一輪接手的背景工作（3.5.0 F14；測試用）
 #[doc(hidden)]
 pub fn job_handoff_pending() -> bool {
-    JOB_HANDOFF.lock().unwrap().is_some()
+    handoff::with(|x| x.jobs.is_some())
 }
 
 /// 過濾相關的設定：`filter` 整段（含清單的 `bypass` 標記），加上決定「繞過防護清單放不放行下游」的
@@ -289,15 +233,22 @@ fn filter_fingerprint(cfg: &Value) -> String {
 /// 時快取是空的、要問上游，碰上執行環境關閉就會失敗，那種失敗不能當成答案回給用戶端
 fn hand_over_cache(cfg: &Value, r: &Resolver) {
     r.serving.retire();
+    let dir = persist_dir(cfg);
     let q = r.querylog.hand_over();
-    if !q.is_empty() {
-        *QLOG_HANDOFF.lock().unwrap() = Some((q, Instant::now()));
-    }
     let c = r.cache.lock().unwrap().take();
-    if c.is_empty() {
-        return;
-    }
-    *CACHE_HANDOFF.lock().unwrap() = Some((answer_fingerprint(cfg), filter_fingerprint(cfg), Instant::now(), c));
+    let c = (!c.is_empty()).then(|| handoff::CacheData {
+        answers: answer_fingerprint(cfg),
+        filter: filter_fingerprint(cfg),
+        cache: c,
+    });
+    handoff::with(|x| {
+        if !q.is_empty() {
+            x.qlog.give(&dir, q);
+        }
+        if let Some(c) = c {
+            x.cache.give(&dir, c);
+        }
+    });
 }
 
 /// 新的一輪：上一輪留下的快取設定相符就接手（不用重新問上游）。
@@ -305,61 +256,51 @@ fn hand_over_cache(cfg: &Value, r: &Resolver) {
 ///
 /// 3.6.3（D3）：新設定啟動失敗時，改回上一份設定的那一輪要接得到同一份快取（以前 43,787 筆只剩 101 筆）：
 /// - 設定不符時不拿走，留給下一輪（這一輪綁好一般 DNS 的監聽才放掉；60 秒沒人接手照樣過期）；
-/// - 接手了就記下原本的交接資料（[`CACHE_ADOPTED_FROM`]），啟動失敗時 [`CacheBack`] 把快取原樣交回去
+/// - 接手了就記下原本的交接資料（[`Resolver::cache_from`]），啟動失敗時 [`CacheBack`] 把快取原樣交回去
 fn adopt_cache(cfg: &Value, r: &Resolver) {
-    *CACHE_ADOPTED_FROM.lock().unwrap() = None;
-    let (fp, ffp, at, c) = {
-        let mut g = CACHE_HANDOFF.lock().unwrap();
-        let Some((fp, _, at, _)) = g.as_ref() else {
-            return;
-        };
-        if at.elapsed() > Duration::from_secs(60) {
-            *g = None;
-            return;
-        }
-        if *fp != answer_fingerprint(cfg) {
-            info!("重新載入：上游、解析或 CDN 的設定有變，DNS 快取重新開始");
+    let (dir, fp) = (persist_dir(cfg), answer_fingerprint(cfg));
+    let (from, h) = match handoff::with(|x| x.cache.take_if(&dir, |c| c.answers == fp)) {
+        Ok(x) => x,
+        Err(m) => {
+            if matches!(m, handoff::Miss::Kept | handoff::Miss::OtherDir) {
+                info!("重新載入：上游、解析或 CDN 的設定有變，DNS 快取重新開始");
+            }
             return;
         }
-        let Some(h) = g.take() else { return };
-        h
     };
-    let n = r.cache.lock().unwrap().adopt(c, ffp != filter_fingerprint(cfg), Instant::now());
+    let filter_changed = h.filter != filter_fingerprint(cfg);
+    let n = r.cache.lock().unwrap().adopt(h.cache, filter_changed, Instant::now());
     r.cache_adopted.store(true, Ordering::Relaxed);
-    *CACHE_ADOPTED_FROM.lock().unwrap() = Some((fp, ffp, at));
+    *r.cache_from.lock().unwrap() = Some((from, h.answers, h.filter));
     info!("重新載入：沿用上一輪的 DNS 快取（{n} 筆）");
 }
 
-/// 這一輪接手的快取原本的交接資料（答案設定的指紋, 過濾設定的指紋, 交出的時間；3.6.3）：啟動失敗時照原樣交回去
-static CACHE_ADOPTED_FROM: Mutex<Option<(String, String, Instant)>> = Mutex::new(None);
-
-/// 啟動到一半失敗（新設定綁不上監聽）時，把這一輪接手的 DNS 快取交回去（3.6.3）：
+/// 啟動到一半失敗（新設定綁不上監聽）時，把這一輪接手的 DNS 快取與查詢紀錄交回去（3.6.3、3.6.8）：
 /// 交出的時間照舊（60 秒的期限不延長）。監聽綁好就 [`CacheBack::keep`]，什麼都不做
 struct CacheBack(Option<Arc<Resolver>>);
 
 impl CacheBack {
     fn keep(mut self) {
-        self.0 = None;
-        CACHE_ADOPTED_FROM.lock().unwrap().take();
+        if let Some(r) = self.0.take() {
+            r.cache_from.lock().unwrap().take();
+            r.qlog_from.lock().unwrap().take();
+        }
     }
 }
 
 impl Drop for CacheBack {
     fn drop(&mut self) {
         let Some(r) = self.0.take() else { return };
-        // 查詢紀錄與標記（3.6.8）也交回去
-        let q = r.querylog.hand_over();
-        if !q.is_empty() {
-            QLOG_HANDOFF.lock().unwrap().get_or_insert((q, Instant::now()));
+        if let Some(from) = r.qlog_from.lock().unwrap().take() {
+            let q = r.querylog.hand_over();
+            handoff::with(|x| x.qlog.put_back(from, q));
         }
-        let Some((fp, ffp, at)) = CACHE_ADOPTED_FROM.lock().unwrap().take() else {
+        let Some((from, answers, filter)) = r.cache_from.lock().unwrap().take() else {
             return;
         };
-        let c = r.cache.lock().unwrap().take();
-        let n = c.len();
-        let mut g = CACHE_HANDOFF.lock().unwrap();
-        if n > 0 && g.is_none() {
-            *g = Some((fp, ffp, at, c));
+        let cache = r.cache.lock().unwrap().take();
+        let n = cache.len();
+        if n > 0 && handoff::with(|x| x.cache.put_back(from, handoff::CacheData { answers, filter, cache })) {
             info!("新設定沒有啟動：DNS 快取（{n} 筆）交回去，改回上一份設定的那一輪照樣接手");
         }
     }
@@ -1112,15 +1053,12 @@ fn start_scheduler(
         crate::clock::wait_synced().await;
         s2.start();
         // 3.5.0 F14：接手上一輪（重新載入前）排隊中與執行到一半的工作
-        let handed = {
-            let mut g = JOB_HANDOFF.lock().unwrap();
-            match g.as_ref() {
-                Some((dir, ..)) if *dir == state_dir => g.take(),
-                _ => None,
+        match handoff::with(|x| x.jobs.take(&state_dir)) {
+            Ok((from, h)) => {
+                s2.adopt(h, from.age());
             }
-        };
-        if let Some((_, at, h)) = handed {
-            s2.adopt(h, at.elapsed());
+            Err(handoff::Miss::Expired) => info!("重新載入超過 60 秒：上一輪排隊的背景工作不接手，照排定的時間再跑"),
+            Err(_) => {}
         }
     });
     sched
@@ -1465,7 +1403,15 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
         drop_cdn_handoff();
         return None;
     }
-    let handoff = take_cdn_handoff(cfg);
+    let handoff = match handoff::with(|x| x.cdn.take(&persist_dir(cfg))) {
+        Ok((_, h)) => Some(h),
+        Err(handoff::Miss::OtherDir) => {
+            info!("重新載入：快照目錄換了，上一輪的 CDN 網域資料庫不沿用");
+            drop_cdn_handoff();
+            None
+        }
+        Err(_) => None,
+    };
     let net: Arc<dyn kuroshio_cdn::Net> = Arc::new(kuroshio_cdn::RealNet::new(resolver.iprank.clone()));
     let paths = kuroshio_cdn::Paths::new(persist_dir(cfg), share_dir(cfg));
     let (mut c2, p2) = (cfg.clone(), persister.clone());
@@ -2112,16 +2058,12 @@ impl Started {
         if !unwritten.is_empty() {
             info!("重新載入：CDN 網域資料庫有 {} 份快照還沒寫出，交給新的一輪寫", unwritten.len());
         }
-        *CDN_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()) = Some(CdnHandoff {
-            dir: persist_dir(&self.state.cfg),
-            at: Instant::now(),
-            db,
-            files,
-        });
+        handoff::with(|x| x.cdn.give(&persist_dir(&self.state.cfg), handoff::CdnData { db, files }));
     }
 
     /// 重新載入時交給下一輪的狀態（快取、過濾清單以外）：背景工作、上游狀態
     fn hand_over_state(&self) {
+        handoff::begin_give();
         self.hand_over_jobs();
         self.hand_over_upstreams();
     }
@@ -2141,14 +2083,14 @@ impl Started {
         if h.queued.is_empty() && h.running.is_none() {
             return;
         }
-        *JOB_HANDOFF.lock().unwrap() = Some((persist_dir(&self.state.cfg), Instant::now(), h));
+        handoff::with(|x| x.jobs.give(&persist_dir(&self.state.cfg), h));
     }
 
     /// 3.5.0 J2：上線以來從未成功的自動上游的暫停、先不用狀態交給下一輪（沒有就不放）
     fn hand_over_upstreams(&self) {
         let h = self.state.resolver.upstreams.handoff();
         if !h.is_empty() {
-            *UP_HANDOFF.lock().unwrap() = Some((persist_dir(&self.state.cfg), Instant::now(), h));
+            handoff::with(|x| x.ups.give(&persist_dir(&self.state.cfg), h));
         }
     }
 
@@ -2930,10 +2872,6 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| persist_dir(cfg));
     let filter = crate::filtering::FilterService::from_cfg(cfg, &base_dir);
-    if filter.is_none() {
-        // 這一輪沒開過濾：上一輪交出的清單層不留著
-        crate::filtering::drop_lists_handoff();
-    }
     if let Some(f) = &filter {
         if let Some(b) = persister.lock().unwrap().load(crate::filtering::HITS_FILE) {
             f.restore_hits(&b);
@@ -3000,10 +2938,10 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     if bound.is_empty() {
         bail!("{}", no_listener_message(plain_on, &failed));
     }
-    // 監聽綁好了，這一輪不會再失敗（3.6.3）：接手的 DNS 快取留下；沒接手（設定不符）的這時就放掉，
-    // 不跟這一輪後面的載入（CDN 網域資料庫等）疊在一起
+    // 監聽綁好了，**從這裡開始不能再回傳錯誤**（3.6.3、3.7.2）：接手的留下；沒接手的（設定不符、關掉過濾）與
+    // 留給「啟動失敗、改回上一份設定」用的這時就放掉，不跟後面的載入（CDN 網域資料庫等）疊在一起
     cache_back.keep();
-    CACHE_HANDOFF.lock().unwrap().take();
+    handoff::commit();
     let cdn = start_cdn(cfg, &resolver, &persister).await;
     if cdn.is_none() {
         spawn_wan_subnet(resolver.clone(), 5, false);
@@ -3168,8 +3106,6 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     // 全部監聽都建立了：上一輪留著、這一輪沒用到的（設定換了位址或埠、關掉了某個協定）才關掉。
     // 啟動失敗時不會走到這裡：改回上一份設定的下一輪還用得到
     crate::listenbank::sweep();
-    // 3.6.3：同上，上一輪交出的上游狀態與過濾清單到這裡才清掉（DNS 快取在綁好一般 DNS 時就處理了）
-    commit_handoffs();
     // 3.6.1：讀狀態檔、快照、設定、合併匯入的備份都在這條執行緒上（`block_on` 的那一條，之後只等停止）：
     // 放掉的暫存留在它手上的 mimalloc 頁，整理一次（系統的配置器什麼都不做）
     crate::allocator::collect_thread("啟動（讀狀態檔與快照）");

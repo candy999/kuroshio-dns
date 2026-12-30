@@ -27,6 +27,7 @@ pub mod dnsprov;
 pub mod encrypted;
 pub mod filtering;
 pub mod h3cap;
+pub mod handoff;
 pub mod httpsys;
 pub mod iiscert;
 pub mod integration;
