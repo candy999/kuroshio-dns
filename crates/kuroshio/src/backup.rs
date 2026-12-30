@@ -361,46 +361,65 @@ pub fn allowed(kind: Kind, key: &str) -> bool {
     }
 }
 
-/// 分享用：拿掉每個網域的次數、時間、手動設定，以及自己網域（`own_bases` 底下）的名稱
-fn strip_domains(v: &mut Value, own_bases: &[String]) {
-    if let Some(list) = v.get_mut("domains").and_then(Value::as_array_mut) {
-        list.retain(|d| {
-            !d.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| kuroshio_config::is_own_domain(n, own_bases))
-        });
-        for d in list.iter_mut().filter_map(Value::as_object_mut) {
-            for k in PRIVATE_DOMAIN_FIELDS {
-                d.remove(k);
-            }
+/// 分享用：拿掉一個網域的次數、時間、手動設定；自己網域（`own_bases` 底下）的不放（回 false）
+fn strip_domain(d: &mut Value, own_bases: &[String]) -> bool {
+    if d.get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|n| kuroshio_config::is_own_domain(n, own_bases))
+    {
+        return false;
+    }
+    if let Some(o) = d.as_object_mut() {
+        for k in PRIVATE_DOMAIN_FIELDS {
+            o.remove(k);
         }
     }
+    true
 }
 
-/// 從磁碟組出備份（服務執行中時，呼叫前先把記憶體裡的狀態寫出）
-pub fn export(loc: &Locations, kind: Kind) -> Bundle {
-    let mut files = BTreeMap::new();
+/// 從磁碟組出備份檔（服務執行中時，呼叫前先把記憶體裡的狀態寫出）。
+///
+/// 一個檔案一個檔案讀、邊寫邊壓（3.7.2）：以前全部讀進來組成一整份 JSON 再壓，128 MB 的機器每天備份時多用 20～30 MB，
+/// 記憶體控制因此把 CDN 網域資料移出去。JSON 檔檢查過格式就原樣抄，不展開。壓縮等級同狀態檔：
+/// 以前的等級 9 光是壓縮器自己就要二十幾 MB
+pub fn export(loc: &Locations, kind: Kind) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut z = statefile::encoder(Vec::new())?;
+    let head = json!({
+        "format": FORMAT, "version": VERSION, "kind": kind.name(),
+        "exportedAt": now_ms(), "core": env!("CARGO_PKG_VERSION"),
+    });
+    let head = serde_json::to_vec(&head)?;
+    z.write_all(&head[..head.len() - 1])?;
+    z.write_all(b",\"files\":{")?;
+    let mut first = true;
+    let mut name = |z: &mut dyn Write, key: &str| -> Result<()> {
+        if !std::mem::take(&mut first) {
+            z.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *z, key)?;
+        Ok(z.write_all(b":")?)
+    };
     let list: &[&str] = match kind {
         Kind::Share => &SHARE_FILES,
         Kind::Full => &FULL_FILES,
     };
     for key in list {
-        let Some(path) = loc.path_of(key) else { continue };
-        let d = if *key == DOMAINS {
-            // 網域資料庫分成好幾片：組回 2.x 的單一檔案格式（備份檔格式不變）
-            read_domains(&loc.state).map(Data::Json)
-        } else {
-            read_data(&path, key)
-        };
-        let Some(mut d) = d else { continue };
-        if kind == Kind::Share && *key == DOMAINS {
-            if let Data::Json(v) = &mut d {
-                strip_domains(v, &loc.own_bases);
+        if *key == DOMAINS {
+            // 網域資料庫分成好幾片：寫成 2.x 的單一檔案格式（備份檔格式不變）
+            if let Some(db) = kuroshio_cdn::db::StoreJson::open(&loc.state) {
+                name(&mut z, key)?;
+                z.write_all(b"{\"json\":")?;
+                db.write(&mut z, &mut |d| kind == Kind::Full || strip_domain(d, &loc.own_bases))?;
+                z.write_all(b"}")?;
             }
+        } else if let Some(d) = loc.path_of(key).and_then(|p| read_value(&p, key)) {
+            name(&mut z, key)?;
+            z.write_all(&d)?;
         }
-        files.insert(key.to_string(), d);
     }
     if kind == Kind::Full {
+        let mut more: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(loc.community_dir()) {
             let mut names: Vec<String> = rd
                 .flatten()
@@ -409,28 +428,37 @@ pub fn export(loc: &Locations, kind: Kind) -> Bundle {
                 .filter(|n| safe_name(n))
                 .collect();
             names.sort();
-            for n in names {
-                let key = format!("{COMMUNITY}{n}");
-                if let Some(d) = read_data(&loc.community_dir().join(&n), &key) {
-                    files.insert(key, d);
-                }
-            }
+            more.extend(names.iter().map(|n| (format!("{COMMUNITY}{n}"), loc.community_dir().join(n))));
         }
         if loc.keys_separate() {
-            for n in KEY_FILES {
-                let key = format!("{KEYS}{n}");
-                if let Some(d) = read_data(&loc.key_dir.join(n), &key) {
-                    files.insert(key, d);
-                }
+            more.extend(KEY_FILES.iter().map(|n| (format!("{KEYS}{n}"), loc.key_dir.join(n))));
+        }
+        for (key, path) in more {
+            if let Some(d) = read_value(&path, &key) {
+                name(&mut z, &key)?;
+                z.write_all(&d)?;
             }
         }
     }
-    Bundle {
-        kind,
-        exported_at: now_ms(),
-        core: env!("CARGO_PKG_VERSION").to_string(),
-        files,
+    z.write_all(b"}}")?;
+    Ok(z.finish()?)
+}
+
+/// 讀一個檔案，寫成備份檔裡的樣子（`{"json":…}`、`{"text":…}`、`{"b64":…}`）。JSON 檢查過格式就原樣抄
+fn read_value(path: &Path, key: &str) -> Option<Vec<u8>> {
+    if !key.ends_with(".json") {
+        return serde_json::to_vec(&read_data(path, key)?.to_value()).ok();
     }
+    let b = statefile::read(path)?;
+    if let Err(e) = serde_json::from_slice::<serde::de::IgnoredAny>(&b) {
+        warn!("備份略過 {}：JSON 格式錯誤（{e}）", path.display());
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() + 10);
+    out.extend_from_slice(b"{\"json\":");
+    out.extend_from_slice(&b);
+    out.push(b'}');
+    Some(out)
 }
 
 impl Bundle {
@@ -495,6 +523,60 @@ impl Bundle {
             exported_at: v.get("exportedAt").and_then(Value::as_u64).unwrap_or(0),
             core: v.get("core").and_then(Value::as_str).unwrap_or("").chars().take(40).collect(),
             files,
+        })
+    }
+
+    /// 只為了顯示摘要而讀（剛匯出的檔案，3.7.2）：邊解壓邊讀，網域只數有幾筆、不展開
+    pub fn decode_light(b: &[u8]) -> Result<Bundle> {
+        #[derive(serde::Deserialize)]
+        struct Lite {
+            kind: String,
+            #[serde(rename = "exportedAt")]
+            exported_at: u64,
+            core: String,
+            files: Files,
+        }
+        #[derive(serde::Deserialize)]
+        struct Domains {
+            json: List,
+        }
+        #[derive(serde::Deserialize)]
+        struct List {
+            domains: Vec<serde::de::IgnoredAny>,
+        }
+        struct Files(BTreeMap<String, Data>);
+        impl<'de> serde::Deserialize<'de> for Files {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Files, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = Files;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("files")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Files, A::Error> {
+                        let mut out = BTreeMap::new();
+                        while let Some(k) = m.next_key::<String>()? {
+                            let d = if k == DOMAINS {
+                                let n = m.next_value::<Domains>()?.json.domains.len();
+                                Data::Json(json!({ "domains": vec![Value::Null; n] }))
+                            } else {
+                                Data::from_value(&m.next_value()?).ok_or_else(|| serde::de::Error::custom("格式不對"))?
+                            };
+                            out.insert(k, d);
+                        }
+                        Ok(Files(out))
+                    }
+                }
+                d.deserialize_map(V)
+            }
+        }
+        let r = std::io::BufReader::new(zstd::stream::read::Decoder::new(b)?);
+        let l: Lite = serde_json::from_reader(r)?;
+        Ok(Bundle {
+            kind: Kind::parse(&l.kind).ok_or_else(|| anyhow!("備份檔的種類（kind）不對"))?,
+            exported_at: l.exported_at,
+            core: l.core,
+            files: l.files.0,
         })
     }
 
@@ -1419,7 +1501,9 @@ pub fn file_name(kind: Kind) -> String {
 }
 
 /// 服務執行中：先把記憶體裡的狀態寫出（使用者自己按的，寫一次 Flash 沒關係），再從磁碟組出備份
-pub fn export_running(st: &crate::app::AppState, kind: Kind) -> Vec<u8> {
+pub fn export_running(st: &crate::app::AppState, kind: Kind) -> Result<Vec<u8>> {
+    const WHAT: &str = "匯出備份";
+    crate::mempeak::begin(WHAT);
     // 3.6.1：空間不夠時先請 CDN 讓位，再刪清單副本；3.6.3：登記之後再看一次（兩次合計最多 1 秒）
     let cdn = st.resolver.cdn();
     let deadline = crate::app::write_yield_deadline(crate::app::WRITE_YIELD_MAX);
@@ -1430,12 +1514,19 @@ pub fn export_running(st: &crate::app::AppState, kind: Kind) -> Vec<u8> {
     if let Err(e) = st.persister.lock().unwrap().flush_all(crate::persist::now_secs()) {
         warn!("匯出前寫出快照失敗：{e}");
     }
-    export(&st.backup, kind).encode()
+    let r = export(&st.backup, kind);
+    crate::allocator::collect_thread(WHAT);
+    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 匯出再讀回來
+    fn export(loc: &Locations, kind: Kind) -> Bundle {
+        Bundle::decode(&super::export(loc, kind).unwrap()).unwrap()
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kuroshio-backup-{tag}-{}", std::process::id()));
@@ -1597,6 +1688,10 @@ mod tests {
         let b = Bundle::decode(&full.encode()).unwrap();
         assert_eq!(b.kind, Kind::Full);
         assert_eq!(b.files, full.files);
+        let raw = super::export(&loc, Kind::Full).unwrap();
+        let mut light = Bundle::decode_light(&raw).unwrap();
+        light.exported_at = b.exported_at;
+        assert_eq!(light.preview(), b.preview(), "只讀摘要的結果一樣");
         for k in [
             DOMAINS,
             POOLS,

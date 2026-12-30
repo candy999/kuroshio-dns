@@ -38,6 +38,7 @@ kuroshio-jobs = { path = "../kuroshio-jobs" }
 kuroshio-cdn = { path = "../kuroshio-cdn" }
 kuroshio-community = { path = "../kuroshio-community" }
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 clap.workspace = true

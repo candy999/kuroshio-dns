@@ -164,7 +164,7 @@ Flash 的每個區塊能抹寫的次數有限：NOR 約 10 萬次，便宜的 SP
   - 舊版的 `cdn-domains.json` 讀得進來，全部重寫成分片、分片清單寫好之後才刪掉舊檔；中途斷電下次會重來，不會遺失。
   - N 改變（例如改了 `cdn.maxEntries`，或從舊版的等級上限升級上來）：新的一組全部寫好、清單更新後才刪舊的一組（檔名帶 N，不會互相蓋掉）。
   - 載入時某片壞掉或不見：記警告、其他照常載入，只重寫那幾片；清單壞掉時用目錄裡檔案最多的一組救回。絕不因此不能啟動。
-  - 備份檔格式不變：匯出時組回 2.x 的單一檔案；匯入合併時寫成單一檔案、分片作廢，下次啟動再搬進分片。
+  - 備份檔格式不變：匯出時組回 2.x 的單一檔案（3.7.2 起一片一片讀、一筆一筆寫進壓縮器，JSON 檔檢查格式後原樣抄，不整份組在記憶體裡；壓縮等級同狀態檔）；匯入合併時寫成單一檔案、分片作廢，下次啟動再搬進分片。
 - **狀態頁顯示**（`/api/status` 的 `system.persist`）：`class`、`bytesToday`、`bytesYesterday`、`dailyBudgetKB`、`intervalMin`、
   `effectiveIntervalMin`、`maxAgeHours`、`oldestUnsavedSec`（最久未存）、`forcedByAge`、`estimatedDailyBytes`、`deferred`、`pending`、
   `pendingImportant` / `pendingCountersOnly`（待寫的份數：重要變動、只有計數；3.5.0，關機前看還剩多少要寫），

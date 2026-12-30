@@ -893,7 +893,8 @@ async fn backup_export(st: &Arc<AppState>, req: &Req) -> Out {
     };
     let s2 = st.clone();
     match tokio::task::spawn_blocking(move || crate::backup::export_running(&s2, kind)).await {
-        Ok(body) => {
+        Ok(Err(e)) => Out::from_response(bad(&format!("匯出失敗：{e:#}"), 500)),
+        Ok(Ok(body)) => {
             info!("匯出{}（{} KB）", kind.label(), body.len().div_ceil(1024));
             Out {
                 code: 200,

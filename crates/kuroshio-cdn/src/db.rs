@@ -948,10 +948,19 @@ pub fn shard_of(name: &str, n: usize) -> usize {
 /// 逐筆讀分片檔裡的網域（不把整片解析成一個大陣列：一次只有一筆在記憶體裡）。
 /// 記憶體控制用：冷資料從磁碟找回單一網域、寫分片時把留在磁碟上的冷資料接回去
 pub fn scan_shard(bytes: &[u8], f: &mut dyn FnMut(Domain)) -> Result<(), serde_json::Error> {
-    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-    struct Top<'a>(&'a mut dyn FnMut(Domain));
-    struct List<'a>(&'a mut dyn FnMut(Domain));
-    impl<'de> Visitor<'de> for Top<'_> {
+    scan_domains(bytes, &mut |d: Domain| {
+        f(d);
+        Ok(())
+    })
+}
+
+/// [`scan_shard`] 的本體：`T` 是一筆的型別（`Domain`，或原樣的 `Value`）；`f` 回 Err 就停
+fn scan_domains<T: serde::de::DeserializeOwned>(bytes: &[u8], f: &mut dyn FnMut(T) -> Result<(), ()>) -> Result<(), serde_json::Error> {
+    use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    type Each<'a, T> = &'a mut dyn FnMut(T) -> Result<(), ()>;
+    struct Top<'a, T>(Each<'a, T>);
+    struct List<'a, T>(Each<'a, T>);
+    impl<'de, T: serde::de::DeserializeOwned> Visitor<'de> for Top<'_, T> {
         type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("分片物件")
@@ -967,20 +976,20 @@ pub fn scan_shard(bytes: &[u8], f: &mut dyn FnMut(Domain)) -> Result<(), serde_j
             Ok(())
         }
     }
-    impl<'de> DeserializeSeed<'de> for List<'_> {
+    impl<'de, T: serde::de::DeserializeOwned> DeserializeSeed<'de> for List<'_, T> {
         type Value = ();
         fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
             d.deserialize_seq(self)
         }
     }
-    impl<'de> Visitor<'de> for List<'_> {
+    impl<'de, T: serde::de::DeserializeOwned> Visitor<'de> for List<'_, T> {
         type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("網域陣列")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<(), A::Error> {
-            while let Some(d) = s.next_element::<Domain>()? {
-                (self.0)(d);
+            while let Some(d) = s.next_element::<T>()? {
+                (self.0)(d).map_err(|_| A::Error::custom("停止"))?;
             }
             Ok(())
         }
@@ -996,61 +1005,116 @@ pub fn shards_for(max_entries: usize) -> usize {
     total.div_ceil(SHARD_TARGET_BYTES).clamp(1, MAX_SHARDS).next_power_of_two()
 }
 
-/// 整個網域資料庫（舊版單一檔案、分片）組成 2.x 格式的單一 JSON（備份匯出、匯入合併時用）；什麼都沒有時 None
-/// 內容原樣保留（不經過 `Domain` 轉換，不會多出預設欄位）；選哪些分片的規則同 `Db::load_store`
+/// 整個網域資料庫（舊版單一檔案、分片）組成 2.x 格式的單一 JSON（匯入合併時用）；什麼都沒有時 None。
+/// 匯出用 [`StoreJson`] 邊讀邊寫，不必整份組在記憶體裡
 pub fn read_store_json(state_dir: &std::path::Path) -> Option<Vec<u8>> {
-    let read = |rel: &str| crate::statefile::read(&state_dir.join(rel));
-    let legacy_bytes = read(FILE);
-    let mut top: serde_json::Map<String, Value> = legacy_bytes
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-        .and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let legacy = !top.is_empty();
-    let manifest = read(MANIFEST)
-        .and_then(|b| serde_json::from_slice::<ManifestFmt>(&b).ok())
-        .filter(|m| (1..=MAX_SHARDS).contains(&m.shards) && m.shards.is_power_of_two());
-    let n = match &manifest {
-        Some(m) => Some(m.shards),
-        None if !legacy => {
-            let names: Vec<String> = std::fs::read_dir(state_dir.join(SHARD_DIR))
-                .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-                .unwrap_or_default();
-            rescue_shards(&names)
-        }
-        None => None,
-    };
-    let Some(n) = n else {
-        // 只有舊版單一檔案（或什麼都沒有）：原樣
-        return legacy_bytes.filter(|_| legacy);
-    };
-    let mut list: Vec<Value> = match top.remove("domains") {
-        Some(Value::Array(a)) => a,
-        _ => Vec::new(),
-    };
-    if let Some(m) = manifest {
-        if !legacy {
+    let mut out = Vec::new();
+    StoreJson::open(state_dir)?.write(&mut out, &mut |_| true).ok()?;
+    Some(out)
+}
+
+/// 磁碟上的整個網域資料庫，一片一片讀、一筆一筆寫成 2.x 格式的單一 JSON（3.7.2：備份匯出時記憶體裡只有一片）。
+/// 內容原樣保留（不經過 `Domain` 轉換，不會多出預設欄位）；選哪些分片的規則同 `Db::load_store`
+pub struct StoreJson {
+    dir: std::path::PathBuf,
+    /// 最外層的其他欄位（`savedAt` 等）
+    top: serde_json::Map<String, Value>,
+    /// 舊版單一檔案裡的網域
+    legacy: Vec<Value>,
+    /// 分成幾片；沒有分片是 0
+    shards: usize,
+}
+
+impl StoreJson {
+    /// 什麼都沒有時 None
+    pub fn open(state_dir: &std::path::Path) -> Option<StoreJson> {
+        let read = |rel: &str| crate::statefile::read(&state_dir.join(rel));
+        let mut top = match read(FILE).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            Some(Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        let legacy = !top.is_empty();
+        let manifest = read(MANIFEST)
+            .and_then(|b| serde_json::from_slice::<ManifestFmt>(&b).ok())
+            .filter(|m| (1..=MAX_SHARDS).contains(&m.shards) && m.shards.is_power_of_two());
+        let shards = match &manifest {
+            Some(m) => m.shards,
+            None if !legacy => {
+                let names: Vec<String> = std::fs::read_dir(state_dir.join(SHARD_DIR))
+                    .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+                    .unwrap_or_default();
+                rescue_shards(&names)?
+            }
+            None => 0,
+        };
+        let list = match top.remove("domains") {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        if let Some(m) = manifest.filter(|_| !legacy) {
             for (k, v) in m.extra.0.map(|b| *b).unwrap_or_default() {
                 top.insert(k, v);
             }
+            top.remove("domains");
         }
+        Some(StoreJson {
+            dir: state_dir.to_path_buf(),
+            top,
+            legacy: list,
+            shards,
+        })
     }
-    for i in 0..n {
-        let Some(Ok(Value::Object(mut s))) = read(&shard_file(n, i)).map(|b| serde_json::from_slice::<Value>(&b)) else {
-            continue;
-        };
-        if legacy {
-            list.retain(|d| d.get("name").and_then(Value::as_str).is_none_or(|k| shard_of(k, n) != i));
+
+    /// 寫出去；`keep` 可以改每一筆，回 false 就不寫
+    pub fn write<W: std::io::Write>(mut self, out: &mut W, keep: &mut dyn FnMut(&mut Value) -> bool) -> std::io::Result<()> {
+        fn put<W: std::io::Write>(
+            out: &mut W,
+            first: &mut bool,
+            d: &mut Value,
+            keep: &mut dyn FnMut(&mut Value) -> bool,
+        ) -> std::io::Result<()> {
+            if keep(d) {
+                if !std::mem::take(first) {
+                    out.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *out, d)?;
+            }
+            Ok(())
         }
-        if let Some(Value::Array(a)) = s.remove("domains") {
-            list.extend(a);
+        out.write_all(b"{")?;
+        for (k, v) in &self.top {
+            serde_json::to_writer(&mut *out, k)?;
+            out.write_all(b":")?;
+            serde_json::to_writer(&mut *out, v)?;
+            out.write_all(b",")?;
         }
+        out.write_all(b"\"domains\":[")?;
+        let mut first = true;
+        let n = self.shards;
+        for i in 0..n {
+            let Some(b) = crate::statefile::read(&self.dir.join(shard_file(n, i))) else {
+                continue;
+            };
+            // 壞掉的分片整片略過（先看過一遍，不能寫到一半才發現）
+            if scan_domains::<serde::de::IgnoredAny>(&b, &mut |_| Ok(())).is_err() {
+                continue;
+            }
+            if !self.legacy.is_empty() {
+                self.legacy
+                    .retain(|d| d.get("name").and_then(Value::as_str).is_none_or(|k| shard_of(k, n) != i));
+            }
+            let mut err = Ok(());
+            let _ = scan_domains(&b, &mut |mut d: Value| {
+                err = put(out, &mut first, &mut d, keep);
+                err.as_ref().map(|_| ()).map_err(|_| ())
+            });
+            err?;
+        }
+        for d in &mut self.legacy {
+            put(out, &mut first, d, keep)?;
+        }
+        out.write_all(b"]}")
     }
-    top.insert("domains".into(), Value::Array(list));
-    serde_json::to_vec(&top).ok()
 }
 
 /// 沒有分片清單時：目錄裡檔案最多的一組分片

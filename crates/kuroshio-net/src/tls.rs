@@ -755,8 +755,11 @@ async fn dot_task(s: TlsStream<TcpStream>, mut rx: mpsc::Receiver<(Vec<u8>, Repl
 
 enum DohConn {
     H2(h2::client::SendRequest<Bytes>),
-    H1(Arc<tokio::sync::Mutex<TlsStream<TcpStream>>>),
+    H1(H1Slot),
 }
+
+/// HTTP/1.1 的連線：一次只能服務一筆。`None` = 上一筆沒有完整做完，連線丟掉了
+type H1Slot = Arc<tokio::sync::Mutex<Option<TlsStream<TcpStream>>>>;
 
 #[derive(Default)]
 pub struct Doh {
@@ -764,13 +767,14 @@ pub struct Doh {
 }
 
 impl Doh {
-    async fn get(&self, host: &str, port: u16, timeout: Duration, fresh: bool) -> Result<DohConn> {
+    async fn get(&self, host: &str, port: u16, timeout: Duration) -> Result<DohConn> {
         let mut slot = self.conn.lock().await;
-        if !fresh {
+        {
             match slot.as_ref() {
                 Some(DohConn::H2(s)) => return Ok(DohConn::H2(s.clone())),
-                Some(DohConn::H1(s)) => return Ok(DohConn::H1(s.clone())),
-                None => {}
+                // 正在用（鎖著）的當成還在；空的是上一筆沒做完、連線丟掉了：重新連
+                Some(DohConn::H1(s)) if s.try_lock().map(|c| c.is_some()).unwrap_or(true) => return Ok(DohConn::H1(s.clone())),
+                _ => {}
             }
         }
         let s = connect(host, port, true, timeout).await?;
@@ -784,7 +788,7 @@ impl Doh {
             });
             DohConn::H2(send)
         } else {
-            DohConn::H1(Arc::new(tokio::sync::Mutex::new(s)))
+            DohConn::H1(Arc::new(tokio::sync::Mutex::new(Some(s))))
         };
         let out = match &c {
             DohConn::H2(s) => DohConn::H2(s.clone()),
@@ -801,15 +805,13 @@ impl Doh {
         body[..2].copy_from_slice(&[0, 0]);
         let body = Bytes::from(body);
         let mut last = anyhow!("DoH 失敗");
-        for attempt in 0..2 {
-            let conn = match self.get(host, port, timeout, attempt > 0).await {
-                Ok(c) => c,
-                Err(e) => return Err(e),
-            };
+        for _ in 0..2 {
+            let conn = self.get(host, port, timeout).await?;
+            let h2 = matches!(conn, DohConn::H2(_));
             let r = tokio::time::timeout(timeout, async {
                 match conn {
                     DohConn::H2(send) => h2_post(send, host, path, body.clone()).await,
-                    DohConn::H1(s) => h1_post(&mut *s.lock().await, host, path, &body).await,
+                    DohConn::H1(s) => h1_exchange(s, host, path, body.clone(), timeout).await,
                 }
             })
             .await;
@@ -825,7 +827,10 @@ impl Doh {
                 Ok(Err(e)) => last = e,
                 Err(_) => bail!("DoH 逾時"),
             }
-            *self.conn.lock().await = None;
+            // HTTP/1.1 的壞掉時自己就丟掉了；這裡再清會連別筆剛重新連好的一起丟
+            if h2 {
+                *self.conn.lock().await = None;
+            }
         }
         Err(last)
     }
@@ -859,7 +864,35 @@ async fn h2_post(send: h2::client::SendRequest<Bytes>, host: &str, path: &str, b
     Ok(out)
 }
 
-async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+/// HTTP/1.1 的一次查詢（3.7.2）。以前別的上游先答完、這筆被取消時，還沒讀的回應留在連線裡，下一筆讀到的是上一筆的答案，
+/// 之後每一筆都錯開一格，好的上游一直被當成壞的。
+///
+/// 送出之後交給背景做完：呼叫端被取消也照樣把回應讀完，連線才能給下一筆用（不必每次重新握手）。
+/// 沒有完整做完（逾時、讀寫錯誤、回應不是這一題的、後面有多的資料）就丟掉連線。背景最多做 `timeout`，同一條連線一次一筆
+async fn h1_exchange(slot: H1Slot, host: &str, path: &str, body: Bytes, timeout: Duration) -> Result<Vec<u8>> {
+    let mut guard = slot.lock_owned().await; // 排隊時被取消：還沒送出，連線照舊
+    let mut s = guard.take().ok_or_else(|| anyhow!("DoH 連線已關閉"))?;
+    let (host, path) = (host.to_string(), path.to_string());
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let r = match tokio::time::timeout(timeout, h1_post(&mut s, &host, &path, &body)).await {
+            Ok(Ok((resp, keep))) => {
+                if keep && kuroshio_proto::matches(&body, &resp) {
+                    *guard = Some(s);
+                }
+                Ok(resp)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow!("DoH 逾時")),
+        };
+        drop(guard);
+        let _ = tx.send(r);
+    });
+    rx.await.map_err(|_| anyhow!("DoH 連線已關閉"))?
+}
+
+/// 送一筆、讀完整個回應；回（內容，連線還能不能用）
+async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u8]) -> Result<(Vec<u8>, bool)> {
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
@@ -889,6 +922,7 @@ async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u
         head.lines()
             .find_map(|l| l.strip_prefix(&format!("{name}:")).map(|v| v.trim().to_string()))
     };
+    let extra;
     let body = if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
         if len > 65535 {
             bail!("DoH 回應太大");
@@ -900,12 +934,16 @@ async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u
             }
             rest.extend_from_slice(&tmp[..n]);
         }
+        extra = rest.len() > len;
         rest.truncate(len);
         rest
     } else if header("transfer-encoding").map(|v| v.contains("chunked")).unwrap_or(false) {
         let mut out = Vec::new();
         loop {
             while !rest.windows(2).any(|w| w == b"\r\n") {
+                if rest.len() > 1024 {
+                    bail!("DoH chunk 格式不對");
+                }
                 let n = s.read(&mut tmp).await?;
                 if n == 0 {
                     bail!("DoH chunk 不完整");
@@ -914,6 +952,10 @@ async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u
             }
             let p = rest.windows(2).position(|w| w == b"\r\n").unwrap();
             let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..p]).split(';').next().unwrap_or("").trim(), 16)?;
+            // 長度是對方給的：先檢查，不能照著一直收
+            if size > 65535 || out.len() + size > 65535 {
+                bail!("DoH 回應太大");
+            }
             rest.drain(..p + 2);
             while rest.len() < size + 2 {
                 let n = s.read(&mut tmp).await?;
@@ -924,10 +966,11 @@ async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u
             }
             out.extend_from_slice(&rest[..size]);
             rest.drain(..size + 2);
-            if size == 0 || out.len() > 65535 {
+            if size == 0 {
                 break;
             }
         }
+        extra = !rest.is_empty();
         out
     } else {
         bail!("DoH 回應沒有長度");
@@ -935,7 +978,8 @@ async fn h1_post(s: &mut TlsStream<TcpStream>, host: &str, path: &str, body: &[u
     if status != 200 {
         bail!("DoH HTTP {status}");
     }
-    Ok(body)
+    let close = header("connection").is_some_and(|v| v.contains("close"));
+    Ok((body, !extra && !close))
 }
 
 #[cfg(test)]

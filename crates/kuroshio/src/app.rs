@@ -1074,6 +1074,14 @@ fn start_scheduler(
     }));
     let slot: Arc<std::sync::OnceLock<std::sync::Weak<Scheduler>>> = Arc::new(std::sync::OnceLock::new());
     let (s2, p2) = (slot.clone(), persister.clone());
+    o.on_run = Some(Arc::new(|name, start| {
+        let what = format!("執行工作 {name}");
+        if start {
+            crate::mempeak::begin(&what)
+        } else {
+            crate::mempeak::done(&what)
+        }
+    }));
     o.on_state_change = Some(Arc::new(move || {
         if let Some(s) = s2.get().and_then(|w| w.upgrade()) {
             let (name, bytes) = s.snapshot();

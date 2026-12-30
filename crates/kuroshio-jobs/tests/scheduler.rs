@@ -1180,3 +1180,60 @@ async fn handoff_expires_after_60s() {
     s.adopt(h, kuroshio_jobs::scheduler::HANDOFF_TTL);
     assert_eq!(queue_of(&s).len(), 2);
 }
+
+/// 3.7.2：每週一次的工作失敗（開機時網路還沒通）：照 `retryMin` 重試，用完才等下一週；成功就清掉
+#[tokio::test(start_paused = true)]
+async fn failed_weekly_job_is_retried_a_few_times() {
+    let clock = Arc::new(ManualClock::new(tpe(2026, 11, 10, 3, 0)));
+    let cfg = json!({ "jobs": { "w": { "at": "03:10", "weekdays": [0], "retryMin": [10, 60] },
+                                "plain": { "at": "03:10", "weekdays": [0] } } });
+    let s = sched(cfg, None, &clock);
+    let (ok, runs) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+    for n in ["w", "plain"] {
+        let (ok, runs) = (ok.clone(), runs.clone());
+        s.register(n, move |_: JobCtx| {
+            let (ok, runs) = (ok.clone(), runs.clone());
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                anyhow::ensure!(ok.load(Ordering::SeqCst), "沒有網路");
+                Ok(())
+            }
+        });
+    }
+    let run = |s: Scheduler| async move {
+        while s.try_start_next() {
+            idle(&s).await;
+        }
+    };
+    s.request("w", "補跑");
+    run(s.clone()).await;
+    s.request("plain", "補跑");
+    run(s.clone()).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(s.status()["nextRun"]["w"], json!(tpe(2026, 11, 10, 3, 10)));
+    assert!(s.tick().is_empty(), "還沒到");
+    clock.set(tpe(2026, 11, 10, 3, 10));
+    assert_eq!(s.tick(), ["w"], "沒設 retryMin 的不重試");
+    run(s.clone()).await;
+    clock.set(tpe(2026, 11, 10, 4, 9));
+    assert!(s.tick().is_empty());
+    clock.set(tpe(2026, 11, 10, 4, 10));
+    assert_eq!(s.tick(), ["w"]);
+    run(s.clone()).await;
+    // 用完了：等下一次排定時間
+    clock.set(tpe(2026, 11, 14, 0, 0));
+    assert!(s.tick().is_empty());
+    assert_eq!(s.status()["nextRun"]["w"], json!(tpe(2026, 11, 15, 3, 10)));
+    // 下一次又失敗：從頭算；重試成功就清掉
+    s.request("w", "排程");
+    run(s.clone()).await;
+    ok.store(true, Ordering::SeqCst);
+    clock.set(tpe(2026, 11, 14, 0, 10));
+    assert_eq!(s.tick(), ["w"]);
+    run(s.clone()).await;
+    let st = &s.status()["state"]["w"];
+    assert!(
+        st.get("retryAt").is_none() && st.get("retries").is_none() && st["lastCode"] == 0,
+        "{st}"
+    );
+}

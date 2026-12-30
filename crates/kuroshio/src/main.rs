@@ -1845,7 +1845,7 @@ async fn export_cmd(share: bool, out: Option<PathBuf>, config: &std::path::Path,
     }
     let data = match data {
         Some(d) => d,
-        None => backup::export(&backup::Locations::from_cfg(&cfg), kind).encode(),
+        None => backup::export(&backup::Locations::from_cfg(&cfg), kind)?,
     };
     let out = out.unwrap_or_else(|| PathBuf::from(backup::file_name(kind)));
     {
@@ -1858,7 +1858,7 @@ async fn export_cmd(share: bool, out: Option<PathBuf>, config: &std::path::Path,
         let mut f = o.open(&out).with_context(|| format!("無法寫入 {}", out.display()))?;
         f.write_all(&data)?;
     }
-    let p = backup::Bundle::decode(&data)?.preview();
+    let p = backup::Bundle::decode_light(&data)?.preview();
     println!("已匯出{}：{}（{} KB）", kind.label(), out.display(), data.len().div_ceil(1024));
     println!("{}", backup::preview_text(&p));
     if kind == Kind::Full {

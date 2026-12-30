@@ -20,6 +20,7 @@
 ### 1.1 伺服器端規則
 
 - **DoH**：同一個 TCP 埠同時支援 HTTP/1.1 與 HTTP/2（ALPN `h2`、`http/1.1`）。路徑 `/dns-query`，GET `?dns=` 與 POST `application/dns-message`。
+- **DoH 上游用 HTTP/1.1 時**（3.7.2）：一條連線一次一筆。呼叫端先放棄的也在背景讀完回應，連線才給下一筆用；沒有完整做完（逾時、斷線、內容不對）就丟掉連線。
 - **DoH3**：UDP，埠號預設跟 DoH 的 TCP 埠相同。DoH 的回應加上 `Alt-Svc: h3=":埠"; ma=86400`。
 - **DoH 可以用任何埠號**（見 1.1.1）：443 被其他程式占用時（IIS、HTTP.sys、路由器的 LuCI…）改用例如 8443，網址寫成 `https://dns.example.net:8443/dns-query`，公開頁也在同一個埠。
 - **DoT 與 DoQ**：共用埠號 853（DoT 是 TCP、DoQ 是 UDP）。

@@ -502,7 +502,12 @@
       ],
       "runIfMissing": "state/cdn/ranges/.done",
       "startDelaySec": 30,
-      "timeoutMin": 20
+      "timeoutMin": 20,
+      "retryMin": [
+        10,
+        60,
+        360
+      ]
     },
     "cdn-scan": {
       "enabled": true,

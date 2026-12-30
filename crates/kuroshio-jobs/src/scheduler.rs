@@ -190,6 +190,20 @@ pub type ExistsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// 工作的結果現在由別處提供（串接中由上游黑潮提供）
 pub type ProvidedFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// 工作開始（true）與結束（false）；參數是工作名稱
+pub type RunFn = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+/// 工作做完、逾時、異常、整個排程器被停掉時都會叫到結束
+struct RunGuard(Option<RunFn>, String);
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            f(&self.1, false);
+        }
+    }
+}
+
 pub struct Options {
     pub clock: Arc<dyn Clock>,
     /// 回 true 時不啟動新工作；執行中的工作在 checkpoint 暫停（例如記憶體不足）
@@ -200,6 +214,8 @@ pub struct Options {
     pub lock_dir: Option<PathBuf>,
     /// 狀態有變（工作開始 / 結束）時呼叫，讓呼叫者把 `snapshot()` 排進快照
     pub on_state_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 工作開始（true）與結束（false，包含逾時、異常、重新載入時中斷）時呼叫：記憶體最高值變高時說得出當時在做什麼（3.7.2）
+    pub on_run: Option<RunFn>,
     /// 多久檢查一次排程（2.x 是 30 秒）
     pub tick_interval: Duration,
     /// 暫停中的工作多久檢查一次能不能繼續
@@ -232,6 +248,7 @@ impl Options {
             file_exists: Arc::new(move |rel: &str| state_file_exists(&resolve_path(&state_dir, &base_dir, rel))),
             lock_dir: None,
             on_state_change: None,
+            on_run: None,
             tick_interval: Duration::from_secs(30),
             defer_poll: Duration::from_secs(5),
             slot_grace_ms: 5 * MIN_MS,
@@ -442,6 +459,23 @@ pub fn fail_streak(st: &Value) -> u32 {
         Some(_) => 1,
     }
 }
+
+/// 失敗之後隔多久重試（分鐘，3.7.2；設定 `jobs.*.retryMin`）。只有設了的工作才重試：每週一次的工作碰到開機時網路還沒通，
+/// 不重試就要等到下一週。次數就是清單的長度，用完等下次排定時間；最多 5 次、每次 1 分鐘～1 天
+fn retry_min(c: &Value) -> Vec<u64> {
+    c.get("retryMin")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_f64)
+        .filter(|m| *m > 0.0)
+        .map(|m| (m as u64).clamp(1, 1440))
+        .take(5)
+        .collect()
+}
+
+/// 重試的原因（排程狀態的 `reason`）
+pub const RETRY_REASON: &str = "上次失敗，重試";
 
 /// 一個排程工作的新鮮度（3.5.0 E1，`/api/status.freshness` 用）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -817,6 +851,7 @@ impl Scheduler {
         if seeded {
             self.changed();
         }
+        let retry = self.due_retries(now);
         let mut queued = Vec::new();
         for (name, late) in due {
             if !self.is_registered(&name) {
@@ -830,7 +865,35 @@ impl Scheduler {
                 queued.push(name);
             }
         }
+        for name in retry {
+            if self.request(&name, RETRY_REASON)["ok"] == json!(true) {
+                queued.push(name);
+            }
+        }
         queued
+    }
+
+    /// 該重試的工作（`retryAt` 到了）。時鐘往回跳時不必等時間追上
+    fn due_retries(&self, now: u64) -> Vec<String> {
+        let mut st = self.inner.st.lock().unwrap();
+        let mut out = Vec::new();
+        for (name, c) in Self::jobs_cfg(&st.cfg) {
+            let Some(at) = ms_field(st.state.get(&name), "retryAt") else {
+                continue;
+            };
+            let list = retry_min(&c);
+            let max = list.iter().max().copied().unwrap_or(0) * MIN_MS;
+            if now < at && at - now <= max {
+                continue;
+            }
+            if let Some(o) = st.state.get_mut(&name).and_then(Value::as_object_mut) {
+                o.remove("retryAt");
+            }
+            if enabled(&c) && !list.is_empty() {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// 排入工作（手動、補跑、其他模組觸發）
@@ -1054,7 +1117,12 @@ impl Scheduler {
         self.changed();
         info!("開始工作 {}（{}）", ctx.name, ctx.reason);
         let me = self.clone();
+        let run = RunGuard(self.inner.opts.on_run.clone(), ctx.name.clone());
+        if let Some(f) = &run.0 {
+            f(&run.1, true);
+        }
         tokio::spawn(async move {
+            let run = run;
             let name = ctx.name.clone();
             let fut = job.run(ctx);
             let limit = Duration::from_secs_f64(tmin * 60.0);
@@ -1076,6 +1144,7 @@ impl Scheduler {
                 }
             };
             drop(lock);
+            drop(run);
             me.finish(&name, code, err);
         });
         true
@@ -1086,6 +1155,7 @@ impl Scheduler {
         {
             let mut st = self.inner.st.lock().unwrap();
             let started = st.running.as_ref().map(|r| r.started_at).unwrap_or(now);
+            let retry = Self::jobs_cfg(&st.cfg).get(name).map(retry_min).unwrap_or_default();
             let entry = st.state.entry(name.to_string()).or_insert_with(|| json!({}));
             if !entry.is_object() {
                 *entry = json!({});
@@ -1099,7 +1169,26 @@ impl Scheduler {
                 o.insert("lastOkEnd".into(), Value::from(now));
                 o.remove("lastError");
                 o.remove("failStreak");
+                o.remove("retries");
+                o.remove("retryAt");
             } else {
+                // 3.7.2：重試。這一次不是重試就從頭算
+                let n = if o.get("reason").and_then(Value::as_str) == Some(RETRY_REASON) {
+                    o.get("retries").and_then(Value::as_u64).unwrap_or(0)
+                } else {
+                    0
+                };
+                match retry.get(n as usize) {
+                    Some(m) => {
+                        info!("{name} 失敗，{m} 分鐘後重試");
+                        o.insert("retries".into(), Value::from(n + 1));
+                        o.insert("retryAt".into(), Value::from(now + m * MIN_MS));
+                    }
+                    None => {
+                        o.remove("retries");
+                        o.remove("retryAt");
+                    }
+                }
                 o.insert("failStreak".into(), Value::from((streak + 1).min(FAIL_STREAK_MAX)));
                 if let Some(e) = err {
                     o.insert("lastError".into(), Value::String(e));
@@ -1129,6 +1218,8 @@ impl Scheduler {
             .iter()
             .map(|(n, c)| {
                 let t = next_run_seeded(c, now, seed_in(&st.state, n));
+                // 失敗之後的重試比排定時間早
+                let t = t.map(|t| ms_field(st.state.get(n), "retryAt").map_or(t, |r| r.min(t)));
                 (n.clone(), t.map(Value::from).unwrap_or(Value::Null))
             })
             .collect();

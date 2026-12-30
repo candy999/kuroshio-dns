@@ -173,6 +173,19 @@ async fn h1_server(cfg: Arc<rustls::ServerConfig>) -> (SocketAddr, Arc<AtomicUsi
                     let mut q = vec![0u8; len];
                     s.read_exact(&mut q).await.unwrap();
                     let r = answer(&q);
+                    let name = Message::parse(&q).unwrap().questions[0].name.clone();
+                    if name.starts_with("slow") {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if name.starts_with("hang") {
+                        std::future::pending::<()>().await;
+                    }
+                    if name.starts_with("huge") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n")
+                            .await;
+                        std::future::pending::<()>().await;
+                    }
                     // 第一筆用 content-length、第二筆用 chunked
                     let out = if !chunked {
                         let mut o = format!(
@@ -258,6 +271,37 @@ async fn doh_http1_keepalive_and_chunked() {
         assert_eq!(Message::parse(&r).unwrap().answers.len(), 1);
     }
     assert_eq!(conns.load(Ordering::SeqCst), 1, "keep-alive");
+}
+
+/// 3.7.2：別的上游先答完、這筆被取消（HTTP/1.1）：下一筆不能讀到上一筆的答案，也不必重新握手
+#[tokio::test]
+async fn doh_http1_survives_cancelled_queries() {
+    let (_, h1cfg) = cert(true);
+    let (addr, conns) = h1_server(h1cfg).await;
+    let up = Upstream::parse(&format!("https://{addr}/dns-query")).unwrap();
+    up.exchange(&q(1, "a.test"), Duration::from_secs(3)).await.unwrap();
+    for i in 0..5 {
+        let slow = up.clone();
+        let t = tokio::spawn(async move { slow.exchange(&q(2, "slow.test"), Duration::from_secs(3)).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        t.abort();
+        let r = up.exchange(&q(10 + i, "b.test"), Duration::from_secs(3)).await.unwrap();
+        assert_eq!(Message::parse(&r).unwrap().questions[0].name, "b.test");
+    }
+    assert_eq!(conns.load(Ordering::SeqCst), 1, "同一條連線");
+}
+
+/// 3.7.2：一筆逾時就丟掉那條連線，下一筆重新連；chunk 長度亂寫不會當掉或一直收
+#[tokio::test]
+async fn doh_http1_drops_broken_connection() {
+    let (_, h1cfg) = cert(true);
+    let (addr, conns) = h1_server(h1cfg).await;
+    let up = Upstream::parse(&format!("https://{addr}/dns-query")).unwrap();
+    assert!(up.exchange(&q(1, "hang.test"), Duration::from_millis(300)).await.is_err());
+    up.exchange(&q(2, "a.test"), Duration::from_secs(3)).await.unwrap();
+    assert_eq!(conns.load(Ordering::SeqCst), 2);
+    assert!(up.exchange(&q(3, "huge.test"), Duration::from_secs(2)).await.is_err());
+    up.exchange(&q(4, "a.test"), Duration::from_secs(3)).await.unwrap();
 }
 
 #[tokio::test]
