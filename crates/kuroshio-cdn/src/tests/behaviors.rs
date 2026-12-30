@@ -2523,3 +2523,82 @@ async fn unlisted_cdn_is_tried_only_when_slow() {
         assert!(e.provider() == Some("cdn77") && e.ecs.is_none() && !e.no_cross(now_ms()));
     });
 }
+
+/// 3.7.2：整輪連不上、公共 DNS 也連不上是線路斷了，不標壞；公共 DNS 通就照樣標
+#[tokio::test]
+async fn health_check_ignores_line_outage() {
+    let (c, net) = setup(json!({}));
+    let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+    c.with_state(|st| st.pools.p.get_mut("cloudflare").unwrap().pool4 = vec![PoolNode::new(a), PoolNode::new(b)]);
+    let line = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let l2 = line.clone();
+    let dead = || Latency {
+        ok: false,
+        ms: f64::INFINITY,
+    };
+    net.on_ping(move |i| {
+        if i == ip("1.1.1.1") && l2.load(std::sync::atomic::Ordering::SeqCst) {
+            lat(5.0)
+        } else {
+            dead()
+        }
+    });
+    net.on_http(|_, _| fail("TIMEOUT"));
+    c.health_check().await;
+    assert!(c.state().pools.p["cloudflare"].bad.is_empty(), "線路斷");
+    line.store(true, std::sync::atomic::Ordering::SeqCst);
+    c.health_check().await;
+    assert_eq!(c.state().pools.p["cloudflare"].bad.len(), 2, "只有節點連不上");
+}
+
+/// 3.7.2：掃描換上新的節點池時，還在暫停的節點照舊暫停；其他的壞紀錄清掉
+#[tokio::test]
+async fn new_pool_keeps_held_nodes_out() {
+    let (c, _net) = setup(json!({}));
+    let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+    c.with_state(|st| {
+        let nodes = || vec![PoolNode::new(a), PoolNode::new(b)];
+        st.pools.p.get_mut("cloudflare").unwrap().pool4 = nodes();
+        st.pools.mark_bad("cloudflare", a, "x");
+        st.pools.mark_bad("cloudflare", b, "x");
+        st.pools.p.get_mut("cloudflare").unwrap().strikes.get_mut(&b).unwrap().at = now_ms() - 40 * 60_000;
+        st.pools.replace("cloudflare", nodes(), vec![], Default::default());
+        let bad = &st.pools.p["cloudflare"].bad;
+        assert!(bad.contains_key(&a) && !bad.contains_key(&b));
+    });
+}
+
+/// 3.7.2：帶位置問到的結果過期時，重新檢查的這段時間沿用上次找到的（短 TTL）；過期太久就不沿用
+#[tokio::test]
+async fn expired_ecs_result_is_kept_while_rechecking() {
+    let (c, net) = learn_setup();
+    net.set_cached("198.51.100.1", 5.0);
+    let ask = || {
+        let mut m = msg(
+            "a.akamaiedge.net",
+            1,
+            &["198.51.100.9"],
+            vec![cname("b.test", "a.akamaiedge.net", 60)],
+        );
+        let r = c.apply(&mut m, "b.test", 1);
+        (answer_ips(&m, 1), r.ttl_cap)
+    };
+    ask();
+    c.ecs_probe("b.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert_eq!(ask(), (vec!["198.51.100.1".to_string()], Some(crate::watch::SWITCH_TTL)));
+    c.take_tasks();
+    let expire = |h: u64| {
+        c.with_state(|st| {
+            let mut e = st.db.get("b.test").unwrap().ecs.clone().unwrap();
+            e.until = Some(now_ms() - h * 3_600_000);
+            st.db.get_mut("b.test").unwrap().ecs = Some(e);
+        })
+    };
+    expire(1);
+    let (a, ttl) = ask();
+    assert_eq!(a, ["198.51.100.1"]);
+    assert_eq!(ttl, Some(10));
+    assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })));
+    expire(48);
+    assert_eq!(ask().0, ["198.51.100.9"]);
+}

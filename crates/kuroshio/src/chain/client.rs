@@ -781,6 +781,11 @@ fn next_backoff(i: &mut Inner) -> Duration {
     d
 }
 
+/// 串接中，但綁定的不是 `chainPin` 指定的那一台（設定改過）
+fn pin_mismatch(i: &Inner) -> bool {
+    i.state == State::Chained && i.bound.as_ref().is_some_and(|b| !i.settings.pin_ok(&short_fp(&b.public)))
+}
+
 /// 探測／驗證／心跳不能串接時的處理
 fn reject(i: &mut Inner, r: Reason, now: Now) -> Vec<Io> {
     // 上游沒回應而解除之後的重試：還是沒有回應就維持 no-response，照退避繼續重試（規格 1.4、1.8：上游回來自動接回），
@@ -1351,6 +1356,10 @@ impl Client {
             i.settings = settings;
             if !enabled {
                 (step(&mut i, Event::Disabled, &[], Now::get()), None)
+            } else if pin_mismatch(&i) {
+                // 使用者改了 chainPin，現在綁定的不是指定的那一台：馬上解除（3.7.2；以前要等下次斷線才檢查）
+                warn!("串接：目前的上游黑潮跟 chainPin 指定的不同，解除串接");
+                (reject(&mut i, Reason::PinMismatch, Now::get()), None)
             } else if let (State::Chained, Some(b)) = (i.state, &i.bound) {
                 let path = i.probe.as_ref().map(|p| p.path.clone()).unwrap_or_default();
                 let r = (b.addr, b.tcp, path);
@@ -2991,6 +3000,10 @@ mod tests {
         let mut j = inner(true);
         j.settings.pin = Some(kuroshio_config::chain::normalize_fp(&fingerprint(&[5u8; 32])));
         chained(&mut j, [5; 32]);
+        // 3.7.2：串接中改了 `chainPin`，跟現在綁定的不同
+        assert!(!pin_mismatch(&j));
+        j.settings.pin = Some(kuroshio_config::chain::normalize_fp(&fingerprint(&[9u8; 32])));
+        assert!(pin_mismatch(&j));
     }
 
     /// 3.4.4（3.4.3 複驗 G5）：`chainPin` 不符的上游不登記主機名稱；符合或沒設定時照常登記

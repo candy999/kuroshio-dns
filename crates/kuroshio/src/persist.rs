@@ -222,7 +222,8 @@ impl Mem {
 
 /// 實際使用的最短間隔（秒）：只看（儲存類型、設定的間隔、最久未存、記憶體）的純函式（規格 05 第 5.3 節）
 ///
-/// - 記憶體不足（`Critical`：可用 < 保留量一半）：0，下一輪就寫，寫完放掉記憶體裡的待寫內容
+/// - 記憶體不足（`Critical`：可用 < 保留量一半）：0，下一輪就寫，寫完放掉記憶體裡的待寫內容；
+///   一直不足時，寫過一次的同一份之後最多每小時一次（3.7.2）
 /// - 記憶體偏低（`Low`：保留 + 遲滯以內）：最多 1 小時
 /// - Flash、自動間隔：保留量以上還有 ≥ 256 MB → 最久未存上限；≥ 96 MB → 上限的一半（但不短於預設間隔）；其他 → 預設間隔
 /// - 使用者自己設定的間隔、硬碟 / 記憶體：照設定
@@ -317,6 +318,8 @@ pub struct Persister {
     entries: HashMap<String, Entry>,
     stats: Stats,
     mem: Mem,
+    /// 從什麼時候開始記憶體不足（3.7.2）：同一份只在剛開始時馬上寫一次，之後照「偏低」的間隔
+    critical_since: Option<u64>,
     compress: CompressFn,
     free_probe: FreeProbe,
     /// 檔案系統大小（bytes；算百分比的保留量用）
@@ -440,6 +443,7 @@ impl Persister {
             entries: HashMap::new(),
             stats: Stats::default(),
             mem: Mem::UNKNOWN,
+            critical_since: None,
             compress: Box::new(|_| false),
             free_probe: Box::new(space::free_bytes),
             elapsed_probe: None,
@@ -494,6 +498,11 @@ impl Persister {
     /// 記憶體狀況（看門狗每輪更新）
     pub fn set_mem(&mut self, mem: Mem) {
         self.mem = mem;
+        if mem.pressure() != Pressure::Critical {
+            self.critical_since = None;
+        } else if self.critical_since.is_none() {
+            self.critical_since = Some(now_secs());
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -1121,7 +1130,12 @@ impl Persister {
                 let size = self.size_estimate(&name, e);
                 let age = now.saturating_sub(p.since);
                 let aged = age >= self.policy.max_age;
-                let due = e.written_at == 0 || now.saturating_sub(e.written_at) >= interval;
+                // 一直處在記憶體不足時（小機器可以好幾天），以前每一輪都重寫，Flash 會磨損
+                let wait = match self.critical_since {
+                    Some(t) if critical && e.written_at >= t => self.policy.min_interval.min(3600),
+                    _ => interval,
+                };
+                let due = e.written_at == 0 || now.saturating_sub(e.written_at) >= wait;
                 let over = self.policy.class == StorageClass::Flash && self.stats.bytes_today + size > self.policy.daily_budget;
                 let why = if force {
                     Some(Why::Shutdown)
@@ -2624,5 +2638,29 @@ mod tests {
         assert_eq!(p.take_dropped_optional(), vec![(b.to_string(), vec![2; 200_000])]);
         assert!(p.take_dropped_optional().is_empty(), "拿走之後不留");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 3.7.2：一直記憶體不足時，同一份剛開始馬上寫一次，之後最多每小時一次
+    #[test]
+    fn long_shortage_does_not_rewrite_every_round() {
+        let dir = std::env::temp_dir().join(format!("kuroshio-crit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Persister::new(dir.clone(), Policy::new(StorageClass::Flash, 0, 64));
+        p.set_free_probe(|_| Some(10 << 30));
+        p.set_mem(Mem {
+            total_mb: Some(128),
+            avail_mb: Some(1),
+            reserve_mb: 40,
+        });
+        let t = now_secs() + 10;
+        let mut round = |now: u64, n: u32| {
+            p.stage("a.json", format!("{{\"n\":{n}}}").into_bytes());
+            p.flush(now).unwrap()
+        };
+        assert_eq!(round(t, 1), 1);
+        assert_eq!(round(t + 300, 2), 0);
+        assert_eq!(round(t + 3000, 3), 0);
+        assert_eq!(round(t + 3700, 4), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

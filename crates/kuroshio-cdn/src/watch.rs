@@ -322,7 +322,7 @@ fn up_text(ip: IpAddr, paused: Option<&Paused>) -> String {
 
 impl Cdn {
     /// 這條線路現在是通的嗎（IPv4、IPv6 分開看）：連得上任何一個公共 DNS 就算
-    async fn line_ok(&self, v6: bool) -> bool {
+    pub(crate) async fn line_ok(&self, v6: bool) -> bool {
         let list = if v6 {
             ["2606:4700:4700::1111", "2001:4860:4860::8888", "2620:fe::fe"]
         } else {

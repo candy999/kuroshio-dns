@@ -921,7 +921,9 @@ impl QueryLog {
             self.until.store(until, Ordering::Relaxed);
             self.open();
         }
-        let note: String = note.trim().chars().take(NOTE_MAX).collect();
+        // 備註可以由帶金鑰的除錯網址寫入（3.7.2）：控制字元與角括號不收
+        let ok = |c: &char| !c.is_control() && !matches!(c, '<' | '>');
+        let note: String = note.trim().chars().filter(ok).take(NOTE_MAX).collect();
         let v = self.with(|s| {
             let id = s.next_id;
             s.next_id = s.next_id.wrapping_add(1).max(1);

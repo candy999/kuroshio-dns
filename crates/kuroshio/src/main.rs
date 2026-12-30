@@ -1856,6 +1856,9 @@ async fn export_cmd(share: bool, out: Option<PathBuf>, config: &std::path::Path,
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let mut f = o.open(&out).with_context(|| format!("無法寫入 {}", out.display()))?;
+        // 檔案原本就在時 `mode` 不會生效（3.7.2）：寫之前先改
+        #[cfg(unix)]
+        let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
         f.write_all(&data)?;
     }
     let p = backup::Bundle::decode_light(&data)?.preview();

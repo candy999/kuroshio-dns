@@ -1100,3 +1100,51 @@ async fn probe_sample_taken_while_downloading_list_without_copy() {
     assert!(!dir.join("state").join(SNAP_FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 3.7.2：檢查更新時問不到（線路斷）不算「有更新」：不重建、記成失敗（會照退避重試）、不重新下載；
+/// 重試時剛確認過沒變的不再問；恢復後失敗消失。斷在一半的最後一行不採用
+#[tokio::test]
+async fn offline_check_keeps_lists_and_reports_failure() {
+    use kuroshio::resolver::FilterCheck;
+    use std::sync::{Arc, Mutex};
+    let st = Arc::new(Mutex::new(EtagLists::default()));
+    {
+        let mut g = st.lock().unwrap();
+        g.lists.insert("a.txt".into(), ("\"a1\"".into(), many("aa", 200)));
+        g.lists.insert("b.txt".into(), ("\"b1\"".into(), many("bb", 200)));
+    }
+    let srv = etag_server(st.clone()).await;
+    let dir = std::env::temp_dir().join(format!("kuroshio-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = kuroshio_config::with_overrides(&json!({ "filter": { "customRules": [], "lists": [
+        { "name": "A", "url": format!("http://{srv}/a.txt"), "category": "ads" },
+        { "name": "B", "url": format!("http://{srv}/b.txt"), "category": "ads" },
+    ] } }));
+    let f = kuroshio::filtering::FilterService::from_cfg(&cfg, &dir).unwrap();
+    let mut p = kuroshio::persist::Persister::new(
+        dir.join("state"),
+        kuroshio::persist::Policy::new(kuroshio::sysinfo::StorageClass::Disk, 0, 4096),
+    );
+    p.set_free_probe(|_| Some(10 << 30));
+    let p = Arc::new(Mutex::new(p));
+    f.set_copies(p.clone());
+    assert!(f.update_lists(false).await.unwrap());
+    p.lock().unwrap().flush_all(kuroshio::persist::now_secs()).unwrap();
+    let at = f.stats()["updatedAt"].clone();
+
+    st.lock().unwrap().down.extend(["b.txt".to_string()]);
+    let e = f.update_lists(false).await.unwrap_err().to_string();
+    assert!(e.contains("1 份"), "{e}");
+    assert_eq!(f.stats()["updatedAt"], at, "沒有重建");
+    assert_eq!(f.stats()["errors"][0]["name"], "B");
+    assert!(f.check("aa1.example", 1).unwrap().block && f.check("bb1.example", 1).unwrap().block);
+    let asked = st.lock().unwrap().reqs["a.txt"];
+    assert!(f.update_lists(false).await.is_err());
+    assert_eq!(st.lock().unwrap().reqs["a.txt"], asked, "剛確認過的不再問");
+
+    st.lock().unwrap().down.clear();
+    assert!(!f.update_lists(false).await.unwrap(), "都沒變");
+    assert_eq!(f.stats()["errors"], json!([]));
+    assert_eq!(st.lock().unwrap().full, [("a.txt".to_string(), 1), ("b.txt".to_string(), 1)].into());
+    let _ = std::fs::remove_dir_all(&dir);
+}

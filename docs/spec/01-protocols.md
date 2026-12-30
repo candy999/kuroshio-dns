@@ -140,7 +140,7 @@ DDR 注意事項：
 | EDNS(0) | 6891 | ✅ | 對上游統一 1232 bytes（同 2.x 的 `rebuildQuery`） |
 | ECS | 7871 | ✅ | CDN 台灣節點核心；`resolver.sendEcs`、`cdn.ecs` 行為不變 |
 | HTTPS / SVCB 記錄 | 9460 | ✅ | 改寫 `ipv4hint` / `ipv6hint`（同 2.x `dnsmsg.js`） |
-| ECH 設定移除 | 9460 / ECH | ⚙️ | 選項 `resolver.stripEch`：移除 HTTPS 記錄的 `ech` 參數。預設保留 |
+| ECH 設定移除 | 9460 / ECH | ❌ | 不做：HTTPS 記錄的 `ech` 參數原樣轉送（3.7.2 以前設定頁有開關，實際沒有作用，已移除） |
 | Extended DNS Errors | 8914 | 🆕 | 過濾攔截回應加 EDE：廣告 / 遙測 `17 Filtered`、惡意 `15 Blocked`，附文字（分類與命中規則）；上游全失敗 `22 No Reachable Authority`；回舊快取 `3 Stale Answer` |
 | EDNS Padding | 7830、8467 | 🆕 | 加密連線（伺服器端回應與上游查詢）用 8467 建議的區塊長度補齊（查詢 128、回應 468） |
 | DNS Cookies | 7873 | ⚙️ | 對外開放 UDP 53 時建議開啟 |

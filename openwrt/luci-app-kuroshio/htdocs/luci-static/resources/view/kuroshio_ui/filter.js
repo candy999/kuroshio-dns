@@ -186,9 +186,9 @@ return view.extend({
 				_('最高原則：這裡的規則永遠優先於所有訂閱清單。一行一條，例：||ads.example.com^ 封鎖、@@||good.example.com^ 白名單、! 或 # 開頭是註解。存檔後 3 秒內生效，不用重啟。'),
 				E('br'),
 				_('分類段落：用「! @begin 分類」開頭、「! @end」結尾，把一段規則標成 廣告 / 遙測 / 惡意（也可以寫 ads / telemetry / malware），統計就會歸到該分類；段落外的規則算「自訂」。標記本身是註解，AdGuard Home 也能直接讀。'),
-				E('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '! @begin 遙測\n||telemetry.example.com^\n! @end'),
+				common.T('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '! @begin 遙測\n||telemetry.example.com^\n! @end'),
 				_('從 AdGuard Home 複製過來的規則可以直接用，也支援 $client（指定裝置）、$ctag、$denyallow、$dnstype、$dnsrewrite（改寫答案）、$important、$badfilter；這幾個修飾詞只在這裡有效，訂閱清單不能用。例：'),
-				E('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '||*^$client=192.168.1.50\n@@||example.com^$client=192.168.1.50\n||nas.example.com^$dnsrewrite=192.168.1.2')
+				common.T('pre', { 'style': 'margin:.4em 0;font-size:12px' }, '||*^$client=192.168.1.50\n@@||example.com^$client=192.168.1.50\n||nas.example.com^$dnsrewrite=192.168.1.2')
 			]));
 		o = s.option(form.TextValue, '_rules');
 		o.rows = 20;
@@ -219,7 +219,7 @@ return view.extend({
 					if (f.error) kids.push(common.T('p', {}, f.file + '：' + f.error));
 					if (f.truncated) kids.push(common.T('p', {}, _('%s 太大，只檢查前面的部分。').format(f.file)));
 					if (!(f.issues || []).length) return;
-					kids.push(E('table', { 'class': 'table' }, [E('tr', { 'class': 'tr table-titles' }, [_('行'), _('規則'), _('原因')].map(function(h) { return E('th', { 'class': 'th' }, h); }))].concat(f.issues.map(function(i) {
+					kids.push(E('table', { 'class': 'table' }, [E('tr', { 'class': 'tr table-titles' }, [_('行'), _('規則'), _('原因')].map(function(h) { return common.T('th', { 'class': 'th' }, h); }))].concat(f.issues.map(function(i) {
 						return E('tr', { 'class': 'tr' }, [
 							common.T('td', { 'class': 'td' }, String(i.line)),
 							common.T('td', { 'class': 'td', 'style': 'font-family:monospace;word-break:break-all' }, i.text),
@@ -248,7 +248,7 @@ return view.extend({
 		o.onclick = function() {
 			ui.showModal(_('恢復預設自訂規則'), [
 				E('p', {}, _('把自訂規則換成這個版本的預設規則。編輯框裡還沒儲存的修改也會被取代。')),
-				E('p', {}, _('目前的內容會先備份成 %s（只保留最近一次）。').format(RULES + '.bak')),
+				common.T('p', {}, _('目前的內容會先備份成 %s（只保留最近一次）。').format(RULES + '.bak')),
 				E('div', { 'class': 'right' }, [
 					E('button', { 'class': 'btn', 'click': ui.hideModal }, _('取消')), ' ',
 					E('button', { 'class': 'btn cbi-button-negative', 'id': 'kuroshio-rules-confirm', 'click': ui.createHandlerFn(self, function() {

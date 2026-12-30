@@ -171,6 +171,8 @@ pub const BUILD_BYTES_PER_RULE: u64 = 16;
 const DROP_CHECK_MIN_RULES: u64 = 1000;
 /// 第一次載入（或更新）有清單下載失敗時的重試間隔：1、2、5 分鐘，之後每 30 分鐘
 const RETRY_BACKOFF: [u64; 4] = [60, 120, 300, 1800];
+/// 重試別份清單時，這段時間內確認過沒變的不再問
+const CONFIRMED_FOR: Duration = Duration::from_secs(6 * 3600);
 /// 開機用本機副本建好、而且每份清單都有副本：1 分鐘後再問有沒有更新（之後照上次檢查的時間等到更新間隔）
 pub const ALL_COPIES_WAIT: Duration = Duration::from_secs(60);
 /// 開機用本機副本建好、但有清單沒有副本：這麼久（再加 0～[`MISSING_FETCH_JITTER_MS`] 亂數）之後只下載缺的那幾份
@@ -306,6 +308,8 @@ enum Cmd {
     Zstd(Opener, u64, Reply<bool>),
     /// 這份清單從頭來（[`kuroshio_filter::SourceWriter::reset`]）
     Reset,
+    /// 丟掉最後沒有收完的一行（[`kuroshio_filter::SourceWriter::drop_tail`]）
+    DropTail,
     /// 目前為止的規則數（[`kuroshio_filter::SourceWriter::rules`]）
     Rules(Reply<u64>),
     /// 收下 [`Cmd::Tap`] 的結果
@@ -505,6 +509,7 @@ fn bg_list(w: &mut kuroshio_filter::SourceWriter<'_>, rx: &mut tokio::sync::mpsc
                 let _ = reply.send(ok);
             }
             Cmd::Reset => w.reset(),
+            Cmd::DropTail => w.drop_tail(),
             Cmd::Rules(reply) => {
                 let _ = reply.send(w.rules());
             }
@@ -916,6 +921,8 @@ pub struct FilterService {
     copies: OnceLock<ListCopies>,
     /// 只用副本建的時候，因為沒有副本而這次沒載入的清單（下一次更新一定下載）
     missing: Mutex<Vec<usize>>,
+    /// 別份清單失敗、重試中：這一輪已經確認沒變的（[`CONFIRMED_FOR`]）
+    confirmed: Mutex<HashMap<usize, std::time::Instant>>,
     /// 手動「立即更新」（`POST /api/filter/update`）：背景執行，進度與結果在狀態的 `filter.update`
     update_run: Mutex<UpdateRun>,
     /// 每次更新結束時送出那一次的 runId（`?wait=1` 等結果用）
@@ -1129,6 +1136,7 @@ impl FilterService {
             suspended_bytes: Mutex::new((0, 0)),
             copies: OnceLock::new(),
             missing: Mutex::new(Vec::new()),
+            confirmed: Mutex::new(HashMap::new()),
             update_run: Mutex::new(UpdateRun::default()),
             update_done: tokio::sync::watch::channel(0).0,
             rebuilds: AtomicU32::new(0),
@@ -1704,21 +1712,60 @@ impl FilterService {
         let missing = !self.missing.lock().unwrap().is_empty();
         if !force && have && active.iter().any(|&i| prev[i].etag.is_some() || prev[i].last_modified.is_some()) {
             let mut changed = missing;
+            // 問不到的（3.7.2）。以前當成「有更新」：網路斷的時候把同樣的內容整個重建一次，還記成剛檢查過、不重試
+            let mut unreachable: Vec<Value> = Vec::new();
             for &i in &active {
+                // 上一輪有別份失敗、正在重試：這份剛剛才確認過沒變，不再問一次
+                let sure = self.confirmed.lock().unwrap().get(&i).is_some_and(|t| t.elapsed() < CONFIRMED_FOR);
+                if sure {
+                    reuse[i] = true;
+                    continue;
+                }
                 if prev[i].etag.is_none() && prev[i].last_modified.is_none() {
                     changed = true;
                     continue;
                 }
+                let mut got = false;
                 let r = fetch::get(&self.sources[i].url, &prev[i], self.max_bytes, timeout, |_| {
+                    got = true;
                     Err(anyhow::anyhow!("有更新（重建時再下載）"))
                 })
                 .await;
                 match r {
-                    Ok(Outcome::NotModified) => reuse[i] = true,
+                    Ok(Outcome::NotModified) => {
+                        reuse[i] = true;
+                        self.confirmed.lock().unwrap().insert(i, std::time::Instant::now());
+                    }
+                    Err(e) if !got => {
+                        let s = &self.sources[i];
+                        warn!("清單「{}」檢查更新失敗：{e}；先用目前的", s.name);
+                        unreachable.push(json!({ "name": s.name, "url": s.url, "error": e.to_string() }));
+                        reuse[i] = true;
+                    }
                     _ => changed = true,
                 }
             }
+            if !unreachable.is_empty() {
+                if !changed {
+                    let n = unreachable.len();
+                    self.status.lock().unwrap()["errors"] = json!(unreachable);
+                    anyhow::bail!("{n} 份清單檢查更新失敗，繼續用目前的");
+                }
+                // 別份有更新：這次照樣重建，問不到的讀副本，之後重試
+                self.fit_allowance();
+                let r = self.rebuild_mode(Source::Download, &reuse).await.map(|_| true);
+                if let Some(a) = self.status.lock().unwrap()["errors"].as_array_mut() {
+                    for x in unreachable {
+                        if !a.iter().any(|y| y["url"] == x["url"]) {
+                            a.push(x);
+                        }
+                    }
+                }
+                return r;
+            }
+            self.confirmed.lock().unwrap().clear();
             if !changed {
+                self.status.lock().unwrap()["errors"] = json!([]);
                 self.status.lock().unwrap()["checkedAt"] = json!(crate::persist::now_secs() * 1000);
                 self.note_checked(&active);
                 return Ok(false);
@@ -2157,9 +2204,14 @@ impl FilterService {
                 0 => copies.and_then(|c| c.meta(&s.url)).map_or(0, |m| m.rules),
                 n => n,
             };
+            // 內容可疑（不是網路問題）：用副本頂著就好，不算失敗、不一直重新下載整份
+            let mut odd = false;
             let r = match r {
                 Ok(Outcome::Done { .. }) => match suspicious_drop(prev_rules, rules) {
-                    Some(why) => Err(anyhow::anyhow!(why)),
+                    Some(why) => {
+                        odd = true;
+                        Err(anyhow::anyhow!(why))
+                    }
                     None => r,
                 },
                 r => r,
@@ -2204,11 +2256,26 @@ impl FilterService {
                             b.send(Cmd::Reset).await?;
                             b.copy(c, &s.url).await?
                         }
-                        None => false,
+                        None => {
+                            // 沒有副本：已經收到的照用，但最後沒收完的那一行丟掉（3.7.2；
+                            // 斷在中間的規則範圍會變大：`||example.com.tw^` 變成 `||example.com`）
+                            b.send(Cmd::DropTail).await?;
+                            false
+                        }
                     };
                     b.send(Cmd::End).await?;
                     if fallback {
                         warn!("下載清單「{}」失敗：{e}；先用本機副本", s.name);
+                        if !odd {
+                            // 3.7.2：照退避重試（以前當成更新成功，要等到下一次定時更新）
+                            errors.push(json!({ "name": s.name, "url": s.url, "error": e.to_string() }));
+                            let m = copies.and_then(|c| c.meta(&s.url));
+                            validators.push(m.map_or_else(Validators::default, |m| Validators {
+                                etag: m.etag,
+                                last_modified: m.last_modified,
+                            }));
+                            continue;
+                        }
                     } else {
                         warn!("下載清單「{}」失敗：{e}", s.name);
                         errors.push(json!({ "name": s.name, "url": s.url, "error": e.to_string() }));

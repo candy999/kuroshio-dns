@@ -423,6 +423,11 @@ impl<'b> SourceWriter<'b> {
         st.cdn_spared.clear();
     }
 
+    /// 內容沒有收完就斷了：最後沒有換行結尾的那一段不當成一行
+    pub fn drop_tail(&mut self) {
+        self.carry.clear();
+    }
+
     /// 目前為止收進來的規則數（網域 + 複雜規則；最後一段沒有換行結尾的還沒算）
     pub fn rules(&self) -> u64 {
         let st = &self.b.sources[self.source];
@@ -672,7 +677,12 @@ impl<'b> SourceWriter<'b> {
         self.b.complex = self.start_complex;
         self.b.budget_used = self.start_budget;
         self.b.complex_dropped = self.start_dropped;
-        self.b.sources[self.source].complex_dropped = 0;
+        // 沒有固定字串的規則額度也要還（3.7.2：以前沒還，後面的清單因此少收）
+        self.b.unindexed = self.start_unindexed;
+        self.b.unindexed_dropped = self.start_unindexed_dropped;
+        let st = &mut self.b.sources[self.source];
+        st.complex_dropped = 0;
+        st.unindexed_dropped = 0;
     }
 }
 

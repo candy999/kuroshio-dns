@@ -2104,3 +2104,19 @@ async fn local_forward_is_bounded_when_the_server_is_silent() {
     }
     assert_eq!(rest, 256);
 }
+
+/// 3.7.2：查詢裡塞一堆紀錄的，看標頭就回格式錯誤，不解析、不問上游；帶 EDNS 的正常查詢不受影響
+#[tokio::test]
+async fn query_with_records_is_refused_before_parsing() {
+    let (up, n) = upstream(0, answer).await;
+    let r = kuroshio::app::build_resolver(&cfg(&[up], json!({}))).unwrap();
+    for at in [6usize, 8, 10] {
+        let mut b = q(7, "x.test", 1);
+        b[at..at + 2].copy_from_slice(&5000u16.to_be_bytes());
+        let resp = r.handle(&b, &CTX).await.unwrap();
+        assert_eq!(kuroshio_proto::header(&resp).unwrap().rcode, kuroshio_proto::RCODE_FORMERR, "{at}");
+    }
+    assert_eq!(n.load(Ordering::SeqCst), 0);
+    let ok = r.handle(&q(8, "x.test", 1), &CTX).await.unwrap();
+    assert_eq!(kuroshio_proto::header(&ok).unwrap().rcode, 0);
+}

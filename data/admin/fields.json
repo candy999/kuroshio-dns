@@ -88,7 +88,6 @@
           "title": "其他",
           "fields": [
             { "key": "listen.ddr", "type": "bool", "label": "自動發現（DDR）", "help": "區網裝置（Windows 11、iPhone、Mac）會自動改用 DoH / DoT / DoQ 加密連線，不用手動設定。需要設定網域並開啟至少一種加密協議。" },
-            { "key": "listen.proxyProtocol", "type": "bool", "label": "PROXY protocol v2", "help": "前面有支援 PROXY protocol 的負載平衡器時才打開，用來取得真實的用戶端 IP。", "pro": true },
             { "key": "admin.port", "type": "port", "label": "設定頁埠號", "help": "這個設定頁與管理 API 的埠號，只綁 127.0.0.1。改了之後要用新的網址開啟設定頁。", "pro": true }
           ]
         }
@@ -246,9 +245,6 @@
             { "key": "resolver.keepNames", "type": "list", "label": "通訊類網域（自己加）", "help": "推播、通訊服務的網域後綴（一行一個，最多 64 個），跟內建的 Apple 推播、Firebase 雲端訊息一樣：不被過濾清單誤擋、快到期就預取、記憶體吃緊時優先留在快取、不換到別家 CDN。" },
             { "key": "resolver.cacheMax", "type": "int", "label": "快取筆數上限", "help": "留空 = 自動：依實體記憶體換算（實體記憶體的 8%，每筆約 600 bytes；4,000～100 萬筆）。實際大小再由記憶體控制依可用記憶體決定。", "min": 0 },
             { "key": "resolver.sendEcs", "type": "bool", "label": "對上游附帶 ECS（本機對外 IP 的 /24）" },
-            { "key": "resolver.stripEch", "type": "bool", "label": "移除 HTTPS 記錄的 ECH", "help": "某些網路環境下 ECH 會讓網站連不上時再打開。" },
-            { "key": "resolver.dnssec", "type": "bool", "label": "本機 DNSSEC 驗證" },
-            { "key": "resolver.cookies", "type": "bool", "label": "DNS Cookies" },
             { "key": "resolver.specialUse", "type": "bool", "label": "特殊用途網域在本機回答", "help": "RFC 6761：.invalid、.test、.onion、.example 直接回「不存在」，localhost 回本機位址，不問上游、不算進排行。example.com、example.net 是一般網域，照常解析。區網真的有用這些網域時關掉（OpenWrt 的區網網域轉發照樣優先）。" },
             { "key": "resolver.backfill", "type": "select", "label": "背景補問", "fallbackDefault": "cdn", "help": "只同時問最快幾台上游時（同時問幾個上游有限制），CDN 相關的查詢與抽樣的查詢在回答之後，於背景再問這次沒問到的上游，合併節點與比對汙染。不增加回答的等待。", "options": [
               { "value": "cdn", "label": "CDN 相關與抽樣（建議）" },

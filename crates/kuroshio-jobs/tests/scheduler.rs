@@ -444,7 +444,14 @@ async fn defer_hook_delays_start_and_pauses_at_checkpoint() {
 async fn lock_held_by_other_process_skips_job() {
     let dir = std::env::temp_dir().join(format!("kuroshio-jobs-lock-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("a.lock"), "1").unwrap(); // PID 1 一定存在
+    // 另一份同樣的程式還在跑（3.7.2 起要是同一個程式才算）
+    let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stay_alive", "--ignored"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = other.id();
+    std::fs::write(dir.join("a.lock"), pid.to_string()).unwrap();
     let clock = Arc::new(ManualClock::new(tpe(2026, 11, 10, 12, 0)));
     let mut o = opts(&clock);
     o.lock_dir = Some(dir.clone());
@@ -463,7 +470,14 @@ async fn lock_held_by_other_process_skips_job() {
     idle(&s).await;
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert!(s.status()["state"].get("a").is_none());
-    assert!(s.run_direct("a", "手動").await.unwrap_err().to_string().contains("PID 1"));
+    assert!(s
+        .run_direct("a", "手動")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("PID {pid}")));
+    let _ = other.kill();
+    let _ = other.wait();
     // 鎖釋放後可以跑，跑完鎖檔移除
     std::fs::remove_file(dir.join("a.lock")).unwrap();
     s.request("a", "測試");
@@ -1236,4 +1250,55 @@ async fn failed_weekly_job_is_retried_a_few_times() {
         st.get("retryAt").is_none() && st.get("retries").is_none() && st["lastCode"] == 0,
         "{st}"
     );
+}
+
+/// 3.7.2：系統吃緊而暫停的時間不算進執行時間上限（最多再給一倍）
+#[tokio::test(start_paused = true)]
+async fn paused_time_does_not_count_against_timeout() {
+    let clock = Arc::new(ManualClock::new(tpe(2026, 11, 10, 12, 0)));
+    let pressure = Arc::new(AtomicBool::new(false));
+    let mut o = opts(&clock);
+    let p = pressure.clone();
+    o.should_defer = Some(Arc::new(move || p.load(Ordering::SeqCst)));
+    let cfg = json!({ "jobs": { "a": { "timeoutMin": 2, "catchUp": false }, "b": { "timeoutMin": 2, "catchUp": false } } });
+    let s = Scheduler::new(cfg, None, o);
+    let p = pressure.clone();
+    s.register("a", move |ctx: JobCtx| {
+        let p = p.clone();
+        async move {
+            p.store(true, Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(100)).await;
+                p.store(false, Ordering::SeqCst);
+            });
+            ctx.checkpoint().await;
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            Ok(())
+        }
+    });
+    let p = pressure.clone();
+    s.register("b", move |ctx: JobCtx| {
+        let p = p.clone();
+        async move {
+            p.store(true, Ordering::SeqCst);
+            ctx.checkpoint().await;
+            Ok(())
+        }
+    });
+    let h = s.start();
+    s.request("a", "測試");
+    tokio::time::sleep(Duration::from_secs(230)).await;
+    assert_eq!(s.status()["state"]["a"]["lastCode"], 0, "{}", s.status());
+    s.request("b", "測試");
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_ne!(s.status()["state"]["b"]["lastCode"], 0, "一直不恢復：還是會結束");
+    assert!(s.running().is_none());
+    drop(h);
+}
+
+/// `lock_held_by_other_process_skips_job` 另外開的那一份：只是活著
+#[test]
+#[ignore]
+fn stay_alive() {
+    std::thread::sleep(Duration::from_secs(30));
 }

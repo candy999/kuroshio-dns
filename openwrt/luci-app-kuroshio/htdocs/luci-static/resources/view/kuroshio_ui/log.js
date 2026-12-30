@@ -58,7 +58,7 @@ return view.extend({
 		var qName = E('input', { 'type': 'search', 'placeholder': _('網域（包含這段文字）') });
 		var qClient = E('input', { 'type': 'search', 'placeholder': _('來源 IP') });
 		var qResult = E('select', {}, [['', _('全部結果')], ['blocked', _('擋掉')], ['fail', _('失敗（rcode 不是 0）')], ['swap', _('CDN 換過節點')], ['miss', _('上游')], ['hit', _('快取')], ['stale', _('過期資料')], ['rewrite', _('自訂對應')]]
-			.map(function(o) { return E('option', { 'value': o[0] }, o[1]); }));
+			.map(function(o) { return common.T('option', { 'value': o[0] }, o[1]); }));
 		var qSince = E('input', { 'type': 'datetime-local', 'step': '1' });
 		var qUntil = E('input', { 'type': 'datetime-local', 'step': '1' });
 		var qMark = E('select', {}, [E('option', { 'value': '' }, _('（不限標記）'))]);
@@ -132,8 +132,8 @@ return view.extend({
 			if (m.cutByCap) flags.push(_('筆數上限捨棄了兩端'));
 			if (m.cutByMemory) flags.push(_('因記憶體不足縮短'));
 			return E('div', { 'class': 'cbi-section', 'style': 'padding:.6em;margin:.4em 0' }, [
-				E('p', {}, [E('strong', {}, ts(m.at, true) + (m.note ? '「' + m.note + '」' : '')), flags.length ? ' （' + flags.join('、') + '）' : '']),
-				E('p', { 'class': 'cbi-section-descr' }, _('實際涵蓋 %s～%s，%d 筆；%s 自動刪除').format(ts(m.from, true), ts(m.to, true), m.size, ts(m.expires))),
+				E('p', {}, [common.T('strong', {}, ts(m.at, true) + (m.note ? '「' + m.note + '」' : '')), flags.length ? ' （' + flags.join('、') + '）' : '']),
+				common.T('p', { 'class': 'cbi-section-descr' }, _('實際涵蓋 %s～%s，%d 筆；%s 自動刪除').format(ts(m.from, true), ts(m.to, true), m.size, ts(m.expires))),
 				E('div', { 'style': row }, [
 					btn(_('看紀錄'), function() { qMark.value = String(m.id); qSince.value = ''; qUntil.value = ''; return loadQ(); }),
 					btn(_('複製（給 AI）'), function() { return grab(false); }),
@@ -154,7 +154,7 @@ return view.extend({
 				var d = (r && r.result) || {}, cur = qMark.value;
 				marks = d.marks || [];
 				while (qMark.options.length > 1) qMark.remove(1);
-				marks.forEach(function(m) { qMark.appendChild(E('option', { 'value': String(m.id) }, ts(m.at, true) + (m.note ? '「' + m.note + '」' : ''))); });
+				marks.forEach(function(m) { qMark.appendChild(common.T('option', { 'value': String(m.id) }, ts(m.at, true) + (m.note ? '「' + m.note + '」' : ''))); });
 				qMark.value = markOf(cur) ? cur : '';
 				markBox.textContent = '';
 				if (!marks.length) markBox.appendChild(E('p', { 'class': 'cbi-section-descr' }, _('目前沒有標記（最多 %d 個，每個最多 %d 筆）').format(d.max || 0, d.recordsMax || 0)));
@@ -167,7 +167,7 @@ return view.extend({
 				if (r && r.ok !== false) {
 					noteIn.value = '';
 					var x = r.result || {};
-					ui.addNotification(null, E('p', {}, x.warning || _('已標記：鎖住 %d 筆，之後 %d 分鐘的也會收進來').format(x.size || 0, x.after || 0)), 'info');
+					ui.addNotification(null, common.T('p', {}, x.warning || _('已標記：鎖住 %d 筆，之後 %d 分鐘的也會收進來').format(x.size || 0, x.after || 0)), 'info');
 				} else common.notify(r);
 				return refresh();
 			});
@@ -175,7 +175,7 @@ return view.extend({
 		// 帶金鑰的除錯網址
 		var kName = E('input', { 'type': 'text', 'maxlength': '40', 'placeholder': _('名稱（例如：我的手機）') });
 		var kExp = E('select', {}, [['0', _('無期限')], ['1', _('1 天')], ['7', _('7 天')], ['30', _('30 天')], ['90', _('90 天')], ['until', _('到指定時間')]]
-			.map(function(o) { return E('option', { 'value': o[0] }, o[1]); }));
+			.map(function(o) { return common.T('option', { 'value': o[0] }, o[1]); }));
 		kExp.value = '7';
 		var kUntil = E('input', { 'type': 'datetime-local', 'style': 'display:none' });
 		kExp.addEventListener('change', function() { kUntil.style.display = kExp.value === 'until' ? '' : 'none'; });
@@ -192,7 +192,7 @@ return view.extend({
 				kName.value = '';
 				ui.showModal(_('除錯網址（只會顯示這一次）'), [
 					E('p', {}, _('請現在存到手機（加入書籤或掃 QR 碼）。黑潮只存雜湊，之後看不到這組金鑰。')),
-					E('p', { 'style': 'font-family:monospace;overflow-wrap:anywhere' }, link),
+					common.T('p', { 'style': 'font-family:monospace;overflow-wrap:anywhere' }, link),
 					d.url ? '' : E('p', { 'class': 'alert-message warning' }, _('找不到這台的網域或 DoH 沒開：請在前面接上「https://你的網域:DoH 對外埠號」。')),
 					d.qr ? E('img', { 'src': 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(d.qr), 'width': '200', 'height': '200', 'alt': 'QR' }) : '',
 					E('div', { 'class': 'right' }, [

@@ -689,8 +689,22 @@ impl Cdn {
         }
         if ecs_go {
             let ecs = st.db.get(name).and_then(|e| e.ecs.clone());
+            // 結果過期（3.7.2）：重新檢查的這段時間先沿用上次找到的，不先回遠的節點再換回來。
+            // 最多再一個有效期，太久沒用的不沿用
+            let grace = (self.cfg.ecs.result_hours * util::HOUR_MS as f64) as u64;
+            let stale = ecs
+                .as_ref()
+                .is_some_and(|e| e.is("ok") && e.until.is_some_and(|u| u <= now && now - u < grace));
+            if stale && qtype == rtype::A && !ips4.is_empty() {
+                tasks.push(Task::Ecs {
+                    name: name.to_string(),
+                    ips4: ips4.clone(),
+                    ips6: ips6.clone(),
+                });
+                res.ttl_cap = Some(self.cfg.trial_ttl);
+            }
             match ecs {
-                Some(e) if e.until.unwrap_or(0) > now => {
+                Some(e) if stale || e.until.unwrap_or(0) > now => {
                     // ECS 找不到台灣節點：試試跨 CDN
                     if !e.is("ok") && !no_cross && self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true) {
                         return true;

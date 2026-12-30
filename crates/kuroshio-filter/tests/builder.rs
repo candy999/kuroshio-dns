@@ -363,3 +363,27 @@ fn memory_estimate() {
     );
     assert!(g.memory_bytes() > m + 100, "{}", g.memory_bytes());
 }
+
+/// 3.7.2：超過額度、整份退回的清單，沒有固定字串的規則額度也要還；沒收完的最後一行可以丟掉
+#[test]
+fn rolled_back_list_returns_scan_budget_and_tail_can_be_dropped() {
+    let mut b = FilterBuilder::new(BuildOptions {
+        max_domains: 1,
+        max_unindexed: 1,
+        ..BuildOptions::default()
+    });
+    let big = b
+        .add_list(ListSpec::new("大", Category::Ads), b"/^[0-9]+$/\n||m1.example^\n||m2.example^\n")
+        .unwrap();
+    assert!(matches!(big.status, SourceStatus::OverBudget { .. }));
+    b.add_list(ListSpec::new("小", Category::Ads), b"/^[0-9]{4}$/\n").unwrap();
+    let mut w = b.list(ListSpec::new("斷", Category::Ads)).unwrap();
+    w.feed(b"||t1.example^\n||example.com");
+    w.drop_tail();
+    w.end();
+    let f = b.finish();
+    assert_eq!(f.stats().unindexed_dropped, 0);
+    assert!(f.check("1234", A).is_some_and(|v| v.is_block()));
+    assert!(f.check("t1.example", A).is_some_and(|v| v.is_block()));
+    assert!(f.check("www.example.com", A).is_none(), "`||example.com.tw^` 斷在中間");
+}

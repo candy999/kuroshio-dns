@@ -341,7 +341,45 @@ async fn fetch(ctx: &JobCtx, name: &str) -> Result<(Vec<String>, Vec<String>)> {
     }
 }
 
-/// 執行：回傳每家的結果；全部失敗回錯誤
+/// 檢查下載的範圍（3.7.2）：看不懂的行拿掉；全部看不懂、或比現在的少一半以上就不採用
+/// （對方網頁改版、回了別的內容時，以前會照寫進去，那一家就認不出來了）。
+/// 真的變少了也會自己恢復：第一次看到之後過了 [`SHRUNK_DAYS`] 天，再下載還是這樣就採用
+fn checked(path: &std::path::Path, list: Vec<String>, now: u64) -> Result<Vec<String>> {
+    let valid = |s: &str| crate::cidr::CidrSet::new().add(s.trim());
+    let got = list.len();
+    let list: Vec<String> = list.into_iter().filter(|s| valid(s)).collect();
+    if got > 0 && list.is_empty() {
+        bail!("內容不是 IP 範圍");
+    }
+    let old = std::fs::read_to_string(path)
+        .map(|t| t.lines().filter(|l| valid(l)).count())
+        .unwrap_or(0);
+    let mark = path.with_extension("shrunk");
+    if list.len() * 2 >= old {
+        let _ = std::fs::remove_file(&mark);
+        return Ok(list);
+    }
+    let since = std::fs::read_to_string(&mark)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|t| *t <= now);
+    match since {
+        Some(t) if now - t >= SHRUNK_DAYS * 24 * util::HOUR_MS => {
+            let _ = std::fs::remove_file(&mark);
+            Ok(list)
+        }
+        s => {
+            if s.is_none() {
+                write_if_changed(&mark, now.to_string().as_bytes())?;
+            }
+            bail!("只剩 {} 筆（原本 {old} 筆），先不採用", list.len())
+        }
+    }
+}
+
+/// 範圍變少一半以上時，過了幾天還是這樣才採用
+const SHRUNK_DAYS: u64 = 3;
+
 /// 寫一家的範圍檔；回有沒有更新。
 ///
 /// 只看「有哪些網段」：順序不同、同一筆重複出現都算沒有變動，不寫檔、不重新載入
@@ -362,6 +400,7 @@ fn save(path: &std::path::Path, list: &[String]) -> std::io::Result<bool> {
     write_if_changed(path, format!("{}\n", list.join("\n")).as_bytes())
 }
 
+/// 執行：回傳每家的結果；全部失敗回錯誤
 pub async fn run(ctx: &JobCtx) -> Result<Report> {
     let out = ctx.cdn.paths.state_dir.join("cdn").join("ranges");
     let mut report = Report::default();
@@ -378,8 +417,11 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
             if v4.is_empty() {
                 bail!("v4 範圍為空");
             }
-            let c4 = save(&out.join(format!("{name}-ipv4.txt")), &v4)?;
-            let c6 = save(&out.join(format!("{name}-ipv6.txt")), &v6)?;
+            let (p4, p6) = (out.join(format!("{name}-ipv4.txt")), out.join(format!("{name}-ipv6.txt")));
+            let now = util::now_ms();
+            let (v4, v6) = (checked(&p4, v4, now)?, checked(&p6, v6, now)?);
+            let c4 = save(&p4, &v4)?;
+            let c6 = save(&p6, &v6)?;
             Ok((v4.len(), v6.len(), c4 || c6))
         }
         .await;
@@ -415,6 +457,30 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.7.2：對方回的不是範圍、或突然少一大半時保留現在的；過了 3 天還是這樣才採用
+    #[test]
+    fn bad_or_shrunk_list_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("kuroshio-ranges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x-ipv4.txt");
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let full = l(&["192.0.2.0/26", "192.0.2.64/26", "192.0.2.128/26", "198.51.100.0/24"]);
+        let day = 24 * util::HOUR_MS;
+        assert_eq!(checked(&p, full.clone(), day).unwrap(), full, "第一次");
+        save(&p, &full).unwrap();
+        assert!(checked(&p, l(&["<html>", "error"]), day).is_err());
+        // 夾雜看不懂的行：拿掉，其他照用
+        assert_eq!(checked(&p, l(&["192.0.2.0/24", "?", "198.51.100.0/24"]), day).unwrap().len(), 2);
+        let few = l(&["192.0.2.0/24"]);
+        assert!(checked(&p, few.clone(), day).is_err());
+        assert!(checked(&p, few.clone(), 3 * day).is_err());
+        assert!(checked(&p, full.clone(), 3 * day).is_ok(), "恢復正常：重新算");
+        assert!(checked(&p, few.clone(), 5 * day).is_err());
+        assert_eq!(checked(&p, few.clone(), 8 * day).unwrap(), few);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 3.6.4：邊讀邊挑的結果跟以前整份解析成 JSON 樹再挑的一樣（欄位順序不同、有跳脫字元、不是 CLOUDFRONT 的都對）
     #[test]

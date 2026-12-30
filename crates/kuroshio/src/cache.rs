@@ -352,14 +352,12 @@ impl Cache {
         self.retain(|_, e| e.expires_at + stale >= now);
         if self.map.len() > self.max {
             let target = self.max * 9 / 10;
-            let mut v: Vec<(String, u32)> = self
-                .map
-                .iter()
-                .map(|(k, e)| (k.clone(), e.last_access.load(Ordering::Relaxed)))
-                .collect();
-            v.sort_by_key(|x| x.1);
-            let n = self.map.len() - target;
-            for (k, _) in v.into_iter().take(n) {
+            let mut v: Vec<(u32, &String)> = self.map.iter().map(|(k, e)| (e.last_access.load(Ordering::Relaxed), k)).collect();
+            let n = v.len() - target;
+            // 只要分出最久沒用的 n 筆，不用全部排序；名稱也只複製要刪的（3.7.2）
+            v.select_nth_unstable_by_key(n - 1, |x| x.0);
+            let drop: Vec<String> = v[..n].iter().map(|x| x.1.clone()).collect();
+            for k in drop {
                 if let Some(e) = self.map.remove(&k) {
                     self.note_dropped(&e);
                 }

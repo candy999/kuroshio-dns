@@ -378,12 +378,9 @@ async fn silent_first_conn(cfg: Arc<rustls::ServerConfig>, h2: bool) -> (SocketA
             let n = c2.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut b = tokio::net::TcpStream::connect(inner).await.unwrap();
-                let copy = tokio::io::copy_bidirectional(&mut a, &mut b);
-                if n == 0 {
-                    let _ = tokio::time::timeout(Duration::from_millis(700), copy).await;
-                    std::future::pending::<()>().await;
-                }
-                let _ = copy.await;
+                let open = Duration::from_millis(if n == 0 { 700 } else { 60_000 });
+                let _ = tokio::time::timeout(open, tokio::io::copy_bidirectional(&mut a, &mut b)).await;
+                std::future::pending::<()>().await;
             });
         }
     });

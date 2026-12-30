@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -64,6 +65,8 @@ pub struct JobCtx {
     pub clock: Arc<dyn Clock>,
     defer: Option<DeferFn>,
     defer_poll: Duration,
+    /// 系統吃緊而暫停的時間（毫秒）：不算進執行時間上限（3.7.2）
+    paused_ms: Arc<AtomicU32>,
     sched: Option<std::sync::Weak<Inner>>,
 }
 
@@ -77,6 +80,7 @@ impl JobCtx {
             clock: Arc::new(SystemClock),
             defer: None,
             defer_poll: Duration::from_secs(5),
+            paused_ms: Arc::default(),
             sched: None,
         }
     }
@@ -143,7 +147,7 @@ impl JobCtx {
         let mut waited = false;
         while self.should_defer() {
             waited = true;
-            tokio::time::sleep(self.defer_poll).await;
+            self.pause_once().await;
         }
         waited
     }
@@ -154,9 +158,35 @@ impl JobCtx {
         if self.should_defer() {
             info!("[{}] 系統資源吃緊，工作暫停", self.name);
             while self.should_defer() {
-                tokio::time::sleep(self.defer_poll).await;
+                self.pause_once().await;
             }
             info!("[{}] 恢復執行", self.name);
+        }
+    }
+
+    async fn pause_once(&self) {
+        // 好幾段並行的工作會同時在等：先記下開始等的時間點再加，不重複算
+        let t0 = tokio::time::Instant::now();
+        let before = self.paused_ms.load(Ordering::Relaxed);
+        tokio::time::sleep(self.defer_poll).await;
+        let add = t0.elapsed().as_millis() as u32;
+        let _ = self.paused_ms.fetch_max(before.saturating_add(add), Ordering::Relaxed);
+    }
+
+    /// 跑 `fut`，最多 `limit`；系統吃緊而暫停的時間另外算（最多再給一倍，不會無限等）
+    async fn run_limited<T>(paused: Arc<AtomicU32>, limit: Duration, fut: impl Future<Output = T>) -> Result<T, ()> {
+        tokio::pin!(fut);
+        let start = tokio::time::Instant::now();
+        let mut end = start + limit;
+        loop {
+            if let Ok(r) = tokio::time::timeout_at(end, &mut fut).await {
+                return Ok(r);
+            }
+            let more = start + limit + Duration::from_millis(paused.load(Ordering::Relaxed) as u64).min(limit);
+            if more <= end {
+                return Err(());
+            }
+            end = more;
         }
     }
 }
@@ -801,7 +831,9 @@ impl Scheduler {
         let mut seeded = false;
         {
             let mut st = self.inner.st.lock().unwrap();
-            let started = st.started_ms.unwrap_or(0);
+            // 開機時時鐘比現在晚（沒電池的路由器、對時往回調）：以現在為準，不然排程要等時間追上才動（3.7.2）
+            let started = st.started_ms.map_or(0, |t| t.min(now));
+            st.started_ms = st.started_ms.map(|t| t.min(now));
             let prev = st.last_tick.replace(now);
             for (name, c) in Self::jobs_cfg(&st.cfg) {
                 if !enabled(&c) {
@@ -917,7 +949,7 @@ impl Scheduler {
             }
             if min_gap_min > 0.0 {
                 if let Some(last) = ms_field(st.state.get(name), "lastEnd") {
-                    if (now.saturating_sub(last) as f64) < min_gap_min * MIN_MS as f64 {
+                    if last <= now + MIN_MS && (now.saturating_sub(last) as f64) < min_gap_min * MIN_MS as f64 {
                         return json!({ "ok": false, "error": "剛執行過" });
                     }
                 }
@@ -1124,10 +1156,11 @@ impl Scheduler {
         tokio::spawn(async move {
             let run = run;
             let name = ctx.name.clone();
+            let paused = ctx.paused_ms.clone();
             let fut = job.run(ctx);
             let limit = Duration::from_secs_f64(tmin * 60.0);
             // 另開 task：工作 panic 時排程器不會跟著停
-            let res = tokio::spawn(tokio::time::timeout(limit, fut)).await;
+            let res = tokio::spawn(JobCtx::run_limited(paused, limit, fut)).await;
             let (code, err) = match res {
                 Ok(Ok(Ok(()))) => (0, None),
                 Ok(Ok(Err(e))) => {

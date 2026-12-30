@@ -190,6 +190,12 @@ impl Cdn {
                 })
                 .await;
                 let results: Vec<HResult> = results.into_iter().flatten().collect();
+                // 整輪都連不上、連公共 DNS 也連不上（3.7.2）：是這台的線路斷了，不是節點壞了。
+                // 以前照樣整池標壞，線路恢復後最多 30 分鐘用不到台灣節點
+                if results.iter().all(|r| r.status == HStatus::Dead) && !self.line_ok(family == 6).await {
+                    info!("{} IPv{family} 健檢：線路目前不通，這一輪不算", prov.label);
+                    continue;
+                }
                 {
                     let mut ok_ms: Vec<f64> = results
                         .iter()

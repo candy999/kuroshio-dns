@@ -23,6 +23,10 @@ concurrency:
   group: rust-${{ github.ref }}
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/dev/') }}
 
+# 平常只給讀取；要寫入的（發布）在那個 job 自己開
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # MIPS 在 Rust 是 tier 3，只能用 nightly 的 -Zbuild-std 自己編標準函式庫。平常跟著最新的 nightly 編；

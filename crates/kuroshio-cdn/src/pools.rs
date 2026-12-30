@@ -978,7 +978,11 @@ impl Pools {
         d.rest = rest;
         d.has_v4 = true;
         d.has_v6 = true;
-        d.bad.clear();
+        // 反覆標壞、暫停時間還沒到的留著（3.7.2）：掃描只量到業者自己的網站可以連，證明不了對那些網站可以用
+        let now = now_ms();
+        let (strikes, p4, p6) = (&d.strikes, &d.pool4, &d.pool6);
+        d.bad
+            .retain(|ip, _| strikes.get(ip).is_some_and(|s| s.held(now)) && p4.iter().chain(p6).any(|x| x.ip == *ip));
         d.bad24.clear();
         self.dirty = true;
         self.reach_dirty = true;

@@ -485,6 +485,8 @@ pub struct Site {
     /// 網域自己的 IP（每小時更新）
     ips: RwLock<(Vec<IpAddr>, Vec<IpAddr>)>,
     cache: Mutex<HashMap<&'static str, (Instant, Value)>>,
+    /// 公開統計同時只算一份（3.7.2）：以前快取過期時每個請求各算一次，外面的人連續讀就能佔滿背景執行緒
+    counting: Arc<tokio::sync::Mutex<()>>,
     /// 詳細頁唯讀 API 的次數限制：路徑 →（這一分鐘的開始, 次數）
     limits: Mutex<HashMap<&'static str, (Instant, u32)>>,
     trace_slots: tokio::sync::Semaphore,
@@ -583,6 +585,7 @@ impl Site {
             files: Mutex::new(HashMap::new()),
             ips: RwLock::new((Vec::new(), Vec::new())),
             cache: Mutex::new(HashMap::new()),
+            counting: Arc::default(),
             limits: Mutex::new(HashMap::new()),
             trace_slots: tokio::sync::Semaphore::new(TRACE_CONCURRENCY),
         }))
@@ -995,10 +998,15 @@ impl Site {
         if let Some(v) = self.cached_stats(range) {
             return v;
         }
+        let turn = self.counting.clone().lock_owned().await;
+        if let Some(v) = self.cached_stats(range) {
+            return v; // 等的時候別人算好了
+        }
         let (w, min) = (self.state.clone(), self.min_clients);
-        let v = tokio::task::spawn_blocking(move || build_public_stats(&w, range, min))
+        // 請求被放棄時背景照樣算完：名額跟著背景工作走
+        let (v, _turn) = tokio::task::spawn_blocking(move || (build_public_stats(&w, range, min), Some(turn)))
             .await
-            .unwrap_or_else(|_| json!({}));
+            .unwrap_or_else(|_| (json!({}), None));
         self.cache.lock().unwrap().insert(range, (Instant::now(), v.clone()));
         v
     }

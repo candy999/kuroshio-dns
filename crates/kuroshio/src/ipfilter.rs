@@ -483,7 +483,7 @@ impl Access {
         }
         if let Some(e) = &error {
             if st.mode != Mode::Open {
-                warn!("存取控制：{e}；台灣 IP 資料不能用，暫時不擋任何來源");
+                warn!("存取控制：{e}；台灣 IP 資料不能用，讀到之前只放行區網與自訂名單");
             }
         }
         // 本機網段不在這裡讀：讀網卡可能要等（最多 2 秒），伺服器在背景讀（`refresh_local_in_background`），

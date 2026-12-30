@@ -978,6 +978,11 @@ impl Resolver {
             // 只處理一般查詢；NOTIFY / UPDATE 之類的回 NOTIMP，不能當成查詢轉給上游
             return Some((Out::Raw(kuroshio_proto::error_response(buf, kuroshio_proto::RCODE_NOTIMP)), false));
         }
+        // 查詢不該帶答案（3.7.2）：64 KB 的查詢塞幾千筆紀錄，解開要好幾 MB，幾條連線就能吃光小機器的記憶體。
+        // 只看標頭的筆數，不用解析（授權區留 1 筆給 IXFR 的 SOA；附加區有 EDNS、TSIG）
+        if h.ancount > 0 || h.nscount > 1 || h.arcount > 4 {
+            return Some((Out::Raw(kuroshio_proto::error_response(buf, kuroshio_proto::RCODE_FORMERR)), false));
+        }
         let query = match Message::parse(buf) {
             Ok(m) if m.questions.len() == 1 => m,
             Ok(_) | Err(_) => return Some((Out::Raw(kuroshio_proto::error_response(buf, kuroshio_proto::RCODE_FORMERR)), false)),

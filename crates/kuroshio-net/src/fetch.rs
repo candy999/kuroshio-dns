@@ -270,8 +270,12 @@ async fn stream(
     sink: &mut impl Sink,
 ) -> Result<Outcome> {
     let mut url = url.to_string();
+    // 轉到別台主機、或從 HTTPS 轉成 HTTP 之後，不再帶呼叫端給的標頭（裡面可能有業者的金鑰，3.7.2）
+    let first = parse_url(&url)?;
+    let mut same = true;
     for _ in 0..6 {
         let u = parse_url(&url)?;
+        same &= u.host == first.host && u.port == first.port && u.tls == first.tls;
         let mut s = open(&u, timeout, from).await?;
         let mut req = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: kuroshio/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
@@ -280,7 +284,7 @@ async fn stream(
             bracket(&u.host),
             env!("CARGO_PKG_VERSION")
         );
-        for (k, v) in &r.headers {
+        for (k, v) in r.headers.iter().filter(|_| same) {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if let Some(b) = r.body {
@@ -378,6 +382,9 @@ async fn stream(
         {
             loop {
                 while !rest.windows(2).any(|w| w == b"\r\n") {
+                    if rest.len() > 4096 {
+                        bail!("chunk 長度錯誤");
+                    }
                     let n = read(&mut s, &mut tmp, timeout).await?;
                     if n == 0 {
                         bail!("chunk 不完整");

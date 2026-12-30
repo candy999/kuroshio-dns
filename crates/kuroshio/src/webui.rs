@@ -442,7 +442,8 @@ pub struct Req {
     pub path: String,
     pub query: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    /// 匯入的備份可以到 64 MB：交給背景執行緒時只複製指標（3.7.2）
+    pub body: std::sync::Arc<Vec<u8>>,
 }
 
 impl Req {

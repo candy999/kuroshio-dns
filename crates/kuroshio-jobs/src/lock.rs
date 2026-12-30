@@ -46,7 +46,20 @@ impl Drop for JobLock {
 fn pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        Path::new("/proc").join(pid.to_string()).exists()
+        // 強制關機後 PID 會被別的程式用到（3.7.2）：確認是同一個程式才算還在跑。讀不到名稱時照舊當成還在
+        let name = |p: u32| -> Option<Vec<u8>> {
+            let b = std::fs::read(format!("/proc/{p}/cmdline")).ok()?;
+            let first = b.split(|c| *c == 0).next()?.to_vec();
+            let base = first.rsplit(|c| *c == b'/').next()?.to_vec();
+            (!base.is_empty()).then_some(base)
+        };
+        if !Path::new("/proc").join(pid.to_string()).exists() {
+            return false;
+        }
+        match (name(pid), name(std::process::id())) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -70,13 +83,31 @@ mod tests {
         assert!(!dir.join("x.lock").exists());
         #[cfg(target_os = "linux")]
         {
-            // PID 1 一定在：被擋
-            std::fs::write(dir.join("y.lock"), "1").unwrap();
-            assert_eq!(JobLock::acquire(&dir, "y").unwrap_err(), 1);
+            // 另一份同樣的程式還在跑：被擋
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lock::tests::hold", "--ignored"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::fs::write(dir.join("y.lock"), child.id().to_string()).unwrap();
+            let r = JobLock::acquire(&dir, "y").map(|_| ()).unwrap_err();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(r, child.id());
+            // PID 還在，但已經是別的程式（強制關機後號碼被用掉）：接手
+            std::fs::write(dir.join("w.lock"), "1").unwrap();
+            drop(JobLock::acquire(&dir, "w").unwrap());
             // 不存在的程序：接手
             std::fs::write(dir.join("z.lock"), "4000000000").unwrap();
             drop(JobLock::acquire(&dir, "z").unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `lock_cycle` 另外開的那一份：只是活著
+    #[test]
+    #[ignore]
+    fn hold() {
+        std::thread::sleep(std::time::Duration::from_secs(20));
     }
 }

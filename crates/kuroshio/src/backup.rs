@@ -478,7 +478,7 @@ impl Bundle {
         if b.len() > MAX_BYTES {
             bail!("檔案太大（超過 {} MB）", MAX_BYTES >> 20);
         }
-        let raw = decompress(b, MAX_BYTES)?;
+        let raw = decompress(b, unpack_limit(crate::sysinfo::mem_bytes().1))?;
         let v: Value = serde_json::from_slice(&raw).map_err(|_| anyhow!("不是黑潮 DNS 的備份檔（內容不是 JSON）"))?;
         if v.get("format").and_then(Value::as_str) != Some(FORMAT) {
             bail!("不是黑潮 DNS 的備份檔（format 不對）");
@@ -678,6 +678,12 @@ fn count(key: &str, d: &Data) -> (u64, &'static str) {
 }
 
 /// zstd 解壓，超過 `max` 就中止（邊解邊數）
+/// 解壓後最多多大（3.7.2）：檢查與合併要整份展開，照可用記憶體算，至少 8 MB。
+/// 以前固定 64 MB：很小的檔案解開可以很大，小機器收到就整個服務停掉
+fn unpack_limit(avail: Option<u64>) -> usize {
+    MAX_BYTES.min(avail.map_or(usize::MAX, |a| (a / 4) as usize).max(8 << 20))
+}
+
 fn decompress(b: &[u8], max: usize) -> Result<Vec<u8>> {
     let dec = zstd::stream::read::Decoder::new(b).map_err(|_| anyhow!("不是黑潮 DNS 的備份檔（無法解壓）"))?;
     let mut out = Vec::new();
@@ -1463,6 +1469,16 @@ pub fn failed_file(loc: &Locations) -> PathBuf {
 pub fn apply_pending(loc: &Locations) -> Option<Value> {
     let p = loc.pending_file();
     let bytes = std::fs::read(&p).ok()?;
+    // 先改名再合併（3.7.2）：合併途中程式被結束（記憶體不夠、斷電）時，下次啟動不會又做一次、又停在同一個地方
+    let f = failed_file(loc);
+    let moved = std::fs::rename(&p, &f).is_ok();
+    if moved {
+        let half = json!({ "ok": false, "error": "合併途中程式中斷了，請重新匯入", "importedAt": now_ms(), "items": [] });
+        if let Err(e) = write_json(&loc.last_file(), &half) {
+            warn!("{e:#}");
+        }
+    }
+    let p = if moved { &f } else { &p };
     let report = match Bundle::decode(&bytes) {
         Ok(b) => {
             let r = merge(loc, &b);
@@ -1478,12 +1494,8 @@ pub fn apply_pending(loc: &Locations) -> Option<Value> {
         warn!("{e:#}");
     }
     if report["ok"] == false {
-        let f = failed_file(loc);
-        match std::fs::rename(&p, &f) {
-            Ok(()) => warn!("匯入有項目失敗：備份檔留在 {}，可以修正後重新匯入", f.display()),
-            Err(e) => warn!("無法保留匯入失敗的備份檔 {}：{e}", p.display()),
-        }
-    } else if let Err(e) = std::fs::remove_file(&p) {
+        warn!("匯入有項目失敗：備份檔留在 {}，可以修正後重新匯入", p.display());
+    } else if let Err(e) = std::fs::remove_file(p) {
         warn!("無法刪除 {}：{e}", p.display());
     }
     Some(report)
@@ -2166,5 +2178,21 @@ mod tests {
         assert!(p.get("restore").is_none(), "分享檔沒有還原摘要");
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    /// 3.7.2：合併途中被結束的，下次啟動不會自動再做一次；解壓上限依可用記憶體
+    #[test]
+    fn interrupted_import_is_not_repeated() {
+        let d = tmp("interrupted");
+        let loc = Locations::from_cfg(&kuroshio_config::with_overrides(&json!({ "system": { "persistDir": d } })));
+        std::fs::write(loc.pending_file(), b"bad").unwrap();
+        // 開始合併時就先改名：這時候斷電，留下的是 `.failed`
+        assert_eq!(apply_pending(&loc).unwrap()["ok"], false);
+        assert!(!loc.pending_file().exists() && failed_file(&loc).exists());
+        assert!(apply_pending(&loc).is_none());
+        assert_eq!(unpack_limit(None), MAX_BYTES);
+        assert_eq!(unpack_limit(Some(10 << 20)), 8 << 20);
+        assert_eq!(unpack_limit(Some(100 << 20)), 25 << 20);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

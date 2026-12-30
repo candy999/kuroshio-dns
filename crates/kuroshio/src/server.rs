@@ -314,6 +314,8 @@ impl Server {
                 Ok(x) => x,
                 Err(e) => {
                     debug!("UDP 接收錯誤：{e}");
+                    // 一直出錯時不空轉（同 TCP）
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 }
             };

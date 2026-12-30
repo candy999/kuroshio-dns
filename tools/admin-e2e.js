@@ -69,7 +69,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         admin: { port: adminPort, auth: true, webDir: WEB },
         cdn: { enabled: false },
         filter: { enabled: false },
-        resolver: { stripEch: true },
+        resolver: { specialUse: false },
         system: { persistDir: path.join(dir, 'state') },
         upstream: { pinned: ['udp://127.0.0.1:9'] },
         // 台灣 IP 資料用版控裡的那一份（測試的執行檔旁邊沒有 data 目錄）
@@ -339,7 +339,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         await page.click('#cfg-groups button[data-group=upstream]');
         await page.fill('[data-key="resolver.timeoutMs"] input', '1777');
         await page.fill('[data-key="upstream.fallback"] textarea', 'udp://127.0.0.2\nudp://127.0.0.3');
-        await page.uncheck('[data-key="resolver.stripEch"] input[type=checkbox]');
+        await page.check('[data-key="resolver.specialUse"] input[type=checkbox]');
         await page.click('#cfg-groups button[data-group=filter]');
         check(await page.locator('[data-key="filter.lists"] tbody tr').count() >= 5, '過濾：訂閱清單表格（伺服器預設清單）');
         const prot = page.locator('[data-key="filter.lists"] select[aria-label="保護"]');
@@ -357,7 +357,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         check(saved.resolver && saved.resolver.timeoutMs === 1777, '設定檔：resolver.timeoutMs = 1777');
         check(saved.listen && saved.listen.doh && saved.listen.doh.windowsMode === 'httpsys', '設定檔：listen.doh.windowsMode = httpsys');
         check(JSON.stringify(saved.upstream && saved.upstream.fallback) === '["udp://127.0.0.2","udp://127.0.0.3"]', '設定檔：清單欄位一行一個');
-        check(!('stripEch' in (saved.resolver || {})), '設定檔：改回預設值的欄位被移除（只存跟預設不同的欄位）', JSON.stringify(saved.resolver));
+        check(!('specialUse' in (saved.resolver || {})), '設定檔：改回預設值的欄位被移除（只存跟預設不同的欄位）', JSON.stringify(saved.resolver));
         check(saved.listen.doh.port === undefined, '設定檔：清空的欄位不寫入');
         check(saved.xTest && saved.xTest.keep === true, '設定檔：不認識的欄位保留');
         check(saved.filter && saved.filter.lists && saved.filter.lists[0].protect === true && !('protect' in saved.filter.lists[1]), '設定檔：清單的保護旗標存成布林、沒選的不寫', JSON.stringify(saved.filter && saved.filter.lists && saved.filter.lists.slice(0, 2)));

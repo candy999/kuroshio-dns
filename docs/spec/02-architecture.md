@@ -69,10 +69,6 @@ kuroshio check-config <file>                     檢查設定檔
   | `listen.doh.publicPort` | `0` | 外面看到的 DoH 埠號（0 = 跟 `listen.doh.port` 一樣）：埠號轉送時填；公開頁、描述檔、Alt-Svc、HTTPS 記錄用它 |
   | `site.minClients` | `auto` | 公開頁網站排行最少要有幾位不同使用者造訪過（2.x 是 2）。`auto`（3.5.1）：公開頁對外開放（公開頁、DoH 開著、有設定網域）時 2，其他 1（`site::min_clients`）。填了數字照填的（至少 1）。管理介面的儀表板不受限制。對外開放又自己填 1 時，啟動日誌（WARN）與發現清單（`site-min-clients-1`）提醒（見 7.1） |
   | `listen.ddr` | `false` | DDR 自動發現 |
-  | `listen.proxyProtocol` | `false` | PROXY protocol v2 |
-  | `resolver.stripEch` | `false` | 移除 HTTPS 記錄的 ECH |
-  | `resolver.dnssec` | `false` | 本機 DNSSEC 驗證 |
-  | `resolver.cookies` | `false` | DNS Cookies |
   | `resolver.specialUse` | `true` | 特殊用途網域（RFC 6761：`.invalid`、`.test`、`.localhost`、`.onion`、`.example`）在本機回答，不問上游（3.5.1，見 01 第 3 節） |
   | `filter.blockedTtl` | `60` | 被擋的答案的 TTL（秒，0～3600；3.5.0 以前固定 10 秒）。解除封鎖時黑潮立刻生效，裝置最多等這麼久（見 01 第 4 節） |
   | `filter.blockingMode`、`blockingIpv4`、`blockingIpv6` | `default`、空、空 | 擋掉時怎麼回答（3.7.0）：`default`、`nxdomain`、`refused`、`custom_ip`。都帶 EDE 15／17，下游黑潮認得是「上游擋」（公共 DNS 回「不存在」照舊當成不存在）；登記中的下游一律用 `default` |

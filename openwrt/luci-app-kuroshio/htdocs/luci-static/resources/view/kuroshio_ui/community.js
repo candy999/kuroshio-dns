@@ -126,8 +126,8 @@ return view.extend({
 		var input = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '8443', 'style': 'width:100%',
 			'aria-label': _('位址'), 'value': (p.manualEndpoints || []).join(' ') });
 		ui.showModal(_('更改 %s 的位址').format(p.domain), [
-			E('p', {}, _('目前：%s').format(addrLine(p) || '-')),
-			E('p', {}, _('對方黑潮對外的位址：只填埠號 = HTTPS（例如 8443）；DoT、DoQ 用別的埠時一起填，用空白分開（例如 8443 dot://%s:8853 doq://%s:8853）。會先連過去確認是對方的黑潮才儲存。留空 = 用對方身分文件寫的位址。').format(p.domain, p.domain)),
+			common.T('p', {}, _('目前：%s').format(addrLine(p) || '-')),
+			common.T('p', {}, _('對方黑潮對外的位址：只填埠號 = HTTPS（例如 8443）；DoT、DoQ 用別的埠時一起填，用空白分開（例如 8443 dot://%s:8853 doq://%s:8853）。會先連過去確認是對方的黑潮才儲存。留空 = 用對方身分文件寫的位址。').format(p.domain, p.domain)),
 			input,
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, [_('取消')]), ' ',

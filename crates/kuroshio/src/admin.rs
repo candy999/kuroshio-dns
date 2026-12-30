@@ -484,7 +484,7 @@ async fn read_req(s: &mut TcpStream, ui: &crate::webui::WebUi) -> anyhow::Result
         .header("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
-        req.body = read_chunked(s, buf[head_end + 4..].to_vec(), max, deadline).await?;
+        req.body = Arc::new(read_chunked(s, buf[head_end + 4..].to_vec(), max, deadline).await?);
         return Ok(Some(req));
     }
     let mut body = buf[head_end + 4..].to_vec();
@@ -497,7 +497,7 @@ async fn read_req(s: &mut TcpStream, ui: &crate::webui::WebUi) -> anyhow::Result
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(len);
-    req.body = body;
+    req.body = Arc::new(body);
     Ok(Some(req))
 }
 

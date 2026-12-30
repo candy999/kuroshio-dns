@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -381,7 +382,8 @@ struct Inner {
     /// `day` 是哪一天（台北時間的日序；每次查詢只比對數字，換日才產生日期字串）
     day_no: u64,
     /// 過去的日子（舊的在前）
-    history: VecDeque<Day>,
+    /// 過去的日子不會再變：讀的時候只複製指標（3.7.2；以前每次開儀表板都在每筆查詢要用的鎖裡複製好幾萬個字串）
+    history: VecDeque<Arc<Day>>,
     minutes: VecDeque<Minute>,
     top_domains: HashMap<Box<str>, u64>,
     top_blocked: HashMap<Box<str>, u64>,
@@ -646,13 +648,17 @@ fn evict_half(map: &mut HashMap<Box<str>, Anon>) {
 
 /// 今天的匿名計數 → 每日紀錄（前 300 名）
 fn dump(map: &HashMap<Box<str>, Anon>) -> Vec<SiteRow> {
-    let mut v: Vec<SiteRow> = map
-        .iter()
+    // 先挑出前幾名再複製名稱（3.7.2）
+    let mut v: Vec<(&str, &Anon)> = map.iter().map(|(k, a)| (&**k, a)).collect();
+    let by = |a: &(&str, &Anon), b: &(&str, &Anon)| b.1.n.cmp(&a.1.n).then_with(|| a.0.cmp(b.0));
+    if v.len() > DAY_SITES_KEPT {
+        v.select_nth_unstable_by(DAY_SITES_KEPT, by);
+        v.truncate(DAY_SITES_KEPT);
+    }
+    v.sort_unstable_by(by);
+    v.into_iter()
         .map(|(k, a)| (k.to_string(), a.n, a.base.max(a.c.len() as u32)))
-        .collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    v.truncate(DAY_SITES_KEPT);
-    v
+        .collect()
 }
 
 /// 每日紀錄 → 今天的匿名計數（人數無法還原，以已存值為下限）
@@ -874,11 +880,11 @@ impl Inner {
         if !old.date.is_empty() {
             old.sites = dump(&self.sites);
             old.blocked_sites = dump(&self.blocked_sites);
-            self.history.push_back(old);
+            self.history.push_back(Arc::new(old));
         }
         // 時鐘倒退又回來：沿用那一天已有的紀錄
         let day = match self.history.iter().position(|d| d.date == date) {
-            Some(i) => self.history.remove(i).unwrap_or_default(),
+            Some(i) => self.history.remove(i).map(Arc::unwrap_or_clone).unwrap_or_default(),
             None => Day {
                 date: date.to_string(),
                 ..Day::default()
@@ -950,14 +956,13 @@ impl Inner {
     }
 
     /// 全部的日子（舊的在前），今天的匿名排行即時整理
-    fn days(&self) -> Vec<(Day, Vec<SiteRow>, Vec<SiteRow>)> {
-        let mut out: Vec<(Day, Vec<SiteRow>, Vec<SiteRow>)> = self
-            .history
-            .iter()
-            .map(|d| (d.clone(), d.sites.clone(), d.blocked_sites.clone()))
-            .collect();
+    fn days(&self) -> Vec<Arc<Day>> {
+        let mut out: Vec<Arc<Day>> = self.history.iter().cloned().collect();
         if !self.day.date.is_empty() {
-            out.push((self.day.clone(), dump(&self.sites), dump(&self.blocked_sites)));
+            let mut d = self.day.clone();
+            d.sites = dump(&self.sites);
+            d.blocked_sites = dump(&self.blocked_sites);
+            out.push(Arc::new(d));
         }
         out
     }
@@ -1269,13 +1274,13 @@ impl Stats {
     pub fn daily(&self) -> Vec<(String, Value)> {
         let days = self.with(|i| i.days());
         days.into_iter()
-            .map(|(d, s, b)| {
+            .map(|d| {
                 let mut v = d.json();
                 if let Some(o) = v.as_object_mut() {
-                    o.insert("sites".into(), rows_json(&s));
-                    o.insert("blockedSites".into(), rows_json(&b));
+                    o.insert("sites".into(), rows_json(&d.sites));
+                    o.insert("blockedSites".into(), rows_json(&d.blocked_sites));
                 }
-                (d.date, v)
+                (d.date.clone(), v)
             })
             .collect()
     }
@@ -1287,7 +1292,7 @@ impl Stats {
             let d = if i.day.date == date {
                 &mut i.day
             } else {
-                i.history.iter_mut().find(|d| d.date == date)?
+                Arc::make_mut(i.history.iter_mut().find(|d| d.date == date)?)
             };
             Some(std::mem::replace(&mut d.excluded, on))
         })
@@ -1298,6 +1303,7 @@ impl Stats {
         self.with(|i| {
             i.history
                 .iter()
+                .map(|d| &**d)
                 .chain(std::iter::once(&i.day))
                 .filter(|d| d.excluded && !d.date.is_empty())
                 .map(|d| d.date.clone())
@@ -1308,7 +1314,7 @@ impl Stats {
     /// 每日各 CDN 的機會成本（`/api/routing`：`{日期: {CDN: {...}}}`）
     pub fn routing_json(&self) -> Value {
         let days = self.with(|i| i.days());
-        Value::Object(days.into_iter().map(|(d, _, _)| (d.date.clone(), d.route_json())).collect())
+        Value::Object(days.iter().map(|d| (d.date.clone(), d.route_json())).collect())
     }
 
     /// 最近 60 分鐘，每分鐘一筆（沒有查詢的分鐘補 0）：`[{t, queries, blocked, accelerated}]`
@@ -1328,25 +1334,11 @@ impl Stats {
     /// 期間內（最近 `days` 天，含今天）的匿名排行：多天合併時人數取各天最大值（保守估計），
     /// 只列出人數 ≥ `min_clients` 的網站。`blocked`：被擋網站排行。回傳 `[{site, count}]`
     pub fn anon_ranking(&self, days: usize, blocked: bool, min_clients: u64, n: usize) -> Value {
-        let all = self.with(|i| {
-            let mut v: Vec<(bool, Vec<SiteRow>)> = i
-                .history
-                .iter()
-                .map(|d| (d.excluded, if blocked { d.blocked_sites.clone() } else { d.sites.clone() }))
-                .collect();
-            if !i.day.date.is_empty() {
-                v.push((i.day.excluded, dump(if blocked { &i.blocked_sites } else { &i.sites })));
-            }
-            v
-        });
+        let all = self.with(|i| i.days());
         let mut agg: HashMap<String, (u64, u32)> = HashMap::new();
         // 期間（7 天、30 天）跳過標成異常的日子；只看今天時照樣列（3.5.1）
-        for (_, rows) in all
-            .iter()
-            .skip(all.len().saturating_sub(days))
-            .filter(|(excluded, _)| days <= 1 || !*excluded)
-        {
-            for (site, cnt, c) in rows {
+        for d in all.iter().skip(all.len().saturating_sub(days)).filter(|d| days <= 1 || !d.excluded) {
+            for (site, cnt, c) in if blocked { &d.blocked_sites } else { &d.sites } {
                 let e = agg.entry(site.clone()).or_default();
                 e.0 += cnt;
                 e.1 = e.1.max(*c);
@@ -1367,7 +1359,7 @@ impl Stats {
         let days = self.with(|i| i.days());
         let v = json!({
             "version": SNAPSHOT_VERSION,
-            "days": days.iter().map(|(d, s, b)| d.snapshot_json(s, b)).collect::<Vec<_>>(),
+            "days": days.iter().map(|d| d.snapshot_json(&d.sites, &d.blocked_sites)).collect::<Vec<_>>(),
         });
         serde_json::to_vec(&v).unwrap_or_default()
     }
@@ -1412,7 +1404,7 @@ impl Stats {
                 }
             } else if d.date < today {
                 g.history.retain(|h| h.date != d.date);
-                g.history.push_back(d);
+                g.history.push_back(Arc::new(d));
             }
         }
         g.trim_history();

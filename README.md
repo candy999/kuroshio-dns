@@ -49,7 +49,10 @@ flowchart TD
     D -- "要換" --> V{{"台灣節點驗證過<br>而且不慢？"}}
     V -- "還沒驗證（背景驗證）<br>或確定比較慢" --> O
     V -- "是" --> T(["🇹🇼 回台灣節點"])
+    T ~~~ Z[" "]
 
+    classDef blank fill:none,stroke:none
+    class Z blank
     classDef good fill:#0f766e,stroke:#0f766e,color:#ffffff
     classDef stop fill:#b91c1c,stroke:#b91c1c,color:#ffffff
     classDef keep fill:#475569,stroke:#475569,color:#ffffff

@@ -403,6 +403,8 @@ pub struct Ddns {
     prov: std::result::Result<Provider, String>,
     mem: Mutex<Memory>,
     status: Mutex<Value>,
+    /// 一次只更新一輪（3.7.2）：定時、手動、WAN 變動剛好碰在一起時，以前會各讀一次、各新增一筆重複的紀錄
+    turn: tokio::sync::Mutex<()>,
     netif: NetifFn,
     lookup: LookupFn,
     route6: Route6Fn,
@@ -551,6 +553,7 @@ impl Ddns {
             cfg,
             mem: Mutex::new(Memory::default()),
             status: Mutex::new(st),
+            turn: Default::default(),
             netif,
             lookup,
             route6,
@@ -827,6 +830,7 @@ impl Ddns {
 
     /// 立即檢查並更新；force = 不管 IP 有沒有變都呼叫 API 確認
     pub async fn update(&self, force: bool) -> Value {
+        let _turn = self.turn.lock().await;
         let c = &self.cfg;
         if !crate::clock::synced() {
             // 系統時間沒對時：TLS 驗不過，不做也不蓋掉上次的狀態

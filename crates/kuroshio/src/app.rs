@@ -2085,7 +2085,12 @@ impl Started {
         // `/api/status.reload.at`：記在行程層級，下一輪看得到（3.6.1；以前只有失敗才記）
         crate::integration::note_reload();
         self.hand_over_state();
-        self.flush_within(crate::persist::SHUTDOWN_BUDGET);
+        // 3.7.2：單核心只有一條執行緒，壓縮、寫檔放到背景執行緒，寫完之前照常回答查詢
+        self.stop_httpsys();
+        let st = self.state.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || flush_state(&st, crate::persist::SHUTDOWN_BUDGET)).await {
+            warn!("重新載入前寫出快照沒有做完：{e}");
+        }
         self.hand_over_lists();
         let t0 = Instant::now();
         let (loops, left) = self.state.resolver.serving.quiesce(crate::server::QUIESCE_MAX).await;
@@ -2174,44 +2179,53 @@ impl Started {
 
     /// 寫出快照（含準備快照內容）最多 `budget`，不交出快取
     fn flush_within(&self, budget: std::time::Duration) {
-        // 模式 B：先移除 HTTP.sys 的網址（重新載入時新的一輪要重新登記）
+        self.stop_httpsys();
+        flush_state(&self.state, budget);
+    }
+
+    /// 模式 B：先移除 HTTP.sys 的網址（重新載入時新的一輪要重新登記）
+    fn stop_httpsys(&self) {
         if let Some(h) = &self.encrypted.httpsys {
             h.stop();
         }
-        // 記下寫了幾份、多少、花多久：整合方可以依這個決定停止服務時要等多久
-        let t0 = Instant::now();
-        // 3.6.1：空間不夠時先請 CDN 讓位（忘掉只問過一次、沒有驗證成功的網域，變小的分片跟著這次寫出），
-        // 再刪過濾清單的本機副本。最多 1 秒（算在寫快照的時限裡），到了就照原本的順序（3.5.3 D3 停止時先刪了清單副本）
-        // 3.6.3：登記之後再看一次（批次寫入：暫存檔跟舊檔並存到最後才改名），兩次合計最多 1 秒
-        let cdn = self.state.resolver.cdn();
-        let deadline = write_yield_deadline(budget);
-        yield_cdn_for_write(&self.state.persister, cdn.as_deref(), deadline);
-        stage_hot_names(&self.state.resolver, &self.state.persister, self.state.warm_names);
-        stage_sources(&self.state.persister, &self.state.snap_sources);
-        yield_cdn_for_pending(&self.state.persister, cdn.as_deref(), &self.state.snap_sources, deadline, true);
-        // 準備快照內容（序列化）花掉的時間也算在上限裡
-        let left = budget.saturating_sub(t0.elapsed());
-        let (r, (write, commit)) = {
-            let mut p = self.state.persister.lock().unwrap();
-            let r = p.flush_for_shutdown_within(crate::persist::now_secs(), left);
-            (r, p.last_shutdown_ms())
-        };
-        let ms = t0.elapsed().as_millis();
-        // 3.6.9：分開寫花在哪裡（CR6608 每次停止都 11 秒多，看不出是壓縮、寫檔，還是等 Flash 落地）
-        let split = format!(
-            "準備 {}、寫檔 {write}、落地 {commit}",
-            ms.saturating_sub(u128::from(write) + u128::from(commit))
-        );
-        match r {
-            // 超過 5 秒時記成警告（只收警告的系統記錄也看得到；整合方停止服務時要等多久的依據）
-            Ok((n, bytes)) if ms >= 5000 => warn!("關機前寫出 {n} 份快照，{} KB，花了 {ms} ms（{split}）", bytes.div_ceil(1024)),
-            Ok((n, bytes)) => info!("關機前寫出 {n} 份快照，{} KB，{ms} ms（{split}）", bytes.div_ceil(1024)),
-            Err(e) => warn!("關機前寫出快照有失敗的：{e}（{ms} ms：{split}）"),
-        }
-        // 行程層級的共用結果同步抓著這一輪的 CDN 資料庫：這一輪結束就放掉，不留到下一輪換上新的（3.5.1 測試版 D3）
-        if let Some(s) = crate::chain::syncer() {
-            s.detach_sink();
-        }
+    }
+}
+
+/// 寫出快照（含準備快照內容）最多 `budget`
+fn flush_state(state: &AppState, budget: std::time::Duration) {
+    // 記下寫了幾份、多少、花多久：整合方可以依這個決定停止服務時要等多久
+    let t0 = Instant::now();
+    // 3.6.1：空間不夠時先請 CDN 讓位（忘掉只問過一次、沒有驗證成功的網域，變小的分片跟著這次寫出），
+    // 再刪過濾清單的本機副本。最多 1 秒（算在寫快照的時限裡），到了就照原本的順序（3.5.3 D3 停止時先刪了清單副本）
+    // 3.6.3：登記之後再看一次（批次寫入：暫存檔跟舊檔並存到最後才改名），兩次合計最多 1 秒
+    let cdn = state.resolver.cdn();
+    let deadline = write_yield_deadline(budget);
+    yield_cdn_for_write(&state.persister, cdn.as_deref(), deadline);
+    stage_hot_names(&state.resolver, &state.persister, state.warm_names);
+    stage_sources(&state.persister, &state.snap_sources);
+    yield_cdn_for_pending(&state.persister, cdn.as_deref(), &state.snap_sources, deadline, true);
+    // 準備快照內容（序列化）花掉的時間也算在上限裡
+    let left = budget.saturating_sub(t0.elapsed());
+    let (r, (write, commit)) = {
+        let mut p = state.persister.lock().unwrap();
+        let r = p.flush_for_shutdown_within(crate::persist::now_secs(), left);
+        (r, p.last_shutdown_ms())
+    };
+    let ms = t0.elapsed().as_millis();
+    // 3.6.9：分開寫花在哪裡（CR6608 每次停止都 11 秒多，看不出是壓縮、寫檔，還是等 Flash 落地）
+    let split = format!(
+        "準備 {}、寫檔 {write}、落地 {commit}",
+        ms.saturating_sub(u128::from(write) + u128::from(commit))
+    );
+    match r {
+        // 超過 5 秒時記成警告（只收警告的系統記錄也看得到；整合方停止服務時要等多久的依據）
+        Ok((n, bytes)) if ms >= 5000 => warn!("關機前寫出 {n} 份快照，{} KB，花了 {ms} ms（{split}）", bytes.div_ceil(1024)),
+        Ok((n, bytes)) => info!("關機前寫出 {n} 份快照，{} KB，{ms} ms（{split}）", bytes.div_ceil(1024)),
+        Err(e) => warn!("關機前寫出快照有失敗的：{e}（{ms} ms：{split}）"),
+    }
+    // 行程層級的共用結果同步抓著這一輪的 CDN 資料庫：這一輪結束就放掉，不留到下一輪換上新的（3.5.1 測試版 D3）
+    if let Some(s) = crate::chain::syncer() {
+        s.detach_sink();
     }
 }
 

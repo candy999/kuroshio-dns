@@ -593,6 +593,11 @@ impl Cdn {
             return (d::TRIAL, String::new());
         }
         if self.cfg.is_ecs(provider) {
+            // 找到的節點現在都連不上、等它恢復（3.7.0）：查詢路徑先回原本的答案，這裡也要這樣說（3.7.2）
+            let gone = |x: &crate::db::Ecs| x.is("ok") && x.ips4.as_ref().is_some_and(|l| !l.is_empty()) && x.live4(pools).is_empty();
+            if e.ecs.as_deref().is_some_and(|x| x.until.unwrap_or(0) > now && gone(x)) {
+                return (d::NO_TW_NODE, "找到的節點目前連不上，先回原本的答案，恢復後換回去".into());
+            }
             if let Some(x) = e.ecs.as_deref().filter(|x| x.until.unwrap_or(0) > now) {
                 if x.is("ok") {
                     let mut detail = x

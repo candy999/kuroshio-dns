@@ -990,7 +990,8 @@ impl Manager {
     /// 串接中另外加上自己的自動上游（上游黑潮掛掉時退回自己的加密上游，固定行為）
     pub fn backup(&self) -> Vec<Arc<Up>> {
         let synced = crate::clock::synced();
-        let (_, backup) = self.select(true);
+        // 只拿備援，不用掉「先不用」的上游的試探名額（3.7.2）
+        let (_, backup) = self.select(self.chain().is_some());
         backup.into_iter().filter(|u| synced || is_plain(u.up.kind)).collect()
     }
 

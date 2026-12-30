@@ -109,3 +109,50 @@ async fn not_modified_and_limits() {
     let (r, _, _) = fetch(format!("http://{a}/nope"), 1000).await;
     assert!(r.unwrap_err().to_string().contains("404"));
 }
+
+/// 3.7.2：轉址到別的主機（或埠）時不帶呼叫端的標頭（裡面可能有業者金鑰）；同一台照帶
+#[tokio::test]
+async fn redirect_to_other_host_drops_headers() {
+    use std::sync::{Arc, Mutex};
+    async fn one(to: Option<String>, seen: Arc<Mutex<Vec<bool>>>) -> std::net::SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut b = [0u8; 2048];
+                let n = s.read(&mut b).await.unwrap_or(0);
+                let t = String::from_utf8_lossy(&b[..n]).to_ascii_lowercase();
+                seen.lock().unwrap().push(t.contains("authorization: token"));
+                let r = match &to {
+                    Some(u) if t.starts_with("get /first") => {
+                        format!("HTTP/1.1 302 Found\r\nLocation: {u}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    }
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+                };
+                let _ = s.write_all(r.as_bytes()).await;
+            }
+        });
+        a
+    }
+    for other in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let b = one(None, seen.clone()).await;
+        let to = if other {
+            format!("http://{b}/second")
+        } else {
+            "/second".to_string()
+        };
+        let a = one(Some(to), seen.clone()).await;
+        let req = kuroshio::fetch::Request {
+            method: "GET",
+            headers: vec![("Authorization".into(), "Token abc".into())],
+            body: None,
+        };
+        let (code, body) = kuroshio::fetch::request(&format!("http://{a}/first"), &req, 1000, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((code, body.as_slice()), (200, b"ok".as_slice()));
+        assert_eq!(*seen.lock().unwrap(), [true, !other]);
+    }
+}

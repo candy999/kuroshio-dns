@@ -82,8 +82,7 @@
       "port": 853,
       "publicPort": 0
     },
-    "ddr": false,
-    "proxyProtocol": false
+    "ddr": false
   },
   "access": {
     "mode": "taiwan",
@@ -178,9 +177,6 @@
       "udp://8.8.8.8",
       "udp://1.1.1.1"
     ],
-    "stripEch": false,
-    "dnssec": false,
-    "cookies": false,
     "specialUse": true,
     "parallel": "auto",
     "staleIfErrorSec": 86400,
