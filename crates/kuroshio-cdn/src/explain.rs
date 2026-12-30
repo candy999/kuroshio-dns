@@ -3,11 +3,12 @@
 //! **只讀**：不 `touch()`、不增加 `hits`、不排任何背景工作、不發網路請求（要重新驗證用 `POST /api/cdn/verify`）。
 //! 被記憶體控制移到磁碟的冷資料會讀回來再回答（這是管理 API，不是查詢路徑）。
 
-use crate::cdn::Cdn;
-use crate::config::EcsMode;
+use crate::cdn::{Cdn, State};
 use crate::db::{Domain, Policy, Verdict};
-use crate::providers;
+use crate::plan::{AliasPlan, EcsOff, EcsPlan, Gate, Plan4};
+use crate::providers::{self, OTHER};
 use crate::util::now_ms;
+use kuroshio_proto::message::rtype;
 use serde_json::{json, Value};
 
 /// 決定的代碼（介面依代碼顯示；`text` 是核心給的白話）
@@ -178,35 +179,30 @@ fn is_slower(v: &Verdict) -> bool {
     v.extra.get(crate::verifier::SLOWER).and_then(Value::as_bool) == Some(true)
 }
 
-/// 最近一次答案（`ips4`）裡這家 CDN、需要換的 IP（節點池的分類是 `Global`／`Unknown`；同 `alias_family()` 的 `needs`）
-fn needs_of(pools: &crate::pools::Pools, e: &Domain, provider: &str) -> Vec<std::net::IpAddr> {
-    e.ips4
-        .iter()
-        .copied()
-        .filter(|ip| {
-            pools
-                .classify(*ip)
-                .is_some_and(|c| c.provider == provider && matches!(c.cls, crate::Cls::Global | crate::Cls::Unknown))
-        })
-        .collect()
+/// 說明頁的結論：代碼、括號裡的補充，或整句自己寫（固定的那句話跟實際情況對不上時）
+struct Said {
+    code: &'static str,
+    detail: String,
+    text: Option<String>,
 }
 
-/// 最近一次答案（`ips4`）裡這家 CDN 的 IP 是不是都已經是台灣節點（或 Dead）：跟 `alias_family()` 同一個判斷
-/// （節點池的分類 `Tw`／`Dead` 不換，`Global`／`Unknown` 才換）。這家的 IP 一個都沒有（舊資料、別家的答案）回 None
-fn answer_tw(pools: &crate::pools::Pools, e: &Domain, provider: &str) -> Option<bool> {
-    let mut any = false;
-    for c in e
-        .ips4
-        .iter()
-        .filter_map(|ip| pools.classify(*ip))
-        .filter(|c| c.provider == provider)
-    {
-        if matches!(c.cls, crate::Cls::Global | crate::Cls::Unknown) {
-            return Some(false);
-        }
-        any = true;
+impl From<(&'static str, String)> for Said {
+    fn from((code, detail): (&'static str, String)) -> Said {
+        Said { code, detail, text: None }
     }
-    any.then_some(true)
+}
+
+impl Said {
+    fn text(code: &'static str, text: String) -> Said {
+        Said {
+            code,
+            detail: String::new(),
+            text: Some(text),
+        }
+    }
+    fn full(&self, label: &str) -> String {
+        self.text.clone().unwrap_or_else(|| text_of(self.code, label, &self.detail))
+    }
 }
 
 impl Cdn {
@@ -241,14 +237,15 @@ impl Cdn {
         };
         let prov = providers::get(&provider);
         let label = prov.map(|p| p.label.to_string()).unwrap_or_else(|| provider.clone());
-        let (decision, detail) = if ctx.chained {
-            (d::CHAINED, String::new())
+        let said = if ctx.chained {
+            (d::CHAINED, String::new()).into()
         } else if ctx.suspended {
-            (d::MEMORY_FLOOR, String::new())
+            (d::MEMORY_FLOOR, String::new()).into()
         } else {
-            self.decide(&st.pools, e, &provider, now)
+            self.decide(&st, e, &name, &provider, &label, now)
         };
-        let mut v = base(decision, &label, &detail);
+        let (decision, detail) = (said.code, &said.detail);
+        let mut v = json!({ "name": name, "decision": decision, "text": said.full(&label) });
         if decision == d::SLOWER && self.cfg.lite {
             let detail = if detail.is_empty() {
                 String::new()
@@ -299,7 +296,7 @@ impl Cdn {
         v["steps"] = Value::Array(steps);
         // 積極台灣節點（3.5.2）、IPv6 比較慢時先走 IPv4（3.7.0）：開了才說明 AAAA 會不會先不回
         if self.cfg.tw_first || self.cfg.v6_slow_skip {
-            let tf = self.tw_first_explain(&st, e, &provider, decision, ctx, now);
+            let tf = self.tw_first_explain(&st, e, &name, &provider, decision, ctx, now);
             // 只開後者時，只有真的因為它先不回才說明
             if self.cfg.tw_first || tf.0 == tf::V6_SLOW {
                 if matches!(tf.0, tf::SUPPRESS | tf::V4_BUSY | tf::V6_SLOW) {
@@ -314,8 +311,8 @@ impl Cdn {
             if let Some(alt) = e.alt_view().filter(|a| now.saturating_sub(a.last_seen) < crate::db::MULTI_KEEP_MS) {
                 if let Some(ap) = alt.provider().map(str::to_string) {
                     let alabel = providers::get(&ap).map(|p| p.label.to_string()).unwrap_or_else(|| ap.clone());
-                    let (ad, adetail) = self.decide(&st.pools, &alt, &ap, now);
-                    let atext = text_of(ad, &alabel, &adetail);
+                    let said = self.decide(&st, &alt, &name, &ap, &alabel, now);
+                    let (ad, atext) = (said.code, said.full(&alabel));
                     if ad != decision {
                         v["text"] = json!(format!("{}回答來自 {alabel} 時：{atext}", v["text"].as_str().unwrap_or("")));
                     }
@@ -331,10 +328,12 @@ impl Cdn {
 
     /// 積極台灣節點（3.5.2）：這個網域的 AAAA 會不會先不回、為什麼（同查詢路徑 `tw_first_locked()` 的判斷；
     /// IPv6 用最近一次答案的 `ips6` 與 IPv6 的驗證結果）。回傳（代碼，白話）
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tw_first_explain(
         &self,
         st: &crate::cdn::State,
         e: &Domain,
+        name: &str,
         provider: &str,
         decision: &str,
         ctx: Context,
@@ -362,24 +361,29 @@ impl Cdn {
             );
             return (tf::V6_SLOW, text);
         }
-        let alias = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
-        let v6_ok = e.v6.as_deref().filter(|v| v.is("ok") && v.valid(now));
-        // ECS 型採用的 IPv6（台灣網段問到的）也算這次要回的
-        let ecs6 = e
-            .ecs
-            .as_deref()
-            .filter(|x| self.cfg.is_ecs(provider) && x.until.unwrap_or(0) > now && x.is("ok"))
-            .and_then(|x| x.ips6.as_deref())
-            .filter(|l| !l.is_empty());
-        let v6_tw = match ecs6 {
-            Some(l) => l.iter().any(|ip| tw6(st, *ip)),
-            None => e.ips6.iter().any(|ip| tw6(st, *ip)),
-        } || (alias && v6_ok.is_some_and(|v| !Cdn::verified_ips(pools, provider, 6, v, None).is_empty()));
+        // 這次 AAAA 會怎麼回（同查詢路徑）：用節點池換、用 ECS 找到的，或原本的答案
+        let by_pool = self.uses_pool(pools, provider, rtype::AAAA);
+        let (mut swapped, mut dropped, mut ecs6) = (false, None, None);
+        if by_pool {
+            match self.alias_plan(pools, Some(e), provider, 6, &e.ips6, now) {
+                AliasPlan::Swap(s) => swapped = !s.serve.is_empty() && !(s.trial && self.cfg.trial_original) && !pools.is_nearest(provider),
+                AliasPlan::NoPool { drop_v6: true } => dropped = Some("沒有台灣 IPv6 節點"),
+                AliasPlan::Failed { drop_v6: true } => dropped = Some("台灣 IPv6 節點驗證沒通過"),
+                _ => {}
+            }
+        } else {
+            let cname = e.cname.val().map_or("", |c| c);
+            let no_cross = Cdn::no_cross_of(e, provider, now);
+            if let EcsPlan::Found { ips, .. } = self.ecs_plan(st, e, name, provider, cname, rtype::AAAA, &e.ips4, no_cross, now) {
+                ecs6 = Some(ips).filter(|l| !l.is_empty());
+            }
+        }
+        let v6_tw = swapped || ecs6.as_deref().unwrap_or(&e.ips6).iter().any(|ip| tw6(st, *ip));
         if v6_tw {
             if self.cfg.v6_slow_skip
                 && self.tw_flags.v6_worse(provider)
                 && Cdn::own_v6(st, provider, e.ips6.iter().copied())
-                && matches!(self.tw_first_v4(st, e, provider, now), V4::Tw { .. })
+                && matches!(self.tw_first_v4(st, e, name, provider, now), V4::Tw { .. })
             {
                 let w = st
                     .line
@@ -402,18 +406,13 @@ impl Cdn {
         if ecs6.is_none() && e.ips6.is_empty() && e.v6.is_none() {
             return (tf::NO_V6, format!("{pre}這個網域本來就沒有 IPv6（上游沒有 AAAA），沒有要捨棄的。"));
         }
-        if alias
-            && pools.has(provider)
-            && pools.pool_size(provider, 6) == 0
-            && pools.pool_size(provider, 4) > 0
-            && self.cfg.v6_policy_of(provider) == "drop"
-        {
+        if let Some(why) = dropped {
             return (
                 tf::V6_DROPPED,
-                format!("{pre}這家 CDN 沒有台灣 IPv6 節點，照「沒有台灣 IPv6 節點時丟棄」本來就不回這家的 IPv6。"),
+                format!("{pre}這家 CDN {why}，照「沒有台灣 IPv6 節點時丟棄」本來就不回這家的 IPv6。"),
             );
         }
-        match self.tw_first_v4(st, e, provider, now) {
+        match self.tw_first_v4(st, e, name, provider, now) {
             V4::Tw { isp: true, .. } => (
                 tf::SUPPRESS,
                 format!(
@@ -442,207 +441,218 @@ impl Cdn {
         }
     }
 
-    /// 依資料庫紀錄判斷（跟 `apply_locked` 的順序一致：手動策略 → 跨 CDN 最佳 → IP 置換型 → ECS 型 → 只能用 CNAME 認的）。
-    /// `pools` 由呼叫端拿著狀態鎖時給，這裡不再拿鎖
-    fn decide(&self, pools: &crate::pools::Pools, e: &Domain, provider: &str, now: u64) -> (&'static str, String) {
-        let has_pool = pools.has(provider);
-        let answer_tw = answer_tw(pools, e, provider);
-        match e.policy() {
-            Policy::Never => return (d::POLICY_NEVER, String::new()),
-            Policy::Always => return (d::POLICY_ALWAYS, String::new()),
-            Policy::Auto => {}
+    /// 這個網域現在會怎麼回，轉成代碼與白話。判斷全部在 `plan.rs`（查詢路徑用同一份），這裡只負責說明
+    fn decide(&self, st: &State, e: &Domain, name: &str, provider: &str, label: &str, now: u64) -> Said {
+        if e.policy() == Policy::Always {
+            return (d::POLICY_ALWAYS, String::new()).into();
         }
-        if self.cfg.app_layer && providers::get(provider).is_some_and(|p| p.app_layer) {
-            return (d::APP_LAYER, String::new());
-        }
-        // 台灣本地的 CDN（3.5.1）：跟 `apply_locked` 一樣直接當成已是台灣
-        if providers::get(provider).is_some_and(|p| p.tw_native) {
-            return (d::ALREADY_TW, "台灣本地的 CDN".into());
-        }
-        // 業者專用 IP（3.5.1 K2）：最近一次答案全部是那幾個位址
-        if providers::has_dedicated(provider)
-            && (!e.ips4.is_empty() || !e.ips6.is_empty())
-            && e.ips4.iter().chain(e.ips6.iter()).all(|ip| providers::dedicated_ip(provider, *ip))
-        {
-            return (d::DEDICATED, String::new());
-        }
-        // 多來源：不做跨 CDN。原本要靠跨 CDN 才換得到台灣的情況，說明成「多來源」
-        let no_cross = e.no_cross(now);
-        let multi_detail = || {
-            let others: Vec<String> = e
-                .provs()
-                .into_iter()
-                .filter(|x| x.0 != provider)
-                .map(|x| providers::label(&x.0).to_string())
-                .collect();
-            if others.is_empty() {
-                String::new()
-            } else {
-                format!("另外看過 {}", others.join("、"))
-            }
-        };
-        let cross = if no_cross { "none" } else { Cdn::cross_state(Some(e), now) };
-        let cross_detail = || {
-            e.cross4
-                .as_deref()
-                .and_then(|x| x.to.as_deref())
-                .map(|t| format!("換到 {}", providers::get(t).map(|p| p.label).unwrap_or(t)))
-                .unwrap_or_default()
-        };
-        if matches!(cross, "ok" | "ok-recheck") && (e.best == Some(crate::db::Strategy::Cross) || Cdn::is_nearest(provider)) {
-            return (d::CROSS, cross_detail());
-        }
-        // 節點池沒有台灣節點、改走自己收集節點的（3.7.0）：照下面 ECS 的說明
-        let learned =
-            self.cfg.is_ecs(provider) && pools.pool_size(provider, 4) == 0 && e.ecs.as_deref().is_some_and(|x| x.until.unwrap_or(0) > now);
-        let alias = providers::get(provider).map(|p| p.alias).unwrap_or(false);
-        if alias && !learned {
-            if !has_pool {
-                return (d::NO_POOL, String::new());
-            }
-            let nearest = Cdn::is_nearest(provider);
-            // 最近一次答案的 IP 在節點池裡已經是台灣節點（3.5.1）：查詢路徑（`alias_family()`）在看驗證結果之前
-            // 就照原本的答案回（「已是台灣」），不換、不試用、不排驗證，這裡也一樣先判斷
-            if answer_tw == Some(true) {
-                return (d::ALREADY_TW, String::new());
-            }
-            // 以下跟 `alias_family()` 的順序一樣（3.5.1 M5）
-            let needs = needs_of(pools, e, provider);
-            let pool = pools.map_ips(provider, 4, &needs);
-            let octet = pools.octet_mode(provider) && !pools.pop_view(provider).pops.is_empty();
-            // 節點池建過了，但裡面沒有可用的 v4 節點（例如 Gcore 一個都沒找到）：查詢路徑直接回原本的答案，
-            // 不縮短 TTL、不排驗證（以前這裡說「驗證中，TTL 10 秒」）
-            if pool.is_empty() && !octet {
-                // 最近節點型要回台灣只能靠跨 CDN：多來源時是因為多來源才沒有換
-                if nearest && no_cross {
-                    return (d::MULTI_CDN, multi_detail());
-                }
-                return (d::NO_POOL, "目前沒有可用的節點".into());
-            }
-            // 最近節點型（Fastly）：最近的節點要明顯比原本快才換（以前這裡一律說「找不到台灣節點」，實際有在換）
-            if nearest && !needs.is_empty() && !self.nearest_gain(pools, provider, 4, &needs, &pool).0 {
-                return if no_cross {
-                    (d::MULTI_CDN, multi_detail())
-                } else {
-                    (d::NO_TW_NODE, "原本的答案已經是最近的節點".into())
+        let mut said = match self.plan4(st, e, name, provider, now) {
+            Plan4::Gate(g) => {
+                let (code, detail) = match g {
+                    Gate::Never => (d::POLICY_NEVER, ""),
+                    Gate::AppLayer => (d::APP_LAYER, ""),
+                    Gate::Dedicated => (d::DEDICATED, ""),
+                    Gate::TwNative | Gate::Go => (d::ALREADY_TW, "台灣本地的 CDN"),
                 };
+                return (code, detail.to_string()).into();
             }
-            if let Some(v) = e.v4.as_deref().filter(|v| v.valid(now)) {
-                if v.is("ok") {
-                    // 3.5.1 M1：跟查詢路徑（`serve_pool`）一樣，驗證過的 IP 要現在還能用（仍在節點池、沒被暫停）；
-                    // 都不能用時查詢路徑先回原本的答案（TTL 10 秒）、重新驗證
-                    if Cdn::verified_ips(pools, provider, 4, v, Some(&needs)).is_empty() {
-                        return (d::POOL_CHANGED, String::new());
-                    }
-                    // 3.5.1 測試版第二版 Windows C4：以前兩種都寫「（POP，驗證的 ms）」。那是驗證時一次 HTTPS 請求的時間
-                    // （連線＋握手＋網站回應，`ProbeResult::ms`），不是連線延遲；跟跨 CDN 步驟的 `origMs`（原本答案的 TCP 延遲）
-                    // 放在一起，最近節點型讀起來像「換到 2.5 秒的節點、還說比原本快」。
-                    // - 最近節點型：寫判斷用的那兩個數字（`nearest_ms`，同一種量法：連線延遲），新的對原本的。
-                    // - 台灣節點：寫清楚是驗證的 HTTPS 請求時間。
-                    let pop = v.pop.as_deref().filter(|p| !p.is_empty());
-                    let detail = if nearest {
-                        let lat = match self.nearest_ms(pools, provider, 4, &needs, &pool) {
-                            (Some(o), Some(p)) => Some(format!("連線延遲約 {p:.0} ms，原本的答案約 {o:.0} ms")),
-                            _ => None,
-                        };
-                        [pop.map(str::to_string), lat].into_iter().flatten().collect::<Vec<_>>().join("；")
-                    } else {
-                        match (pop, v.ms.get()) {
-                            (Some(p), Some(ms)) => format!("{p}，驗證的 HTTPS 請求 {ms:.0} ms"),
-                            (Some(p), None) => p.to_string(),
-                            _ => String::new(),
-                        }
-                    };
-                    return (if nearest { d::NEAREST } else { d::REWRITTEN }, detail);
-                }
-                if v.is("fail") && is_slower(v) {
-                    let n = |k: &str| {
-                        v.extra
-                            .get(k)
-                            .and_then(Value::as_f64)
-                            .map(|x| format!("{x:.0}"))
-                            .unwrap_or_else(|| "?".into())
-                    };
-                    return (d::SLOWER, format!("{} 對 {} 毫秒", n("score"), n("origScore")));
-                }
-                // 驗證時原本的答案已經落在台灣機房（3.5.1，例如 Azure 原本就是 TPE）：不換
-                if v.is("fail") {
-                    if let Some(pop) = crate::verifier::orig_tw_pop(v) {
-                        return (d::ALREADY_TW, format!("驗證時原本的答案在 {pop}"));
-                    }
-                    // 最近節點型：原本的答案跟最近的節點在同一個 POP（3.5.1 L11）
-                    if let Some(pop) = crate::verifier::same_pop_of(v) {
-                        return (d::NO_TW_NODE, format!("原本的答案已經在 {pop}，換到同一個 POP 不會比較近"));
-                    }
-                    return (d::VERIFY_FAILED, v.reason.clone().unwrap_or_default());
-                }
-            }
-            // 舊資料沒有最近一次答案的 IP 時，才用存著的基準 POP（那可能是很久以前量的）
-            if answer_tw.is_none()
-                && e.base_ip4().is_some()
-                && e.base.as_deref().and_then(|b| b.pop.as_deref()).is_some_and(providers::is_tw_pop)
-            {
-                return (d::ALREADY_TW, String::new());
-            }
-            if self.cfg.lite && e.hits < 2 {
-                return (d::LITE_WAITING, String::new());
-            }
-            if e.hits < 2 && self.pacing_first_seen() {
-                return (d::PACED_WAITING, String::new());
-            }
-            return (d::TRIAL, String::new());
+            Plan4::Cross(c) => return (d::CROSS, format!("換到 {}", providers::label(&c.to))).into(),
+            Plan4::Alias(p) => self.say_alias(st, e, provider, label, p, now),
+            Plan4::Ecs(p) => self.say_ecs(e, provider, label, p, now),
+            Plan4::Nothing(why) => self.say_nothing(st, e, name, provider, label, why, now),
+        };
+        // 照原本的答案回時，查詢路徑會拿掉已經確定連不上的（3.7.1）
+        let swapped = matches!(said.code, d::REWRITTEN | d::NEAREST | d::ECS);
+        if !swapped && e.ips4.iter().any(|ip| st.pools.is_down(*ip)) && e.ips4.iter().any(|ip| !st.pools.is_down(*ip)) {
+            said.text = Some(format!("{}原本的答案裡連不上的節點先拿掉。", said.full(label)));
         }
-        if self.cfg.is_ecs(provider) {
-            // 找到的節點現在都連不上、等它恢復（3.7.0）：查詢路徑先回原本的答案，這裡也要這樣說（3.7.2）
-            let gone = |x: &crate::db::Ecs| x.is("ok") && x.ips4.as_ref().is_some_and(|l| !l.is_empty()) && x.live4(pools).is_empty();
-            if e.ecs.as_deref().is_some_and(|x| x.until.unwrap_or(0) > now && gone(x)) {
-                return (d::NO_TW_NODE, "找到的節點目前連不上，先回原本的答案，恢復後換回去".into());
-            }
-            if let Some(x) = e.ecs.as_deref().filter(|x| x.until.unwrap_or(0) > now) {
-                if x.is("ok") {
-                    let mut detail = x
-                        .gain_ms
-                        .get()
-                        .filter(|g| *g > 0.0)
-                        .map(|g| format!("連線延遲快 {g:.0} ms"))
-                        .unwrap_or_default();
-                    // 換到鄰近國家的節點（3.7.0）
-                    if x.near == Some(true) {
-                        return (d::NEAREST, detail);
-                    }
-                    if let Some(r) = x.reason.as_deref() {
-                        detail = if detail.is_empty() {
-                            r.to_string()
-                        } else {
-                            format!("{r}，{detail}")
-                        };
-                    }
-                    return (d::ECS, detail);
-                }
-                if matches!(cross, "ok" | "ok-recheck") {
-                    return (d::CROSS, cross_detail());
-                }
-                if no_cross {
-                    return (d::MULTI_CDN, multi_detail());
-                }
-                return (d::NO_TW_NODE, x.reason.clone().unwrap_or_default());
-            }
-            // 只認得的 CDN（3.7.0）：原本不慢、或這一家試了沒用停著，就照下面跨 CDN 的說明
-            if self.cfg.ecs_mode(provider) == EcsMode::Always {
-                return (d::TRIAL, String::new());
-            }
+        said
+    }
+
+    /// 還沒驗證、下次查詢會排：第一次問的可能要等問過第二次（同 `apply_with`）
+    fn say_trial(&self, e: &Domain, text: Option<String>) -> Said {
+        if e.hits < 2 && self.cfg.lite {
+            return (d::LITE_WAITING, String::new()).into();
         }
-        // 只能用 CNAME 認出來的 CDN：原本就慢才試跨 CDN
-        if no_cross {
-            return (d::MULTI_CDN, multi_detail());
+        if e.hits < 2 && self.pacing_first_seen() {
+            return (d::PACED_WAITING, String::new()).into();
         }
-        match cross {
-            "ok" | "ok-recheck" => (d::CROSS, cross_detail()),
-            "none" => (d::TRIAL, String::new()),
-            _ => (
+        Said {
+            code: d::TRIAL,
+            detail: String::new(),
+            text,
+        }
+    }
+
+    /// 要靠跨 CDN 才換得到台灣，但網站自己在多家之間選
+    fn say_multi(e: &Domain, provider: &str) -> Said {
+        let others: Vec<String> = e
+            .provs()
+            .into_iter()
+            .filter(|x| x.0 != provider)
+            .map(|x| providers::label(&x.0).to_string())
+            .collect();
+        let detail = if others.is_empty() {
+            String::new()
+        } else {
+            format!("另外看過 {}", others.join("、"))
+        };
+        (d::MULTI_CDN, detail).into()
+    }
+
+    fn say_alias(&self, st: &State, e: &Domain, provider: &str, label: &str, plan: AliasPlan, now: u64) -> Said {
+        let pools = &st.pools;
+        let nearest = pools.is_nearest(provider);
+        let v = e.v4.as_deref();
+        match plan {
+            // 最近一次答案裡沒有這家的位址（舊資料、別家的答案）：用存著的基準位址說明
+            AliasPlan::NotMine => {
+                if let Some(ip) = e.base_ip4() {
+                    let p = self.alias_plan(pools, Some(e), provider, 4, &[ip], now);
+                    let base_tw = e.base.as_deref().and_then(|b| b.pop.as_deref()).is_some_and(providers::is_tw_pop);
+                    match p {
+                        AliasPlan::Swap(s) if s.trial && base_tw => return (d::ALREADY_TW, String::new()).into(),
+                        AliasPlan::NotMine => {}
+                        p => return self.say_alias(st, e, provider, label, p, now),
+                    }
+                }
+                self.say_trial(e, None)
+            }
+            AliasPlan::AlreadyTw => (d::ALREADY_TW, String::new()).into(),
+            AliasPlan::OtherFaster(ms) => Said::text(
                 d::NO_TW_NODE,
-                e.cross4.as_deref().and_then(|x| x.reason.clone()).unwrap_or_default(),
+                format!("這個網域用 {label}，同一個答案裡還有別家 CDN、而且比較快（約 {ms:.0} ms），只回那一家的。"),
             ),
+            // 最近節點型要回台灣只能靠跨 CDN：多來源時是因為多來源才沒有換
+            AliasPlan::NoPool { .. } | AliasPlan::NotNearer(_) if nearest && e.no_cross(now) => Self::say_multi(e, provider),
+            AliasPlan::NoPool { .. } => (d::NO_POOL, "目前沒有可用的節點".into()).into(),
+            AliasPlan::NotNearer(None) => (d::NO_TW_NODE, "原本的答案已經是最近的節點".into()).into(),
+            AliasPlan::NotNearer(Some(_)) => (d::NO_TW_NODE, "還沒量過原本的節點，量過才知道最近的節點有沒有比較快".into()).into(),
+            AliasPlan::Failed { .. } => match v {
+                Some(v) => Self::say_failed(v),
+                None => (d::VERIFY_FAILED, String::new()).into(),
+            },
+            AliasPlan::Swap(s) if s.trial => {
+                let early = !self.cfg.trial_original && !s.serve.is_empty();
+                let text = early.then(|| format!("這個網域用 {label}，先換成台灣節點試用（TTL 10 秒），同時在背景驗證。"));
+                if early {
+                    return Said {
+                        code: d::TRIAL,
+                        detail: String::new(),
+                        text,
+                    };
+                }
+                self.say_trial(e, None)
+            }
+            // 驗證過的現在都不能用：查詢路徑先回原本的答案（TTL 10 秒）、重新驗證（3.5.1 M1）
+            AliasPlan::Swap(s) if s.serve.is_empty() => (d::POOL_CHANGED, String::new()).into(),
+            // - 最近節點型：寫判斷用的那兩個數字（同一種量法：連線延遲），新的對原本的。
+            // - 台灣節點：驗證時一次 HTTPS 請求的時間（連線＋握手＋網站回應），寫清楚，免得跟連線延遲混在一起
+            AliasPlan::Swap(_) => {
+                let pop = v.and_then(|v| v.pop.as_deref()).filter(|p| !p.is_empty());
+                if nearest {
+                    let needs = crate::plan::split(pools, &e.ips4, provider).needs;
+                    let pool = pools.map_ips(provider, 4, &needs);
+                    let lat = match self.nearest_ms(pools, provider, 4, &needs, &pool) {
+                        (Some(o), Some(p)) => Some(format!("連線延遲約 {p:.0} ms，原本的答案約 {o:.0} ms")),
+                        _ => None,
+                    };
+                    let detail: Vec<String> = [pop.map(str::to_string), lat].into_iter().flatten().collect();
+                    return (d::NEAREST, detail.join("；")).into();
+                }
+                let detail = match (pop, v.and_then(|v| v.ms.get())) {
+                    (Some(p), Some(ms)) => format!("{p}，驗證的 HTTPS 請求 {ms:.0} ms"),
+                    (Some(p), None) => p.to_string(),
+                    _ => String::new(),
+                };
+                (d::REWRITTEN, detail).into()
+            }
+        }
+    }
+
+    /// 驗證沒通過的原因
+    fn say_failed(v: &Verdict) -> Said {
+        if is_slower(v) {
+            let n = |k: &str| {
+                let x = v.extra.get(k).and_then(Value::as_f64);
+                x.map_or_else(|| "?".into(), |x| format!("{x:.0}"))
+            };
+            return (d::SLOWER, format!("{} 對 {} 毫秒", n("score"), n("origScore"))).into();
+        }
+        // 驗證時原本的答案已經落在台灣機房（3.5.1，例如 Azure 原本就是 TPE）：不換
+        if let Some(pop) = crate::verifier::orig_tw_pop(v) {
+            return (d::ALREADY_TW, format!("驗證時原本的答案在 {pop}")).into();
+        }
+        // 最近節點型：原本的答案跟最近的節點在同一個 POP（3.5.1 L11）
+        if let Some(pop) = crate::verifier::same_pop_of(v) {
+            return (d::NO_TW_NODE, format!("原本的答案已經在 {pop}，換到同一個 POP 不會比較近")).into();
+        }
+        (d::VERIFY_FAILED, v.reason.clone().unwrap_or_default()).into()
+    }
+
+    fn say_ecs(&self, e: &Domain, provider: &str, label: &str, plan: EcsPlan, now: u64) -> Said {
+        let reason = || e.ecs.as_deref().and_then(|x| x.reason.clone());
+        match plan {
+            EcsPlan::Found { gone: true, .. } => (d::NO_TW_NODE, "找到的節點目前連不上，先回原本的答案，恢復後換回去".into()).into(),
+            EcsPlan::Found {
+                ips, near, gain_ms, stale, ..
+            } if !ips.is_empty() => {
+                let detail: Vec<String> = [
+                    // 換到鄰近國家的節點（3.7.0）：代碼自己說明了
+                    reason().filter(|_| !near),
+                    gain_ms.filter(|g| *g > 0.0).map(|g| format!("連線延遲快 {g:.0} ms")),
+                    stale.then(|| "結果過期，正在重新檢查，先沿用".to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (if near { d::NEAREST } else { d::ECS }, detail.join("，")).into()
+            }
+            EcsPlan::Pending => {
+                let text = format!("這個網域用 {label}，正在背景找比較近的節點，現在先回原本的答案。");
+                self.say_trial(e, Some(text))
+            }
+            _ if e.no_cross(now) => Self::say_multi(e, provider),
+            _ => (d::NO_TW_NODE, reason().unwrap_or_default()).into(),
+        }
+    }
+
+    /// 自己家沒有辦法換、跨 CDN 也沒有現成的結果：說明在等什麼，或為什麼不找
+    #[allow(clippy::too_many_arguments)]
+    fn say_nothing(&self, st: &State, e: &Domain, name: &str, provider: &str, label: &str, why: EcsOff, now: u64) -> Said {
+        if providers::get(provider).is_some_and(|p| p.alias) && !st.pools.has(provider) {
+            return (d::NO_POOL, String::new()).into();
+        }
+        if e.no_cross(now) {
+            return Self::say_multi(e, provider);
+        }
+        let as_is = |why: &str| Said::text(d::NO_TW_NODE, format!("這個網域用 {label}，{why}，照原本的答案。"));
+        let trial = || {
+            let text = format!("這個網域用 {label}，正在背景找比較近的節點，現在先回原本的答案。");
+            self.say_trial(e, Some(text))
+        };
+        const FAST: &str = "原本的節點不慢，不另外找";
+        const UNMEASURED: &str = "還沒量過原本的節點，量過而且慢才會另外找";
+        if provider == OTHER || !self.cross_allowed(name) {
+            return match why {
+                EcsOff::Paused => as_is("找過更近的節點但沒有用，先停一段時間"),
+                EcsOff::Fast => as_is(FAST),
+                EcsOff::Unmeasured(_) => as_is(UNMEASURED),
+                EcsOff::Comm => as_is("這是推播這類長時間連線的服務，不換節點"),
+                EcsOff::NotUsed => as_is("這家 CDN 不另外找節點"),
+            };
+        }
+        match Cdn::cross_state(Some(e), now) {
+            "ok" | "ok-recheck" => (d::NO_TW_NODE, "換到別家 CDN 的節點目前不能用，先回原本的答案".into()).into(),
+            "wait" => {
+                let reason = e.cross4.as_deref().and_then(|x| x.reason.clone());
+                (d::NO_TW_NODE, reason.unwrap_or_default()).into()
+            }
+            _ => match e.ips4.first().map(|ip| self.net.cached(*ip)) {
+                Some(Some(c)) if c.ok && c.ms >= self.cfg.cross.min_orig_ms => trial(),
+                Some(Some(_)) => as_is(FAST),
+                _ => as_is(UNMEASURED),
+            },
         }
     }
 }

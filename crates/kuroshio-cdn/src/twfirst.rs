@@ -23,6 +23,7 @@
 
 use crate::cdn::{Cdn, State};
 use crate::db::Domain;
+use crate::plan::{AliasPlan, EcsPlan, Plan4};
 use crate::providers::{self, PROVIDERS};
 use crate::reach::{slower_than, POP_BAD_RATE};
 use crate::svcb::{self, Hint};
@@ -518,19 +519,25 @@ impl Cdn {
     /// - ECS 型（Akamai）、最近節點型（Fastly）、只認得 CNAME 的：看實際要回給裝置的那一組 IPv4——ECS 採用的結果、
     ///   最近節點型換過去的節點，或原本的答案——全部在台灣 IP 範圍裡才算（台灣業者網路裡的節點）。這幾種沒有台灣節點池的健檢，
     ///   塞不塞只看 E7 的保險絲
-    pub(crate) fn tw_first_v4(&self, st: &State, e: &Domain, provider: &str, now: u64) -> V4 {
+    pub(crate) fn tw_first_v4(&self, st: &State, e: &Domain, name: &str, provider: &str, now: u64) -> V4 {
         let pools = &st.pools;
-        let prov = providers::get(provider);
-        let alias = prov.is_some_and(|p| p.alias && !p.nearest) && pools.has(provider);
-        if !alias {
-            if !self.served4_tw(st, e, provider, now) {
-                return V4::NotTw;
-            }
-            if st.line.fuse.active(now) {
-                return V4::Busy(Busy::Fuse);
-            }
-            return V4::Tw { orig: false, isp: true };
+        let pooled = providers::get(provider).is_some_and(|p| p.alias && !p.nearest);
+        let fuse = |v4: V4| if st.line.fuse.active(now) { V4::Busy(Busy::Fuse) } else { v4 };
+        let plan = self.plan4(st, e, name, provider, now);
+        // 換到別家 CDN 的台灣節點
+        if matches!(plan, Plan4::Cross(_)) {
+            return fuse(V4::Tw { orig: false, isp: false });
         }
+        let plan = match plan {
+            Plan4::Alias(p) if pooled => p,
+            plan => {
+                // 沒有台灣節點池的：看實際要回給裝置的那一組
+                if !all_in(st, &self.served4(pools, e, provider, plan)) {
+                    return V4::NotTw;
+                }
+                return fuse(V4::Tw { orig: false, isp: true });
+            }
+        };
         let (mut tw, mut abroad) = (false, false);
         for ip in e.ips4.iter() {
             match pools.classify(*ip).filter(|c| c.provider == provider).map(|c| c.cls) {
@@ -542,28 +549,22 @@ impl Cdn {
         }
         let orig = tw && !abroad;
         if !orig {
-            match Self::vstate(pools, Some(e), 4, now) {
-                crate::optimizer::VState::Trial => return V4::Trial,
-                crate::optimizer::VState::Fail => return V4::NotTw,
-                crate::optimizer::VState::Ok => {}
-            }
-            let needs: Vec<IpAddr> = e
-                .ips4
-                .iter()
-                .copied()
-                .filter(|ip| {
-                    pools
-                        .classify(*ip)
-                        .is_some_and(|c| c.provider == provider && matches!(c.cls, Cls::Global | Cls::Unknown))
-                })
-                .collect();
-            let usable = match e.verdict(4).filter(|v| v.is("ok") && v.valid(now)) {
-                Some(v) => !Self::verified_ips(pools, provider, 4, v, Some(&needs)).is_empty(),
-                // 手動「一定換」：沒有驗證結果也換（同 `serve_pool`）
-                None => !pools.map_ips(provider, 4, &needs).is_empty(),
-            };
-            if !usable {
-                return V4::NotTw;
+            match plan {
+                AliasPlan::Swap(s) if s.trial => return V4::Trial,
+                AliasPlan::Swap(s) if !s.serve.is_empty() => {}
+                // 還沒看過 A 的答案：照驗證結果
+                AliasPlan::NotMine if e.ips4.is_empty() => {
+                    match Self::vstate(pools, Some(e), 4, now) {
+                        crate::optimizer::VState::Trial => return V4::Trial,
+                        crate::optimizer::VState::Fail => return V4::NotTw,
+                        crate::optimizer::VState::Ok => {}
+                    }
+                    let pool = pools.map_ips(provider, 4, &[]);
+                    if Self::serve_of(pools, provider, 4, e.verdict(4), &pool, None).0.is_empty() {
+                        return V4::NotTw;
+                    }
+                }
+                _ => return V4::NotTw,
             }
         }
         let (known, busy) = self.tw_flags.get(provider);
@@ -576,50 +577,23 @@ impl Cdn {
             let why = st.line.tw.get(provider).and_then(|p| p.busy).unwrap_or(Busy::Loss);
             return V4::Busy(why);
         }
-        if st.line.fuse.active(now) {
-            return V4::Busy(Busy::Fuse);
-        }
-        V4::Tw { orig, isp: false }
+        fuse(V4::Tw { orig, isp: false })
     }
 
-    /// 沒有台灣節點池的 CDN（ECS 型、最近節點型、只認得 CNAME 的）：A 查詢實際會回給裝置的 IPv4 是不是都在台灣 IP 範圍裡。
-    /// 順序同 `apply_locked()`：ECS 結果有效而且採用 → ECS 的；最近節點型驗證通過、比原本快 → 換過去的節點；其他 → 原本的答案
-    fn served4_tw(&self, st: &State, e: &Domain, provider: &str, now: u64) -> bool {
-        let pools = &st.pools;
-        if self.cfg.is_ecs(provider) {
-            if let Some(x) = e.ecs.as_deref().filter(|x| x.until.unwrap_or(0) > now && x.is("ok")) {
-                let l = x.live4(pools);
-                if !l.is_empty() {
-                    return all_in(st, &l);
-                }
-            }
-            return all_in(st, &e.ips4);
+    /// A 查詢實際會回給裝置的 IPv4（換過去的節點，或原本的答案）
+    fn served4(&self, pools: &crate::pools::Pools, e: &Domain, provider: &str, plan: Plan4) -> Vec<IpAddr> {
+        let swapped = match plan {
+            Plan4::Cross(c) => c.ips,
+            Plan4::Ecs(EcsPlan::Found { ips, .. }) => ips,
+            Plan4::Alias(AliasPlan::Swap(s)) if !(s.trial && self.cfg.trial_original) => s.serve,
+            Plan4::Alias(AliasPlan::OtherFaster(_)) => crate::plan::split(pools, &e.ips4, provider).others,
+            _ => Vec::new(),
+        };
+        if swapped.is_empty() {
+            e.ips4.to_vec()
+        } else {
+            swapped
         }
-        if pools.is_nearest(provider) && pools.has(provider) {
-            let needs: Vec<IpAddr> = e
-                .ips4
-                .iter()
-                .copied()
-                .filter(|ip| {
-                    pools
-                        .classify(*ip)
-                        .is_some_and(|c| c.provider == provider && matches!(c.cls, Cls::Global | Cls::Unknown))
-                })
-                .collect();
-            let pool = pools.map_ips(provider, 4, &needs);
-            let rewritten = !needs.is_empty() && !pool.is_empty() && self.nearest_gain(pools, provider, 4, &needs, &pool).0;
-            if rewritten {
-                return match Self::vstate(pools, Some(e), 4, now) {
-                    crate::optimizer::VState::Ok => match e.verdict(4).filter(|v| v.is("ok") && v.valid(now)) {
-                        Some(v) => all_in(st, &Self::verified_ips(pools, provider, 4, v, Some(&needs))),
-                        None => all_in(st, &pool),
-                    },
-                    crate::optimizer::VState::Trial if !self.cfg.trial_original => all_in(st, &pool),
-                    _ => all_in(st, &e.ips4),
-                };
-            }
-        }
-        all_in(st, &e.ips4)
     }
 
     /// 「很塞」的量測多久沒更新就當成不知道：3 輪健檢再加 10 分鐘（預設 100 分鐘）

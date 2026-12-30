@@ -1247,7 +1247,7 @@ impl Cdn {
         }
         let Some(e) = st.db.get(name) else { return };
         let label = label_of(provider);
-        match self.tw_first_v4(st, e, provider, now_ms()) {
+        match self.tw_first_v4(st, e, name, provider, now_ms()) {
             V4::Tw { .. } => {}
             _ if slow => return,
             V4::Busy(_) | V4::Unmeasured => {
