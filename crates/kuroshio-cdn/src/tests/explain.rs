@@ -22,6 +22,7 @@ fn explain_unknown_and_trial() {
     let (c, _) = setup(json!({}));
     let v = c.explain("nobody.test", Context::default());
     assert_eq!((v["decision"].clone(), v["known"].clone()), (json!("unknown"), json!(false)));
+    assert!(v["text"].as_str().unwrap().contains("沒有用黑潮認得的 CDN"), "{v}");
     seen(&c, "fresh.test");
     let v = c.explain("Fresh.Test.", Context::default());
     assert_eq!(v["decision"], "trial", "{v}");

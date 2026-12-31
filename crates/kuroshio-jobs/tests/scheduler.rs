@@ -1302,3 +1302,74 @@ async fn paused_time_does_not_count_against_timeout() {
 fn stay_alive() {
     std::thread::sleep(Duration::from_secs(30));
 }
+
+/// 3.7.3：失敗後的重試排在補跑的長工作前面（手動觸發的後面），排隊時 `nextRun` 不會顯示成下一週。
+/// 單核心的機器上，開機補跑的掃描與評測要約 2 小時，以前 10 分鐘的重試要等它們全部做完
+#[tokio::test(start_paused = true)]
+async fn retry_goes_before_waiting_catch_up_jobs() {
+    let clock = Arc::new(ManualClock::new(tpe(2026, 11, 10, 3, 0)));
+    let cfg = json!({ "jobs": {
+        "r": { "at": "03:10", "weekdays": [0], "retryMin": [10] },
+        "long": { "at": "04:10", "catchUp": false },
+        "a": { "at": "04:10", "catchUp": false },
+        "m": { "at": "04:10", "catchUp": false },
+    }});
+    let s = sched(cfg, None, &clock);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(Notify::new());
+    let seen = Arc::new(AtomicBool::new(false));
+    for n in ["r", "a", "m"] {
+        let o = order.clone();
+        s.register(n, move |ctx: JobCtx| {
+            let o = o.clone();
+            async move {
+                let mut o = o.lock().unwrap();
+                o.push(ctx.name.clone());
+                anyhow::ensure!(ctx.name != "r" || o.len() > 1, "沒有網路");
+                Ok(())
+            }
+        });
+    }
+    let (g, w) = (gate.clone(), seen.clone());
+    s.register("long", move |ctx: JobCtx| {
+        let (g, w) = (g.clone(), w.clone());
+        async move {
+            g.notified().await;
+            w.store(ctx.priority_waiting(), Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    s.request("r", "補跑");
+    assert!(s.try_start_next());
+    idle(&s).await;
+    s.request("long", "補跑");
+    assert!(s.try_start_next());
+    s.request("a", "補跑");
+    s.request_priority("m", "手動");
+    clock.set(tpe(2026, 11, 10, 3, 10));
+    assert_eq!(s.tick(), ["r"]);
+    let st = s.status();
+    let names: Vec<&str> = st["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["m", "r", "a"]);
+    assert_eq!(st["nextRun"]["r"], json!(tpe(2026, 11, 10, 3, 10)), "在排隊：不是下一週");
+    assert!(s.tick().is_empty(), "不重複排");
+    // 這裡沒有 start()：佇列裡還有工作時 is_busy 一直是 true，只等正在跑的那一個
+    let done = |s: Scheduler| async move {
+        while s.running().is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    gate.notify_one();
+    done(s.clone()).await;
+    while s.try_start_next() {
+        done(s.clone()).await;
+    }
+    assert!(seen.load(Ordering::SeqCst), "長工作知道要讓");
+    assert_eq!(*order.lock().unwrap(), ["r", "m", "r", "a"]);
+    assert!(s.status()["state"]["r"].get("retries").is_none());
+}

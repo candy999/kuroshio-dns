@@ -116,7 +116,7 @@ pub fn text_of(decision: &str, label: &str, detail: &str) -> String {
         d::CDN_DISABLED => "這台沒有開 CDN 台灣節點。".into(),
         d::MEMORY_FLOOR => "記憶體控制的最低限度：暫停 CDN 調整，照原本的答案。".into(),
         d::NOT_CDN => "資料庫裡有這個網域，但不是認得的 CDN。".into(),
-        _ => "這個網域還沒有人查過，或不是 CDN 網域（查過一次之後才有紀錄）。".into(),
+        _ => "沒有這個網域的 CDN 紀錄：剛查過的話，就是它沒有用黑潮認得的 CDN，不用換；還沒有人查過的，查一次之後再看。".into(),
     }
 }
 
@@ -434,6 +434,11 @@ impl Cdn {
                 format!("{pre}這家的 IPv4 台灣節點還沒量過塞不塞（開機後的第一輪健檢還沒跑完），先照常回 IPv6。"),
             ),
             V4::Trial => (tf::V4_TRIAL, format!("{pre}IPv4 的台灣節點還在驗證中，先照常回 IPv6。")),
+            // 節點驗證過、也換了（或原本就很近），但 IP 不在台灣 IP 清單裡（3.7.3）：以前跟 IPv4 的說明互相矛盾
+            V4::NotTw if matches!(decision, d::REWRITTEN | d::ALREADY_TW | d::ECS | d::CROSS) => (
+                tf::V4_NOT_TW,
+                format!("{pre}IPv4 的節點驗證過、連得快，但 IP 不在台灣 IP 清單裡，不能確定在台灣，照常回 IPv6。"),
+            ),
             V4::NotTw => (
                 tf::V4_NOT_TW,
                 format!("{pre}IPv4 也沒有換到台灣節點，照常回 IPv6（捨棄了也沒有好處）。"),

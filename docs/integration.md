@@ -740,7 +740,7 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 - `POST /api/jobs/run?name=…`（設定頁、LuCI 的「立即執行」）排到佇列**最前面**；已經在佇列裡的移到最前面（不會重複）。排程與補跑照舊排在後面。仍然一次只跑一個：正在跑的不中斷，回 `{"ok": false, "error": "執行中"}`。
 - `/api/jobs` 的 `queue[]` 每筆多 `priority`（`true` = 手動、排在最前面的）。
 - 正在跑 `cdn-scan`（網段分類，一跑十幾分鐘）時，有手動的工作在等，它在「一家 CDN 掃完」的時候讓出：掃完的那幾家照寫，5 分鐘後續跑（原因「續跑（讓給手動執行的工作）」），續跑時跳過 6 小時內已經掃完的那幾家；一家掃到一半不讓出，最多讓出 3 次，之後跑到完。手動的工作最多等一家 CDN 的時間。
-- 失敗後重試（3.7.2）：`jobs.<工作>.retryMin` 是失敗之後隔幾分鐘重試的清單，用完就等下次排定時間；最多 5 次、每次 1～1440 分鐘。預設只有每週一次的 `cdn-ranges` 有設（`[10, 60, 360]`），避免開機時網路還沒通就要等一週。狀態裡的 `retryAt` 是下次重試的時間、`retries` 是第幾次；`nextRun` 也會照這個時間。設成 `[]` 就不重試。
+- 失敗後重試（3.7.2）：`jobs.<工作>.retryMin` 是失敗之後隔幾分鐘重試的清單，用完就等下次排定時間；最多 5 次、每次 1～1440 分鐘。預設只有每週一次的 `cdn-ranges` 有設（`[10, 60, 360]`），避免開機時網路還沒通就要等一週。狀態裡的 `retryAt` 是下次重試的時間、`retries` 是第幾次；`nextRun` 也會照這個時間。時間到了排在手動觸發的後面、排程與補跑的前面（3.7.3；以前排在最後，小機器開機補跑時要等約 2 小時），排隊時 `nextRun` 是現在。設成 `[]` 就不重試。
 - 補跑的先後：自動上游還沒評測過（`upstreams.json` 沒有 `generatedAt`，例如剛安裝、來自預設名單）時，`dns-benchmark` 的補跑排在 `cdn-scan` 前面（`cdn-scan` 的補跑延到評測之後 1 秒排入；`startDelaySec` 的預設值不變）。
 
 ## 觀測與線路感知（3.5.0 起）
@@ -1253,6 +1253,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   內建服務裡的**系統與安全更新**（F11 的 `update` 類，例如 Windows Update、Apple 的更新）只保證不被清單誤擋，CDN 照常判斷（更新是大檔，從台灣節點拿最有感），所以 `explain` 不是 `essential`，而是照一般 CDN 網域的代碼：`rewritten`、`multi-cdn`（網站自己在多家 CDN 之間分流）、`app-layer`（Apple CDN 這類 App 自己選節點的）、`no-tw-node` 等都是正確的結果。`essential` 只給不改寫的四類（時間同步、連線偵測、憑證撤銷、地震速報）。
 
   OpenWrt 的 rpcd 開放 `/api/cdn/explain`（唯讀）。
+  3.7.3：網域被過濾規則擋掉、或有自訂的答案時多 `filtered: { action: "block"|"rewrite", rule }`，`text` 先講這件事（裝置用不到節點）。看的是不分裝置的規則；`decision` 照舊是沒有這條規則時的結果。
 - **積極台灣節點**（3.5.2，`cdn.twFirst`）：開了時 `/api/cdn/explain` 多 `twFirst: { decision, text }`。`decision`：`suppress`（IPv6 不是台灣節點、IPv4 是：先不回 AAAA）、`v6-tw`（IPv6 也是台灣節點）、`v6-dropped`（這家沒有台灣 IPv6 節點，`v6Policy` 本來就不回）、`v4-busy`（IPv4 台灣節點很塞，照常回 IPv6）、`unmeasured`（開機後還沒量過）、`v4-trial`（IPv4 還在驗證）、`v4-not-tw`（IPv4 也換不到台灣）、`not-applicable`（這個網域不做 CDN 改寫）、`chained`（串接中由上游判斷）。`suppress`、`v4-busy` 的 `text` 也接在整體的 `text` 後面。Akamai 這類 ECS 型（與最近節點型、只認得 CNAME 的）用台灣 IP 範圍（`tw-ip.json`）判斷實際要回的 IPv4 是不是台灣業者網路裡的節點，`suppress` 的說明寫「IPv4 是台灣業者網路裡的 Akamai 節點」。
   `/api/status` 的 `cdn` 多 `twFirst`：`{ "enabled", "ttl": 60, "slowerFuse", "providers": [{ "provider", "busy", "reason"（`empty`｜`loss`｜`slower-than-v6`｜`slower-than-usual`）, "text", "since", "v4MedianMs", "v6MedianMs", "usualMs", "at" }] }`（每一輪定時健檢結束時更新；`slowerFuse` 是「比原本慢」的保險絲，跳了時所有 CDN 都當成很塞），`cdn.stats` 多 `aaaaSuppressed`（先不回 IPv6 的次數：AAAA 空答案或拿掉 `ipv6hint`）與 `aaaaKeptBusy`（IPv4 很塞或還沒量過、照常回 IPv6 的次數），都是 32 位元、到上限就停。
   串接：下游問上游黑潮的 AAAA／HTTPS 查詢帶私有 EDNS 選項 65432（`KUROSHIO_TW_FIRST`，1 個位元組，1＝開、0＝關），上游照下游的設定判斷；其他 DNS 伺服器會忽略。

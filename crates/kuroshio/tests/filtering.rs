@@ -136,6 +136,17 @@ async fn lists_custom_priority_and_reload() {
     let c = kuroshio::admin::route(&started.state, "/api/filter/check", &q).await.body;
     assert_eq!(c["action"], "block");
     assert_eq!(c["rule"], "||malware.example^");
+    // 3.7.3：「為什麼沒換到台灣」先說這個網域其實被擋掉了
+    let e = kuroshio::admin::route(&started.state, "/api/cdn/explain", &q).await.body;
+    assert_eq!(
+        e["filtered"],
+        serde_json::json!({ "action": "block", "rule": "||malware.example^" }),
+        "{e}"
+    );
+    assert!(e["text"].as_str().unwrap().starts_with("這個網域被過濾規則擋掉"), "{e}");
+    let ok = [("name".to_string(), "nobody.example.com".to_string())].into_iter().collect();
+    let e = kuroshio::admin::route(&started.state, "/api/cdn/explain", &ok).await.body;
+    assert!(e.get("filtered").is_none(), "{e}");
     // API 2：立刻回「已開始」，結果在狀態的 filter.update；?wait=1 等結果（舊的行為）
     let u = kuroshio::admin::route(&started.state, "/api/filter/update", &Default::default())
         .await

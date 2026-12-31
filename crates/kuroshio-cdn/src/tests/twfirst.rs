@@ -463,7 +463,15 @@ fn ecs_and_nearest_use_tw_ip_ranges() {
     set_ecs(&c, "ak.example.com", "192.0.2.150");
     let (m, _) = ak_aaaa(&c, "ak.example.com");
     assert_eq!(answer_ips(&m, 28), ["2001:db8:a000::1"]);
-    assert_eq!(explain_tw(&c, "ak.example.com").0, "v4-not-tw");
+    let v = c.explain("ak.example.com", Default::default());
+    // 3.7.3：IPv4 的說明寫已經換了，IPv6 的不能說「也沒有換」
+    assert_eq!(
+        (v["decision"].as_str(), v["twFirst"]["decision"].as_str()),
+        (Some("ecs"), Some("v4-not-tw")),
+        "{v}"
+    );
+    let text = v["twFirst"]["text"].as_str().unwrap();
+    assert!(text.contains("IP 不在台灣 IP 清單裡") && !text.contains("沒有換到"), "{text}");
     // 沒有 ECS 結果、原本的答案就在台灣範圍：原本就在台灣
     ak_a(&c, "ak2.example.com", "192.0.2.20");
     let (m, _) = ak_aaaa(&c, "ak2.example.com");

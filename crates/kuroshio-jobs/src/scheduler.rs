@@ -898,7 +898,7 @@ impl Scheduler {
             }
         }
         for name in retry {
-            if self.request(&name, RETRY_REASON)["ok"] == json!(true) {
+            if self.request_retry(&name)["ok"] == json!(true) {
                 queued.push(name);
             }
         }
@@ -965,6 +965,17 @@ impl Scheduler {
     /// 仍然一次只跑一個：正在跑的不會被中斷（cdn-scan 會在一家 CDN 掃完時讓出，見 [`JobCtx::priority_waiting`]）。
     /// 排程、補跑照舊用 [`request`](Self::request) 排在後面（3.5.0）
     pub fn request_priority(&self, name: &str, reason: &str) -> Value {
+        self.enqueue_front(name, reason, false)
+    }
+
+    /// 失敗後的重試（3.7.3）：排在手動觸發的後面、其他全部的前面。以前排在最後，單核心的機器開機補跑
+    /// 掃描、節點池、評測要約 2 小時，「10 分鐘後重試」等於沒有；而且掃描就用舊的範圍跑完了
+    fn request_retry(&self, name: &str) -> Value {
+        self.enqueue_front(name, RETRY_REASON, true)
+    }
+
+    /// `after_manual`：排在已經在前面的優先工作之後
+    fn enqueue_front(&self, name: &str, reason: &str, after_manual: bool) -> Value {
         if !self.is_registered(name) {
             return json!({ "ok": false, "error": "未知的工作" });
         }
@@ -973,6 +984,9 @@ impl Scheduler {
             if st.running.as_ref().map(|r| r.name == name).unwrap_or(false) {
                 return json!({ "ok": false, "error": "執行中" });
             }
+            if after_manual && st.priority.contains(name) {
+                return json!({ "ok": false, "error": "已在佇列" });
+            }
             let moved = match st.queue.iter().position(|(n, _)| n == name) {
                 Some(i) => {
                     st.queue.remove(i);
@@ -980,7 +994,12 @@ impl Scheduler {
                 }
                 None => false,
             };
-            st.queue.push_front((name.to_string(), reason.to_string()));
+            let at = if after_manual {
+                st.queue.iter().take_while(|(n, _)| st.priority.contains(n)).count()
+            } else {
+                0
+            };
+            st.queue.insert(at, (name.to_string(), reason.to_string()));
             st.priority.insert(name.to_string());
             moved
         };
@@ -1253,6 +1272,9 @@ impl Scheduler {
                 let t = next_run_seeded(c, now, seed_in(&st.state, n));
                 // 失敗之後的重試比排定時間早
                 let t = t.map(|t| ms_field(st.state.get(n), "retryAt").map_or(t, |r| r.min(t)));
+                // 重試已經在排隊（3.7.3）：馬上就輪到，不要顯示成下一週
+                let waiting = st.queue.iter().any(|(q, why)| q == n && why == RETRY_REASON);
+                let t = if waiting { Some(now) } else { t };
                 (n.clone(), t.map(Value::from).unwrap_or(Value::Null))
             })
             .collect();
@@ -1273,7 +1295,7 @@ impl Scheduler {
             "running": st.running.as_ref().map(|r| json!({
                 "name": r.name, "pid": std::process::id(), "startedAt": r.started_at, "reason": r.reason
             })),
-            // 3.5.0：priority = 手動觸發、排在最前面的
+            // 3.5.0：priority = 排在最前面的（手動觸發、3.7.3 起失敗後的重試）
             "queue": st.queue.iter().map(|(n, r)| json!({ "name": n, "reason": r, "priority": st.priority.contains(n) })).collect::<Vec<_>>(),
             "state": Value::Object(st.state.clone()),
             "config": Value::Object(cfg),

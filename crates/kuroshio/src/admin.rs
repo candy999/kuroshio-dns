@@ -1489,12 +1489,12 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 chained: r.chain_active(),
                 suspended: r.cdn_suspended.load(std::sync::atomic::Ordering::Relaxed),
             };
-            match r.cdn() {
-                Some(c) => ok(c.explain(&n, ctx)),
-                None => {
-                    ok(json!({ "name": n, "decision": "cdn-disabled", "text": kuroshio_cdn::explain::text_of("cdn-disabled", "", "") }))
-                }
-            }
+            let mut v = match r.cdn() {
+                Some(c) => c.explain(&n, ctx),
+                None => json!({ "name": n, "decision": "cdn-disabled", "text": kuroshio_cdn::explain::text_of("cdn-disabled", "", "") }),
+            };
+            note_filtered(r, &n, &mut v);
+            ok(v)
         }
         p if p.starts_with("/api/cdn/") => match r.cdn() {
             None => bad("CDN 台灣節點沒有啟用", 404),
@@ -1783,6 +1783,25 @@ fn rdata_text(d: &kuroshio_proto::RData) -> String {
 }
 
 /// `/api/status.network.uplink`
+/// 「為什麼沒換到台灣」的網域其實被過濾擋掉或改成別的答案（3.7.3）：裝置用不到節點，先講這件事。
+/// 看的是不分裝置的規則（同 `/api/filter/check` 不帶 `client`）
+fn note_filtered(r: &crate::resolver::Resolver, name: &str, v: &mut Value) {
+    let Some(f) = r.filter.read().unwrap().clone() else {
+        return;
+    };
+    let Some(hit) = f.check(name, 1).filter(|h| h.block || h.rewrite.is_some()) else {
+        return;
+    };
+    let (action, what) = if hit.rewrite.is_some() {
+        ("rewrite", "這個網域有自訂的答案")
+    } else {
+        ("block", "這個網域被過濾規則擋掉")
+    };
+    let text = v["text"].as_str().unwrap_or("");
+    v["text"] = json!(format!("{what}（{}），裝置不會用到 CDN 節點。沒有這條規則的話：{text}", hit.rule));
+    v["filtered"] = json!({ "action": action, "rule": hit.rule });
+}
+
 fn uplink_json(u: &kuroshio_net::uplink::Uplink) -> Value {
     let fam = |v6| json!({ "okAgoSec": u.ok_ago_sec(v6), "suspect": u.suspect(v6) });
     json!({ "v4": fam(false), "v6": fam(true), "hasV6": u.has_v6() })
