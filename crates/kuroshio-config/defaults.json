@@ -460,6 +460,19 @@
       "concurrency": 4
     }
   },
+  "linewatch": {
+    "enabled": true,
+    "lite": "auto",
+    "alert": true,
+    "speed": "observe",
+    "speedDailyMB": "auto",
+    "external": {
+      "status": true,
+      "atlas": true,
+      "skip": []
+    },
+    "public": true
+  },
   "community": {
     "enabled": false,
     "dir": "./state/community",

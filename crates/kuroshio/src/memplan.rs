@@ -66,6 +66,8 @@ pub struct Assumptions {
     pub base_rss: u64,
     /// CDN 網域資料庫（預設上限、實際用量）
     pub cdn: u64,
+    /// 線路與服務觀測（3.8.0，預設開）：一般約 140 KB、小機器約 60 KB，抓官方狀態頁時短暫多 256 KB；照大的算
+    pub linewatch: u64,
     /// DNS 快取每筆約多少（含鍵）
     pub cache_entry: u64,
     /// 評測子程序的基本用量（不含連線與原始答案）
@@ -92,6 +94,7 @@ impl Assumptions {
             // D3（3.3.3）：評測前 RSS 21.8 MB − 清單 3.4 MB − CDN 1.7 MB ≈ 16.7 MB
             base_rss: if wide { 22 * MB } else { 16 * MB + 512 * KB },
             cdn: 2 * MB,
+            linewatch: 416 * KB,
             cache_entry: if wide { 360 } else { 260 },
             // D3（3.3.3，評測子程序）：剛開始 11.9 MB；收集階段同時 32 個、原始答案 6 MB 時到 34.5 MB；
             // 判斷階段最高 37 MB（多出的約 2.5 MB 算進基本用量）
@@ -114,7 +117,7 @@ impl Assumptions {
     pub fn json(&self) -> Value {
         let mb = |b: u64| (b as f64 / MB as f64 * 10.0).round() / 10.0;
         json!({
-            "baseRssMB": mb(self.base_rss), "cdnMB": mb(self.cdn), "cacheEntryBytes": self.cache_entry,
+            "baseRssMB": mb(self.base_rss), "cdnMB": mb(self.cdn), "linewatchKB": self.linewatch / KB, "cacheEntryBytes": self.cache_entry,
             "benchBaseMB": mb(self.bench_base), "benchRawMB": mb(self.bench_raw),
             "benchPerCandidateKB": self.bench_per_candidate / KB,
             "osFixedMB": mb(self.os_fixed), "osPercent": self.os_pct,
@@ -172,7 +175,7 @@ pub fn plan(i: &Input, a: &Assumptions) -> Value {
     let reserve = if user > 0 { user.min(i.total / 2) } else { auto };
     let mg = margin(reserve);
     // 程式本身與 CDN 資料庫
-    let avail0 = avail_before.saturating_sub(a.base_rss + a.cdn);
+    let avail0 = avail_before.saturating_sub(a.base_rss + a.cdn + a.linewatch);
     // 過濾清單：建好的大小 + 建置中的大小要放得進保留量以上；放不下就只載保護清單
     let room0 = avail0.saturating_sub(reserve);
     let need = |r: u64| r * BYTES_PER_DOMAIN + r * BUILD_BYTES_PER_RULE;
@@ -185,7 +188,7 @@ pub fn plan(i: &Input, a: &Assumptions) -> Value {
         ("protected-over-budget", i.protected_rules)
     };
     let lists_bytes = loaded_rules * BYTES_PER_DOMAIN;
-    let steady = a.base_rss + a.cdn + lists_bytes;
+    let steady = a.base_rss + a.cdn + a.linewatch + lists_bytes;
     let avail_after = avail_before.saturating_sub(steady);
     let state = pressure(avail_after, reserve);
     // 快取：記憶體正常時才長大，長到可用記憶體到「保留量 + 遲滯」為止，或到 cacheMax
@@ -280,9 +283,10 @@ pub fn text(rows: &[Value], a: &Assumptions) -> String {
     }
     out.push(String::new());
     out.push(format!(
-        "常數：程式本身約 {:.1} MB、CDN 資料庫約 {:.1} MB、評測子程序基本 {:.1} MB + 原始答案 {:.1} MB + 每個候選 {} KB；{}",
+        "常數：程式本身約 {:.1} MB、CDN 資料庫約 {:.1} MB、線路與服務觀測約 {} KB、評測子程序基本 {:.1} MB + 原始答案 {:.1} MB + 每個候選 {} KB；{}",
         a.base_rss as f64 / MB as f64,
         a.cdn as f64 / MB as f64,
+        a.linewatch / KB,
         a.bench_base as f64 / MB as f64,
         a.bench_raw as f64 / MB as f64,
         a.bench_per_candidate / KB,

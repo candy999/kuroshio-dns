@@ -698,6 +698,33 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     }
     out.insert("cdn".into(), Value::Object(cdn));
 
+    // ---------------- 線路與服務觀測（3.8.0，規格 13） ----------------
+    // `config linewatch 'linewatch'`：enabled、lite、alert、speed、speed_daily_mb、public，外部來源是 ext_ 開頭的三個
+    if let Some(Value::Object(l)) = sec("linewatch") {
+        let (ext_src, plain): (Map<String, Value>, Map<String, Value>) =
+            l.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(k, _)| k.starts_with("ext_"));
+        let dl = d.get("linewatch");
+        let mut lw = Map::new();
+        apply(&mut lw, dl, Some(&Value::Object(plain)), &[], "linewatch.", w);
+        let mut ext = Map::new();
+        apply(
+            &mut ext,
+            dl.and_then(|l| l.get("external")),
+            Some(&Value::Object(ext_src)),
+            &[
+                ("ext_status", Some("status")),
+                ("ext_atlas", Some("atlas")),
+                ("ext_skip", Some("skip")),
+            ],
+            "linewatch.",
+            w,
+        );
+        if !ext.is_empty() {
+            lw.insert("external".into(), Value::Object(ext));
+        }
+        out.insert("linewatch".into(), Value::Object(lw));
+    }
+
     // ---------------- DDNS ----------------
     let dd = |k: &str| s("ddns", k);
     // DNS 業者（3.6.0）：沒寫 = cloudflare（舊設定行為不變）。每家的 token 分開存，換業者時不會蓋掉另一家的

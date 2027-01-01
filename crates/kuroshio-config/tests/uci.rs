@@ -914,6 +914,34 @@ fn cdn_multi_cdn_and_app_layer_from_uci() {
     assert_eq!(g(&c, "cdn.appLayer"), &json!(false));
 }
 
+/// 3.8.0：線路與服務觀測預設開；UCI 是 `config linewatch`，外部來源可以個別關。附帶的預設 UCI 只寫註解
+#[test]
+fn linewatch_from_uci() {
+    let c = load("config cdn 'cdn'\n", &env());
+    for k in ["enabled", "alert", "public", "external.status", "external.atlas"] {
+        assert_eq!(g(&c, &format!("linewatch.{k}")), &json!(true), "{k}");
+    }
+    assert_eq!(g(&c, "linewatch.speed"), &json!("observe"));
+    assert_eq!(g(&c, "linewatch.speedDailyMB"), &json!("auto"));
+    let c = load(
+        "config linewatch 'linewatch'\n\toption alert '0'\n\toption speed 'off'\n\toption speed_daily_mb '20'\n\toption ext_atlas '0'\n\tlist ext_skip 'zoom'\n",
+        &env(),
+    );
+    assert_eq!(g(&c, "linewatch.enabled"), &json!(true));
+    assert_eq!(g(&c, "linewatch.alert"), &json!(false));
+    assert_eq!(g(&c, "linewatch.speed"), &json!("off"));
+    assert_eq!(g(&c, "linewatch.speedDailyMB"), &json!(20));
+    assert_eq!(
+        (g(&c, "linewatch.external.status"), g(&c, "linewatch.external.atlas")),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(g(&c, "linewatch.external.skip"), &json!(["zoom"]));
+    let shipped = shipped_text();
+    assert!(shipped.contains("config linewatch 'linewatch'"), "預設 UCI 要有這一段");
+    let raw = overrides(&parse_text(&shipped).unwrap(), &env());
+    assert!(get(&raw, "linewatch.enabled").is_none(), "預設 UCI 只寫註解");
+}
+
 /// 3.5.2：`cdn.twFirst`（積極台灣節點）預設開；UCI（OpenWrt、Padavan）是 `config cdn` 的 `option tw_first '0'` 關掉。
 /// 附帶的預設 UCI 只寫註解
 #[test]

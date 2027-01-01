@@ -469,6 +469,46 @@
       ]
     },
     {
+      "id": "linewatch",
+      "title": "線路與服務觀測",
+      "desc": "在同一條線路上，把「原本的節點」與「黑潮給的節點」各量一次，看得到差多少；線路不穩時提早檢查、縮短答案的有效時間，確認有更好的節點才換。要不要換只看自己量到的，外部公開資料只用來提早檢查與說明原因。",
+      "sections": [
+        {
+          "title": "觀測與預警",
+          "fields": [
+            { "key": "linewatch.enabled", "type": "bool", "label": "線路與服務觀測", "help": "開啟後會定時連到正在使用的 CDN 節點做完整檢查（連線、加密握手、第一個位元組、內容、下載速度），並讀取 RIPE Atlas 與各家官方狀態頁的公開資料。那些網站看得到這台的對外 IP 與讀取時間，看不到你查過哪些網域。實際用了多少流量在「線路與服務」分頁看得到。機器資源不足時可以關掉；關掉之後節點連不上時仍會自動換備用。" },
+            { "key": "linewatch.alert", "type": "bool", "label": "線路變慢時提早因應", "help": "正在用的節點持續變慢（一般至少 2 分鐘）時，把答案的有效時間從 60 秒縮短到 20 秒，確認有更好的節點才換過去，恢復後自動換回。關掉＝只量測、只顯示。" },
+            { "key": "linewatch.speed", "type": "select", "label": "下載速度檢查", "help": "用 CDN 業者自己提供的測速檔，每次最多 512 KB。有些節點反應很快但下載很慢，只看延遲看不出來。", "options": [
+              { "value": "observe", "label": "慢到不能用、而且有快很多的節點才換（推薦）" },
+              { "value": "switch", "label": "比平常慢很多也換" },
+              { "value": "off", "label": "不測" }
+            ] },
+            { "key": "linewatch.public", "type": "bool", "label": "在公開頁顯示", "help": "公開頁的「線路」頁與首頁的摘要。只有合計與常用服務的數字，不含 IP、節點位址與查過的網域。關掉之後只有後台看得到。" }
+          ]
+        },
+        {
+          "title": "外部公開資料",
+          "fields": [
+            { "key": "linewatch.external.status", "type": "bool", "label": "讀取官方狀態頁", "help": "各家 CDN 與常用服務自己公布的狀態。只用來顯示與提早檢查，不會直接換節點。" },
+            { "key": "linewatch.external.atlas", "type": "bool", "label": "讀取 RIPE Atlas", "help": "同一家電信其他公開探測點的出國延遲，用來判斷是不是整家電信的線路變慢。這家電信的探測點不到 3 台時不會使用。" },
+            { "key": "linewatch.external.skip", "type": "list", "label": "不讀取的來源", "help": "一行一個來源代號，例如 zoom。代號在「線路與服務」分頁的資料來源看得到。" }
+          ]
+        },
+        {
+          "title": "用量",
+          "pro": true,
+          "fields": [
+            { "key": "linewatch.speedDailyMB", "type": "int", "label": "測速每天最多用多少流量（MB）", "help": "留空 = 自動：一般機器 48、小機器 16。用完當天就不再測速，其他檢查照常；0 = 不測。", "min": 0 },
+            { "key": "linewatch.lite", "type": "select", "label": "減量", "help": "減量時檢查的網站比較少、間隔比較長，功能都還在。", "options": [
+              { "value": "auto", "label": "自動（跟著小機器判斷）" },
+              { "value": "true", "label": "減量" },
+              { "value": "false", "label": "不減量" }
+            ] }
+          ]
+        }
+      ]
+    },
+    {
       "id": "ddns",
       "title": "DDNS",
       "desc": "公網 IP 變了就自動更新 DNS 記錄。沒有自己的網域也可以用 DuckDNS、Dynu 或 deSEC 的免費名稱。憑證的 DNS 驗證預設也用這裡的業者與 token。",
