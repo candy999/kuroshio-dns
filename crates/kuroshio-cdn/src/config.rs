@@ -58,6 +58,85 @@ pub fn lite_value(v: Option<&Value>) -> Option<bool> {
     }
 }
 
+/// 線路與服務觀測的測速（3.8.0，`linewatch.speed`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedMode {
+    /// 不測
+    Off,
+    /// 測了顯示；只有「慢到不能用，而且當場比較別的節點明顯比較快」才會換
+    Observe,
+    /// 比自己平常慢很多也會換
+    Switch,
+}
+
+impl SpeedMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            SpeedMode::Off => "off",
+            SpeedMode::Observe => "observe",
+            SpeedMode::Switch => "switch",
+        }
+    }
+}
+
+/// 線路與服務觀測（3.8.0，`linewatch.*`，見 `linewatch.rs`）。外部來源（`external`）與公開頁（`public`）由主程式讀
+#[derive(Debug, Clone)]
+pub struct LineWatchCfg {
+    /// 真的會做：`linewatch.enabled`，而且 CDN 與 `cdn.watch` 都開著（量測搭在 `watch` 的每一輪上）
+    pub enabled: bool,
+    /// 減量（不是關掉）：`linewatch.lite`，`auto` 跟著 `cdn.lite`
+    pub lite: bool,
+    /// 縮短有效時間、因為變慢換節點。關掉＝只量、只顯示
+    pub alert: bool,
+    pub speed: SpeedMode,
+    /// 每天測速最多收多少（MiB；0 = 不測）
+    pub speed_daily_mb: u32,
+    /// 一個時段幾秒（對齊 UTC 整點）
+    pub slot_secs: u32,
+    /// 最多追蹤幾個換過節點的網站、幾個內建服務、幾條路線
+    pub track_max: usize,
+    pub svc_max: usize,
+    pub route_max: usize,
+}
+
+impl LineWatchCfg {
+    /// 沒有 `linewatch` 這一段時照預設值（開）
+    fn from_value(cfg: &Value, watch: bool, cdn_lite: bool) -> LineWatchCfg {
+        let l = cfg.get("linewatch").unwrap_or(&Value::Null);
+        let lite = lite_value(l.get("lite")).unwrap_or(cdn_lite);
+        LineWatchCfg {
+            enabled: watch && lite_value(l.get("enabled")) != Some(false),
+            lite,
+            alert: lite_value(l.get("alert")) != Some(false),
+            speed: match l.get("speed") {
+                Some(Value::Bool(false)) => SpeedMode::Off,
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "off" => SpeedMode::Off,
+                    "switch" => SpeedMode::Switch,
+                    _ => SpeedMode::Observe,
+                },
+                _ => SpeedMode::Observe,
+            },
+            speed_daily_mb: kuroshio_config::num_or_auto(l.get("speedDailyMB"))
+                .unwrap_or(if lite { LINE_SPEED_MB_LITE } else { LINE_SPEED_MB })
+                .min(u64::from(LINE_SPEED_MB_MAX)) as u32,
+            slot_secs: if lite { 900 } else { 300 },
+            track_max: if lite { 3 } else { 8 },
+            svc_max: if lite { 3 } else { 8 },
+            route_max: if lite {
+                crate::watch::MAX_WATCH_LITE
+            } else {
+                crate::watch::MAX_WATCH
+            },
+        }
+    }
+}
+
+/// `linewatch.speedDailyMB` 是 `"auto"` 時：一般、小機器；填數字的上限（MiB）
+pub const LINE_SPEED_MB: u64 = 48;
+pub const LINE_SPEED_MB_LITE: u64 = 16;
+pub const LINE_SPEED_MB_MAX: u32 = 1024;
+
 /// 小機器減量：驗證每分鐘最多幾個（3.4.2；padavan-tw 的 D3 單獨運作每秒 10 筆新網域時約每分鐘 150 個）
 pub const LITE_VERIFY_PER_MIN: u32 = 30;
 /// 小機器減量：節點池下載測速最多幾個節點（一般是 `pool.speedTop` 16）
@@ -136,6 +215,8 @@ pub struct CdnConfig {
     pub v6_slow_skip: bool,
     /// 換過去的節點壞了立刻換備用（3.7.0，`cdn.watch`，預設開）：只看正在用的節點，見 `watch.rs`
     pub watch: bool,
+    /// 線路與服務觀測（3.8.0）
+    pub linewatch: LineWatchCfg,
     /// 定時健檢的間隔（分鐘，`cdn.healthIntervalMin`；計時器在主程式）。積極台灣節點用它判斷「很塞」的量測是不是太久沒更新
     pub health_interval_min: u64,
     pub providers: Vec<ProviderCfg>,
@@ -198,9 +279,12 @@ impl CdnConfig {
             })
             .collect();
         let resolvers = strs(kuroshio_config::get(c, "ecs.resolvers"));
+        let enabled = c.get("enabled").and_then(Value::as_bool) != Some(false);
+        let lite = lite_value(c.get("lite")) == Some(true);
+        let watch = lite_value(c.get("watch")) != Some(false);
         CdnConfig {
-            enabled: c.get("enabled").and_then(Value::as_bool) != Some(false),
-            lite: lite_value(c.get("lite")) == Some(true),
+            enabled,
+            lite,
             trial_ttl: or(c, "trialTtl", 10.0) as u32,
             trial_original: c.get("trialMode").and_then(Value::as_str).unwrap_or("original") == "original",
             nearest_min_gain_ms: nn(c, "nearestMinGainMs", 8.0),
@@ -246,7 +330,8 @@ impl CdnConfig {
             slower_fallback: lite_value(c.get("slowerFallback")) != Some(false),
             tw_first: lite_value(c.get("twFirst")) != Some(false),
             v6_slow_skip: lite_value(c.get("v6SlowSkip")) != Some(false),
-            watch: lite_value(c.get("watch")) != Some(false),
+            watch,
+            linewatch: LineWatchCfg::from_value(cfg, watch && enabled, lite),
             health_interval_min: (or(c, "healthIntervalMin", 30.0) as u64).max(1),
             providers,
             ecs: EcsCfg {
@@ -397,6 +482,28 @@ mod tests {
     use super::*;
     use kuroshio_config::{build_for, Host};
     use serde_json::json;
+
+    /// 3.8.0：沒有 `linewatch` 這一段照預設（開）；`auto` 跟著 `cdn.lite`；`cdn.watch` 關掉就不做
+    #[test]
+    fn linewatch_values() {
+        let l = |v: Value| CdnConfig::from_value(&v).linewatch;
+        let d = l(json!({ "cdn": {} }));
+        assert!(d.enabled && d.alert && !d.lite);
+        assert_eq!((d.speed, d.speed_daily_mb, d.slot_secs), (SpeedMode::Observe, 48, 300));
+        assert_eq!((d.track_max, d.svc_max, d.route_max), (8, 8, 64));
+        let d = l(json!({ "cdn": { "lite": true }, "linewatch": { "lite": "auto", "speedDailyMB": "auto", "speed": "x" } }));
+        assert_eq!(
+            (d.lite, d.speed, d.speed_daily_mb, d.slot_secs),
+            (true, SpeedMode::Observe, 16, 900)
+        );
+        assert_eq!((d.track_max, d.svc_max, d.route_max), (3, 3, 24));
+        let d = l(json!({ "cdn": { "lite": true }, "linewatch": { "lite": "false", "speedDailyMB": 0, "speed": "switch", "alert": "0" } }));
+        assert_eq!((d.lite, d.speed, d.speed_daily_mb, d.alert), (false, SpeedMode::Switch, 0, false));
+        assert_eq!(l(json!({ "linewatch": { "speed": "off" } })).speed, SpeedMode::Off);
+        assert!(!l(json!({ "linewatch": { "enabled": false } })).enabled);
+        assert!(!l(json!({ "cdn": { "watch": false } })).enabled);
+        assert!(!l(json!({ "cdn": { "enabled": false } })).enabled);
+    }
 
     #[test]
     fn derived_values() {

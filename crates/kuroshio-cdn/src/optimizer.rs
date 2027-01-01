@@ -472,7 +472,12 @@ impl Cdn {
                 let v6 = self.net.v6_usable() != Some(false);
                 let ips = msg.answers.iter().filter_map(ip_of).filter(|ip| ip.is_ipv4() || v6).take(2);
                 st.watch.used(&name, ips, now_ms() / 1000);
-                let cap = crate::watch::SWITCH_TTL;
+                let mut cap = crate::watch::SWITCH_TTL;
+                // 3.8.0：這個節點的路線正在確認變慢：再縮短。平常只多讀這一個布林
+                if self.any_alert.load(std::sync::atomic::Ordering::Relaxed) {
+                    let ip = msg.answers.iter().filter_map(ip_of).next();
+                    cap = ip.and_then(|ip| st.lw.ttl_cap(ip, now_ms() / 1000)).unwrap_or(cap);
+                }
                 res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
             }
             if let Some(r) = res.rewritten {
