@@ -195,6 +195,8 @@ pub struct State {
     pub nodes: crate::nodes::Nodes,
     /// 正在用的節點還連得上嗎（3.7.0，`watch.rs`）
     pub watch: crate::watch::Watch,
+    /// 線路與服務觀測（3.8.0，`linewatch.rs`）
+    pub lw: crate::linewatch::LineWatch,
     pub stats: Stats,
     pub cross_explored: u32,
     pub cross_ok: u32,
@@ -379,6 +381,8 @@ pub struct Cdn {
     pub(crate) tw_flags: crate::twfirst::Flags,
     /// 有沒有停著的節點（`Pools::down` 不是空的；3.7.1）：查詢路徑平常只讀這一個，不必為了它拿狀態鎖
     pub(crate) any_down: std::sync::atomic::AtomicBool,
+    /// 有沒有路線正在縮短有效時間（3.8.0，`linewatch.rs`）：查詢路徑平常只多讀這一個
+    pub(crate) any_alert: std::sync::atomic::AtomicBool,
     /// 網域資料庫已經交給下一輪（3.6.0 F2，[`Cdn::hand_over_db`]）：這一輪不再寫網域資料庫的快照。
     /// 只在狀態鎖裡設定與讀取（寫快照、寫分片的時候）；查詢路徑不看
     db_handed: std::sync::atomic::AtomicBool,
@@ -622,6 +626,7 @@ impl Cdn {
             aaaa_slow: AtomicU32::new(0),
             tw_flags: Default::default(),
             any_down: Default::default(),
+            any_alert: Default::default(),
             bg_started: Default::default(),
             bg_done: Default::default(),
             ecs_sem: Arc::new(Semaphore::new(c.ecs.concurrency.max(1))),
@@ -633,6 +638,7 @@ impl Cdn {
                 v6,
                 nodes,
                 watch: crate::watch::Watch::new(c.watch && c.enabled, c.lite),
+                lw: crate::linewatch::LineWatch::new(&c.linewatch, c.trial_ttl),
                 stats: Stats::default(),
                 cross_explored: 0,
                 cross_ok: 0,
