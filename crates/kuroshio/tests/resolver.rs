@@ -1628,6 +1628,13 @@ async fn servfail_counts_only_when_others_answer() {
     let c = cfg(&[ok, a], json!({ "resolver": { "parallel": 0, "collectWindowMs": 300 } }));
     let r = kuroshio::app::build_resolver(&c).unwrap();
     r.handle(&q(9, "mixed.example.com", 1), &CTX).await.unwrap();
+    // 正常的答案一到就先回給裝置，SERVFAIL 那台等這一輪結束才記：最多等 3 秒
+    for _ in 0..300 {
+        if fail_of(&r, &ida) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(fail_of(&r, &ida), 1);
     assert_eq!(fail_of(&r, &format!("udp://{ok}")), 0);
 }
