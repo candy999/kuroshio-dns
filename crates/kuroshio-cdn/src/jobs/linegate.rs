@@ -131,6 +131,31 @@ pub struct LineGate {
     st: Mutex<St>,
 }
 
+#[cfg(not(test))]
+static ACTIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// 測試是好幾個一起跑的：各算各的
+#[cfg(test)]
+thread_local!(static ACTIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
+/// 有沒有背景量測（節點池、網段分類）正在跑（3.8.0）：那段時間的延遲與速度不能拿來判斷節點好壞
+pub fn active() -> bool {
+    #[cfg(not(test))]
+    return ACTIVE.load(std::sync::atomic::Ordering::Relaxed) != 0;
+    #[cfg(test)]
+    ACTIVE.with(|a| a.get() != 0)
+}
+
+fn note_active(start: bool) {
+    #[cfg(not(test))]
+    if start {
+        ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    ACTIVE.with(|a| a.set(if start { a.get() + 1 } else { a.get().saturating_sub(1) }));
+}
+
 /// 量延遲的背景工作：放掉就停
 pub struct Watching {
     job: &'static str,
@@ -140,6 +165,7 @@ pub struct Watching {
 
 impl Drop for Watching {
     fn drop(&mut self) {
+        note_active(false);
         if let Some(t) = &self.task {
             t.abort();
         }
@@ -197,6 +223,7 @@ impl LineGate {
         }
         let me = self.clone();
         let task = (!ts.is_empty()).then(|| tokio::spawn(async move { me.sample_loop(ts).await }));
+        note_active(true);
         Watching {
             job,
             task,

@@ -677,7 +677,7 @@ pub struct Line {
     wan_epoch: u32,
     stale: bool,
     elig: [Elig; 2],
-    health: Vec<PopHealth>,
+    pub(crate) health: Vec<PopHealth>,
     holds: Vec<Hold>,
     /// 24 小時內的暫緩：（CDN，家族，時間）
     switches: Vec<(&'static str, u8, u64)>,
@@ -964,6 +964,8 @@ impl Cdn {
             st.line.wan_changed();
             st.nodes.wan_changed();
             st.watch.clear();
+            st.lw.wan_changed();
+            self.any_alert.store(false, std::sync::atomic::Ordering::Relaxed);
             self.sync_down(st);
             // 舊線路上連不上、機房變了的節點：換了線路可能就好了，排進確認（3.7.2；以前照原本的時間繼續停，最久 8 小時）
             st.watch.recheck(st.pools.recheckable(now_ms()));

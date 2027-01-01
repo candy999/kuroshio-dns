@@ -73,6 +73,24 @@ struct Item {
     oks: u8,
     /// 上次連它（秒）
     seen: u64,
+    /// 為什麼停著（3.8.0，`linewatch.rs`）：0 = 連不上；1 = 變慢；2 = 下載慢到不能用。
+    /// 後兩種連得上，恢復時另外要「不慢了」
+    why: u8,
+}
+
+impl Item {
+    /// 停用：至少 [`HOLD_SECS`] 秒，一天內反覆的加倍
+    fn stop(&mut self, why: u8, now: u64) {
+        self.times = if now.saturating_sub(self.last_down) > FORGET_SECS {
+            1
+        } else {
+            self.times.saturating_add(1)
+        };
+        self.last_down = now;
+        self.down = now + (HOLD_SECS << (self.times - 1).min(8)).min(HOLD_MAX_SECS);
+        self.oks = 0;
+        self.why = why;
+    }
 }
 
 /// 節點全部壞了、又沒找到別的網站：原本成功的結果，等節點恢復放回去
@@ -152,6 +170,7 @@ impl Watch {
                     last_down: 0,
                     oks: 0,
                     seen: 0,
+                    why: 0,
                 },
             );
         }
@@ -187,7 +206,17 @@ impl Watch {
         for (ip, x) in &mut self.items {
             let go = match x.down {
                 0 => true,
-                d if now + PRE_SECS < d => false,
+                // 因為變慢停著的要先連續 5 分鐘不慢才能恢復：早一點開始看
+                d if now
+                    + if x.why == 0 {
+                        PRE_SECS
+                    } else {
+                        crate::linewatch::alert::CLEAR_SECS
+                    }
+                    < d =>
+                {
+                    false
+                }
                 d if now > d + IDLE_SECS && x.oks == 0 => {
                     let long = now.saturating_sub(x.last_down) > LONG_SECS;
                     now.saturating_sub(x.seen) >= if long { SLOWER_SECS } else { SLOW_SECS }
@@ -246,19 +275,18 @@ impl Watch {
     }
 
     /// 一個節點這一輪的結果
+    #[cfg(test)]
     fn result(&mut self, ip: IpAddr, ok: bool, now: u64) -> Change {
+        self.result_with(ip, ok, true, now)
+    }
+
+    /// 同上；`clear`：因為變慢停著的，現在不慢了嗎（`LineWatch::clear`；連不上才停的不看）
+    fn result_with(&mut self, ip: IpAddr, ok: bool, clear: bool, now: u64) -> Change {
         let Some(x) = self.items.get_mut(&ip) else { return Change::None };
         match (x.down != 0, ok) {
             (false, true) => Change::None,
             (false, false) => {
-                x.times = if now.saturating_sub(x.last_down) > FORGET_SECS {
-                    1
-                } else {
-                    x.times.saturating_add(1)
-                };
-                x.last_down = now;
-                x.down = now + (HOLD_SECS << (x.times - 1).min(8)).min(HOLD_MAX_SECS);
-                x.oks = 0;
+                x.stop(0, now);
                 self.switched = self.switched.saturating_add(1);
                 Change::Down
             }
@@ -268,13 +296,67 @@ impl Watch {
             }
             (true, true) => {
                 x.oks = x.oks.saturating_add(1);
-                if x.oks < 2 || now < x.down {
+                if x.oks < 2 || now < x.down || (x.why != 0 && !clear) {
                     return Change::None;
                 }
                 x.down = 0;
+                x.why = 0;
                 Change::Up
             }
         }
+    }
+
+    /// 連得上但變慢（`why` 1）、下載慢到不能用（2）：跟連不上一樣停著，停多久、加倍、恢復都照同一套（3.8.0）。
+    /// 沒有在看的（同網段、還沒給過裝置的節點）也收，不然馬上又會選到同一條路線
+    pub(crate) fn hold_slow(&mut self, ip: IpAddr, why: u8, now: u64) -> Change {
+        if !self.on {
+            return Change::None;
+        }
+        let new = !self.items.contains_key(&ip);
+        let x = self.items.entry(ip).or_insert(Item {
+            used: now,
+            site: None,
+            deep: now,
+            down: 0,
+            times: 0,
+            last_down: 0,
+            oks: 0,
+            seen: 0,
+            why: 0,
+        });
+        if x.down != 0 {
+            return Change::None;
+        }
+        x.stop(why, now);
+        self.switched = self.switched.saturating_add(u32::from(!new));
+        Change::Down
+    }
+
+    /// 因為變慢停著的不必再等（當成新的平常）：接下來連得上就恢復
+    pub(crate) fn release_slow(&mut self, net: u128, now: u64) {
+        for (_, x) in self
+            .items
+            .iter_mut()
+            .filter(|(ip, x)| x.why != 0 && crate::pools::net_key(**ip) == Some(net))
+        {
+            x.down = x.down.min(now).max(1);
+        }
+    }
+
+    /// 正在用、沒有停著的：節點、最近一次給裝置的時間、用它的網站（3.8.0，`linewatch.rs`）
+    pub(crate) fn in_use(&self) -> impl Iterator<Item = (IpAddr, u64, Option<&Arc<str>>)> {
+        self.items
+            .iter()
+            .filter(|(_, x)| x.down == 0)
+            .map(|(ip, x)| (*ip, x.used, x.site.as_ref()))
+    }
+
+    /// 因為變慢停著的節點，與可以恢復的時間（秒）
+    pub(crate) fn slow_held(&self) -> impl Iterator<Item = (IpAddr, u64)> + '_ {
+        self.items
+            .iter()
+            .filter(|(_, x)| x.down != 0 && x.why != 0)
+            .map(|(ip, x)| (*ip, x.down))
     }
 
     /// 這一輪做 HTTPS 檢查的（最久沒檢查的一個）
@@ -313,7 +395,7 @@ impl Watch {
 }
 
 /// HTTPS 檢查的選項：只看憑證與狀態碼
-fn deep_opts() -> HttpsOpts {
+pub(crate) fn deep_opts() -> HttpsOpts {
     HttpsOpts {
         timeout: Duration::from_millis(4000),
         ..Default::default()
@@ -363,33 +445,60 @@ impl Cdn {
 
     /// 看一輪（主程式每 [`TICK`] 秒呼叫一次）
     pub async fn watch_tick(self: &Arc<Self>) {
-        self.watch_tick_at(now_ms() / 1000).await;
+        let now = now_ms() / 1000;
+        if cfg!(test) || !self.cfg.linewatch.enabled {
+            return self.watch_tick_at(now).await;
+        }
+        // 3.8.0：完整檢查慢的時候要十幾秒，不能拖到下一輪；上一輪的還沒做完就不再開
+        self.watch_core(now).await;
+        if let Some(one) = self.lw_flight() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.lw_work(now).await;
+                drop(one);
+            });
+        }
     }
 
+    /// 同上，時間由外面給（測試用；這裡等完整檢查做完才回來）
     pub(crate) async fn watch_tick_at(self: &Arc<Self>, now: u64) {
+        let any = self.watch_core(now).await;
+        if self.cfg.linewatch.enabled {
+            self.lw_work(now).await;
+        } else if any {
+            self.watch_deep(now).await;
+        }
+    }
+
+    /// 連一次正在用的節點、套用結果。回傳有沒有節點要看
+    async fn watch_core(self: &Arc<Self>, now: u64) -> bool {
         let list = self.with_state(|st| {
             let l = st.watch.due(now);
             self.sync_down(st);
             l
         });
         if list.is_empty() {
-            return self.watch_confirm(now_ms()).await;
+            self.lw_step(now, false);
+            self.watch_confirm(now_ms()).await;
+            return false;
         }
         let since = std::time::Instant::now();
         let net = self.net.clone();
         let out = crate::health::map_paced(list, 8, crate::health::HEALTH_NODES_PER_SEC, move |ip: IpAddr| {
             let net = net.clone();
             async move {
-                let mut ok = net.tcp_ping(ip, Duration::from_millis(1500), 1).await.ok;
-                if !ok {
+                let mut l = net.tcp_ping(ip, Duration::from_millis(1500), 1).await;
+                let retried = !l.ok;
+                if retried {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    ok = net.tcp_ping(ip, Duration::from_millis(2000), 2).await.ok;
+                    l = net.tcp_ping(ip, Duration::from_millis(2000), 2).await;
                 }
-                (ip, ok)
+                (ip, l.ok, if l.ok { l.ms } else { f64::INFINITY }, retried)
             }
         })
         .await;
-        let mut out: Vec<(IpAddr, bool)> = out.into_iter().flatten().collect();
+        let mut out: Vec<(IpAddr, bool, f64, bool)> = out.into_iter().flatten().collect();
+        let mut line_down = false;
         for v6 in [false, true] {
             // 全部連不上才確認線路；已經停著的節點再連不上也不會變，只有它們的話不用問
             let fam = || out.iter().filter(|x| x.0.is_ipv6() == v6);
@@ -399,12 +508,15 @@ impl Cdn {
             };
             if ask && !self.line_ok(v6, since).await {
                 out.retain(|x| x.0.is_ipv6() != v6); // 線路斷了：不是節點的問題
+                line_down |= !v6;
             }
         }
         let changes: Vec<(IpAddr, Change, Option<Paused>)> = self.with_state(|st| {
             let mut c: Vec<(IpAddr, Change, Option<Paused>)> = Vec::with_capacity(out.len());
-            for (ip, ok) in &out {
-                let ch = st.watch.result(*ip, *ok, now);
+            self.lw_samples(st, &out, now);
+            for (ip, ok, ..) in &out {
+                let clear = st.lw.clear(*ip, now);
+                let ch = st.watch.result_with(*ip, *ok, clear, now);
                 let paused = if ch == Change::Up { st.pools.paused(*ip, now_ms()) } else { None };
                 if paused.as_ref().is_some_and(|p| p.can_check) {
                     st.watch.queue_confirm(*ip);
@@ -430,8 +542,9 @@ impl Cdn {
                 Change::None => {}
             }
         }
+        self.lw_step(now, line_down);
         self.watch_confirm(now_ms()).await;
-        self.watch_deep(now).await;
+        true
     }
 
     /// 節點連得上了、節點池還在暫停：確認能不能提早恢復
@@ -472,7 +585,7 @@ impl Cdn {
     }
 
     /// 挑一個網站做 HTTPS 檢查：節點連得上，但這個網站在上面壞了
-    async fn watch_deep(self: &Arc<Self>, now: u64) {
+    pub(crate) async fn watch_deep(self: &Arc<Self>, now: u64) {
         // 忙的時候不做
         if self.locally_strained() {
             return;
@@ -481,9 +594,15 @@ impl Cdn {
         let Some((ip, site)) = self.with_state(|st| st.watch.deep(now, gap)) else {
             return;
         };
+        // 追蹤中的網站（3.8.0）：這個時段的完整檢查就是同一件事，不另外做一次
+        if self.lw_checks(&site, ip) {
+            return self.lw_check(&site, now, true).await;
+        }
         // 節點自己的拒絕頁也算壞了（3.7.1）：以前只看 5xx，網站在這個節點上整個打不開也抓不到
         let good = |r: &kuroshio_net::probe::ProbeResult| r.ok && r.status < 500 && !crate::verifier::edge_refused(r);
-        if good(&self.net.https_probe(ip, &site, "/", deep_opts()).await) {
+        let r = self.net.https_probe(ip, &site, "/", deep_opts()).await;
+        // 連不上、逾時，而且這條路線正在變慢：是路線的問題，由 `linewatch` 的狀態機處理
+        if good(&r) || (!r.ok && !r.tls_error && self.lw_handles(ip)) {
             return;
         }
         // 原本的節點也不正常：是網站自己的問題，換了也沒有用

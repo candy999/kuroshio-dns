@@ -101,7 +101,7 @@ pub struct LineWatchCfg {
 
 impl LineWatchCfg {
     /// 沒有 `linewatch` 這一段時照預設值（開）
-    fn from_value(cfg: &Value, watch: bool, cdn_lite: bool) -> LineWatchCfg {
+    pub(crate) fn from_value(cfg: &Value, watch: bool, cdn_lite: bool) -> LineWatchCfg {
         let l = cfg.get("linewatch").unwrap_or(&Value::Null);
         let lite = lite_value(l.get("lite")).unwrap_or(cdn_lite);
         LineWatchCfg {
