@@ -1354,6 +1354,63 @@ impl Stats {
         )
     }
 
+    /// 常用服務今天被查了幾次（線路與服務觀測，3.8.0）：`hosts` 是 (網域, 第幾個服務)，完全相符或子網域都算。
+    /// 整個主網域都是這個服務的看網站排行（不會被熱門網域的上限擠掉），其他看熱門網域。回傳每個服務的次數，
+    /// 換日會從 0 重來。只在背景定時呼叫，查詢路徑不為它多做事
+    pub fn service_hits(&self, hosts: &HashMap<String, usize>, n: usize) -> Vec<u64> {
+        let mut out = vec![0u64; n];
+        self.with(|i| {
+            for (h, k) in hosts {
+                if site_slice(h) == Some(h.as_str()) {
+                    if let (Some(e), Some(c)) = (i.sites.get(h.as_str()), out.get_mut(*k)) {
+                        *c += e.n;
+                    }
+                }
+            }
+            for (name, cnt) in &i.top_domains {
+                let mut rest = Some(&**name);
+                while let Some(r) = rest {
+                    if let Some(k) = hosts.get(r) {
+                        if let (true, Some(c)) = (site_slice(r) != Some(r), out.get_mut(*k)) {
+                            *c += cnt;
+                        }
+                        break;
+                    }
+                    rest = r.split_once('.').map(|x| x.1);
+                }
+            }
+        });
+        out
+    }
+
+    /// 每個服務的主網域，今天或昨天有沒有至少 `min_clients` 位不同使用者（跟網站排行同一個門檻）；參數同
+    /// [`Stats::service_hits`]。昨天的排行可能有兩萬筆：只複製指標，在鎖外面走一遍
+    pub fn services_reached(&self, hosts: &HashMap<String, usize>, n: usize, min_clients: u64) -> Vec<bool> {
+        let min = min_clients.max(1);
+        let mut out = vec![false; n];
+        let mut by_site: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (h, k) in hosts {
+            if let Some(site) = site_slice(h).filter(|_| *k < n) {
+                by_site.entry(site).or_default().push(*k);
+            }
+        }
+        let yesterday = self.with(|i| {
+            for (site, ks) in &by_site {
+                let c = i.sites.get(*site).map_or(0, |e| (e.c.len() as u32).max(e.base));
+                if u64::from(c) >= min {
+                    ks.iter().for_each(|k| out[*k] = true);
+                }
+            }
+            i.history.back().cloned()
+        });
+        for (site, _, _) in yesterday.iter().flat_map(|d| &d.sites).filter(|x| u64::from(x.2) >= min) {
+            if let Some(ks) = by_site.get(site.as_str()) {
+                ks.iter().for_each(|k| out[*k] = true);
+            }
+        }
+        out
+    }
+
     /// 快照（每日計數與網站排行，不含任何 IP 或雜湊）。交給外層的快照寫入器，本模組不寫檔
     pub fn snapshot(&self) -> Vec<u8> {
         let days = self.with(|i| i.days());
@@ -1725,6 +1782,37 @@ mod tests {
         one.insert("a.example".into(), Anon::default());
         evict_half(&mut one);
         assert_eq!(one.len(), 1, "只有 1 筆時不刪");
+    }
+
+    /// 3.8.0：常用服務有沒有人用、達不達匿名門檻，從既有的統計算
+    #[test]
+    fn service_hits_and_anonymity() {
+        let s = Stats::default();
+        let ip = |n: u8| IpAddr::from([192, 168, 1, n]);
+        s.with(|i| {
+            for (name, site, c) in [
+                ("www.example.com", "example.com", 2),
+                ("a.cdn.example.net", "example.net", 2),
+                ("mail.example.org", "example.org", 2),
+                ("mail.example.org", "example.org", 3),
+            ] {
+                *i.top_domains.entry(name.into()).or_default() += 1;
+                i.anon(false, site, ip(c));
+            }
+        });
+        // 0：整個主網域；1：只有其中一個名稱；2：沒有人用的名稱（主網域有人用也不算）
+        let hosts = HashMap::from([
+            ("example.com".to_string(), 0),
+            ("example.net".to_string(), 0),
+            ("mail.example.org".to_string(), 1),
+            ("docs.example.org".to_string(), 2),
+        ]);
+        assert_eq!(s.service_hits(&hosts, 3), [2, 2, 0], "同一筆不重複算");
+        assert_eq!(s.services_reached(&hosts, 3, 2), [false, true, true], "跟網站排行一樣看主網域");
+        assert_eq!(s.services_reached(&hosts, 3, 1), [true, true, true]);
+        assert_eq!(s.services_reached(&hosts, 3, 3), [false; 3]);
+        let none = HashMap::from([("www.example.edu".to_string(), 0)]);
+        assert_eq!(s.services_reached(&none, 1, 0), [false], "沒有人用的一律不算");
     }
 
     #[test]

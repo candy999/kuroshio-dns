@@ -77,6 +77,8 @@ pub const READ_ONLY: &[&str] = &[
     "/api/trace",
     "/api/filter/check",
     "/api/routing",
+    // 線路與服務觀測（3.8.0）：詳細頁給的是公開的那一份
+    "/api/linewatch",
 ];
 
 /// 對外開放時詳細頁不開放的唯讀 API（3.5.3）：會列出這台查過哪些網域（CDN 網域資料庫）。管理 API 照舊
@@ -319,6 +321,7 @@ pub fn detail_path(configured: &str, doh_path: &str) -> String {
         "/dns-query",
         "/robots.txt",
         "/index.html",
+        "/line",
         "/favicon.ico",
         "/favicon.svg",
     ];

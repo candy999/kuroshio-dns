@@ -701,8 +701,10 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     // ---------------- 線路與服務觀測（3.8.0，規格 13） ----------------
     // `config linewatch 'linewatch'`：enabled、lite、alert、speed、speed_daily_mb、public，外部來源是 ext_ 開頭的三個
     if let Some(Value::Object(l)) = sec("linewatch") {
-        let (ext_src, plain): (Map<String, Value>, Map<String, Value>) =
-            l.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(k, _)| k.starts_with("ext_"));
+        let (ext_src, plain): (Map<String, Value>, Map<String, Value>) = l
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .partition(|(k, _)| k.starts_with("ext_"));
         let dl = d.get("linewatch");
         let mut lw = Map::new();
         apply(&mut lw, dl, Some(&Value::Object(plain)), &[], "linewatch.", w);
