@@ -139,6 +139,7 @@ docker compose up -d
 | 好友互助 | 跟朋友的路由器交換台灣節點 | [好友互助](docs/guide/community.md) |
 | 備份與換機 | 學習資料帶到新機器、分享給朋友 | [備份、換機與分享](docs/guide/backup.md) |
 | 網域與憑證 | Let's Encrypt、自備憑證、DDNS（Cloudflare、DuckDNS、Dynu、deSEC） | [網域、憑證與 DDNS](docs/guide/domain-acme-ddns.md) |
+| 線路與服務觀測 | 同一條線路上「原本」和「黑潮」的可用率比較、CDN 與常用服務的燈號、線路不穩時提早因應 | [線路與服務觀測](docs/guide/linewatch.md) |
 | 儀表板與公開頁 | 看拉回台灣多少；給親友的設定說明頁 | [公開頁與儀表板](docs/guide/dashboard.md) |
 | 低階機器也穩 | 記憶體與 Flash 動態調整，DNS 不能斷 | [記憶體、Flash 與可靠性](docs/guide/memory-and-reliability.md) |
 | 隱私 | 沒有帳號、沒有官方伺服器、沒有遙測 | [隱私與安全](docs/guide/privacy.md) |

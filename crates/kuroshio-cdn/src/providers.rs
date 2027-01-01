@@ -138,7 +138,7 @@ pub static PROVIDERS: &[Provider] = &[
         alias: true,
         // 節點池裡沒有台灣節點時才用（3.7.0）
         ecs_trial: true,
-        // 3.7.4：以前用 `cdn.gcore.com`，現在節點收到這個名稱就直接斷線、沒有任何標頭，每次掃描都判成「沒有回應」。
+        // 3.8.0：以前用 `cdn.gcore.com`，現在節點收到這個名稱就直接斷線、沒有任何標頭，每次掃描都判成「沒有回應」。
         // `gcore.com` 從各網段的節點都有回（301，帶 `x-id-fe`）。台灣的線路目前多半連到 `cc1`（東京），不是台灣
         probe: Some(("gcore.com", "/")),
         speed_url: Some("https://cc1-speedtest.tools.gcore.com/speedtest-backend/garbage.php?cors=true&ckSize=100"),

@@ -119,7 +119,7 @@ impl St {
     }
 }
 
-/// 各工作最近一次的結果（`/api/status` 的 `cdn.line`，3.7.4）：日誌等級調高的機器看不到那行 INFO。行程層級，重新載入不歸零
+/// 各工作最近一次的結果（`/api/status` 的 `cdn.line`，3.8.0）：日誌等級調高的機器看不到那行 INFO。行程層級，重新載入不歸零
 static LAST: Mutex<BTreeMap<&'static str, Value>> = Mutex::new(BTreeMap::new());
 
 pub fn status() -> Value {

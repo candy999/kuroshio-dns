@@ -745,7 +745,7 @@ DoH 的 `503` 回應是 `Content-Type: text/plain`、內容 `busy`、帶 `Retry-
 
 ## 觀測與線路感知（3.5.0 起）
 
-都放在既有的路徑裡（`/api/status`、`/api/dashboard`、`/api/chain`、`/api/community/status`），**沒有新的路徑**：OpenWrt 的 rpcd 白名單、padavan 韌體都不用改。新欄位舊韌體不認得就不顯示；`warnings` 的格式與內容不變。全部是拉取式（被讀時才算），不新增背景工作、不發探測、不寫新檔。
+都放在既有的路徑裡（`/api/status`、`/api/dashboard`、`/api/chain`、`/api/community/status`），**沒有新的路徑**（3.8.0 起多 `/api/linewatch`，見[線路與服務觀測](#線路與服務觀測380-起)）：OpenWrt 的 rpcd 白名單、padavan 韌體都不用改。新欄位舊韌體不認得就不顯示；`warnings` 的格式與內容不變。全部是拉取式（被讀時才算），不新增背景工作、不發探測、不寫新檔。
 
 ### `/api/status` 的查詢參數
 
@@ -1276,3 +1276,51 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 - **通訊類網域**（3.5.0）：推播服務的網域（內建 Apple 推播、Firebase 雲端訊息；`resolver.keepNames` 自己加，最多 64 個後綴）不被訂閱清單誤擋（`filter.protectComm`，預設開；自訂規則照樣優先，`/api/filter/check` 的 `rule` 是 `builtin-comm`）、快到期就預取（同時最多 16 個）、記憶體控制縮快取時優先留下、不換到別家 CDN。`/api/status` 的 `comm` 有內建與自己加的數量、預取中的數量；`filter.commSpared` 是清單本來要擋、照樣放行的次數（每天第一次會記一行 INFO，寫明是哪份清單，方便回報給清單維護者）。
   - 3.5.0 F11：內建表多五類——時間同步（`ntp`）、連線偵測（`netcheck`）、憑證撤銷（`revocation`）、系統與安全更新（`update`）、地震速報（`quake`）。五類都不被訂閱清單擋（`/api/filter/check` 的 `rule` 是 `builtin-<類別>`，推播照舊 `builtin-comm`）；`ntp`、`netcheck`、`revocation`、`quake` 也不改寫 CDN 答案（不排驗證、不做 ECS 與跨 CDN，`cdn.stats.essentialKept` 加 1，`/api/cdn/explain` 的決定代碼是 `essential`）；`update` 照常換台灣節點。快到期就預取的只有推播、地震速報、自己加的；記憶體吃緊時先留的是推播、`ntp`、`netcheck`、`quake`、自己加的。`/api/status` 的 `comm` 多 `kinds`（每一類內建表的筆數，例如 `{ "apns": 1, "fcm": 3, "ntp": 17, … }`），`essential`（新加的五類有沒有在比對，就是 `filter.protectComm`），`filter` 多 `commSparedByKind`（每一類放行的次數，沒有放行過的類別不列；`commSpared` 照舊是合計）。每一類每天第一次放行寫一行 INFO：「過濾：清單「X」擋到時間同步網域 `<name>`，照樣放行（filter.protectComm；可以回報給清單維護者）」（類別：推播、自己加的通訊類、時間同步、連線偵測、憑證撤銷、系統與安全更新、地震速報）。`filter.protectComm` 關掉＝新的五類一律不比對、推播回到 B6 原本的規則。`resolver.keepNames`（自己加的）只有不擋＋快取優先，不影響 CDN 改寫。內建表是編譯進執行檔的資料（`crates/kuroshio-net/src/comm.rs`）。
 
+
+## 線路與服務觀測（3.8.0 起）
+
+說明與演算法見[規格 13](spec/13-v3.8.0.md)、[使用者指南](guide/linewatch.md)。
+
+### 設定與 UCI
+
+| 設定鍵 | UCI（`config linewatch 'linewatch'`） | 預設 |
+|---|---|---|
+| `linewatch.enabled` | `enabled` | `1` |
+| `linewatch.alert` | `alert` | `1` |
+| `linewatch.speed` | `speed`：`observe`／`switch`／`off` | `observe` |
+| `linewatch.speedDailyMB` | `speed_daily_mb`：`auto` 或數字 | `auto` |
+| `linewatch.lite` | `lite`：`auto`／`1`／`0` | `auto` |
+| `linewatch.public` | `public` | `1` |
+| `linewatch.external.status` | `ext_status` | `1` |
+| `linewatch.external.atlas` | `ext_atlas` | `1` |
+| `linewatch.external.skip` | `list ext_skip` | 空的 |
+
+- 沒有這一段＝照預設（開）。韌體的介面至少放一個總開關（`enabled`）；空間夠再放 `speed` 與 `speed_daily_mb`。
+- 需要 CDN 置換與 `cdn.watch` 都開著；關掉其中一個，這個功能也不做。
+- 套件多一個資料夾 `data/linewatch/`（`sources.json`）。沒有放也能用，會用編進執行檔的同一份。
+
+### `/api/linewatch?range=24h|7d|30d`
+
+後台用，rpcd 白名單要加這一個路徑。沒開時回 `{"enabled": false}`（HTTP 200）。畫面用共用儀表板的 `KuroshioDashboard.lineMount()` 就好（見「[網頁共用檔](#網頁共用檔自己的管理頁面要嵌入時)」），不用自己解析。公開的那一份在 DoH 埠的 `/api/public/line`。
+
+### `/api/status` 的 `linewatch`
+
+```json
+"linewatch": {
+  "enabled": true, "lite": false, "alert": true, "level": "calm",
+  "routes": 9, "suspect": 0, "degraded": 0, "held": 0, "slowSpeed": 0, "flapping": 0,
+  "tracked": 6, "switchesToday": 1, "ttlShortened": false,
+  "speed": "observe", "speedBytesToday": 9437184,
+  "ext": { "enabled": true, "ok": 40, "failing": 0 }
+}
+```
+
+- `level`：`calm` 平穩、`watch` 有路線正在確認或剛換走、`busy` 線路整體變慢；文字說明在 `/api/linewatch` 的 `levelText`。
+- `suspect`／`degraded`／`held`：正在確認、變慢但沒有更好的可換、已經換走的路線數。`ttlShortened`：現在有沒有縮短答案的有效時間。
+- 沒開時只有 `{"enabled": false}`。
+
+`findings` 多三個：`linewatch-switched`（info）、`linewatch-flapping`（warn）、`linewatch-source-failing`（info）。
+
+### 檔案
+
+`state/cdn/linewatch.json`、`state/cdn/linewatch-ext.json`：可重建，一天寫 4 次，加上停止與手動儲存時。

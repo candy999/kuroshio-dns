@@ -262,7 +262,7 @@ USB 隨身碟也算 Flash，但通常容量大、可以更換，判定為 `disk`
 |---|---|---|---|
 | 日誌 | Windows 的 `kuroshio.log`、`.log.old`、殘留的暫存檔 | — | 最先刪 |
 | 可省略 | 過濾清單的本機副本 `filter-lists/`（含索引） | 寫完還在線以上、記憶體也還能長大時才留（換掉同一份清單的舊副本只算淨增加的量，3.6.4） | 其次 |
-| 可重建 | `cdn/harvest.json`、`cdn/ip-zone.json`、`stats.json`、`hot-names.json`、`import-last.json`、`benchmark/`、`cdn/ranges/`、`cdn/scan/` | 寫完還在線以上才寫（同上，換掉舊檔只算淨增加的量） | 再其次（舊的先、一樣舊大的先），之後重新學習 / 下載 |
+| 可重建 | `cdn/linewatch.json`、`cdn/linewatch-ext.json`、`cdn/harvest.json`、`cdn/ip-zone.json`、`stats.json`、`hot-names.json`、`import-last.json`、`benchmark/`、`cdn/ranges/`、`cdn/scan/` | 寫完還在線以上才寫（同上，換掉舊檔只算淨增加的量） | 再其次（舊的先、一樣舊大的先），之後重新學習 / 下載 |
 | 核心 | CDN 網域分片與清單、節點池、永久 IPv6 節點、社群身分 / 金鑰 / 好友、設定、自訂規則、黑名單、憑證、其他不認識的檔 | 只要放得下（暫存檔＋64 KB）就寫，可以用掉保留空間 | **絕不自動刪除**（小 Flash 上 CDN 網域資料另有磁碟預算，只淘汰最久沒用的網域，第 5.7 節） |
 
 - 空間掉到線以下：依序刪到回到線上，每刪一個記一筆 info；還是不夠就只寫核心資料（其他留在記憶體，下次再試），`lowSpace` = true。
@@ -698,7 +698,7 @@ c = CPU 核心數（`available_parallelism`）：
 - 節點池每秒最多 200 條新連線（以前階段 A 約 400 條）；掃描照 `scan.maxPerSec`。
 - 沒回應的網段每 2 分鐘最多約 2,000 個探測，所以整個掃描比以前久；都在背景，不影響 DNS。
 - 沒有節點可以當標準時（節點池是空的）不看延遲，其他三項照常。
-- 放慢過的話，工作結束時寫一行 INFO（幾次、最低到幾 %）。沒有記 INFO 的機器看 `/api/status` 的 `cdn.line`（3.7.4）：
+- 放慢過的話，工作結束時寫一行 INFO（幾次、最低到幾 %）。沒有記 INFO 的機器看 `/api/status` 的 `cdn.line`（3.8.0）：
   `{ "cdn-scan": { "at": 結束時間（毫秒）, "watched": 有沒有節點可以量延遲, "slowed": 放慢幾次, "lowestPct": 最低到幾 % }, "cdn-pool": {…} }`，
   各工作最近一次的結果；重新啟動後還沒跑過的沒有。
 

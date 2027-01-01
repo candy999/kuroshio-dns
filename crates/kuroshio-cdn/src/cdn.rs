@@ -2171,7 +2171,7 @@ impl Cdn {
         self.budget_json(&mut v);
         v["pace"] = self.pace_json();
         v["bg"] = self.bg_json();
-        // 3.7.4：網段掃描、節點池最近一次有沒有因為線路變慢而放慢
+        // 3.8.0：網段掃描、節點池最近一次有沒有因為線路變慢而放慢
         v["line"] = crate::jobs::linegate::status();
         // 3.5.2：積極台灣節點（開了沒、各家 IPv4 台灣節點塞不塞；背景算好的）
         v["twFirst"] = self.tw_first_json();
