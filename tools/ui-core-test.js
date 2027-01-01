@@ -16,14 +16,14 @@ const core = require(path.join(ROOT, 'data', 'shared', 'ui-core.js'));
 const win = {};
 vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'data', 'shared', 'ui-core.js'), 'utf-8'), { window: win });
 const dash = {};
-vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'data', 'dashboard', 'dashboard.js'), 'utf-8'), { window: dash, Intl });
+vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'data', 'dashboard', 'dashboard.js'), 'utf-8'), { window: dash, Intl, URL });
 
 let pass = 0, fail = 0;
 const norm = v => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 const check = (ok, msg) => { if (ok) pass++; else { fail++; console.log(`  ✘ ${msg}`); } };
 const TR = { bracket: s => '[' + s + ']' };
 // 參數 "bracket" 換成翻譯函式的函式
-const TAKES_TR = ['restoreSummary', 'controlSummary', 'benchScope', 'regionLabel', 'upstreamExtra', 'clientsView', 'paceView', 'cdnStoreText', 'agoText', 'freshnessView', 'findingsView', 'reachView', 'pathsView', 'ispGroupText', 'dnsProvider', 'dnsProviders', 'dnsNameHints', 'ddnsView', 'desecForm', 'desecPausedNote', 'desecSignupView'];
+const TAKES_TR = ['restoreSummary', 'controlSummary', 'benchScope', 'regionLabel', 'upstreamExtra', 'clientsView', 'paceView', 'cdnStoreText', 'agoText', 'freshnessView', 'findingsView', 'reachView', 'pathsView', 'ispGroupText', 'dnsProvider', 'dnsProviders', 'dnsNameHints', 'ddnsView', 'desecForm', 'desecPausedNote', 'desecSignupView', 'verdictText'];
 
 check(win.KuroshioUiCore && typeof win.KuroshioUiCore.restorePlan === 'function', '以一般 <script> 載入時有全域的 KuroshioUiCore');
 const fns = Object.keys(core);
@@ -56,6 +56,12 @@ for (const fn of Object.keys(vectors)) {
     const want = typeof c.args[0] === 'number' ? c.expect : '—';
     const d = dash.KuroshioDashboard.pct.apply(null, c.args);
     check(d === want, `pct #${i + 1}${c.name ? '（' + c.name + '）' : ''}：dashboard.js 的 pct 結果不同（${JSON.stringify(d)}，預期 ${JSON.stringify(want)}）`);
+});
+// 3.8.0：線路與服務觀測的判定文字、百分點兩份一致（公開頁只載入 dashboard.js，LuCI 用 ui-core.js）
+for (const fn of ['fmtPp', 'verdictText']) (vectors[fn] || []).forEach((c, i) => {
+    if (c.args[1] === 'bracket') return;
+    const d = norm(dash.KuroshioDashboard[fn].apply(null, c.args));
+    check(JSON.stringify(d) === JSON.stringify(c.expect), `${fn} #${i + 1}${c.name ? '（' + c.name + '）' : ''}：dashboard.js 的結果不同（${JSON.stringify(d)}，預期 ${JSON.stringify(c.expect)}）`);
 });
 // 只有 dashboard.js 有的函式（向量在 ui-core.tests.json 的 dashboard 底下）
 for (const [fn, list] of Object.entries(vectors.dashboard || {})) {

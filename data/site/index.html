@@ -10,6 +10,8 @@
 <meta name="theme-color" content="#040b1a">
 <title>黑潮 DNS · 親友專用加密 DNS</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<!-- 線路摘要的樣式（.lw…）；其他規則都限定在 .kd 底下，不影響這一頁 -->
+<link rel="stylesheet" href="/assets/dashboard.css">
 <style>
 /* ========== 色彩：黑潮（深靛藍的海、青綠到青藍的洋流），深色為主，淺色跟隨系統 ========== */
 :root {
@@ -482,6 +484,7 @@ footer { padding: 56px 0 48px; color: var(--text-3); font-size: 14px; }
     <nav class="links">
       <a href="#why" class="opt">加速成效</a>
       <a href="#live" class="opt">即時數據</a>
+      <a href="#line" class="opt" id="navLine" hidden>線路</a>
       <a href="#features" class="opt">特色</a>
       <a href="#rust" class="opt">Rust</a>
       <a href="#setup">設定教學</a>
@@ -603,6 +606,18 @@ footer { padding: 56px 0 48px; color: var(--text-3); font-size: 14px; }
       </div>
     </div>
     <p class="privacy" id="privacy"></p>
+  </div>
+</section>
+
+<!-- 線路與服務觀測的摘要（3.8.0）：資料是 /api/public/line；沒開啟或不公開時整塊（與導覽連結）不顯示 -->
+<section id="line" hidden>
+  <div class="wrap">
+    <div class="sec-head"><div><h2>線路與服務</h2><p id="lineSub">同一條線路上，原本的節點與黑潮給的節點各量一次。</p></div></div>
+    <div class="card glass">
+      <div id="lineBody"></div>
+      <p style="margin:18px 0 8px"><a class="btn pill primary" href="/line">看完整的線路與服務觀測</a></p>
+      <p class="cap" id="lineSrc" style="margin:0">資料來源：這台黑潮自己的量測、RIPE Atlas、各家官方狀態頁</p>
+    </div>
   </div>
 </section>
 
@@ -1070,6 +1085,24 @@ footer { padding: 56px 0 48px; color: var(--text-3); font-size: 14px; }
   }
   load();
   setInterval(() => { if (!document.hidden) load(); }, 15000);
+
+  // ---------- 線路與服務的摘要（3.8.0）：讀不到時只是這一塊不顯示（或保留上一次的），不影響其他區塊 ----------
+  // 現況、迷你圖、燈號用最近 24 小時（每分鐘更新）；可用率用最近 30 天（變得慢，每 10 分鐘更新）
+  const getLine = r => fetch('/api/public/line?range=' + r).then(x => { if (!x.ok) throw new Error('HTTP ' + x.status); return x.json(); });
+  let lineMonth = null, lineMonthAt = 0;
+  async function loadLine() {
+    try {
+      const day = await getLine('24h');
+      if (day.enabled && !day.chainedFromUpstream && Date.now() - lineMonthAt > 600000) {
+        lineMonth = await getLine('30d').catch(() => lineMonth); lineMonthAt = Date.now();
+      }
+      const on = KD.lineSummary($('#lineBody'), day, lineMonth);
+      if (on && day.chainedFromUpstream) { $('#lineSub').textContent = '各家 CDN 與常用服務的官方狀態。'; $('#lineSrc').textContent = '資料來源：各家官方狀態頁、RIPE Atlas'; }
+      $('#line').hidden = $('#navLine').hidden = !on;
+    } catch (e) { /* 保留目前的畫面，下一次再試 */ }
+  }
+  loadLine();
+  setInterval(() => { if (!document.hidden) loadLine(); }, 60000);
   let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => last && render(last), 200); });
 })();
 </script>
