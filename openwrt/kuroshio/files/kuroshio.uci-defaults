@@ -42,7 +42,7 @@ fi
 # 升級後補上新版本才有的設定區段（LuCI 的設定頁需要這些區段存在才能儲存）
 touch /etc/config/kuroshio
 for s in main:kuroshio doh:doh dot:dot doq:doq tls:tls cf_account:cf_account ddns:ddns site:site \
-	upstream:upstream resolver:resolver iprank:iprank filter:filter cdn:cdn ecs:ecs \
+	upstream:upstream resolver:resolver iprank:iprank filter:filter cdn:cdn ecs:ecs linewatch:linewatch \
 	benchmark:benchmark scan:scan pool:pool community:community system:system access:access dns_account:dns_account; do
 	name=${s%%:*}
 	type=${s#*:}

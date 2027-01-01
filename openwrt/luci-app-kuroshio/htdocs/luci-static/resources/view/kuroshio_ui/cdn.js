@@ -13,7 +13,7 @@ var ANYCAST = { cloudflare: 1, cloudfront: 1, fastly: 1, gcore: 1, azure: 1 };
 
 // 瀏覽器快取：LuCI 用固定的 ?v=（LuCI 本身的版本）載入外掛的檔案，升級黑潮之後瀏覽器可能還拿到舊的 common.js，
 // 新功能就會按了沒反應。版本對不上時重新下載本外掛的所有檔案（更新瀏覽器快取）再重新整理一次；還是對不上就提示
-var BUILD = '3.7.3';
+var BUILD = '3.8.0';
 if (common.build !== BUILD) (function() {
 	var key = 'kuroshio-ui-refresh-' + BUILD;
 	var v = L.env.resource_version ? '?v=' + L.env.resource_version : '';
@@ -181,6 +181,57 @@ return view.extend({
 			num('min_gain_ratio', _('且至少快幾成'), 'cdn.ecs.minGainRatio', _('0.3 = 30%'), 'ufloat');
 			num('result_hours', _('結果有效時間（小時）'), 'cdn.ecs.resultHours');
 			num('concurrency', _('同時查詢數'), 'cdn.ecs.concurrency');
+		}
+
+		// ---------------- 線路與服務觀測（3.8.0，預設開） ----------------
+		s = m.section(form.NamedSection, 'linewatch', 'linewatch', _('線路與服務觀測'),
+			_('在同一條線路上，把「原本的節點」與「黑潮給的節點」各量一次，看得到差多少；線路不穩時提早檢查、縮短答案的有效時間，確認有更好的節點才換。結果在儀表板與公開頁的「線路」看得到。'));
+		o = s.option(form.Flag, 'enabled', _('啟用'),
+			_('會定時連到正在使用的 CDN 節點做完整檢查，並讀取 RIPE Atlas 與各家官方狀態頁的公開資料（那些網站看得到這台的對外 IP，看不到你查過哪些網域）。機器資源不足時可以關掉；關掉之後節點連不上時仍會自動換備用。'));
+		o.default = common.def('linewatch.enabled') === false ? '0' : '1';
+		o.rmempty = false;
+		o = s.option(form.Flag, 'alert', _('線路變慢時提早因應'),
+			_('正在用的節點持續變慢時，把答案的有效時間從 60 秒縮短到 20 秒，確認有更好的節點才換過去，恢復後自動換回。關掉＝只量測、只顯示。'));
+		o.default = common.def('linewatch.alert') === false ? '0' : '1';
+		o.rmempty = false;
+		o.depends('enabled', '1');
+		o = s.option(form.ListValue, 'speed', _('下載速度檢查'),
+			_('用 CDN 業者自己提供的測速檔，每次最多 512 KB。有些節點反應很快但下載很慢，只看延遲看不出來。'));
+		o.value('observe', _('慢到不能用、而且有快很多的節點才換（推薦）'));
+		o.value('switch', _('比平常慢很多也換'));
+		o.value('off', _('不測'));
+		o.default = common.def('linewatch.speed') || 'observe';
+		o.depends('enabled', '1');
+		o = s.option(form.Flag, 'public', _('在公開頁顯示'),
+			_('只有合計與常用服務的數字，不含 IP、節點位址與查過的網域。'));
+		o.default = common.def('linewatch.public') === false ? '0' : '1';
+		o.rmempty = false;
+		o.depends('enabled', '1');
+		if (pro) {
+			o = s.option(form.Flag, 'ext_status', _('讀取官方狀態頁'),
+				_('各家 CDN 與常用服務自己公布的狀態。只用來顯示與提早檢查，不會直接換節點。'));
+			o.default = common.def('linewatch.external.status') === false ? '0' : '1';
+			o.rmempty = false;
+			o.depends('enabled', '1');
+			o = s.option(form.Flag, 'ext_atlas', _('讀取 RIPE Atlas'),
+				_('同一家電信其他公開探測點的出國延遲，用來判斷是不是整家電信的線路變慢。'));
+			o.default = common.def('linewatch.external.atlas') === false ? '0' : '1';
+			o.rmempty = false;
+			o.depends('enabled', '1');
+			o = s.option(form.DynamicList, 'ext_skip', _('不讀取的來源'), _('來源代號，例如 zoom。'));
+			o.depends('enabled', '1');
+			o = s.option(form.Value, 'speed_daily_mb', _('測速每天最多用多少流量（MB）'),
+				_('留空 = 自動：一般機器 48、小機器 16。0 = 不測。'));
+			o.placeholder = _('自動');
+			o.rmempty = true;
+			o.validate = function(id, v) { return !v || v === 'auto' || /^\d+$/.test(v) || _('請填 0 以上的整數，或留空（自動）'); };
+			o.depends('enabled', '1');
+			o = s.option(form.ListValue, 'lite', _('減量'), _('減量時檢查的網站比較少、間隔比較長，功能都還在。'));
+			o.value('auto', _('自動（跟著小機器判斷）'));
+			o.value('1', _('減量'));
+			o.value('0', _('不減量'));
+			o.default = 'auto';
+			o.depends('enabled', '1');
 		}
 
 		// ---------------- 工具：節點池、網域 ----------------
