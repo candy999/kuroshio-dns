@@ -6,14 +6,12 @@
 
 use super::{v4_lines, JobCtx, Rng};
 use crate::cdn::Cdn;
-use crate::health::{map_limit, map_paced};
+use crate::health::map_limit;
 
-/// 節點池階段 A（延遲／丟包）每秒最多開始量幾個位址（每個 3～4 次 TCP 連線 → 每秒約 400 條新連線）。
-/// 3.4.2 Windows 壓力測試：Cloudflare 1,538 個候選、並行 200，0.19 秒就打出約 6,000 條連線；現在約 15 秒。
-/// 同時量的少了，本機不塞車，量到的延遲也比較準
-const LATENCY_IPS_PER_SEC: u64 = 100;
-/// IPv6 候選（永久紀錄）每秒最多開始檢查幾個（每個 1 次 HTTP 探測＋4 次 TCP 連線 → 每秒約 200 條）：585 個約 15 秒
-const V6_IPS_PER_SEC: u64 = 40;
+/// 節點池每秒最多幾條新連線（3.7.3；線路變慢時由 `linegate` 再放慢）。3.4.2 Windows 壓力測試：Cloudflare 1,538 個候選、
+/// 並行 200，0.19 秒就打出約 6,000 條連線；3.4.2～3.7.2 每秒 100 個位址（約 400 條），家用路由器的連線追蹤表還是會累積到 6,000 多筆。
+/// 現在約 30 秒做完。同時量的少了，本機不塞車，量到的延遲也比較準
+const CONNS_PER_SEC: u32 = 200;
 use crate::pools::{qscore, weighted_qscore, NodeSample, PoolNode};
 use crate::providers::{self, is_tw_pop, Provider};
 use crate::speed;
@@ -42,6 +40,14 @@ pub struct ProviderPool {
 pub struct Report {
     pub v6_ok: bool,
     pub providers: Vec<ProviderPool>,
+}
+
+/// [`measure`]，開始前先等線路守門放行
+async fn measure_gated(cdn: &Cdn, gate: &super::linegate::LineGate, ip: IpAddr, n: u32) -> (f64, f64) {
+    gate.admit(n).await;
+    let (loss, ms) = measure(cdn, ip, n).await;
+    gate.done(n, (loss * f64::from(n)).round() as u32);
+    (loss, ms)
 }
 
 /// 連 n 次 TCP 443：（掉包率，平均延遲）
@@ -339,16 +345,11 @@ async fn build_nearest(
 
     // 2. 粗篩延遲（3 次）
     ctx.checkpoint().await;
-    let c2 = cdn.clone();
-    let lat = map_paced(
-        cand.values().copied().collect(),
-        jc.latency_concurrency,
-        LATENCY_IPS_PER_SEC,
-        move |ip| {
-            let c = c2.clone();
-            async move { (ip, measure(&c, ip, 3).await) }
-        },
-    )
+    let (c2, g) = (cdn.clone(), ctx.gate.clone());
+    let lat = map_limit(cand.values().copied().collect(), jc.latency_concurrency, move |ip| {
+        let (c, g) = (c2.clone(), g.clone());
+        async move { (ip, measure_gated(&c, &g, ip, 3).await) }
+    })
     .await;
     let mut ok: Vec<(IpAddr, f64)> = lat
         .into_iter()
@@ -364,19 +365,23 @@ async fn build_nearest(
     let (host, path) = prov.probe.unwrap_or(("", "/"));
     let last_of = |ips: Vec<IpAddr>| ips.into_iter().find(|i| i.is_ipv4()).and_then(util::last_octet);
     let octet = last_of(cdn.net().resolve_host(host).await);
-    let c3 = cdn.clone();
+    let (c3, g) = (cdn.clone(), ctx.gate.clone());
     ok.truncate(jc.nearest_probe_top);
     let with_pop = map_limit(ok, jc.probe_concurrency, move |(ip, ms): (IpAddr, f64)| {
-        let c = c3.clone();
+        let (c, g) = (c3.clone(), g.clone());
         async move {
+            g.admit(1).await;
             let mut r = c.net().http_probe(ip, host, path, Duration::from_millis(3000)).await;
+            g.done(1, u32::from(!r.ok));
             if !(r.ok && !prov.pop(&r.headers, &r.body).is_empty()) {
                 if let (Some(o), Some(p)) = (octet, p24(ip)) {
                     let opts = HttpsOpts {
                         timeout: Duration::from_millis(3000),
                         ..Default::default()
                     };
+                    g.admit(1).await;
                     r = c.net().https_probe(util::ip_of(p, o), host, path, opts).await;
+                    g.done(1, u32::from(!r.ok));
                 }
             }
             let pop: String = if r.ok {
@@ -478,10 +483,12 @@ async fn build_nearest(
                     } else {
                         util::ip_of(p24(scored[i].ip).unwrap(), s_octet.unwrap())
                     };
+                    let muted = ctx.gate.quiet().await;
                     let sm = cdn
                         .net()
                         .download_sample(target, url, jc.speed_seconds * 1000, kuroshio_net::probe::SPEED_MAX_BYTES)
                         .await;
+                    muted.rest().await;
                     // 3.5.0 F15：被對方限流就停（這一輪不再對它測速）；沒量到的留 None（不是 0 MB/s）
                     if rate_limited(sm.status) {
                         warn!(
@@ -796,6 +803,7 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
         ..Default::default()
     };
     let w = cdn.cfg.peak_weight;
+    let _watching = ctx.watch_line(CONNS_PER_SEC).await;
 
     for prov in providers::PROVIDERS {
         let name = prov.name;
@@ -900,10 +908,10 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
 
         // ---------- 階段 A：延遲 / 丟包 ----------
         ctx.checkpoint().await;
-        let c = cdn.clone();
-        let lat = map_paced(cand.into_iter().collect(), jc.latency_concurrency, LATENCY_IPS_PER_SEC, move |ip| {
-            let c = c.clone();
-            async move { (ip, measure(&c, ip, 4).await) }
+        let (c, g) = (cdn.clone(), ctx.gate.clone());
+        let lat = map_limit(cand.into_iter().collect(), jc.latency_concurrency, move |ip| {
+            let (c, g) = (c.clone(), g.clone());
+            async move { (ip, measure_gated(&c, &g, ip, 4).await) }
         })
         .await;
         // 3.5.1 M1：前一輪的節點 4 次裡掉 1 次也先留著（高並行下偶爾會掉；決選時用低並行重新量，由那次決定）
@@ -1034,7 +1042,10 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
                 } else {
                     kuroshio_net::probe::SPEED_MAX_BYTES
                 };
+                // 3.7.3：線路正忙就先等一下；測完之後看延遲回穩了才測下一個，不要連續塞滿好幾秒
+                let muted = ctx.gate.quiet().await;
                 let sm = cdn.net().download_sample(x.ip, url, ms, bytes).await;
+                muted.rest().await;
                 if rate_limited(sm.status) {
                     limited = Some(sm.status);
                     x.skipped = true;
@@ -1242,11 +1253,13 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
                 per48.len()
             );
             ctx.checkpoint().await;
-            let c = cdn.clone();
-            let r6 = map_paced(list.into_iter().collect(), jc.probe_concurrency, V6_IPS_PER_SEC, move |ip| {
-                let c = c.clone();
+            let (c, g) = (cdn.clone(), ctx.gate.clone());
+            let r6 = map_limit(list.into_iter().collect(), jc.probe_concurrency, move |ip| {
+                let (c, g) = (c.clone(), g.clone());
                 async move {
+                    g.admit(1).await;
                     let r = c.net().http_probe(ip, host, path, Duration::from_millis(3000)).await;
+                    g.done(1, u32::from(!r.ok));
                     let pop = if r.ok { prov.pop(&r.headers, &r.body) } else { String::new() };
                     if !r.ok || pop.is_empty() {
                         return (ip, "dead", pop, f64::INFINITY);
@@ -1254,7 +1267,7 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
                     if !is_tw_pop(&pop) {
                         return (ip, "nottw", pop, f64::INFINITY);
                     }
-                    let (loss, ms) = measure(&c, ip, 4).await;
+                    let (loss, ms) = measure_gated(&c, &g, ip, 4).await;
                     if loss == 0.0 {
                         (ip, "tw", pop, ms)
                     } else {

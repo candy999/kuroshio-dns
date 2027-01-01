@@ -428,6 +428,12 @@ pub async fn connect_ip(ip: IpAddr, port: u16, sni: &str, verify: bool, timeout:
 /// 對方在關之前能先送進來的資料就少（系統預設會自動放大到數百 KB 到數 MB，關掉前那些都算流量）
 pub const PROBE_RCVBUF: u32 = 32 * 1024;
 
+/// 量測用的連線：關的時候直接中斷（RST），不走正常的四次揮手（3.7.3）。回應都讀完才關，對方沒有損失；
+/// 正常關閉的連線會在路由器的連線追蹤表裡再留約 2 分鐘，直接中斷的約 10 秒。設不了就照常關
+pub(crate) fn close_now(s: &TcpStream) {
+    let _ = s.set_zero_linger();
+}
+
 /// 探測用的 TCP 連線：接收緩衝區設成 [`PROBE_RCVBUF`]（要在連線前設，視窗大小在握手時就定了）
 pub async fn probe_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
     let s = if addr.is_ipv4() {
@@ -439,6 +445,7 @@ pub async fn probe_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
     let _ = s.set_recv_buffer_size(PROBE_RCVBUF);
     let tcp = s.connect(addr).await?;
     tcp.set_nodelay(true)?;
+    close_now(&tcp);
     Ok(tcp)
 }
 

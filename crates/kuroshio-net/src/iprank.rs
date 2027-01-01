@@ -44,13 +44,11 @@ pub struct Quality {
 async fn connect_once(ip: IpAddr, port: u16, timeout: Duration) -> (Latency, bool) {
     let t0 = Instant::now();
     match tokio::time::timeout(timeout, TcpStream::connect(SocketAddr::new(ip, port))).await {
-        Ok(Ok(_)) => (
-            Latency {
-                ok: true,
-                ms: t0.elapsed().as_secs_f64() * 1000.0,
-            },
-            false,
-        ),
+        Ok(Ok(s)) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            crate::tls::close_now(&s);
+            (Latency { ok: true, ms }, false)
+        }
         Ok(Err(e)) => {
             let unreach = crate::path::is_no_route(&e);
             (

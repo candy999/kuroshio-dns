@@ -8,6 +8,7 @@
 //!
 //! 範圍與分類檔每週才變一次，直接寫檔（先比對內容、暫存檔 + 改名）；寫完會通知 `Cdn` 重新讀取。
 
+pub mod linegate;
 pub mod pool;
 pub mod ranges;
 pub mod scan;
@@ -37,6 +38,8 @@ pub struct JobCtx {
     pub yield_check: Option<YieldCheck>,
     /// 網段分類續跑時跳過的 CDN（讓出之前已經掃完的那幾家）
     pub scan_skip: Vec<String>,
+    /// 線路守門（3.7.3）：量測的快慢
+    pub gate: Arc<linegate::LineGate>,
 }
 
 /// 「要不要讓出」的檢查（由排程器接進來）
@@ -45,6 +48,7 @@ pub type YieldCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 impl JobCtx {
     pub fn new(cfg: Value, cdn: Arc<Cdn>) -> JobCtx {
         JobCtx {
+            gate: linegate::LineGate::new(cdn.net().clone()),
             cfg,
             cdn,
             only: None,
@@ -58,6 +62,19 @@ impl JobCtx {
     pub fn with_yield_check(mut self, f: YieldCheck) -> JobCtx {
         self.yield_check = Some(f);
         self
+    }
+
+    /// 開始量線路的延遲：最多 3 家 CDN 各拿一個目前在用的 IPv4 台灣節點當標準
+    pub(crate) async fn watch_line(&self, per_sec: u32) -> linegate::Watching {
+        let targets: Vec<(std::net::IpAddr, f64)> = {
+            let st = self.cdn.state();
+            crate::providers::PROVIDERS
+                .iter()
+                .filter_map(|p| st.pools.first_v4(p.name))
+                .take(3)
+                .collect()
+        };
+        self.gate.watch(per_sec, targets).await
     }
 
     /// 有優先的工作在等

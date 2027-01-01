@@ -1493,6 +1493,12 @@ impl Pools {
         out
     }
 
+    /// 目前在用的第一個 IPv4 節點（跳過壞的）與節點池上次量到的延遲；線路守門拿來當標準
+    pub fn first_v4(&self, provider: &str) -> Option<(IpAddr, f64)> {
+        let d = self.p.get(provider)?;
+        d.pool4.iter().find(|x| !d.is_bad(x.ip)).map(|x| (x.ip, x.ms.get().unwrap_or(0.0)))
+    }
+
     pub fn pool_size(&self, provider: &str, family: u8) -> usize {
         self.p
             .get(provider)

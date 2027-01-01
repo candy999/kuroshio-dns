@@ -128,6 +128,43 @@ async fn scan_job_classifies_and_checks_safety() {
     assert_eq!(read(&paths, "scan/cloudflare-ipv4-TW.txt"), "104.16.0.0/24\n");
 }
 
+/// 3.7.3：上次整段沒回應的網段只抽查；又有回應了就照一般網段找機房，馬上換回正確的分類
+#[tokio::test]
+async fn scan_samples_dead_subnets_less_and_recovers_them() {
+    let (ctx, net, paths) = ctx_for(
+        json!({ "cloudflare": {"enabled": true} }),
+        json!({ "scan": { "samplesPerSubnet": 6, "concurrency": 2 } }),
+    );
+    write(&paths, "ranges/cloudflare-ipv4.txt", "104.16.0.0/23\n");
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = n.clone();
+    net.on_http(move |i, _| match i {
+        IpAddr::V4(v) if v.octets()[2] == 1 => {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            fail("TIMEOUT")
+        }
+        _ => resp(200, &[], "fl=1\ncolo=TPE\n"),
+    });
+    let take = || n.swap(0, std::sync::atomic::Ordering::Relaxed);
+    scan::run(&ctx).await.unwrap();
+    assert_eq!(take(), 6, "第一次：六個都試");
+    let r = scan::run(&ctx).await.unwrap();
+    assert_eq!((r.providers[0].tw, r.providers[0].dead), (1, 1));
+    assert_eq!(take(), scan::DEAD_SAMPLES, "上次沒回應：只抽查");
+    // 抽到的第一個有回應但看不出機房，其餘位置也會試
+    let first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    net.on_http(move |_, _| {
+        if first.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            resp(403, &[], "no pop")
+        } else {
+            resp(200, &[], "fl=1\ncolo=TPE\n")
+        }
+    });
+    let r = scan::run(&ctx).await.unwrap();
+    assert_eq!(r.providers[0].dead, 0, "恢復的網段不會再算沒回應");
+    assert!(read(&paths, "scan/cloudflare-ipv4-TW.txt").contains("104.16.1.0/24") || r.providers[0].global == 1);
+}
+
 #[tokio::test]
 async fn pool_job_builds_taiwan_pool() {
     let (ctx, net, paths) = ctx_for(
@@ -246,7 +283,8 @@ fn counting_hook() -> (Checkpoint, Arc<AtomicUsize>) {
     (f, n)
 }
 
-#[tokio::test]
+// 候選全部沒回應，會等線路守門的名額（3.7.3）：時鐘用虛擬的
+#[tokio::test(start_paused = true)]
 async fn jobs_call_checkpoint_hook() {
     // 範圍下載：每家下載之前各一次
     let (ctx, net, paths) = ctx_for(
