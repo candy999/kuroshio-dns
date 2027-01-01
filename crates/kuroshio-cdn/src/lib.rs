@@ -17,6 +17,7 @@ pub mod explain;
 mod health;
 pub mod intake;
 pub mod jobs;
+pub mod linewatch;
 pub mod marks;
 pub mod net;
 pub mod nodes;
