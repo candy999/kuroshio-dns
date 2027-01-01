@@ -33,6 +33,7 @@ pub mod iiscert;
 pub mod integration;
 pub mod ipfilter;
 pub mod lagwatch;
+pub mod linewatch;
 pub mod listenbank;
 pub mod listensock;
 pub mod logring;
