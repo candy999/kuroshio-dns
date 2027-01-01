@@ -893,6 +893,8 @@
       v6nodes: () => get('cdn/v6nodes'),
       // 自己收集的節點（3.7.0）：沒收錄的 CDN 會列出網域，只給管理介面看
       cdnStatus: () => (kind === 'admin' ? get('cdn/status').catch(() => null) : Promise.resolve(null)),
+      // 線路與服務觀測（3.8.0）：期間是 24h／7d／30d；詳細頁拿到的是公開的那一份
+      linewatch: range => get('linewatch', { range }),
       domains: p => get('cdn/domains', p),
       filterCheck: name => get('filter/check', { name }),
       trace: (name, type) => get('trace', { name, type }),
@@ -919,16 +921,755 @@
     { stats: 'dashboard', csv: null, kind: 'admin' });
 
   // =====================================================================================
+  // 線路與服務觀測（3.8.0）：公開站的 /line、首頁摘要、詳細頁、設定頁的分頁共用
+  // 資料是 /api/public/line（公開）或 /api/linewatch（設定頁，多了個別網站與節點）
+  // =====================================================================================
+
+  /** 差幾個百分點（跟 data/shared/ui-core.js 的 fmtPp 同一份規則；負的照樣寫） */
+  const fmtPp = x => {
+    if (typeof x !== 'number' || !isFinite(x)) return '—';
+    const s = Math.abs(x).toFixed(2);
+    return s === '0.00' ? '0' : (x < 0 ? '−' : '＋') + s;
+  };
+  const spanText = m => { const h = Math.floor(m / 60), r = m % 60; return h ? `${h} 小時` + (r ? ` ${r} 分鐘` : '') : `${m} 分鐘`; };
+  /** 黑潮跟原本比起來怎樣（跟 ui-core.js 的 verdictText 同一份規則）→ { kind, value, note } */
+  const verdictText = s => {
+    s = s || {};
+    const kind = s.verdict, m = Math.round(Math.abs(s.deltaMinutes || 0));
+    if (['better', 'worse', 'same'].indexOf(kind) < 0 || typeof s.deltaPp !== 'number') return { kind: 'insufficient', value: '資料不足', note: `已量到 ${s.slots || 0} 個時段` };
+    if (kind === 'same') return { kind, value: '差不多', note: `相差 ${fmtPp(s.deltaPp)} 個百分點` };
+    return { kind, value: fmtPp(s.deltaPp), note: '個百分點' + (m ? `，${kind === 'better' ? '多' : '少'}了約 ${spanText(m)}可用` : '') };
+  };
+
+  // 狀態 → [顏色, 文字]。自己量的用圓形、官方公告用方形；圖案分狀態，不只靠顏色
+  const LW_ST = {
+    ok: ['ok', '正常'], slow: ['slow', '變慢'], down: ['down', '不可用'], nodata: ['none', '沒有資料'],
+    minor: ['slow', '部分異常'], major: ['down', '嚴重異常'], critical: ['down', '重大異常'], maint: ['slow', '維護中'], unknown: ['none', '不明']
+  };
+  const lwSt = s => LW_ST[s] || LW_ST.unknown;
+  function lwIcon(state, square) {
+    const [color] = lwSt(state);
+    const g = sv('svg', { viewBox: '0 0 14 14', class: 'lw-ic', 'aria-hidden': 'true' });
+    sv(square ? 'rect' : 'circle', Object.assign(square ? { x: 1, y: 1, width: 12, height: 12, rx: 3 } : { cx: 7, cy: 7, r: 6 }, { fill: `var(--lw-${color})` }), g);
+    const x = 'M4.5 4.5l5 5M9.5 4.5l-5 5', bang = 'M7 3.6v4M7 10v.3';
+    const d = { ok: 'M3.8 7.2l2.3 2.3 4.2-4.6', down: x, major: x, critical: x, slow: bang, minor: bang, maint: 'M4.2 7h5.6', nodata: 'M4 10L10 4' }[state] || 'M5.3 5.6a1.8 1.8 0 1 1 2.6 1.6c-.6.3-.9.6-.9 1.1M7 10.4v.1';
+    sv('path', { d, fill: 'none', stroke: `var(--lw-on-${color})`, 'stroke-width': color === 'none' ? 1.4 : 1.7, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, g);
+    return g;
+  }
+  /** 圖示＋文字 */
+  const lwTag = (state, square, text) => { const s = el('span', 'lw-st'); s.appendChild(lwIcon(state, square)); s.appendChild(el('span', '', text === undefined ? lwSt(state)[1] : text)); return s; };
+  /** 官方燈號的文字：從來沒讀到的寫「還沒讀取」，讀到過但太舊的寫「不明」 */
+  const lwOff = (state, age) => lwSt(state) === LW_ST.unknown && !age ? '還沒讀取' : lwSt(state)[1];
+  const lwMs = v => typeof v !== 'number' ? '—' : (v >= 100 ? Math.round(v) : +v.toFixed(1)) + ' 毫秒';
+  const lwDays = t => t ? Math.floor((Date.now() - t) / 864e5) : 0;
+  const lwEvery = sec => !sec ? '' : sec < 3600 ? `每 ${Math.round(sec / 60)} 分鐘` : `每 ${+(sec / 3600).toFixed(1)} 小時`;
+  const lwAge = sec => sec < 3600 ? `${Math.max(1, Math.round(sec / 60))} 分鐘前` : sec < 86400 ? `${Math.round(sec / 3600)} 小時前` : `${Math.round(sec / 86400)} 天前`;
+  const lwAgo = ms => lwAge((Date.now() - ms) / 1000);
+  const lwBytes = b => typeof b !== 'number' ? '—' : b < 1048576 ? Math.round(b / 1024) + ' KB' : (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
+  const RANGES = [['24h', '24 小時'], ['7d', '7 天'], ['30d', '30 天']];
+
+  /** 官方網址：只接受 https、沒有帳號密碼，而且主機是伺服器給的來源清單裡有的；其他回 null（只顯示文字） */
+  const lwSafeUrl = (url, hosts) => {
+    try {
+      const u = new URL(String(url));
+      return u.protocol === 'https:' && !u.username && !u.password && hosts.indexOf(u.hostname) >= 0 ? u.href : null;
+    } catch (e) { return null; }
+  };
+  const lwLink = (text, url, hosts) => {
+    const href = lwSafeUrl(url, hosts);
+    if (!href) return el('span', '', text);
+    const a = el('a', '', text); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; return a;
+  };
+
+  /** 時段細帶（strip）→ 每一格 { t, o, k }：o 原本、k 黑潮，0 沒有資料、1 正常、2 變慢、3 不可用；長度不同或不認得的字元當沒有資料 */
+  const lwCells = s => {
+    if (!s) return [];
+    const o = String(s.orig || ''), k = String(s.served || ''), n = Math.min(400, Math.max(o.length, k.length));
+    const v = (x, i) => { const c = x.charCodeAt(i) - 48; return c >= 0 && c <= 3 ? c : 0; };
+    return Array.from({ length: n }, (_, i) => ({ t: s.t0 + i * s.stepSec * 1000, o: v(o, i), k: v(k, i) }));
+  };
+  /** 延遲圖的上限：突然的尖峰不把平常的差異壓扁（第 98 百分位），沒有尖峰時就是最大值 */
+  const lwCap = values => {
+    const a = values.filter(v => typeof v === 'number' && isFinite(v)).sort((x, y) => x - y);
+    if (!a.length) return 0;
+    const max = a[a.length - 1], p = a[Math.min(a.length - 1, Math.floor(a.length * .98))];
+    return max <= p * 1.3 ? max : p * 1.1;
+  };
+  /**
+   * 事件 → 圖上的標記：lines＝換節點的時刻（垂直線），bands＝不穩的期間（淡色底帶，從提早檢查或換走到恢復）。
+   * 單位是第幾格；時間範圍以外的不畫
+   */
+  const lwMarks = (lat, events) => {
+    const n = Math.max(...['orig', 'servedTw', 'servedNear', 'isp'].map(k => (lat[k] || []).length), 0), step = lat.stepSec * 1000;
+    const at = t => Math.floor((t - lat.t0) / step), lines = [], bands = [], open = {};
+    (events || []).slice().sort((a, b) => a.at - b.at).forEach(e => {
+      const i = at(e.at), key = (e.provider || '') + '/' + (e.place || '');
+      if (e.kind === 'switch' && i >= 0 && i < n) lines.push({ i, t: e.at, to: e.toPlace || null });
+      if (['suspect', 'switch', 'degraded'].indexOf(e.kind) >= 0) { if (open[key] === undefined) open[key] = i; }
+      else if (e.kind === 'recover' && open[key] !== undefined) { if (i >= 0 && open[key] < n) bands.push({ a: Math.max(0, open[key]), b: Math.min(n - 1, i) }); delete open[key]; }
+    });
+    return { lines, bands };
+  };
+  Object.assign(KD, { fmtPp, verdictText, lwSafeUrl, lwCells, lwCap, lwMarks });
+
+  const LW_CITY = c => POPS[c] ? POPS[c][0] : '';
+  /** 延遲圖的四條線；顏色跟著「誰」走，少畫哪一條都不換顏色 */
+  const LW_SERIES = [
+    { key: 'orig', name: '原本的節點', color: 'var(--s2)' },
+    { key: 'servedNear', name: '黑潮：鄰近國家的節點', color: 'var(--s3)' },
+    { key: 'servedTw', name: '黑潮：台灣的節點', color: 'var(--s1)' },
+    { key: 'isp', name: '同電信其他人（RIPE Atlas）', short: '同電信其他人', color: 'var(--text-3)', thin: true }
+  ];
+  const lwHas = a => Array.isArray(a) && a.some(v => typeof v === 'number');
+
+  /** 延遲折線圖：一個 Y 軸；十字線＋提示框（滑鼠、觸控、左右鍵）；超過上限的點畫在頂端並寫出數字 */
+  function lwLatency(box, table0, lat, events, range) {
+    const list = LW_SERIES.filter(s => lwHas(lat[s.key]));
+    const n = Math.max(...list.map(s => lat[s.key].length)), t = i => lat.t0 + i * lat.stepSec * 1000;
+    const daily = lat.stepSec >= 86400;
+    const day = ms => { const d = new Date(ms); return (d.getMonth() + 1) + '/' + d.getDate(); };
+    const when = i => range === '24h' ? fmtTime(t(i), 'time') : daily ? day(t(i)) : day(t(i)) + ' ' + fmtTime(t(i), 'time');
+    const W = Math.max(280, Math.round(box.clientWidth || 700)), small = W < 620, H = small ? 220 : 300;
+    const m = { l: 38, r: small ? 10 : 152, t: 24, b: 26 }, pw = W - m.l - m.r, ph = H - m.t - m.b;
+    // 現在的高低一定要看得到：最近三點都超過上限（不是一下子的尖峰）時，上限跟著放大
+    const now = s => { const a = lat[s.key].filter(v => typeof v === 'number').slice(-3); return a.length === 3 ? Math.min(...a) * 1.05 : 0; };
+    const ax = niceTicks(Math.max(lwCap(list.flatMap(s => lat[s.key])), ...list.map(now)) || 1, false);
+    const x = i => m.l + (n > 1 ? pw * i / (n - 1) : pw / 2), y = v => m.t + ph * (1 - Math.min(v, ax.top) / ax.top);
+    const med = k => { const a = (lat[k] || []).filter(v => typeof v === 'number').sort((p, q) => p - q); return a[a.length >> 1]; };
+    const svg = sv('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${(RANGES.find(r => r[0] === range) || ['', ''])[1]}的連線延遲，中位數：` + list.map(s => `${s.short || s.name} ${lwMs(med(s.key))}`).join('、') + '。可以用左右鍵逐點查看' });
+    ax.ticks.forEach((v, k) => {
+      sv('line', { x1: m.l, x2: m.l + pw, y1: y(v), y2: y(v), stroke: k ? 'var(--grid)' : 'var(--line)', 'stroke-width': 1 }, svg);
+      sv('text', { x: m.l - 7, y: y(v) + 4, 'text-anchor': 'end', class: 'axis' }, svg).textContent = v.toFixed(ax.digits);
+    });
+    sv('text', { x: m.l - 7, y: m.t - 10, 'text-anchor': 'end', class: 'axis' }, svg).textContent = '毫秒';
+    // X 軸：24 小時對齊整點、7 天對齊午夜、30 天每 5 天
+    const ticks = [];
+    for (let i = 0; i < n; i++) {
+      const d = new Date(t(i));
+      if (range === '24h' ? d.getMinutes() === 0 && d.getHours() % (small ? 6 : 3) === 0 : daily ? i % (small ? 7 : 5) === 0 : d.getHours() === 0 && (!small || d.getDate() % 2 === 0)) ticks.push(i);
+    }
+    ticks.forEach(i => { if (x(i) > m.l + 12 && x(i) < m.l + pw - 8 || daily) sv('text', { x: x(i), y: H - 7, 'text-anchor': 'middle', class: 'axis' }, svg).textContent = range === '24h' ? fmtTime(t(i), 'time') : day(t(i)); });
+    // 沒有資料的期間（只標中間斷掉的，開頭還沒開始量的留白）
+    const own = list.filter(s => !s.thin), none = i => own.every(s => typeof lat[s.key][i] !== 'number');
+    if (own.length) {
+      let first = 0, last = n - 1, gaps = [];
+      while (first < n && none(first)) first++;
+      while (last > first && none(last)) last--;
+      for (let i = first; i <= last; i++) if (none(i)) { const a = i; while (none(i)) i++; gaps.push([a, i - 1]); }
+      gaps.forEach(([a, b], k) => {
+        sv('rect', { x: x(a - .5), y: m.t, width: Math.max(3, x(b + .5) - x(a - .5)), height: ph, fill: 'var(--lw-none)', opacity: .7 }, svg);
+        if (k === 0 && gaps.length < 4) { const r = x(b) < W * .7; sv('text', { x: r ? x(b + 1) + 3 : x(a - 1) - 3, y: m.t + 14, 'text-anchor': r ? 'start' : 'end', class: 'axis' }, svg).textContent = '沒有資料'; }
+      });
+    }
+    const marks = own.length ? lwMarks(lat, events) : { lines: [], bands: [] };
+    if (range === '24h') marks.bands.forEach(b => sv('rect', { x: x(b.a) - 2, y: m.t, width: x(b.b) - x(b.a) + 4, height: ph, fill: 'var(--lw-slow)', opacity: .15 }, svg));
+    marks.lines = marks.lines.slice(-5);   // 只標最近幾次；全部的在下面的預警紀錄
+    marks.lines.forEach(l => sv('line', { x1: x(l.i), x2: x(l.i), y1: m.t, y2: m.t + ph, stroke: 'var(--text-3)', 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }, svg));
+    // 背景線先畫，主角在上面
+    list.slice().sort((a, b) => (b.thin ? 1 : 0) - (a.thin ? 1 : 0)).forEach(s => {
+      let d = '', pen = false;
+      lat[s.key].forEach((v, i) => {
+        if (typeof v !== 'number') { pen = false; return; }
+        d += (pen ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + (!pen && typeof lat[s.key][i + 1] !== 'number' ? 'h.01' : '');
+        pen = true;
+      });
+      sv('path', { d, fill: 'none', stroke: s.color, 'stroke-width': s.thin ? 1.25 : 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+    });
+    // 超過上限：每一段連續超過的只標最高點；數字之間太近就不寫（提示框與表格都有）
+    const peaks = [];
+    list.forEach(s => lat[s.key].forEach((v, i, a) => {
+      if (v > ax.top && !(a[i - 1] > v) && !(a[i + 1] >= v)) peaks.push({ i, v, s });
+    }));
+    const used = [];
+    const last = marks.lines[marks.lines.length - 1];
+    if (last) {
+      const txt = (range === '24h' ? fmtTime(last.t, 'time') : day(last.t)) + (last.to ? ` 改用${LW_CITY(last.to) || last.to}` : ' 換節點');
+      const w = txt.length * 9.5, left = x(last.i) - w > m.l;
+      sv('text', { x: x(last.i), y: m.t - 10, 'text-anchor': left ? 'end' : 'start', class: 'lw-lab' }, svg).textContent = txt;
+    }
+    peaks.sort((a, b) => b.v - a.v).forEach(p => {
+      const px = x(p.i);
+      sv('path', { d: `M${px - 5} ${m.t + 8}L${px} ${m.t}L${px + 5} ${m.t + 8}Z`, fill: p.s.color, stroke: 'var(--lw-ring)', 'stroke-width': 1.5 }, svg);
+      const right = px < m.l + pw - 34, a = right ? px - 6 : px - 36, b = a + 42;
+      if (used.some(u => a < u[1] && b > u[0])) return;
+      used.push([a, b]);
+      sv('text', { x: px + (right ? 9 : -9), y: m.t + 11, 'text-anchor': right ? 'start' : 'end', class: 'lw-lab' }, svg).textContent = String(Math.round(p.v));
+    });
+    // 線尾直接標名稱（寬螢幕）；擠在一起時往下挪，並拉一條細線連回去
+    if (!small) {
+      const ends = list.map(s => { let i = n - 1; while (i > 0 && typeof lat[s.key][i] !== 'number') i--; return { s, i, y: y(lat[s.key][i]) }; }).sort((a, b) => a.y - b.y);
+      let prev = -99;
+      ends.forEach(e => { e.ly = Math.max(e.y, prev + 16); prev = e.ly; });
+      const over = prev - (m.t + ph);
+      if (over > 0) { let lim = m.t + ph; for (let k = ends.length - 1; k >= 0; k--) { ends[k].ly = Math.min(ends[k].ly, lim); lim = ends[k].ly - 16; } }
+      ends.forEach(e => {
+        sv('circle', { cx: x(e.i), cy: e.y, r: 4, fill: e.s.color, stroke: 'var(--lw-ring)', 'stroke-width': 2 }, svg);
+        if (Math.abs(e.ly - e.y) > 3) sv('path', { d: `M${x(e.i) + 5} ${e.y}L${m.l + pw + 11} ${e.ly}`, stroke: 'var(--text-3)', 'stroke-width': 1, fill: 'none' }, svg);
+        sv('text', { x: m.l + pw + 13, y: e.ly + 4, class: 'lw-lab' }, svg).textContent = e.s.short || e.s.name;
+      });
+    }
+    const cross = sv('line', { y1: m.t, y2: m.t + ph, stroke: 'var(--text-2)', 'stroke-width': 1, visibility: 'hidden' }, svg);
+    const dots = list.map(s => sv('circle', { r: 4.5, fill: s.color, stroke: 'var(--lw-ring)', 'stroke-width': 2, visibility: 'hidden' }, svg));
+    const hit = sv('rect', { x: m.l, y: m.t, width: pw, height: ph, fill: 'transparent', class: 'lw-hit' }, svg);
+    box.textContent = ''; box.appendChild(svg);
+    const tip = tooltip(box);
+    const hide = () => { box.lwAt = null; tip.style.opacity = 0; cross.setAttribute('visibility', 'hidden'); dots.forEach(d => d.setAttribute('visibility', 'hidden')); };
+    const show = i => {
+      i = Math.max(0, Math.min(n - 1, i)); box.lwAt = i;
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+      list.forEach((s, k) => {
+        const v = lat[s.key][i], yes = typeof v === 'number';
+        dots[k].setAttribute('visibility', yes ? 'visible' : 'hidden');
+        if (yes) { dots[k].setAttribute('cx', x(i)); dots[k].setAttribute('cy', y(v)); }
+      });
+      tipRows(tip, when(i), list.map(s => [typeof lat[s.key][i] === 'number' ? lwMs(lat[s.key][i]) : '沒有資料', s.short || s.name, s.color]));
+      const k = box.clientWidth / W, tw = tip.offsetWidth, px = x(i) * k;
+      tip.style.left = Math.max(0, px + 14 + tw > box.clientWidth ? px - 14 - tw : px + 14) + 'px';
+      tip.style.top = (m.t + 6) + 'px'; tip.style.opacity = 1;
+    };
+    const move = e => { const r = svg.getBoundingClientRect(); show(Math.round(((e.clientX - r.left) / r.width * W - m.l) / pw * (n - 1))); };
+    hit.addEventListener('pointermove', move); hit.addEventListener('pointerdown', move);
+    hit.addEventListener('pointerleave', hide);
+    box.onkeydown = e => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); show((typeof box.lwAt === 'number' ? box.lwAt : n - 1) + (e.key === 'ArrowLeft' ? -1 : 1)); }
+      else if (e.key === 'Escape') hide();
+    };
+    box.onblur = hide;
+    if (typeof box.lwAt === 'number') show(box.lwAt);   // 自動更新時提示框留在原來的位置
+    // 表格檢視：24 小時列最近 3 小時，其他全部列
+    const from = range === '24h' ? Math.max(0, n - Math.ceil(10800 / lat.stepSec)) : 0;
+    table(table0, Array.from({ length: n - from }, (_, k) => n - 1 - k), [{ h: '時間', v: when }].concat(list.map(s => ({ h: s.short || s.name, v: i => typeof lat[s.key][i] === 'number' ? lwMs(lat[s.key][i]) : '沒有資料', num: 1 }))));
+  }
+
+  /** 一條細帶：每格一個色塊。`which` 是 'o' 或 'k' */
+  function lwBand(cells, which, label) {
+    const b = el('div', 'lw-cells'); b.setAttribute('role', 'img');
+    const cnt = [0, 0, 0, 0];
+    cells.forEach(c => { cnt[c[which]]++; b.appendChild(el('i', 'c' + c[which])); });
+    b.setAttribute('aria-label', `${label}：${cells.length} 格裡有 ${cnt[3]} 格不可用、${cnt[2]} 格變慢、${cnt[0]} 格沒有資料`);
+    return b;
+  }
+
+  const LW_BUSY = '線路整體變慢，可能是家裡正在大量使用或電信端壅塞，不是個別節點的問題。';
+  const LW_CHAIN = '這台接在另一台黑潮後面，節點由上游黑潮選擇，所以這裡沒有自己的前後比較；實際量測請看上游黑潮的頁面。';
+  const LW_LEVEL = { calm: ['ok', '線路平穩。'], watch: ['slow', '有路線不太穩，黑潮正在確認。'], busy: ['slow', LW_BUSY] };
+  const LW_KIND = { suspect: '提早檢查', switch: '換節點', degraded: '留意', recover: '恢復', busy: '整條線變慢', 'line-busy': '整條線變慢', ext: '外部預警', 'new-normal': '新的平常', flapping: '反覆切換' };
+  const LW_CONTENT = { ok: ['ok', '是這個網站'], mismatch: ['down', '不是這個網站'], refused: ['down', '節點拒絕提供'], error: ['down', '網站回報錯誤'] };
+  const LW_ROUTE = { ok: ['ok', '正常'], suspect: ['slow', '確認中'], degraded: ['slow', '變慢，沒有更好的'], held: ['down', '已換走'] };
+  const LW_WHY = { 0: '連不上', 1: '變慢', 2: '下載很慢', down: '連不上', slow: '變慢', speed: '下載很慢' };
+
+  /** 還沒開始量：沒有任何時段，也沒有任何一條線有數字 */
+  const lwFresh = d => !((d.summary || {}).slots > 0) && !['orig', 'servedTw', 'servedNear'].some(k => lwHas((d.latency || {})[k]));
+  /** 量了一陣子還是沒有可以比較的網站：沒有任何網站被換過節點（伺服器有給 startedAt 才分得出來） */
+  const lwNoSites = d => lwFresh(d) && d.startedAt && (d.generatedAt || Date.now()) - d.startedAt > 36e5;
+  const lwHosts = d => (d.sources || []).map(s => { try { return new URL(s.url).hostname; } catch (e) { return ''; } }).filter(Boolean);
+  const lwValid = d => { if (!d || typeof d.enabled !== 'boolean') throw new Error('回應的格式不對'); return d; };
+  /** 狀態句：圖示＋一句話 */
+  function lwLine(d) {
+    const p = el('p', 'lw-line');
+    const lv = LW_LEVEL[d.level] || ['nodata', '狀態不明'];
+    const fresh = lwFresh(d) && !lwNoSites(d);
+    p.appendChild(lwIcon(fresh ? 'nodata' : lv[0]));
+    p.appendChild(el('span', '', fresh ? '剛開始量測，還沒有足夠的資料' : d.level === 'busy' ? d.levelText && d.levelText.length > 12 ? d.levelText : LW_BUSY : d.levelText || lv[1]));
+    return p;
+  }
+
+  /**
+   * 整頁（或一個分頁）的線路與服務觀測。
+   * opts：
+   *   get(range)   回傳 Promise<JSON>（必填；range 是 24h／7d／30d）
+   *   range        一開始的期間（預設 24h）；picker：要不要放期間切換（詳細頁用自己導覽列上的按鈕）
+   *   settings     「到設定頁開啟」的網址（只有設定頁給）
+   *   heading      區塊標題用的標籤（預設 h2；放在別的區塊裡面時用 h3）
+   *   refreshMs    多久更新一次（預設 60 秒；分頁不在前景時停）
+   * 回傳 { ready, setRange, refresh, pause, resume, destroy }
+   */
+  KD.lineMount = function (root, opts) {
+    const o = Object.assign({ range: '24h', picker: true, settings: null, heading: 'h2', refreshMs: 60000 }, opts);
+    let range = o.range, data = null, okAt = 0, alive = true, timer = null, seq = 0;
+    root.classList.add('kd', 'lw'); root.textContent = '';
+    const lead = el('p', 'lw-lead'); root.appendChild(lead);
+    const banner = el('p', 'lw-banner kd-hide'); banner.setAttribute('role', 'status'); root.appendChild(banner);
+    const msg = el('div', 'card glass lw-card kd-hide'); root.appendChild(msg);
+    const B = {};
+    const show = (n, yes) => n.classList.toggle('kd-hide', !yes);
+    const block = (key, title, cap) => {
+      const s = el('section', 'card glass lw-card kd-hide'); s.id = (o.idPrefix || 'lw-') + key;
+      const head = el('div', 'lw-head'), tx = el('div'); head.appendChild(tx);
+      const h = el(o.heading, '', title); tx.appendChild(h);
+      const c = el('p', 'cap', cap || ''); tx.appendChild(c);
+      const body = el('div'); s.appendChild(head); s.appendChild(body); root.appendChild(s);
+      return (B[key] = { s, head, h, c, body });
+    };
+    const details = (parent, label) => { const d = el('details', 'table'); d.appendChild(el('summary', '', label)); const w = el('div', 'tbl'), t = el('table'); w.appendChild(t); d.appendChild(w); parent.appendChild(d); return t; };
+    const legend = (items) => { const lg = el('div', 'legend'); items.forEach(i => lg.appendChild(i)); return lg; };
+    const key = (color, text, box) => { const s = el('span'), i = el('i', box ? 'box' : ''); i.style.background = color; s.appendChild(i); s.appendChild(document.createTextNode(text)); return s; };
+    const empty = (text) => el('div', 'lw-empty', text);
+
+    block('now', '現在的狀態');
+    block('latency', '');
+    const lb = B.latency.body, latLegend = el('div'), latBox = el('div', 'chart lw-chart'), latEmpty = el('div'); latBox.tabIndex = 0;
+    lb.appendChild(latLegend); lb.appendChild(latBox); lb.appendChild(latEmpty);
+    const latTable = details(lb, '顯示表格');
+    block('slots', '可用時段', '每一格是一段時間裡最差的狀態，紅色是連不上或打不開。上面一條是原本的節點，下面一條是黑潮給的節點。');
+    const slotBody = el('div', 'chart'); B.slots.body.appendChild(slotBody);
+    const slotTip = tooltip(B.slots.body); B.slots.body.classList.add('chart');
+    const slotTable = details(B.slots.body, '顯示表格');
+    block('stages', '五項檢查', '連得上不代表能用：反應快但下載很慢的節點也不行，所以分成五項各自量。數字是追蹤中網站最近一次檢查的中位數。');
+    block('cdn', 'CDN 燈號', '');
+    block('services', '常用服務', '');
+    block('events', '預警紀錄', '線路變慢時黑潮做了什麼。外部資料只會讓黑潮提早檢查，不會直接換節點。');
+    block('tracked', '追蹤中的網站', '只有設定頁看得到：正在量的網站與節點。公開頁只有合計。');
+    const trackedTable = details(B.tracked.body, ''); trackedTable.parentNode.parentNode.replaceWith(trackedTable.parentNode);
+    block('routes', '路線狀態', '同一家 CDN、同一個網段算一條路線；要不要換節點是看整條路線，不是看單一網站。');
+    const routesTable = details(B.routes.body, ''); routesTable.parentNode.parentNode.replaceWith(routesTable.parentNode);
+    block('budget', '今天用了多少', '檢查次數、流量與各種動作的上限。用完當天就停，隔天重新算。');
+    block('sources', '資料來源與對外連線', '開啟這個功能後，這台黑潮會定時連到下面這些地方。');
+
+    const seg = el('div', 'kd-seg'); seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', '期間');
+    RANGES.forEach(([v, t]) => {
+      const b = el('button', '', t); b.type = 'button'; b.dataset.range = v; b.setAttribute('aria-pressed', String(v === range));
+      b.addEventListener('click', () => setRange(v)); seg.appendChild(b);
+    });
+
+    // ---- 1 現在的狀態 ----
+    function renderNow(d) {
+      const b = B.now.body, s = d.summary || {}, fresh = lwFresh(d), vd = verdictText(s);
+      b.textContent = '';
+      b.appendChild(lwLine(d));
+      if (lwNoSites(d)) { b.appendChild(el('p', 'lw-note', '目前沒有被黑潮換過節點的網站，原本與黑潮之後是同一條線。')); return; }
+      if (fresh) b.appendChild(el('p', 'lw-note', '已經開始量測，約 30 分鐘後有第一批數字；比較可用率需要一天的資料。'));
+      const A = k => fresh || !s[k] || typeof s[k].avail !== 'number' ? '—' : pct(s[k].avail, 2);
+      const tiles = el('div', 'lw-tiles');
+      [['黑潮的可用率', A('served'), fresh ? '還沒有資料' : '實際給裝置的節點'],
+        ['原本的可用率', A('orig'), fresh ? '還沒有資料' : 'DNS 上游給的節點'],
+        ['差多少', vd.value, vd.note],
+        ['換節點', nf.format(s.switches || 0) + ' 次', '因為變慢或連不上']
+      ].forEach(([l, v, n]) => { const t = el('div', 'lw-tile'); t.appendChild(el('div', 'l', l)); t.appendChild(el('div', 'v', v)); t.appendChild(el('div', 'n', n)); tiles.appendChild(t); });
+      b.appendChild(tiles);
+      // 不能用的時段佔多少：三條線同一個刻度。差距常常不到 1 個百分點，畫「不能用的」才看得出來
+      const rows = [['orig', '原本', 'var(--s2)'], ['pinned', '只選一次、不再切換', 'var(--text-3)'], ['served', '黑潮（會自動切換）', 'var(--s1)']].filter(r => s[r[0]] && typeof s[r[0]].avail === 'number');
+      if (!fresh && vd.kind !== 'insufficient' && rows.length > 1) {
+        const bad = rows.map(r => Math.max(0, 1 - s[r[0]].avail)), max = Math.max(...bad);
+        const w = el('div', 'lw-bad');
+        const h = el('p', 'lw-sub', '不能用的時段佔多少（越短越好）'); w.appendChild(h);
+        if (!max) w.appendChild(el('p', 'muted', '這段期間兩邊都沒有不能用的時段。'));
+        else rows.forEach(([k, name, color], i) => {
+          const r = el('div', 'lw-bar-row'); r.appendChild(el('span', 'nm', name));
+          const tr = el('div', 'lw-track'), f = el('div'); f.style.width = bad[i] / max * 100 + '%'; f.style.background = color; tr.appendChild(f); r.appendChild(tr);
+          r.appendChild(el('b', '', pct(bad[i], 2))); w.appendChild(r);
+        });
+        if (max && typeof s.switchDeltaPp === 'number') w.appendChild(el('p', 'muted', `途中自動切換的部分：${fmtPp(s.switchDeltaPp)} 個百分點（跟「只選一次、不再切換」比）。`));
+        b.appendChild(w);
+      }
+      if (!fresh) b.appendChild(el('p', 'muted lw-foot', `依 ${nf.format(s.slots || 0)} 個時段、${nf.format(s.sites || 0)} 個網站，只算兩邊都量到的時段` + (s.lineDownSlots ? `；另有 ${nf.format(s.lineDownSlots)} 個時段這台的線路中斷，不計入。` : '。')));
+    }
+
+    // ---- 2 延遲 ----
+    function renderLatency(d) {
+      const lat0 = d.latency || {}, ch = d.chainedFromUpstream;
+      const lat = ch ? { t0: lat0.t0, stepSec: lat0.stepSec, isp: lat0.isp } : lat0;
+      const list = LW_SERIES.filter(s => lwHas(lat[s.key])), isp = lwHas(lat.isp);
+      B.latency.h.textContent = ch ? '同電信其他人的出國延遲' : '延遲：原本與黑潮之後';
+      const ispText = lat0.ispNote || '同電信其他人到境外的延遲（RIPE Atlas），不是同一個目的地，只看走勢';
+      B.latency.c.textContent = ch ? `連線延遲（毫秒），越低越好。${ispText}。` : '連線延遲（毫秒），越低越好。彩色的線是這台自己量的' + (isp ? `；灰色是${ispText}。` : '。');
+      show(B.latency.s, !ch || isp);
+      const yes = list.length > 0 && !!lat.stepSec;
+      [latLegend, latBox, latTable.parentNode.parentNode].forEach(n => show(n, yes)); show(latEmpty, !yes);
+      latEmpty.textContent = '';
+      if (!yes) { latEmpty.appendChild(empty(lwNoSites(d) ? '沒有可以比較的網站，這裡沒有線可以畫。' : '還沒有資料。量到第一批數字後，這裡會出現折線。')); return; }
+      latLegend.textContent = '';
+      if (list.length > 1) latLegend.appendChild(legend(list.map(s => key(s.color, s.name))));
+      lwLatency(latBox, latTable, lat, d.events, d.range || range);
+    }
+
+    // ---- 3 可用時段 ----
+    let slotRows = [];
+    function renderSlots(d) {
+      const sv0 = (d.services || []).filter(v => v.measured && v.strip), oth = d.others && d.others.strip ? [Object.assign({ name: '其他追蹤中的網站', other: true }, d.others)] : [];
+      slotRows = sv0.concat(oth).map(v => ({ v, cells: lwCells(v.strip) })).filter(r => r.cells.length);
+      slotBody.textContent = '';
+      show(slotTable.parentNode.parentNode, slotRows.length > 0);
+      if (!slotRows.length) { slotBody.appendChild(empty(lwNoSites(d) ? '目前沒有可以比較的網站。' : '還沒有資料。')); return; }
+      slotBody.appendChild(legend([key('var(--lw-ok)', '正常', 1), key('var(--lw-slow)', '變慢（還能用）', 1), key('var(--lw-down)', '不可用', 1), key('linear-gradient(135deg, transparent 40%, var(--text-3) 40% 60%, transparent 60%), var(--lw-none)', '沒有資料', 1)]));
+      const step = slotRows[0].v.strip.stepSec, each = step < 7200 ? step / 60 + ' 分鐘' : step < 86400 ? step / 3600 + ' 小時' : '1 天';
+      slotRows.forEach((r, ri) => {
+        const v = r.v, row = el('div', 'lw-row'), nm = el('div', 'nm', v.name);
+        nm.appendChild(el('small', '', v.other ? `${nf.format(v.sites || 0)} 個，合計` : v.same ? '黑潮沒有換這個服務的節點' : v.official ? '官方：' + lwOff(v.official.state, v.official.ageSec) : '沒有官方燈號'));
+        row.appendChild(nm);
+        const st = el('div', 'lw-strips');
+        (v.same ? [['k', '兩邊']] : [['o', '原本'], ['k', '黑潮']]).forEach(([k, t]) => {
+          const l = el('div', 'lw-strip'); l.appendChild(el('span', '', t));
+          const band = lwBand(r.cells, k, `${v.name}，${t}`); band.dataset.r = ri; l.appendChild(band); st.appendChild(l);
+        });
+        row.appendChild(st);
+        const p = el('div', 'pc'), a = v.orig && v.orig.avail, b = v.served && v.served.avail;
+        const line = (t, x) => { const q = el('div', '', t + ' '); q.appendChild(el('b', '', pct(x, 2))); p.appendChild(q); };
+        if (v.same) { line('可用', b); p.appendChild(el('div', '', '兩邊相同')); }
+        else {
+          line('原本', a); line('黑潮', b);
+          const diff = typeof a === 'number' && typeof b === 'number' ? (b - a) * 100 : null;
+          p.appendChild(el('div', '', v.verdict === 'insufficient' || diff === null ? '資料不足' : fmtPp(diff) === '0' ? '一樣' : fmtPp(diff) + ' 個百分點'));
+        }
+        row.appendChild(p); slotBody.appendChild(row);
+      });
+      const ax = el('p', 'muted lw-foot', `每格 ${each}，從左到右是 ${fmtTime(slotRows[0].cells[0].t)} 到 ${fmtTime(slotRows[0].cells[slotRows[0].cells.length - 1].t + step * 1000)}。`);
+      slotBody.appendChild(ax);
+      const c = (r, k, n) => r.cells.filter(x => x[k] === n).length;
+      table(slotTable, slotRows, [{ h: '服務', v: r => r.v.name },
+        { h: '原本：可用率', v: r => pct((r.v.orig || {}).avail, 2), num: 1 }, { h: '不可用', v: r => c(r, 'o', 3) + ' 格', num: 1 }, { h: '變慢', v: r => c(r, 'o', 2) + ' 格', num: 1 },
+        { h: '黑潮：可用率', v: r => pct((r.v.served || {}).avail, 2), num: 1 }, { h: '不可用', v: r => c(r, 'k', 3) + ' 格', num: 1 }, { h: '變慢', v: r => c(r, 'k', 2) + ' 格', num: 1 },
+        { h: '沒有資料', v: r => c(r, 'k', 0) + ' 格', num: 1 }]);
+    }
+    const SN = ['沒有資料', '正常', '變慢', '不可用'], SC = ['--lw-none', '--lw-ok', '--lw-slow', '--lw-down'];
+    const slotMove = e => {
+      const band = e.target.closest && e.target.closest('.lw-cells'), r = band && slotRows[band.dataset.r];
+      if (!r) { slotTip.style.opacity = 0; return; }
+      const bx = band.getBoundingClientRect(), i = Math.max(0, Math.min(r.cells.length - 1, Math.floor((e.clientX - bx.left) / bx.width * r.cells.length))), c = r.cells[i], step = r.v.strip.stepSec;
+      tipRows(slotTip, `${r.v.name}　${step >= 86400 ? fmtTime(c.t, 'date') : fmtTime(c.t) + ' 到 ' + fmtTime(c.t + step * 1000, 'time')}`,
+        (r.v.same ? [[SN[c.k], '兩邊相同', `var(${SC[c.k]})`]] : [[SN[c.o], '原本的節點', `var(${SC[c.o]})`], [SN[c.k], '黑潮給的節點', `var(${SC[c.k]})`]]));
+      const pr = B.slots.body.getBoundingClientRect();
+      slotTip.style.left = Math.max(0, Math.min(pr.width - slotTip.offsetWidth, e.clientX - pr.left - slotTip.offsetWidth / 2)) + 'px';
+      slotTip.style.top = Math.max(0, bx.top - pr.top - slotTip.offsetHeight - 8) + 'px'; slotTip.style.opacity = 1;
+    };
+    slotBody.addEventListener('pointermove', slotMove); slotBody.addEventListener('pointerdown', slotMove);
+    slotBody.addEventListener('pointerleave', () => { slotTip.style.opacity = 0; });
+
+    // ---- 4 五項檢查 ----
+    function renderStages(d) {
+      const b = B.stages.body, st = d.stages || {}, O = st.orig, K = st.served;
+      b.textContent = '';
+      if (!O && !K) { b.appendChild(empty('還沒有資料。')); return; }
+      const g = el('div', 'lw-cols'); b.appendChild(g);
+      // 伺服器有給每一項的判定（states）就用；沒給時只有數字，不自己猜好壞
+      const cell = (x, k, v) => {
+        const s = x && x.states && x.states[k];
+        if (v === null) return lwTag('nodata', false);
+        return s ? lwTag(s, false, s === 'down' ? `${v}，不可用` : s === 'slow' ? `${v}，變慢` : v) : el('span', '', v);
+      };
+      const ms = (x, k) => x && typeof x[k] === 'number' ? lwMs(x[k]) : null;
+      const sp = x => x && typeof x.mbps === 'number' ? cell(x, 'speed', x.mbps.toFixed(x.mbps < 10 ? 1 : 0) + ' MB/s') : lwTag('nodata', false, '沒有速度資料');
+      const ct = x => { const c = x && x.content ? LW_CONTENT[x.content] || ['nodata', '不明'] : null; return c ? lwTag(c[0], false, c[1]) : lwTag('nodata', false); };
+      const tb = el('table', 'lw-stages'); g.appendChild(tb);
+      table(tb, [
+        ['① 連線', x => cell(x, 'connect', ms(x, 'connectMs'))], ['② 加密握手與憑證', x => cell(x, 'tls', ms(x, 'tlsMs'))], ['③ 第一個位元組', x => cell(x, 'ttfb', ms(x, 'ttfbMs'))],
+        ['④ 下載速度', sp], ['⑤ 內容', ct]
+      ], [{ h: '檢查項目', v: r => r[0] }, { h: '原本的節點', v: r => r[1](O) }, { h: '黑潮給的節點', v: r => r[1](K) }]);
+      const right = el('div'); g.appendChild(right);
+      const PART = [['connectMs', '連線', 'var(--s1)'], ['tlsMs', '握手', 'var(--s3)'], ['ttfbMs', '第一個位元組', 'var(--s4)']];
+      const sum = x => x && PART.every(p => typeof x[p[0]] === 'number') ? PART.reduce((a, p) => a + x[p[0]], 0) : null;
+      const max = Math.max(sum(O) || 0, sum(K) || 0);
+      if (max) {
+        right.appendChild(el('p', 'lw-sub', '打開網頁前要等多久（越短越好）'));
+        right.appendChild(legend(PART.map(p => key(p[2], p[1], 1))));
+        [['原本的節點', O], ['黑潮給的節點', K]].forEach(([n, x]) => {
+          const t = sum(x); if (t === null) return;
+          const l = el('div', 'lw-lbl'); l.appendChild(el('span', '', n)); l.appendChild(el('span', '', `共 ${lwMs(t)}`)); right.appendChild(l);
+          const bar = el('div', 'lw-stack'); bar.style.width = t / max * 100 + '%'; bar.setAttribute('role', 'img'); bar.setAttribute('aria-label', `${n}：` + PART.map(p => `${p[1]} ${lwMs(x[p[0]])}`).join('、'));
+          PART.forEach(p => { const i = el('i'); i.style.flexGrow = x[p[0]]; i.style.background = p[2]; i.title = `${p[1]} ${lwMs(x[p[0]])}`; bar.appendChild(i); });
+          right.appendChild(bar);
+        });
+      }
+      right.appendChild(el('p', 'muted lw-foot', '下載速度用 CDN 業者自己的測速檔量。沒有測速檔的業者寫「沒有速度資料」，不用猜的。'));
+    }
+
+    // ---- 5 CDN 燈號 ----
+    const statusOn = d => (d.sources || []).some(s => s.id !== 'atlas' && s.state !== 'off');
+    function official(of, hosts, short) {
+      if (!of) return el('span', 'muted', '沒有可以自動讀取的官方燈號');
+      const w = el('div', 'lw-off'), line = el('div');
+      const days = lwDays(of.since), note = of.state === 'unknown' ? (of.ageSec ? `（${lwAge(of.ageSec)}的資料）` : '') : of.state !== 'ok' && days >= 2 ? `（掛了 ${days} 天）` : of.state !== 'ok' && of.since ? `（${lwAgo(of.since)}公告）` : '';
+      line.appendChild(lwTag(of.state, true, lwOff(of.state, of.ageSec) + note));
+      w.appendChild(line);
+      if (!short && of.text && of.state !== 'ok' && of.state !== 'unknown') w.appendChild(el('small', '', of.text));
+      return w;
+    }
+    function renderCdn(d) {
+      const b = B.cdn.body, list = d.cdn || [], hosts = lwHosts(d), own = !d.chainedFromUpstream, off = statusOn(d) && list.some(c => c.official);
+      show(B.cdn.s, list.length > 0 && (own || off));
+      B.cdn.c.textContent = own && off ? '方形是官方公告，圓形是這台自己量到的。官方公告常常比較晚，有時維護標示會掛很久，所以兩個並列。' : off ? '各家 CDN 的官方公告。官方公告常常比實際狀況晚，有時維護標示會掛很久。' : '這台自己量到的。官方狀態頁沒有開啟讀取。';
+      b.textContent = '';
+      const lg = [];
+      if (off) lg.push(lwTag('ok', true, '方形：官方公告'));
+      if (own) lg.push(lwTag('ok', false, '圓形：這台量到的'));
+      if (off) lg.push(lwTag('maint', true, '維護中'), lwTag('minor', true, '部分異常'));
+      if (own) lg.push(lwTag('slow', false, '變慢'), lwTag('down', false, '不可用'), lwTag('nodata', false, '沒有量（最近沒有人用到）'));
+      b.appendChild(legend(lg));
+      const tb = el('table', 'lw-cdn'), hr = el('tr'), th = el('thead'), body = el('tbody');
+      ['CDN'].concat(off ? ['官方公告'] : [], own ? ['這台量到的'] : [], ['台灣與鄰近機房']).forEach(t => hr.appendChild(el('th', '', t)));
+      th.appendChild(hr); tb.appendChild(th); tb.appendChild(body); b.appendChild(tb);
+      list.forEach(c => {
+        const tr = el('tr'), td = (l, n) => { const x = el('td'); if (l) x.dataset.l = l; x.appendChild(n); tr.appendChild(x); return x; };
+        const nm = el('b'); nm.appendChild(off && c.official ? lwLink(c.name, c.official.url, hosts) : document.createTextNode(c.name)); td('', nm);
+        if (off) {
+          const w = official(c.official, hosts);
+          (c.incidents || []).slice(0, 2).forEach(x => { if (c.official && c.official.state !== 'unknown') w.appendChild(el('small', '', '・' + x.title)); });
+          td('官方公告', w);
+        }
+        if (own) td('這台量到的', lwTag((c.own || {}).state || 'nodata', false));
+        const ps = el('div', 'lw-pops');
+        (c.pops || []).filter(p => own || p.official).forEach(p => {
+          const s = el('span', 'lw-pop'), city = LW_CITY(p.code);
+          s.appendChild(el('b', '', city || p.code)); if (city) s.appendChild(el('small', '', p.code));
+          const stale = c.official && c.official.state === 'unknown';
+          if (off && p.official) s.appendChild(lwIcon(stale ? 'unknown' : p.official, true));
+          if (own) s.appendChild(lwIcon(p.own || 'nodata', false));
+          if (own && typeof p.ownMs === 'number') s.appendChild(el('span', 'x', (p.ownMs >= 100 ? Math.round(p.ownMs) : +p.ownMs.toFixed(1)) + ' 毫秒'));
+          if (off && !stale && p.official && p.official !== 'ok' && p.officialDays >= 2) s.appendChild(el('span', 'x', `官方掛了 ${p.officialDays} 天`));
+          const t = [off ? (p.official ? '官方：' + lwSt(stale ? 'unknown' : p.official)[1] : '官方沒有公布這個機房') : '', own ? '這台量到：' + lwSt(p.own || 'nodata')[1] : ''].filter(Boolean).join('；');
+          s.title = t; s.setAttribute('role', 'img'); s.setAttribute('aria-label', `${city || p.code}，${t}`);
+          ps.appendChild(s);
+        });
+        if (!ps.children.length) ps.appendChild(el('span', 'muted', own && c.official && c.official.state === 'unknown' && !c.official.ageSec ? '還沒有資料' : own ? '沒有量到，官方也沒有公布' : '官方沒有公布各地機房'));
+        td('機房', ps); body.appendChild(tr);
+      });
+    }
+
+    // ---- 6 常用服務 ----
+    const LIMIT = 10;
+    let svcAll = false;
+    function renderServices(d) {
+      const b = B.services.body, hosts = lwHosts(d), own = !d.chainedFromUpstream, off = statusOn(d);
+      const cur = v => { if (v.state) return v.state; const c = lwCells(v.strip), l = c[c.length - 1]; return l ? ['nodata', 'ok', 'slow', 'down'][l.k] : 'nodata'; };
+      const list = (d.services || []).filter(v => (off && v.official) || (own && v.measured)).map((v, i) => {
+        const bad = (off && v.official && ['ok', 'unknown'].indexOf(v.official.state) < 0) || (own && v.measured && ['slow', 'down'].indexOf(cur(v)) >= 0);
+        return { v, i, w: bad ? 0 : own && v.measured ? 1 : 2 };
+      }).sort((a, c) => a.w - c.w || a.i - c.i).map(r => r.v);
+      show(B.services.s, (d.services || []).length > 0);
+      B.services.c.textContent = own ? '官方公告與這台自己量到的並列。最近有足夠的人使用的服務才會量；百分比是這段期間原本與黑潮的可用率。' : '各家服務的官方公告。官方公告常常比實際狀況晚。';
+      b.textContent = '';
+      if (!list.length) { b.appendChild(empty('還沒有資料。')); return; }
+      const g = el('div', 'lw-svcs' + (svcAll ? ' all' : '')); b.appendChild(g);
+      list.forEach(v => {
+        const c = el('div', 'lw-svc'), h = el('div', 'hd'), n = el('b');
+        n.appendChild(off && v.official ? lwLink(v.name, v.official.url, hosts) : document.createTextNode(v.name)); h.appendChild(n);
+        const A = x => pct((x || {}).avail, 2);
+        if (own && v.measured) h.appendChild(el('span', '', v.same ? A(v.served) : `${A(v.orig)} → ${A(v.served)}`));
+        c.appendChild(h);
+        const s = el('div', 'bd');
+        if (off) s.appendChild(v.official ? lwTag(v.official.state, true, (v.official.state === 'unknown' && !v.official.ageSec ? '官方公告' : '官方') + lwOff(v.official.state, v.official.ageSec) + (v.official.state === 'unknown' && v.official.ageSec ? `（${lwAge(v.official.ageSec)}的資料）` : '')) : el('span', 'muted', '沒有官方燈號'));
+        if (own) { const t = v.measured ? cur(v) : 'nodata'; s.appendChild(lwTag(t, false, v.measured ? '這台量到' + lwSt(t)[1] : '最近沒有量')); }
+        c.appendChild(s);
+        if (own && v.measured && v.same) c.appendChild(el('p', '', '黑潮沒有換這個服務的節點，兩邊相同'));
+        g.appendChild(c);
+      });
+      if (list.length > LIMIT && !svcAll) {
+        const more = el('button', 'btn lw-more', `顯示全部 ${list.length} 個服務`); more.type = 'button';
+        more.addEventListener('click', () => { svcAll = true; g.classList.add('all'); more.remove(); }); b.appendChild(more);
+      }
+    }
+
+    // ---- 7 預警紀錄 ----
+    let evOpen = false;
+    function renderEvents(d) {
+      const b = B.events.body, list = (d.events || []).slice().sort((x, y) => y.at - x.at);
+      b.textContent = '';
+      if (!list.length) { b.appendChild(empty(lwFresh(d) ? '還沒有任何紀錄。' : '這段期間沒有任何預警，線路都很穩定。')); return; }
+      const today = fmtTime(Date.now(), 'date'), yest = fmtTime(Date.now() - 864e5, 'date');
+      const row = e => {
+        const r = el('div', 'lw-ev'), dd = fmtTime(e.at, 'date'), hm = fmtTime(e.at, 'time');
+        const t = el('time', '', dd === today ? hm : dd === yest ? '昨天 ' + hm : dd.slice(5).replace('-', '/') + ' ' + hm); t.title = fmtTime(e.at, 'sec'); r.appendChild(t);
+        const x = el('div'); x.appendChild(el('span', 'tag lw-k-' + (LW_KIND[e.kind] ? e.kind : 'x'), LW_KIND[e.kind] || '紀錄'));
+        x.appendChild(el('span', '', e.text || '')); r.appendChild(x);
+        if (e.site) x.appendChild(el('small', '', `${e.site}${e.from ? '：' + e.from : ''}${e.to ? ' → ' + e.to : ''}`));
+        return r;
+      };
+      list.slice(0, 8).forEach(e => b.appendChild(row(e)));
+      if (list.length > 8) {
+        const de = el('details', 'table'); de.open = evOpen; de.addEventListener('toggle', () => { evOpen = de.open; });
+        de.appendChild(el('summary', '', `更早的 ${list.length - 8} 筆`)); list.slice(8).forEach(e => de.appendChild(row(e))); b.appendChild(de);
+      }
+    }
+
+    // ---- 設定頁才有：追蹤中的網站、路線、用量 ----
+    function renderAdmin(d) {
+      const own = !d.chainedFromUpstream;
+      show(B.tracked.s, own && Array.isArray(d.tracked)); show(B.routes.s, own && Array.isArray(d.routes)); show(B.budget.s, !!d.budget);
+      const cdnName = p => LABEL[p] || p || '—', R = s => LW_ROUTE[s] || ['nodata', s || '—'];
+      if (own && Array.isArray(d.tracked)) table(trackedTable, d.tracked, [
+        { h: '網站', v: r => r.site, cls: 'mono' }, { h: 'CDN', v: r => cdnName(r.provider) },
+        { h: '狀態', v: r => LW_ST[r.state] ? lwTag(r.state, false) : lwTag(R(r.state)[0], false, R(r.state)[1]) },
+        { h: '時段', v: r => nf.format(r.slots || 0), num: 1 },
+        { h: '原本', v: r => r.orig, cls: 'mono' }, { h: '第一次選的', v: r => r.pinned, cls: 'mono' }, { h: '現在給的', v: r => r.served, cls: 'mono' },
+        { h: '原本／黑潮', v: r => { const c = lwCells(r.strip), w = el('div', 'lw-mini'); if (!c.length) return '—'; w.appendChild(lwBand(c, 'o', '原本')); w.appendChild(lwBand(c, 'k', '黑潮')); return w; } }
+      ], '目前沒有追蹤中的網站（沒有網站被換過節點，或最近沒有人用）');
+      if (own && Array.isArray(d.routes)) table(routesTable, d.routes, [
+        { h: 'CDN', v: r => cdnName(r.provider) }, { h: '網段', v: r => r.net, cls: 'mono' }, { h: '地點', v: r => LW_CITY(r.place) || r.place },
+        { h: '狀態', v: r => lwTag(R(r.state)[0], false, R(r.state)[1]) }, { h: '原因', v: r => r.state === 'ok' || r.why === null || r.why === undefined ? '—' : LW_WHY[r.why] || r.why },
+        { h: '平常', v: r => lwMs(r.usualMs), num: 1 }, { h: '現在', v: r => lwMs(r.lastMs), num: 1 },
+        { h: '從', v: r => r.state !== 'ok' && r.since ? fmtTime(r.since) : '—' }, { h: '縮短有效時間到', v: r => r.ttlUntil > Date.now() ? fmtTime(r.ttlUntil, 'time') : '—' },
+        { h: '24 小時換過', v: r => nf.format(r.switches24h || 0) + ' 次', num: 1 }
+      ], '還沒有路線資料');
+      if (!d.budget) return;
+      const b = B.budget.body, g = d.budget, al = d.alert || {}, E = (d.ext || {}).sources || [];
+      b.textContent = '';
+      const req = E.reduce((a, s) => a + (s.requestsToday || 0), 0), cap = g.speedDailyMB * 1048576, tiles = el('div', 'lw-tiles');
+      const tile = (l, v, n, m) => { const t = el('div', 'lw-tile'); t.appendChild(el('div', 'l', l)); t.appendChild(el('div', 'v', v)); if (m !== undefined) { const k = el('div', 'lw-track'), f = el('div'); f.style.width = Math.min(100, m * 100) + '%'; f.style.background = m >= 1 ? 'var(--lw-slow)' : 'var(--s1)'; k.appendChild(f); t.appendChild(k); } t.appendChild(el('div', 'n', n)); tiles.appendChild(t); };
+      if (own) tile('完整檢查', nf.format(g.httpsToday || 0) + ' 次', '今天對網站做的 HTTPS 檢查');
+      if (own) tile('測速流量', lwBytes(g.speedBytesToday), g.speedDailyMB ? `每天上限 ${g.speedDailyMB} MB` : '測速已關閉', g.speedDailyMB ? (g.speedBytesToday || 0) / cap : undefined);
+      tile('外部公開資料', lwBytes(g.extBytesToday), E.length ? `${nf.format(req)} 個請求、${E.length} 個來源` : '今天讀取的流量');
+      tile('寫入儲存空間', lwBytes(g.flashBytes), '紀錄檔的大小');
+      b.appendChild(tiles);
+      const chips = (title, obj, names) => {
+        const ks = Object.keys(obj || {}); if (!ks.length) return;
+        b.appendChild(el('p', 'lw-sub', title)); const w = el('div', 'lw-pops');
+        ks.forEach(k => { const v = obj[k], s = el('span', 'lw-pop'); s.appendChild(el('span', '', names[k] || k)); const f = x => /Bytes$/.test(k) ? lwBytes(x || 0) : /Sec$/.test(k) ? Math.round((x || 0) / 60) + ' 分鐘' : nf.format(x || 0);
+          s.appendChild(el('b', '', v && typeof v === 'object' ? `${f(v.used)}／${f(v.max)}` : f(v))); w.appendChild(s); });
+        b.appendChild(w);
+      };
+      if (own) chips('今天的動作與上限', al.quota, { switches: '換節點', recheckHour: '重新找節點（這一小時）', recheckDay: '重新找節點', external: '外部資料觸發的檢查', ttlGlobalSec: '全部縮短有效時間', speedRoutineBytes: '例行測速', speedExtraBytes: '懷疑時測速' });
+      if (own) chips('累計次數', al.stats, { suspect: '提早檢查', dismissed: '確認後沒事', lineBusy: '整條線變慢', switched: '換走', improved: '換走後有改善', bounced: '5 分鐘內又換回' });
+      const atlas = (d.ext || {}).atlas;
+      if (atlas && E.some(s => s.id === 'atlas' && s.state !== 'off')) b.appendChild(el('p', 'muted lw-foot', `RIPE Atlas：同電信的探測點 ${atlas.probes || 0} 台` + ((atlas.measurements || []).length ? `，量測編號 ${atlas.measurements.join('、')}` : '') + (atlas.calibratedAt ? `，${lwAgo(atlas.calibratedAt)}重新挑選過` : '') + '。'));
+      if (E.length) {
+        const t = details(b, '每個來源的讀取紀錄'), dt = t.parentNode.parentNode; dt.open = extOpen; dt.addEventListener('toggle', () => { extOpen = dt.open; });
+        table(t, E, [{ h: '來源', v: s => s.name || s.id }, { h: '間隔', v: s => lwEvery(s.everySec) }, { h: '上次成功', v: s => s.lastOk ? lwAgo(s.lastOk) : '—' }, { h: '連續失敗', v: s => nf.format(s.fails || 0), num: 1 },
+          { h: '下一次', v: s => s.next ? fmtTime(s.next, 'time') : '—' }, { h: '今天請求', v: s => nf.format(s.requestsToday || 0), num: 1 }, { h: '今天流量', v: s => lwBytes(s.bytesToday || 0), num: 1 }]);
+      }
+    }
+    let extOpen = false;
+
+    // ---- 8 資料來源與對外連線 ----
+    const srcOpen = {};
+    function renderSources(d) {
+      const b = B.sources.body, hosts = lwHosts(d), own = !d.chainedFromUpstream, all = d.sources || [];
+      b.textContent = ''; b.classList.add('lw-src');
+      const para = (t, ...xs) => { const p = el('p'); p.appendChild(el('b', '', t)); xs.forEach(x => p.appendChild(typeof x === 'string' ? document.createTextNode(x) : x)); b.appendChild(p); };
+      const cdnIds = (d.cdn || []).map(c => 'status:' + c.id);
+      const kind = s => s.kind || (s.id === 'atlas' ? 'line' : cdnIds.indexOf(s.id) >= 0 ? 'cdn' : 'svc');
+      if (own) para('這台黑潮自己量的（主要依據）', `：一直確認正在使用的 CDN 節點連不連得上；每 ${Math.round((d.slotSec || 300) / 60)} 分鐘對少數幾個正在使用的網站做一次完整檢查（連線、加密握手、第一個位元組、內容）；另外定時用 CDN 業者自己的測速檔量下載速度。「原本」是 DNS 上游給的節點，「黑潮」是實際給裝置的節點，同一條線路、同一個時段各量一次。要不要換節點，只看這些自己量到的結果。`);
+      else para('自己量的', '：這台接在另一台黑潮後面，節點的檢查由上游黑潮做，這台不重複做。');
+      para('外部公開資料', '：只用來提早檢查與說明原因，不會直接換節點。對方看得到這台的對外 IP 位址與讀取時間，看不到你查過哪些網域，也看不到區域網路裡的裝置。');
+      const status = s => s.state === 'off' ? '已關閉' : s.state === 'ok' ? (s.lastOk ? `${lwAgo(s.lastOk)}讀取成功` : '等第一次讀取') : !s.lastOk && s.state === 'pending' ? '等第一次讀取'
+        : '讀取失敗' + (s.lastOk ? `，上次成功是 ${lwAgo(s.lastOk)}` : '') + (s.nextTry > Date.now() ? `；${lwAge((s.nextTry - Date.now()) / 1000).replace('前', '後')}再試` : '，稍後會再試');
+      const box = el('div', 'lw-srcs'); b.appendChild(box);
+      [['line', 'RIPE Atlas（RIPE NCC 的公開網路量測）', '同一家電信的幾台公開探測點到境外的延遲，用來看是不是整家電信的出國線路都變慢'],
+        ['cdn', 'CDN 的官方狀態頁', '各家 CDN 與機房的官方公告'],
+        ['svc', '常用服務的官方狀態頁', '大家常用的網站與 App 的官方公告']].forEach(([k, title, desc]) => {
+        const list = all.filter(s => kind(s) === k); if (!list.length) return;
+        const on = list.filter(s => s.state !== 'off'), okN = on.filter(s => s.state === 'ok').length, bad = on.filter(s => s.state !== 'ok' && s.state !== 'pending').length;
+        const r = el('div', 'lw-srow'), tx = el('div'); r.appendChild(tx);
+        tx.appendChild(list.length === 1 ? (() => { const x = el('b'); x.appendChild(lwLink(title, list[0].url, hosts)); return x; })() : el('b', '', title));
+        tx.appendChild(el('small', '', desc));
+        if (list.length === 1) tx.appendChild(el('small', '', [on.length ? lwEvery(list[0].everySec) : '', status(list[0]), list[0].note || ''].filter(Boolean).join('，')));
+        else tx.appendChild(el('small', '', on.length ? `${on.length} 個來源，${okN} 個讀取正常` + (bad ? `，${bad} 個讀不到` : '') : '沒有讀取'));
+        r.appendChild(on.length ? lwTag(bad && !okN ? 'down' : bad ? 'slow' : okN ? 'ok' : 'nodata', false, '已開啟') : lwTag('nodata', false, '已關閉'));
+        box.appendChild(r);
+        if (list.length > 1) {
+          const de = el('details', 'table'); de.open = !!srcOpen[k]; de.addEventListener('toggle', () => { srcOpen[k] = de.open; });
+          de.appendChild(el('summary', '', '看每一個來源')); const ul = el('ul', 'lw-ul');
+          list.forEach(s => { const li = el('li'); li.appendChild(lwLink(s.name, s.url, hosts)); li.appendChild(el('small', '', [s.state !== 'off' ? lwEvery(s.everySec) : '', status(s), s.note || ''].filter(Boolean).join('，'))); ul.appendChild(li); });
+          de.appendChild(ul); tx.appendChild(de);
+        }
+      });
+      const go = text => { const a = el('a', '', text); a.href = o.settings; return a; };
+      if (own) para('用多少流量', '：大部分是測速，每天有固定上限，用完當天就不再測；小型路由器會自動減量。可以在設定裡調低測速上限、關掉個別來源，或整個關閉；關閉後節點連不上時仍會自動換備用節點。', ...(o.settings ? [go('到設定頁調整')] : []));
+      else if (o.settings) para('想關掉', '：可以關掉個別來源，或整個關閉。', go('到設定頁調整'));
+      if (own) para('限制', '：可用率只算實際量到的時段，黑潮重新啟動、家裡線路中斷的時段不算進去。只量少數幾個正在使用的網站，不代表所有網站。已經給裝置的答案要等它過期（最多 60 秒，線路不穩時 20 秒），裝置才會換到新的節點。');
+      b.appendChild(el('p', 'muted', '以上狀態取自各家公開的狀態頁，黑潮與這些公司沒有合作關係，名稱屬於各自的擁有者。'));
+    }
+
+    // ---- 整頁 ----
+    const OWN = ['now', 'slots', 'stages', 'events'];
+    function render() {
+      const d = data, on = d && d.enabled, ch = on && d.chainedFromUpstream;
+      show(msg, !on); msg.textContent = '';
+      if (!on) {
+        Object.keys(B).forEach(k => show(B[k].s, false)); show(lead, false);
+        const e = el('div', 'lw-empty'); msg.appendChild(e);
+        if (d) {
+          e.appendChild(el('b', '', '這台黑潮沒有開啟線路與服務觀測。'));
+          e.appendChild(el('p', '', '關閉時不讀取任何外部資料，也不做額外的檢查；節點連不上時仍會自動換備用節點。'));
+          if (o.settings) { const a = el('a', 'btn', '到設定頁開啟'); a.href = o.settings; e.appendChild(a); }
+        } else e.appendChild(el('b', '', okAt === null ? '讀不到資料，稍後會自動重試。' : '讀取中…'));
+        return;
+      }
+      lead.textContent = ch ? LW_CHAIN : '同一條線路、同一個時段，「原本的節點」與「黑潮給的節點」各量一次。下面的數字只算實際量到的時段。';
+      lead.classList.toggle('lw-chain', !!ch); show(lead, true);
+      OWN.forEach(k => show(B[k].s, !ch));
+      ['cdn', 'services', 'sources', 'latency'].forEach(k => show(B[k].s, true));
+      if (o.picker) (ch ? B.latency : B.now).head.appendChild(seg);
+      if (!ch) { renderNow(d); renderSlots(d); renderStages(d); renderEvents(d); }
+      renderLatency(d); renderCdn(d); renderServices(d); renderAdmin(d); renderSources(d);
+    }
+    function load() {
+      const my = ++seq; root.classList.add('lw-loading');
+      return Promise.resolve().then(() => o.get(range)).then(lwValid).then(d => {
+        if (!alive || my !== seq) return;
+        data = d; okAt = Date.now(); show(banner, false); root.classList.remove('lw-loading'); render();
+      }).catch(() => {
+        if (!alive || my !== seq) return;
+        root.classList.remove('lw-loading');
+        if (data) { banner.textContent = `讀不到最新的資料，稍後會自動重試。下面是 ${fmtTime(okAt, 'time')} 的資料。`; show(banner, true); } else { okAt = null; render(); }
+      });
+    }
+    function setRange(r) {
+      range = r; [...seg.children].forEach(x => x.setAttribute('aria-pressed', String(x.dataset.range === r))); latBox.lwAt = null;
+      return load();
+    }
+    const start = () => { if (!timer && o.refreshMs) timer = setInterval(() => { if (!document.hidden) load(); }, o.refreshMs); };
+    const pause = () => { clearInterval(timer); timer = null; };
+    let rz = 0;
+    const onResize = () => { clearTimeout(rz); rz = setTimeout(() => { if (alive && data && data.enabled && root.offsetParent !== null) renderLatency(data); }, 150); };
+    addEventListener('resize', onResize);
+    render();
+    const ready = load(); start();
+    return { ready, setRange, refresh: load, pause, resume: () => { if (alive) { load(); start(); } }, destroy: () => { alive = false; pause(); removeEventListener('resize', onResize); } };
+  };
+
+  /**
+   * 公開首頁的摘要：狀態句、三個數字（最近 30 天）、最近 24 小時的迷你延遲圖、CDN 燈號。
+   * `day`、`month` 是 24h、30d 的 /api/public/line；關閉時回 false（首頁整塊不顯示）
+   */
+  KD.lineSummary = function (root, day, month) {
+    if (!day || !day.enabled) return false;
+    const ch = day.chainedFromUpstream, s = (month && month.enabled && month.summary) || day.summary || {}, fresh = lwFresh(day) && !(s.slots > 0);
+    root.classList.add('lw'); root.textContent = '';
+    if (ch) root.appendChild(el('p', 'lw-note', LW_CHAIN));
+    else {
+      root.appendChild(lwLine(day));
+      if (lwNoSites(day)) root.appendChild(el('p', 'lw-note', '目前沒有被黑潮換過節點的網站，原本與黑潮之後是同一條線。'));
+      else {
+        if (fresh) root.appendChild(el('p', 'lw-note', '約 30 分鐘後有第一批數字。'));
+        const k = el('div', 'kpis'), vd = verdictText(s), A = x => fresh || !s[x] ? '—' : pct(s[x].avail, 2);
+        [['黑潮的可用率', A('served')], ['原本的可用率', A('orig')], [vd.kind === 'better' || vd.kind === 'worse' ? '差多少（個百分點）' : '差多少', fresh ? '—' : vd.value]].forEach(([l, v]) => { const c = el('div', 'kpi'); c.appendChild(el('div', 'v', v)); c.appendChild(el('div', 'l', l)); k.appendChild(c); });
+        root.appendChild(k);
+        root.appendChild(el('p', 'lw-note', vd.kind === 'insufficient' ? '比較可用率需要一天的資料。' : month && month.enabled ? '最近 30 天，只算兩邊都量到的時段。' : '最近 24 小時，只算兩邊都量到的時段。'));
+      }
+      const lat = day.latency || {}, list = ['orig', lwHas(lat.servedTw) ? 'servedTw' : 'servedNear'].map(q => LW_SERIES.find(x => x.key === q)).filter(x => lwHas(lat[x.key]));
+      if (list.length) {
+        const w = el('div', 'lw-spark'), svg = sv('svg', { viewBox: '0 0 300 64', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, w), cap = lwCap(list.flatMap(x => lat[x.key])) || 1, lg = el('div', 'lw-sparkl');
+        list.forEach(x => {
+          const a = lat[x.key]; let d = '', pen = false;
+          a.forEach((v, i) => { if (typeof v !== 'number') { pen = false; return; } d += (pen ? 'L' : 'M') + (i / Math.max(1, a.length - 1) * 300).toFixed(1) + ' ' + (60 - Math.min(v, cap) / cap * 55).toFixed(1); pen = true; });
+          sv('path', { d, fill: 'none', stroke: x.color, 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke', 'stroke-linejoin': 'round' }, svg);
+          const e = el('div'), i = el('i'); i.style.background = x.color; e.appendChild(i); e.appendChild(el('span', '', x.name)); e.appendChild(el('b', '', lwMs(a.filter(v => typeof v === 'number').pop()))); lg.appendChild(e);
+        });
+        w.appendChild(lg); root.appendChild(el('p', 'lw-sub', '最近 24 小時的連線延遲')); root.appendChild(w);
+      }
+    }
+    const own = x => (x.own || {}).state || 'nodata', off = x => x.official;
+    // 有狀況的排前面，最多六個
+    const c = (day.cdn || []).filter(x => ch ? off(x) : own(x) !== 'nodata').map((x, i) => ({ x, i, bad: ['ok', 'unknown'].indexOf(ch ? x.official.state : own(x)) < 0 ? 0 : 1 })).sort((a, b) => a.bad - b.bad || a.i - b.i).map(a => a.x).slice(0, 6);
+    if (c.length) {
+      root.appendChild(el('p', 'lw-sub', ch ? 'CDN 的官方公告' : '這台量到的 CDN'));
+      const w = el('div', 'lw-pops'); c.forEach(x => { const t = el('span', 'lw-pop'); t.appendChild(el('b', '', x.name)); const st = ch ? x.official.state : own(x); t.appendChild(lwIcon(st, ch)); t.appendChild(el('span', 'x', lwSt(st)[1])); w.appendChild(t); });
+      root.appendChild(w);
+    }
+    return true;
+  };
+
+  // =====================================================================================
   // 整個儀表板
   // =====================================================================================
 
   /** 區塊的標題（`id` 給頁面導覽的錨點） */
   const SECTIONS = {
     overview: '總覽', observe: '線路與資料新鮮度', live: '查詢與排行', upstreams: '上游 DNS', routing: '機會成本（各 CDN）', map: '原本會被送去哪裡', pools: '台灣節點池',
-    domains: 'CDN 網域資料庫', crosscdn: '跨 CDN 備援', top: '排行（未匿名，僅限本頁）', filter: '過濾規則', jobs: '排程工作', trace: '追蹤網域'
+    domains: 'CDN 網域資料庫', crosscdn: '跨 CDN 備援', top: '排行（未匿名，僅限本頁）', filter: '過濾規則', jobs: '排程工作', trace: '追蹤網域', line: '線路與服務觀測'
   };
   /** 詳細頁的區塊（跟 3.0 之前的詳細頁一樣） */
-  KD.DETAIL_SECTIONS = ['overview', 'upstreams', 'routing', 'pools', 'domains', 'crosscdn', 'top', 'filter', 'jobs', 'trace'];
+  KD.DETAIL_SECTIONS = ['overview', 'line', 'upstreams', 'routing', 'pools', 'domains', 'crosscdn', 'top', 'filter', 'jobs', 'trace'];
   /** 管理介面（LuCI、Windows 設定頁）的區塊：多了公開頁的圖表 */
   KD.ADMIN_SECTIONS = ['overview', 'observe', 'live', 'upstreams', 'routing', 'map', 'pools', 'domains', 'crosscdn', 'top', 'filter', 'jobs', 'trace'];
 
@@ -994,6 +1735,10 @@
       legend(c, [['查詢', 'var(--s1)'], ['拉回台灣', 'var(--s3)'], ['攔截', 'var(--s2)']]);
       sec.rt = el('div', 'chart'); c.appendChild(sec.rt);
     }
+    // ---- 線路與服務觀測（3.8.0；設定頁有自己的分頁，LuCI 有自己的頁面） ----
+    const LR = { today: '24h' };
+    let line = null;
+    if (on('line')) { const w = el('div'); sec.line.appendChild(w); line = KD.lineMount(w, { get: A.linewatch, picker: false, heading: 'h3', idPrefix: o.idPrefix + 'line-', refreshMs: o.refreshMs ? 60000 : 0 }); }
     // ---- 線路與資料新鮮度（3.5.0 E 組；文字由 ui-core.js 產生，舊版核心沒有欄位時那一張卡片不顯示） ----
     if (on('observe')) {
       const s = sec.observe;
@@ -1538,13 +2283,13 @@
       sec.trName.addEventListener('keydown', e => { if (e.key === 'Enter') sec.trBtn.click(); });
     }
 
-    function setRange(r) { range = r; return loadStats(); }
+    function setRange(r) { range = r; if (line) line.setRange(LR[r] || r); return loadStats(); }
     function refresh() { return Promise.allSettled([loadStats(), loadStatus()]); }
     function start() {
       if (timer || !o.refreshMs) return;
       timer = setInterval(() => { if (alive && !document.hidden) refresh(); }, o.refreshMs);
     }
-    function pause() { if (timer) clearInterval(timer); timer = null; }
+    function pause() { if (timer) clearInterval(timer); timer = null; if (line) line.pause(); }
     const st0 = loadStatus();
     const all = Promise.allSettled([loadStats(), st0, loadBench(), loadPools(), loadDomains()]);
     start();
@@ -1557,8 +2302,8 @@
       setRange,
       refresh,
       pause,
-      resume: () => { if (alive) { refresh(); start(); } },
-      destroy: () => { alive = false; pause(); removeEventListener('resize', onResize); }
+      resume: () => { if (alive) { refresh(); start(); if (line) line.resume(); } },
+      destroy: () => { alive = false; pause(); if (line) line.destroy(); removeEventListener('resize', onResize); }
     };
   };
 

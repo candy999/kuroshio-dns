@@ -50,6 +50,7 @@
     <nav class="tabs" id="tabs" role="tablist">
       <a href="#status" role="tab" data-tab="status">狀態</a>
       <a href="#dashboard" role="tab" data-tab="dashboard">儀表板</a>
+      <a href="#line" role="tab" data-tab="line">線路與服務</a>
       <a href="#settings" role="tab" data-tab="settings">設定</a>
       <a href="#tools" role="tab" data-tab="tools">工具</a>
       <a href="#log" role="tab" data-tab="log">日誌</a>
@@ -93,6 +94,16 @@
       </div>
       <p class="msg err" id="dash-err" hidden></p>
       <div id="dash-root" class="kd-theme"></div>
+    </section>
+
+    <!-- 線路與服務觀測（3.8.0；跟公開頁的 /line 共用 dashboard/dashboard.js，這裡多了個別網站、節點與用量） -->
+    <section class="tab" id="tab-line" hidden>
+      <div class="row-head">
+        <h2>線路與服務觀測</h2>
+        <a class="btn small" href="#settings?group=linewatch">設定</a>
+      </div>
+      <p class="msg err" id="line-err" hidden></p>
+      <div id="line-root" class="kd-theme"></div>
     </section>
 
     <!-- 設定 -->

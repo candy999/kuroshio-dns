@@ -393,6 +393,7 @@
 	function showLogin(msg) {
 		stopTimers();
 		if (dash) dash.pause();
+		if (line) line.pause();
 		$('main').hidden = true;
 		$('login').hidden = false;
 		$('logout').hidden = true;
@@ -439,7 +440,7 @@
 	}
 
 	// ---------------------------------------------------------------- 分頁
-	var TABS = ['status', 'dashboard', 'settings', 'tools', 'log', 'about'];
+	var TABS = ['status', 'dashboard', 'line', 'settings', 'tools', 'log', 'about'];
 	function route() {
 		// #log?result=blocked&name=…：儀表板、狀態的數字點下去帶過來的篩選（3.7.0）
 		var t = location.hash.replace('#', '').replace(/\?.*$/, '');
@@ -451,7 +452,13 @@
 		TABS.forEach(function (x) { $('tab-' + x).hidden = x !== t; });
 		if (t === 'status') refreshStatus();
 		showDashboard(t === 'dashboard');
-		if (t === 'settings') renderSettings();
+		showLine(t === 'line');
+		if (t === 'settings') {
+			// #settings?group=linewatch：其他分頁的「設定」連結直接打開那一組（3.8.0）
+			var g = /\?group=([a-z0-9-]+)$/.exec(location.hash);
+			if (g) S.group = g[1];
+			renderSettings();
+		}
 		noticeVisibility();
 		if (t === 'tools') renderTools();
 		if (t === 'log') { qlogApplyHash(); refreshLog(); refreshQlog(); }
@@ -584,6 +591,30 @@
 			showErrors: true,
 			onLog: openQlog,
 			refreshMs: 15000
+		});
+	}
+
+	// ---------------------------------------------------------------- 線路與服務分頁（3.8.0）
+	// 跟公開頁的 /line 同一份畫面；管理 API 多給個別網站、節點、路線與今天的用量
+	var line = null;
+	function showLine(on) {
+		if (!on) { if (line) line.pause(); return; }
+		if (line) { line.resume(); return; }
+		var KD = window.KuroshioDashboard;
+		if (!KD || !KD.lineMount) {
+			$('line-err').textContent = '讀不到 dashboard/dashboard.js（設定頁的檔案不完整？）';
+			$('line-err').hidden = false;
+			return;
+		}
+		line = KD.lineMount($('line-root'), {
+			get: function (range) {
+				return api('/api/linewatch?range=' + range).then(function (r) {
+					if (!r.ok) throw new Error(errText(r));
+					return r.data;
+				});
+			},
+			settings: '#settings?group=linewatch',
+			heading: 'h3'
 		});
 	}
 

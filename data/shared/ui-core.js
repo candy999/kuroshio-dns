@@ -36,6 +36,8 @@
  *   qlogText(d, opt)                /api/querylog（或標記）的回應 → 一鍵複製給 AI 看的純文字（說明、摘要、Tab 分隔明細；3.6.8）
  *   qlogHash(f)                     查詢紀錄的篩選（result、name、client）→ 網址 # 後面的參數（儀表板數字點下去用；3.7.0）
  *   qlogFromHash(hash)              反過來：網址的 # → 篩選條件（不認得的結果丟掉；沒有參數回 null）
+ *   fmtPp(x)                        線路與服務觀測（3.8.0）：差幾個百分點 →「＋0.55」「−2.10」「0」（負的照樣寫）
+ *   verdictText(s, tr)              /api/linewatch 的 summary（verdict、deltaPp、deltaMinutes、slots）→ { kind, value, note }
  *   format(template, args)          %s / %d 代換
  * 每個函式的輸入與預期輸出在 data/shared/ui-core.tests.json（CI 用 tools/ui-core-test.js 檢查）。
  *
@@ -1039,7 +1041,37 @@
 		return L.join('\n');
 	}
 
+	/**
+	 * 差幾個百分點（3.8.0 線路與服務觀測）：＋0.55、−2.10；四捨五入到小數兩位是 0 的寫 0。
+	 * 負的一樣寫出來，不藏。共用儀表板（data/dashboard/dashboard.js）是同一份規則，tools/ui-core-test.js 用同一組向量檢查
+	 */
+	function fmtPp(x) {
+		if (typeof x !== 'number' || !isFinite(x)) return '—';
+		var s = Math.abs(x).toFixed(2);
+		return s === '0.00' ? '0' : (x < 0 ? '−' : '＋') + s;
+	}
+
+	/**
+	 * 黑潮跟原本比起來怎樣（/api/linewatch 的 summary）→ { kind, value, note }：value 是大字，note 是下面那行說明。
+	 * kind：better／worse／same／insufficient。比較差的時候用同樣的寫法照實顯示
+	 */
+	function verdictText(s, tr) {
+		var _ = tr || function (x) { return x; };
+		s = s || {};
+		var kind = s.verdict, pp = s.deltaPp, m = Math.round(Math.abs(s.deltaMinutes || 0));
+		if ((kind !== 'better' && kind !== 'worse' && kind !== 'same') || typeof pp !== 'number') {
+			return { kind: 'insufficient', value: _('資料不足'), note: format(_('已量到 %s 個時段'), [s.slots || 0]) };
+		}
+		if (kind === 'same') return { kind: kind, value: _('差不多'), note: format(_('相差 %s 個百分點'), [fmtPp(pp)]) };
+		var h = Math.floor(m / 60), r = m % 60;
+		var span = h ? format(_('%s 小時'), [h]) + (r ? ' ' + format(_('%s 分鐘'), [r]) : '') : format(_('%s 分鐘'), [m]);
+		var note = m ? format(kind === 'better' ? _('個百分點，多了約 %s可用') : _('個百分點，少了約 %s可用'), [span]) : _('個百分點');
+		return { kind: kind, value: fmtPp(pp), note: note };
+	}
+
 	var core = {
+		fmtPp: fmtPp,
+		verdictText: verdictText,
 		qlogText: qlogText,
 		qlogCheck: qlogCheck,
 		fmtTime: fmtTime,
