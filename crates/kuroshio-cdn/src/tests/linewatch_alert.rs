@@ -436,7 +436,7 @@ async fn uplink_suspect_freezes() {
     ping(&s, slow_node);
     let n = s.net.calls("https ").len();
     for t in (WARM + 30..WARM + 600).step_by(30) {
-        s.net.uplink.note_no_route(ip("192.0.2.99"));
+        s.net.uplink.note_no_route(ip("1.1.1.1"));
         assert!(s.net.uplink.suspect(false));
         s.tick(t).await;
     }
