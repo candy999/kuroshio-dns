@@ -446,14 +446,17 @@ const XSS_TEXT = '<img src=x onerror=';
             errors = [];
             await page.emulateMedia({ colorScheme: scheme });
             await page.setViewportSize({ width: w, height: 900 });
+            const reply = page.waitForResponse(x => /\/api\/linewatch/.test(x.request().postData() || ''), { timeout: 20000 }).then(x => x.text()).catch(() => '');
             await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/line`);
             const tag = `線路與服務（${scheme === 'dark' ? '深' : '淺'}色 ${w} px）`;
-            // 真的容器裡沒有對外連線：剛啟動，外部來源還沒讀到，但來源清單一定列得出來
-            const lw = await page.waitForSelector('#kuroshio-line .kd-seg', { timeout: 20000 }).then(() => true, () => false);
+            const rpc = await reply;
+            if (MOCK) await page.waitForSelector('#kuroshio-line .kd-seg', { timeout: 20000 }).catch(() => {});
             await page.waitForTimeout(800);
             const text = await page.locator('#kuroshio-line').innerText();
-            lw && /RIPE Atlas/.test(text) ? ok(`${tag}：畫面有出來`) : bad(`${tag}：沒有畫出來\n     ${text.slice(0, 300)}`);
-            if (MOCK) /Amazon CloudFront/.test(text) && /shop\.example\.com/.test(text) && !(await page.evaluate(() => window.__xss))
+            // 真的容器沒有跑核心：rpcd 要放行這個路徑（回「服務沒有回應」，不是「不允許的路徑」），頁面要說明讀不到
+            if (!MOCK) /服務沒有回應/.test(rpc) && !/不允許的路徑|參數格式錯誤/.test(rpc) && /讀不到資料/.test(text)
+                ? ok(`${tag}：rpcd 放行，核心沒跑時頁面有說明`) : bad(`${tag}：rpcd 回應或頁面說明不對\n     ${rpc.slice(0, 200)}\n     ${text.slice(0, 200)}`);
+            if (MOCK) /RIPE Atlas/.test(text) && /Amazon CloudFront/.test(text) && /shop\.example\.com/.test(text) && !(await page.evaluate(() => window.__xss))
                 ? ok(`${tag}：燈號與後台的明細`) : bad(`${tag}：資料不完整\n     ${text.slice(0, 300)}`);
             const sw = await page.evaluate(() => document.documentElement.scrollWidth);
             sw <= w + 1 ? ok(`${tag}：沒有水平捲動`) : bad(`${tag}：頁面被撐寬（scrollWidth = ${sw}）`);
