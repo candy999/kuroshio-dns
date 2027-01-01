@@ -56,7 +56,7 @@ cargo run -- query example.com -s 192.168.1.1
 | 執行檔 | `mipsel-unknown-linux-musl`、`mips-unknown-linux-musl` | 最新的 nightly（編不過時用 `MIPS_NIGHTLY_FALLBACK`），`RUSTFLAGS="-C relocation-model=static"`（MIPS 的 static-pie 一啟動就 segfault），`-Zbuild-std=std,panic_abort`，用 QEMU 實際執行 |
 | 對照用執行檔 | `mipsel-unknown-linux-musl`（`--features sysalloc`） | 跟上一列一樣編、一樣用 QEMU 執行，但用系統內建的配置器；只放在 Actions 的 Artifacts（`bin-mipsel-unknown-linux-musl-sysalloc`），**不進 Release**，給 MT7621 實機對照記憶體與 CPU（見[配置器](#配置器361-起)） |
 | Windows | `x86_64-pc-windows-msvc` | windows-latest 上 `cargo build --release -p kuroshio --features acme`（C 執行階段靜態連結，見 `.cargo/config.toml`），測服務、防火牆、IIS / HTTP.sys |
-| OpenWrt | 各套件架構 × 24.10 / 25.12 | 把上面的靜態執行檔交給 OpenWrt SDK 打包（不在 SDK 裡編 Rust），再在 OpenWrt 容器裡安裝測試、跑 LuCI。SDK 用 `ghcr.io/openwrt/sdk` 的正式版容器，SDK 本體從 OpenWrt 的 CDN（`downloads.cdn.openwrt.org`）下載，打包步驟在 [`openwrt/tools/ci-sdk-build.sh`](../openwrt/tools/ci-sdk-build.sh)；版本在 `rust.yml` 的 `OPENWRT_SDK_2410`、`OPENWRT_SDK_2512`，OpenWrt 出新的小版本時改這兩個。安裝測試與 LuCI 測試要從 `downloads.openwrt.org` 下載依賴，斷線時會自動重試、只補沒下載完的（[`openwrt/tools/ci-pkg.sh`](../openwrt/tools/ci-pkg.sh)） |
+| OpenWrt | 各套件架構 × 24.10 / 25.12 | 把上面的靜態執行檔交給 OpenWrt SDK 打包（不在 SDK 裡編 Rust），再在 OpenWrt 容器裡安裝測試、跑 LuCI。SDK 用 `ghcr.io/openwrt/sdk` 的正式版容器，SDK 已經在容器裡，不另外下載（容器裡沒有時才從官方或鏡像站下載），打包步驟在 [`openwrt/tools/ci-sdk-build.sh`](../openwrt/tools/ci-sdk-build.sh)；版本在 `rust.yml` 的 `OPENWRT_SDK_2410`、`OPENWRT_SDK_2512`，OpenWrt 出新的小版本時改這兩個。安裝測試與 LuCI 測試用同一版的 rootfs 容器，依賴從 `downloads.openwrt.org` 下載，斷線時會自動重試、只補沒下載完的，再不行就換鏡像站（[`openwrt/tools/ci-pkg.sh`](../openwrt/tools/ci-pkg.sh)） |
 | 容器映像檔 | amd64（每次推送）；amd64 / arm64 / armv7（標籤） | 用上面的靜態執行檔 `docker build`，[`docker/test.sh`](../docker/test.sh) 測試；見 [Docker 使用說明](docker.md) |
 
 測試、網頁端對端測試、執行檔、Windows 同時開始；發布要等全部通過。

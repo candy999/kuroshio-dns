@@ -1,7 +1,7 @@
 #!/bin/sh
 # =====================================================================
 #  CI：在官方 OpenWrt rootfs 容器裡安裝黑潮 DNS 3.0 套件並實際測試
-#    docker run -v $PWD:/src -v $PWD/pkgs:/pkgs openwrt/rootfs:x86_64-openwrt-24.10 /src/openwrt/tools/ci-smoke-kuroshio.sh
+#    docker run -v $PWD:/src -v $PWD/pkgs:/pkgs openwrt/rootfs:x86_64-24.10.8 /src/openwrt/tools/ci-smoke-kuroshio.sh
 #  容器裡沒有 procd，所以手動啟動 ubusd / rpcd，服務本身也直接執行。
 # =====================================================================
 set -e
