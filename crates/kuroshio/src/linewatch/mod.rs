@@ -29,6 +29,8 @@ const POPS: [&str; 6] = ["TPE", "KHH", "HKG", "NRT", "KIX", "SIN"];
 pub struct LineHub {
     cdn: Arc<Cdn>,
     resolver: Arc<Resolver>,
+    /// 快照目錄（後台顯示紀錄檔多大）
+    dir: std::path::PathBuf,
     pub ext: ExtState,
     /// 常用服務的網域 → 第幾個
     hosts: HashMap<String, usize>,
@@ -83,6 +85,7 @@ impl LineHub {
         Some(Arc::new(LineHub {
             cdn: cdn.clone(),
             resolver: resolver.clone(),
+            dir: crate::app::persist_dir(cfg),
             ext,
             hosts,
             ids,
@@ -207,7 +210,14 @@ impl LineHub {
     /// 後台的那一份（`/api/linewatch`，要登入）
     pub fn admin_json(&self, range: Range) -> Value {
         let mut v = self.merged(self.cdn.linewatch_admin(range), range);
-        v["ext"] = self.ext.admin_json(now());
+        let ext = self.ext.admin_json(now());
+        v["budget"]["extBytesToday"] = ext["bytesToday"].clone();
+        let size = |f: &str| {
+            let (raw, zst) = (self.dir.join(f), self.dir.join(format!("{f}.zst")));
+            std::fs::metadata(raw).or_else(|_| std::fs::metadata(zst)).map_or(0, |m| m.len())
+        };
+        v["budget"]["flashBytes"] = json!(size(OWN_FILE) + size(ext::FILE));
+        v["ext"] = ext;
         v
     }
 

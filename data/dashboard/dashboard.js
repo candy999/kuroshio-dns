@@ -996,7 +996,7 @@
     return max <= p * 1.3 ? max : p * 1.1;
   };
   /**
-   * 事件 → 圖上的標記：lines＝換節點的時刻（垂直線），bands＝不穩的期間（淡色底帶，從提早檢查或換走到恢復）。
+   * 事件 → 圖上的標記：lines＝換節點的時刻（垂直線），bands＝不穩的期間（淡色底帶，從提早檢查或換走，到恢復、判斷是整條線變慢、或當成新的平常）。
    * 單位是第幾格；時間範圍以外的不畫
    */
   const lwMarks = (lat, events) => {
@@ -1006,7 +1006,7 @@
       const i = at(e.at), key = (e.provider || '') + '/' + (e.place || '');
       if (e.kind === 'switch' && i >= 0 && i < n) lines.push({ i, t: e.at, to: e.toPlace || null });
       if (['suspect', 'switch', 'degraded'].indexOf(e.kind) >= 0) { if (open[key] === undefined) open[key] = i; }
-      else if (e.kind === 'recover' && open[key] !== undefined) { if (i >= 0 && open[key] < n) bands.push({ a: Math.max(0, open[key]), b: Math.min(n - 1, i) }); delete open[key]; }
+      else if (['recover', 'busy', 'new-normal'].indexOf(e.kind) >= 0 && open[key] !== undefined) { if (i >= 0 && open[key] < n) bands.push({ a: Math.max(0, open[key]), b: Math.min(n - 1, i) }); delete open[key]; }
     });
     return { lines, bands };
   };
@@ -1739,7 +1739,7 @@
       legend(c, [['查詢', 'var(--s1)'], ['拉回台灣', 'var(--s3)'], ['攔截', 'var(--s2)']]);
       sec.rt = el('div', 'chart'); c.appendChild(sec.rt);
     }
-    // ---- 線路與服務觀測（3.8.0；設定頁有自己的分頁，LuCI 有自己的頁面） ----
+    // ---- 線路與服務觀測（3.8.0；設定頁有自己的分頁，LuCI 有自己的頁面 line.js） ----
     const LR = { today: '24h' };
     let line = null;
     if (on('line')) { const w = el('div'); sec.line.appendChild(w); line = KD.lineMount(w, { get: A.linewatch, picker: false, heading: 'h3', idPrefix: o.idPrefix + 'line-', refreshMs: o.refreshMs ? 60000 : 0 }); }

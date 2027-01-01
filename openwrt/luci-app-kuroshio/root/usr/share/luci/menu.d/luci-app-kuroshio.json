@@ -15,6 +15,14 @@
 			"path": "kuroshio_ui/dashboard"
 		}
 	},
+	"admin/services/kuroshio/line": {
+		"title": "線路與服務",
+		"order": 17,
+		"action": {
+			"type": "view",
+			"path": "kuroshio_ui/line"
+		}
+	},
 	"admin/services/kuroshio/settings": {
 		"title": "基本設定",
 		"order": 20,

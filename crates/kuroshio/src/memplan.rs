@@ -328,8 +328,8 @@ mod tests {
         let p128 = plan(&input(128), &a);
         assert_eq!(p128["reserveMB"], 16.0, "128 MB：保留量 16 MB");
         assert_eq!(p128["lists"], "all");
-        // 保留量以上可用約 56 MB：1/4 ÷ 512 KB = 28 個（設定是 32）
-        assert_eq!(p128["benchmark"]["concurrency"], 28);
+        // 保留量以上可用約 55.8 MB：1/4 ÷ 512 KB = 27 個（設定是 32；3.8.0 線路與服務觀測多留 416 KB，以前是 28）
+        assert_eq!(p128["benchmark"]["concurrency"], 27);
         assert_eq!(p128["benchmark"]["completes"], true);
         let p64 = plan(&input(64), &a);
         assert_ne!(p64["lists"], "all", "64 MB：清單放不下全部");

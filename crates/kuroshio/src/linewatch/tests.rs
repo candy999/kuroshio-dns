@@ -106,6 +106,10 @@ fn hub_reports_both_sides_and_hides_rare_sites() {
     }
     let a = h.admin_json(Range::Day);
     assert!(a["ext"].is_object() && a["tracked"].is_array() && a["routes"].is_array());
+    // 頁面「今天用了多少」要的欄位
+    for k in ["httpsToday", "speedBytesToday", "speedDailyMB", "extBytesToday", "flashBytes"] {
+        assert!(a["budget"][k].is_u64(), "budget.{k}：{}", a["budget"]);
+    }
     let s = h.status_json();
     assert_eq!((&s["enabled"], &s["ext"]["enabled"]), (&json!(true), &json!(true)));
 }

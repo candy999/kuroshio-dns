@@ -406,6 +406,7 @@
   "/api/cdn/v6nodes",
   "/api/filter/check",
   "/api/jobs",
+  "/api/linewatch",
   "/api/routing",
   "/api/status",
   "/api/trace",

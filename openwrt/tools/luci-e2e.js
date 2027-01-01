@@ -441,6 +441,25 @@ const XSS_TEXT = '<img src=x onerror=';
             }
             if (errors.length) bad(`${tag}：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
         }
+        // 線路與服務（3.8.0）：獨立一頁，資料經 rpcd 轉送；外來的文字不能變成元素
+        for (const [scheme, w] of [['light', 1280], ['dark', 390]]) {
+            errors = [];
+            await page.emulateMedia({ colorScheme: scheme });
+            await page.setViewportSize({ width: w, height: 900 });
+            await page.goto(`${BASE}/cgi-bin/luci/admin/services/${NAME}/line`);
+            const tag = `線路與服務（${scheme === 'dark' ? '深' : '淺'}色 ${w} px）`;
+            // 真的容器裡沒有對外連線：剛啟動，外部來源還沒讀到，但來源清單一定列得出來
+            const lw = await page.waitForSelector('#kuroshio-line .kd-seg', { timeout: 20000 }).then(() => true, () => false);
+            await page.waitForTimeout(800);
+            const text = await page.locator('#kuroshio-line').innerText();
+            lw && /RIPE Atlas/.test(text) ? ok(`${tag}：畫面有出來`) : bad(`${tag}：沒有畫出來\n     ${text.slice(0, 300)}`);
+            if (MOCK) /Amazon CloudFront/.test(text) && /shop\.example\.com/.test(text) && !(await page.evaluate(() => window.__xss))
+                ? ok(`${tag}：燈號與後台的明細`) : bad(`${tag}：資料不完整\n     ${text.slice(0, 300)}`);
+            const sw = await page.evaluate(() => document.documentElement.scrollWidth);
+            sw <= w + 1 ? ok(`${tag}：沒有水平捲動`) : bad(`${tag}：頁面被撐寬（scrollWidth = ${sw}）`);
+            if (errors.length) bad(`${tag}：JavaScript 錯誤\n     ${errors.join('\n     ')}`);
+            await page.screenshot({ path: `${SHOTS}/line-${scheme}-${w}.png`, fullPage: true });
+        }
         // 網域搜尋（伺服器分頁）與規則檢查
         await page.emulateMedia({ colorScheme: 'light' });
         await page.setViewportSize({ width: 1280, height: 900 });
