@@ -1037,6 +1037,18 @@ impl Cdn {
         self.state().lw.status_json()
     }
 
+    /// 有路線正在「懷疑」的 CDN（主程式拿去提早看那一家的官方公告）
+    pub fn linewatch_suspects(&self) -> Vec<&'static str> {
+        let st = self.state();
+        let mut v: Vec<&'static str> = Vec::new();
+        for r in st.lw.routes.iter().filter(|r| r.a.state == RouteState::Suspect) {
+            if !v.contains(&r.provider) {
+                v.push(r.provider);
+            }
+        }
+        v
+    }
+
     /// 公開的那一份：從頭組，不含位址、網段、沒達到門檻的網站名稱。`shown(服務代號)`＝達到匿名門檻。
     /// 主程式再併上外部資料（`isp`、`chainedFromUpstream`、`services[].official`、`cdn[].official`、`sources`）
     pub fn linewatch_public(&self, range: Range, shown: &dyn Fn(&str) -> bool) -> Value {

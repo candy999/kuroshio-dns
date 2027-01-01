@@ -1383,6 +1383,12 @@ impl Stats {
         out
     }
 
+    /// 測試：某個網站被某台裝置查過一次
+    #[cfg(test)]
+    pub(crate) fn note_site_for_test(&self, site: &str, client: IpAddr) {
+        self.with(|i| i.anon(false, site, client));
+    }
+
     /// 每個服務的主網域，今天或昨天有沒有至少 `min_clients` 位不同使用者（跟網站排行同一個門檻）；參數同
     /// [`Stats::service_hits`]。昨天的排行可能有兩萬筆：只複製指標，在鎖外面走一遍
     pub fn services_reached(&self, hosts: &HashMap<String, usize>, n: usize, min_clients: u64) -> Vec<bool> {

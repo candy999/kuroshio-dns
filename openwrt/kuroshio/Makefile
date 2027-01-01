@@ -66,6 +66,7 @@ define Package/kuroshio/install
 	$(CP) $(REPO_ROOT)/data/benchmark $(1)/usr/share/kuroshio/benchmark
 	$(CP) $(REPO_ROOT)/data/cdn $(1)/usr/share/kuroshio/cdn
 	$(CP) $(REPO_ROOT)/data/geo $(1)/usr/share/kuroshio/geo
+	$(CP) $(REPO_ROOT)/data/linewatch $(1)/usr/share/kuroshio/linewatch
 	$(CP) $(REPO_ROOT)/data/site $(1)/usr/share/kuroshio/site
 	$(CP) $(REPO_ROOT)/data/dashboard $(1)/usr/share/kuroshio/dashboard
 	# data/ 的版本標記（跟執行檔同一版；啟動時檢查，見 docs/integration.md）

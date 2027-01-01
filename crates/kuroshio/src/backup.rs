@@ -1531,7 +1531,7 @@ pub fn export_running(st: &crate::app::AppState, kind: Kind) -> Result<Vec<u8>> 
     let deadline = crate::app::write_yield_deadline(crate::app::WRITE_YIELD_MAX);
     crate::app::yield_cdn_for_write(&st.persister, cdn.as_deref(), deadline);
     crate::app::stage_hot_names(&st.resolver, &st.persister, st.warm_names);
-    crate::app::stage_sources(&st.persister, &st.snap_sources);
+    st.stage_all();
     crate::app::yield_cdn_for_pending(&st.persister, cdn.as_deref(), &st.snap_sources, deadline, false);
     if let Err(e) = st.persister.lock().unwrap().flush_all(crate::persist::now_secs()) {
         warn!("匯出前寫出快照失敗：{e}");

@@ -1375,12 +1375,15 @@
 
     // ---- 5 CDN 燈號 ----
     const statusOn = d => (d.sources || []).some(s => s.id !== 'atlas' && s.state !== 'off');
+    // 官方自己公布的狀態，每天記一次的平均（7 天、30 天才有；滿 3 天才給）
+    const offUp = of => of && typeof of.uptime === 'number' ? `官方 ${data.range === '7d' ? 7 : 30} 天正常 ${pct(of.uptime, 2)}` : '';
     function official(of, hosts, short) {
       if (!of) return el('span', 'muted', '沒有可以自動讀取的官方燈號');
       const w = el('div', 'lw-off'), line = el('div');
       const days = lwDays(of.since), note = of.state === 'unknown' ? (of.ageSec ? `（${lwAge(of.ageSec)}的資料）` : '') : of.state !== 'ok' && days >= 2 ? `（掛了 ${days} 天）` : of.state !== 'ok' && of.since ? `（${lwAgo(of.since)}公告）` : '';
       line.appendChild(lwTag(of.state, true, lwOff(of.state, of.ageSec) + note));
       w.appendChild(line);
+      if (offUp(of)) w.appendChild(el('small', '', offUp(of)));
       if (!short && of.text && of.state !== 'ok' && of.state !== 'unknown') w.appendChild(el('small', '', of.text));
       return w;
     }
@@ -1416,7 +1419,7 @@
           if (own) s.appendChild(lwIcon(p.own || 'nodata', false));
           if (own && typeof p.ownMs === 'number') s.appendChild(el('span', 'x', (p.ownMs >= 100 ? Math.round(p.ownMs) : +p.ownMs.toFixed(1)) + ' 毫秒'));
           if (off && !stale && p.official && p.official !== 'ok' && p.officialDays >= 2) s.appendChild(el('span', 'x', `官方掛了 ${p.officialDays} 天`));
-          const t = [off ? (p.official ? '官方：' + lwSt(stale ? 'unknown' : p.official)[1] : '官方沒有公布這個機房') : '', own ? '這台量到：' + lwSt(p.own || 'nodata')[1] : ''].filter(Boolean).join('；');
+          const t = [off ? (p.official ? '官方：' + lwSt(stale ? 'unknown' : p.official)[1] + (offUp(p) ? `（${offUp(p)}）` : '') : '官方沒有公布這個機房') : '', own ? '這台量到：' + lwSt(p.own || 'nodata')[1] : ''].filter(Boolean).join('；');
           s.title = t; s.setAttribute('role', 'img'); s.setAttribute('aria-label', `${city || p.code}，${t}`);
           ps.appendChild(s);
         });
@@ -1450,6 +1453,7 @@
         if (off) s.appendChild(v.official ? lwTag(v.official.state, true, (v.official.state === 'unknown' && !v.official.ageSec ? '官方公告' : '官方') + lwOff(v.official.state, v.official.ageSec) + (v.official.state === 'unknown' && v.official.ageSec ? `（${lwAge(v.official.ageSec)}的資料）` : '')) : el('span', 'muted', '沒有官方燈號'));
         if (own) { const t = v.measured ? cur(v) : 'nodata'; s.appendChild(lwTag(t, false, v.measured ? '這台量到' + lwSt(t)[1] : '最近沒有量')); }
         c.appendChild(s);
+        if (off && offUp(v.official)) c.appendChild(el('p', '', offUp(v.official)));
         if (own && v.measured && v.same) c.appendChild(el('p', '', '黑潮沒有換這個服務的節點，兩邊相同'));
         g.appendChild(c);
       });

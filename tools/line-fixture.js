@@ -80,6 +80,9 @@ const sources = () => [{ id: 'atlas', kind: 'line', name: 'RIPE Atlas', url: 'ht
         lastOk: NOW - (id === 'twitch' ? 9 * 60 : 12 + i) * MIN, state: id === 'twitch' ? 'failing' : 'ok', ...(id === 'twitch' ? { nextTry: NOW + 62 * MIN } : {})
     })));
 
+/** 7 天、30 天：官方每天的正常比例平均 */
+const withUptime = (d, range) => { if (range !== '24h') { d.services.forEach((v, i) => { if (v.official && i % 2 === 0) v.official.uptime = .9987; }); d.cdn.forEach(c => { if (c.official) c.official.uptime = .9969; c.pops.forEach(p => { if (p.official) p.uptime = p.official === 'maint' ? 0.6333 : 1; }); }); } return d; };
+
 /** 正常：今天凌晨有過一次事件，已經恢復 */
 function normal(range = '24h') {
     const [slots, sites, down, o, p, k, dp, dm, sp, sw] = {
@@ -88,7 +91,7 @@ function normal(range = '24h') {
         '30d': [48900, 9, 14, .9952, .9961, .9979, .27, 660, .18, 31]
     }[range];
     const sv = services(range);
-    return {
+    return withUptime({
         enabled: true, generatedAt: NOW, startedAt: NOW - 40 * DAY, range, slotSec: 300, isp: 'cht', chainedFromUpstream: false, level: 'calm',
         levelText: '線路平穩。今天凌晨往新加坡的節點變慢過 10 分鐘，黑潮在 2 分鐘後換到東京。',
         summary: { sites, slots, lineDownSlots: down, orig: { avail: o, good: o - .02 }, pinned: { avail: p, good: p - .01 }, served: { avail: k, good: k - .008 }, verdict: 'better', deltaPp: dp, deltaMinutes: dm, switchDeltaPp: sp, switches: sw },
@@ -101,7 +104,7 @@ function normal(range = '24h') {
             served: { connectMs: 4.8, tlsMs: 9.1, ttfbMs: 31, mbps: 9.4, content: 'ok', states: { connect: 'ok', tls: 'ok', ttfb: 'ok', speed: 'ok', content: 'ok' } }
         },
         events: events(), sources: sources()
-    };
+    }, range);
 }
 
 const noOwn = d => { d.services.forEach(v => { v.measured = false; ['slots', 'orig', 'served', 'strip', 'same'].forEach(k => delete v[k]); }); delete d.others; d.cdn.forEach(c => { c.own = { state: 'nodata' }; c.pops.forEach(p => { p.own = 'nodata'; delete p.ownMs; }); }); d.stages = { site: null, orig: null, served: null }; d.events = []; return d; };

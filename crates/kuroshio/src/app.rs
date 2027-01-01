@@ -1550,6 +1550,9 @@ pub fn wan_changed(r: &Resolver) {
     if let Some(c) = r.cdn() {
         c.on_wan_changed();
     }
+    if let Some(h) = r.debug.get().and_then(std::sync::Weak::upgrade).and_then(|s| s.line.clone()) {
+        h.wan_changed();
+    }
 }
 
 /// 偵測本機對外 IPv4（Cloudflare /cdn-cgi/trace），用它的 /24 當 ECS 子網路。
@@ -1799,9 +1802,19 @@ pub struct AppState {
     pub cfg: Arc<Value>,
     /// 記憶體控制（規格 09；`system.memoryGovernor: false` 時沒有）
     pub memgov: Option<Arc<crate::memgov::Governor>>,
+    /// 線路與服務觀測（3.8.0；沒開就沒有）
+    pub line: Option<Arc<crate::linewatch::LineHub>>,
 }
 
 impl AppState {
+    /// 登記全部快照，包含平常只在固定時段才存的（停止、手動儲存、匯出備份）
+    pub fn stage_all(&self) {
+        if let Some(h) = &self.line {
+            h.save_now();
+        }
+        stage_sources(&self.persister, &self.snap_sources);
+    }
+
     /// `/api/status.memory`：記憶體控制的狀態（沒啟用時只有 RSS）。
     /// 快照目錄在 tmpfs 時多一個 `stateInRam`：那些檔案也佔記憶體（不算在本程式的 RSS 裡）
     pub fn memory_json(&self) -> Value {
@@ -1919,7 +1932,7 @@ impl AppState {
         let deadline = write_yield_deadline(WRITE_YIELD_MAX);
         yield_cdn_for_write(&self.persister, cdn.as_deref(), deadline);
         stage_hot_names(&self.resolver, &self.persister, self.warm_names);
-        stage_sources(&self.persister, &self.snap_sources);
+        self.stage_all();
         yield_cdn_for_pending(&self.persister, cdn.as_deref(), &self.snap_sources, deadline, false);
         self.persister.lock().unwrap().flush_all_counted(crate::persist::now_secs())
     }
@@ -2131,7 +2144,7 @@ fn flush_state(state: &AppState, budget: std::time::Duration) {
     let deadline = write_yield_deadline(budget);
     yield_cdn_for_write(&state.persister, cdn.as_deref(), deadline);
     stage_hot_names(&state.resolver, &state.persister, state.warm_names);
-    stage_sources(&state.persister, &state.snap_sources);
+    state.stage_all();
     yield_cdn_for_pending(&state.persister, cdn.as_deref(), &state.snap_sources, deadline, true);
     // 準備快照內容（序列化）花掉的時間也算在上限裡
     let left = budget.saturating_sub(t0.elapsed());
@@ -2961,6 +2974,13 @@ pub async fn start(cfg: &Value) -> Result<Started> {
     if let Some(c) = &cdn {
         snap_sources.push(cdn_source(c.clone()));
     }
+    // 線路與服務觀測（3.8.0）：統計與台灣 IP 資料都讀回來之後
+    let line = (cdn.as_ref()).and_then(|c| crate::linewatch::LineHub::new(cfg, &resolver, c, &persister));
+    if let Some(h) = &line {
+        h.spawn();
+        let h = h.clone();
+        snap_sources.push(Arc::new(move || h.snapshots()));
+    }
     if let Some(f) = &filter {
         snap_sources.push(filter_hits_source(f.clone()));
     }
@@ -3081,6 +3101,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
         backup,
         cfg: Arc::new(cfg.clone()),
         memgov,
+        line,
     });
     // 除錯網址（3.6.8）：DoH 監聽要用設定頁的 API（不持有，避免互相參照）
     let _ = resolver.debug.set(Arc::downgrade(&state));

@@ -57,6 +57,7 @@ fn state(cfg: &Value) -> Arc<AppState> {
         backup: kuroshio::backup::Locations::from_cfg(cfg),
         cfg: Arc::new(cfg.clone()),
         memgov: None,
+        line: None,
     })
 }
 
@@ -1062,5 +1063,71 @@ async fn public_detail_uses_random_path_and_hides_activity() {
     let (s3, _st3, _) = site(&cfg);
     assert_eq!(s3.detail_path(), n);
     assert_eq!(get(&s3, &format!("{dp}/")).await.unwrap().status, 404, "舊的隨機路徑失效");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 3.8.0：線路與服務（`/line`、`/api/public/line`、詳細頁）
+fn site_with_line(dir: &std::path::Path, over: Value) -> (Arc<Site>, Arc<AppState>) {
+    let mut o = json!({ "cdn": { "enabled": true } });
+    kuroshio_config::merge(&mut o, &over);
+    let cfg = config(dir, o);
+    let mut st = Arc::into_inner(state(&cfg)).unwrap();
+    let net: Arc<dyn kuroshio_cdn::Net> = Arc::new(kuroshio_cdn::RealNet::new(st.resolver.iprank.clone()));
+    let cdn = kuroshio_cdn::Cdn::load(&cfg, kuroshio_cdn::Paths::new(dir.join("state"), dir.join("data")), net);
+    st.line = kuroshio::linewatch::LineHub::new(&cfg, &st.resolver, &cdn, &st.persister);
+    let st = Arc::new(st);
+    (Site::new(&cfg, st.clone(), None).expect("site.enabled"), st)
+}
+
+#[tokio::test]
+async fn line_page_and_api() {
+    let dir = tmp("line");
+    let (s, st) = site_with_line(&dir, json!({}));
+    let r = get(&s, "/line").await.unwrap();
+    assert_eq!((r.status, r.header("content-type")), (200, Some("text/html; charset=utf-8")));
+    assert!(!text(&r).contains("{{"), "佔位字都換掉");
+    for range in ["24h", "7d", "30d", "nonsense"] {
+        let r = get(&s, &format!("/api/public/line?range={range}")).await.unwrap();
+        let v = json_of(&r);
+        assert_eq!((r.status, &v["enabled"]), (200, &json!(true)));
+        assert_eq!(v["range"], if range == "nonsense" { "24h" } else { range });
+        assert!(v["sources"].as_array().unwrap().len() > 10);
+        assert!(v.get("tracked").is_none() && v.get("routes").is_none());
+    }
+    // 詳細頁給的也是公開的那一份；後台的才有個別網站與路線
+    let v = json_of(&get(&s, "/detail/api/linewatch?range=7d").await.unwrap());
+    assert_eq!((&v["enabled"], &v["range"]), (&json!(true), &json!("7d")));
+    assert!(v.get("tracked").is_none() && v.get("routes").is_none() && v.get("ext").is_none());
+    let q = [("range".to_string(), "30d".to_string())].into_iter().collect();
+    let a = kuroshio::admin::route(&st, "/api/linewatch", &q).await.body;
+    assert!(a["tracked"].is_array() && a["ext"].is_object() && a["range"] == "30d");
+    let status = kuroshio::admin::route(&st, "/api/status", &Default::default()).await.body;
+    assert_eq!(status["linewatch"]["enabled"], true);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn line_off_or_private() {
+    // 不公開：沒有這一頁，API 回 200、`enabled: false`（首頁就不顯示）；後台照樣看得到
+    let dir = tmp("line-private");
+    let (s, st) = site_with_line(&dir, json!({ "linewatch": { "public": false } }));
+    assert_eq!(get(&s, "/line").await.unwrap().status, 404);
+    let r = get(&s, "/api/public/line").await.unwrap();
+    assert_eq!((r.status, json_of(&r)), (200, json!({ "enabled": false })));
+    assert_eq!(
+        kuroshio::admin::route(&st, "/api/linewatch", &Default::default()).await.body["enabled"],
+        true
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    // 關掉：三個地方都說沒開
+    let dir = tmp("line-off");
+    let (s, st) = site_with_line(&dir, json!({ "linewatch": { "enabled": false } }));
+    assert!(st.line.is_none());
+    assert_eq!(get(&s, "/line").await.unwrap().status, 404);
+    for p in ["/api/public/line", "/detail/api/linewatch"] {
+        assert_eq!(json_of(&get(&s, p).await.unwrap()), json!({ "enabled": false }), "{p}");
+    }
+    let a = kuroshio::admin::route(&st, "/api/linewatch", &Default::default()).await;
+    assert_eq!((a.code, a.body), (200, json!({ "enabled": false })));
     std::fs::remove_dir_all(&dir).unwrap();
 }

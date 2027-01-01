@@ -379,6 +379,8 @@ fn noisy_inputs() -> FindInputs {
         cdn_pruned: Some(12),
         cdn_pruned_rounds: 1,
         cdn_pace: json!({ "enabled": true, "perMin": 30, "maxPerMin": 60, "paced": true }),
+        linewatch: json!({ "enabled": true, "switchesToday": 2, "flapping": 1, "why": "www.example.com 192.0.2.7" }),
+        line_sources_failing: vec!["RIPE Atlas".into()],
         chain: json!({ "state": "released", "reason": "tampered", "upstream": { "via": "intercept", "since": NOW - 3_600_000, "address": "192.168.1.1" },
                        "audit": { "releases": 1, "last": { "name": "www.example.com", "ip": "198.51.100.9" } } }),
         lists_without_copy: Some(2),
@@ -627,6 +629,9 @@ fn finding_text_has_no_domain_or_client_ip() {
         "cdn-verify-paced",
         "site-min-clients-1",
         "data-leftovers",
+        "linewatch-switched",
+        "linewatch-flapping",
+        "linewatch-source-failing",
     ] {
         assert!(keys.contains(&k), "{k} 沒出現：{keys:?}");
     }

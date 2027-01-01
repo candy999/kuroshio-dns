@@ -473,6 +473,9 @@ pub struct Site {
     about: Value,
     html_file: PathBuf,
     detail_file: PathBuf,
+    /// 線路與服務（3.8.0）；`linewatch.public` 關著就沒有這一頁，公開 API 也回「沒有開」
+    line_file: PathBuf,
+    line_public: bool,
     detail_path: String,
     /// 詳細頁用的是快照目錄裡的隨機路徑（對外開放、設定是預設的 `/detail`；3.5.3）
     detail_random: bool,
@@ -578,6 +581,8 @@ impl Site {
             min_clients: min_clients(cfg),
             html_file: page_file(cfg, "site.htmlFile", "index.html"),
             detail_file: page_file(cfg, "site.detailFile", "detail.html"),
+            line_file: crate::app::share_dir(cfg).join("site/line.html"),
+            line_public: get(cfg, "linewatch.public").and_then(Value::as_bool).unwrap_or(true),
             detail_path: dp,
             doh_path,
             doh_port: crate::app::public_doh_port(cfg, crate::app::doh_uses_tls(cfg, &crate::app::config_dir(cfg))),
@@ -724,6 +729,20 @@ impl Site {
                 Some(html) => send(200, "text/html; charset=utf-8", html, &[("cache-control", "no-cache".into())]),
                 None => send(500, "text/plain; charset=utf-8", "error", &[]),
             },
+            // 線路與服務觀測（3.8.0）：沒開、不公開時沒有這一頁；API 照樣回 200，首頁看 `enabled` 決定要不要顯示
+            "/line" if self.line_public && self.state.upgrade().is_some_and(|s| s.line.is_some()) => {
+                match self.page(&self.line_file, &host, port) {
+                    Some(html) => send(200, "text/html; charset=utf-8", html, &[("cache-control", "no-cache".into())]),
+                    None => send(500, "text/plain; charset=utf-8", "error", &[]),
+                }
+            }
+            "/api/public/line" => {
+                let v = match self.line_public {
+                    true => self.line_bg(crate::admin::line_range(q)).await,
+                    false => json!({ "enabled": false }),
+                };
+                json_resp(200, &v, "no-cache")
+            }
             "/api/public/stats" => json_resp(200, &self.public_stats_bg(range()).await, "no-cache"),
             "/api/public/presence" => {
                 // 用訪客 IP 比對最近的 DNS 查詢（不回傳 IP）
@@ -836,6 +855,8 @@ impl Site {
                 }
                 None
             }
+            // 詳細頁給的是公開的那一份：沒有位址、網段與還沒達到人數門檻的網站（3.8.0）
+            "/api/linewatch" => return json_resp(200, &self.line_bg(crate::admin::line_range(q)).await, "no-store"),
             _ => None,
         };
         // 這一輪已經結束（重新載入設定中）：新的一輪很快接手
@@ -998,19 +1019,39 @@ impl Site {
     /// 批與批之間會停一下，不佔查詢的工作執行緒）。HTTP 處理用這個
     pub async fn public_stats_bg(&self, range: &str) -> Value {
         let range = stats_range(range);
-        if let Some(v) = self.cached_stats(range) {
+        let (w, min) = (self.state.clone(), self.min_clients);
+        self.cached_bg(range, move || build_public_stats(&w, range, min)).await
+    }
+
+    /// 線路與服務觀測公開的那一份（3.8.0）：同樣 10 秒內共用一份、在 blocking 執行緒上整理
+    async fn line_bg(&self, range: kuroshio_cdn::linewatch::Range) -> Value {
+        use kuroshio_cdn::linewatch::Range;
+        let key = match range {
+            Range::Day => "line-24h",
+            Range::Week => "line-7d",
+            Range::Month => "line-30d",
+        };
+        let (w, min) = (self.state.clone(), self.min_clients);
+        self.cached_bg(key, move || match w.upgrade().and_then(|s| s.line.clone()) {
+            Some(h) => h.public_json(range, min),
+            None => json!({ "enabled": false }),
+        })
+        .await
+    }
+
+    async fn cached_bg(&self, key: &'static str, f: impl FnOnce() -> Value + Send + 'static) -> Value {
+        if let Some(v) = self.cached_stats(key) {
             return v;
         }
         let turn = self.counting.clone().lock_owned().await;
-        if let Some(v) = self.cached_stats(range) {
+        if let Some(v) = self.cached_stats(key) {
             return v; // 等的時候別人算好了
         }
-        let (w, min) = (self.state.clone(), self.min_clients);
         // 請求被放棄時背景照樣算完：名額跟著背景工作走
-        let (v, _turn) = tokio::task::spawn_blocking(move || (build_public_stats(&w, range, min), Some(turn)))
+        let (v, _turn) = tokio::task::spawn_blocking(move || (f(), Some(turn)))
             .await
             .unwrap_or_else(|_| (json!({}), None));
-        self.cache.lock().unwrap().insert(range, (Instant::now(), v.clone()));
+        self.cache.lock().unwrap().insert(key, (Instant::now(), v.clone()));
         v
     }
 

@@ -965,6 +965,12 @@ fn qtype_num(t: &str) -> Option<u16> {
     })
 }
 
+/// `range=24h`（預設）、`7d`、`30d`；不認識的當成 24 小時
+pub fn line_range(q: &HashMap<String, String>) -> kuroshio_cdn::linewatch::Range {
+    let r = q.get("range").and_then(|r| kuroshio_cdn::linewatch::Range::parse(r));
+    r.unwrap_or(kuroshio_cdn::linewatch::Range::Day)
+}
+
 /// 路由（獨立出來方便測試）
 pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) -> Response {
     let r = &st.resolver;
@@ -1069,6 +1075,8 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
                 "freshness": crate::observe::freshness(st),
                 // 3.5.0 E2：觀察到的現象與它的經過（`warnings` 照舊、不重複放）
                 "findings": crate::observe::findings(st),
+                // 3.8.0：線路與服務觀測的摘要（細節在 /api/linewatch）
+                "linewatch": st.line.as_ref().map_or_else(|| json!({ "enabled": false }), |h| h.status_json()),
                 // 3.5.0 E8：過期快取的比率（今天、最近 15 分鐘、最近 1 小時）
                 "stale": r.stats.stale_rates(),
                 // 3.5.3：公開頁（對外開放、詳細頁的網址；對外開放時預設路徑換成隨機路徑）。公開頁關著是 null
@@ -1478,6 +1486,17 @@ pub async fn route(st: &Arc<AppState>, path: &str, q: &HashMap<String, String>) 
             {
                 Ok(v) => ok(v),
                 Err(e) => bad(&format!("統計中途結束：{e}"), 500),
+            }
+        }
+        // 線路與服務觀測（3.8.0）：後台的那一份；沒開時 `{"enabled": false}`
+        "/api/linewatch" => {
+            let range = line_range(q);
+            let Some(h) = st.line.clone() else {
+                return ok(json!({ "enabled": false }));
+            };
+            match tokio::task::spawn_blocking(move || h.admin_json(range)).await {
+                Ok(v) => ok(v),
+                Err(e) => bad(&format!("整理中途結束：{e}"), 500),
             }
         }
         // 「為什麼沒換到台灣」（3.5.0）：只讀；CDN 沒開時也回答（說明沒開）
@@ -2017,6 +2036,7 @@ mod tests {
             "/api/querylog/marks",
             "/api/querylog/mark",
             "/api/cdn/explain",
+            "/api/linewatch",
             "/api/trace",
             "/api/filter/check",
             "/api/filter/rules-check",

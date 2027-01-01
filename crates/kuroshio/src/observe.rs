@@ -551,6 +551,9 @@ pub struct FindInputs {
     pub site_min_clients: Option<String>,
     /// 公開頁對外開放、詳細頁還在很好猜的路徑（[`crate::site::guessable_detail_note`]，3.5.3）
     pub site_detail_guessable: Option<String>,
+    /// 線路與服務觀測（`/api/status` 的 `linewatch`；沒開是 `null`）與超過一天讀不到的外部來源（3.8.0）
+    pub linewatch: Value,
+    pub line_sources_failing: Vec<String>,
     /// data/ 裡舊版留下、這一版已經不讀的檔（[`crate::manifest::leftovers`]，3.5.1）
     pub data_leftovers: Vec<String>,
 }
@@ -909,6 +912,33 @@ pub fn rules(i: &FindInputs, samples: &[Sample]) -> (Vec<Obs>, Sample) {
         paced && per_min > 0,
         format!("新網域很多，CDN 驗證減量中（每分鐘 {per_min} 個）"),
     ));
+
+    // 3.8.0：線路與服務觀測
+    let n = |k: &str| i.linewatch[k].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+    let switched = n("switchesToday");
+    out.push(event(
+        "linewatch-switched",
+        Sev::Info,
+        switched,
+        0,
+        format!("路線變慢或慢到不能用，確認後換到別的節點（今天累計 {switched} 次；細節在「線路與服務」）"),
+    ));
+    let flapping = n("flapping");
+    out.push(state(
+        "linewatch-flapping",
+        Sev::Warn,
+        flapping > 0,
+        format!("有 {flapping} 條路線時好時壞：固定用換過去的節點，過一段時間再重新判斷"),
+    ));
+    out.push(state(
+        "linewatch-source-failing",
+        Sev::Info,
+        !i.line_sources_failing.is_empty(),
+        format!(
+            "線路與服務觀測：超過一天讀不到 {}（對應的燈號顯示「不明」，不影響 DNS 與節點的選擇）",
+            i.line_sources_failing.join("、")
+        ),
+    ));
     (out, sample)
 }
 
@@ -965,6 +995,8 @@ fn find_inputs(st: &AppState, now: u64) -> FindInputs {
         memory: st.memgov.as_ref().map(|g| g.finding_summary()),
         site_min_clients: crate::site::public_min_clients_note(&st.cfg),
         site_detail_guessable: crate::site::guessable_detail_note(&st.cfg),
+        linewatch: st.line.as_ref().map_or(Value::Null, |h| h.status_json()),
+        line_sources_failing: st.line.as_ref().map(|h| h.ext.failing_over_a_day(now / 1000)).unwrap_or_default(),
         // 只看 `manifest::RETIRED` 裡的幾個檔在不在（不讀、不掃目錄）；評估最多 30 秒一次
         data_leftovers: crate::manifest::leftovers(&crate::app::share_dir(&st.cfg)),
     }
@@ -1022,6 +1054,14 @@ static ISP: Mutex<IspSources> = Mutex::new(IspSources {
 /// 要不要送給好友由 `community.shareIspGroup` 決定（呼叫端判斷）。
 pub fn isp_group() -> Option<String> {
     ISP.lock().unwrap().group.clone()
+}
+
+/// [`isp_group`] 與那一群的 AS 號碼（3.8.0：線路與服務觀測挑同電信的 RIPE Atlas 探測點）
+pub fn isp_group_asns() -> Option<(String, Vec<u32>)> {
+    let s = ISP.lock().unwrap();
+    let id = s.group.clone()?;
+    let asns = s.tw.as_ref()?.groups.iter().find(|g| g.id == id)?.asns.clone();
+    Some((id, asns))
 }
 
 /// 更新 [`isp_group`] 的來源：對外 IP 的子網路（`Resolver::ecs_subnet`，啟動與 WAN 變動時偵測）與
