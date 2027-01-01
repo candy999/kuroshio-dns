@@ -340,6 +340,17 @@ pub struct Persister {
 /// 批次寫入（停止、重新載入）一輪最多先改名幾次（3.6.3，`Persister::flush_inner`）
 const EARLY_COMMIT_MAX: u32 = 4;
 
+/// 每日寫入額度留幾分之一給 CDN 網域分片以外的檔（3.7.3，`Persister::flush_inner`）
+const SMALL_FILES_SHARE: u64 = 8;
+
+/// 待寫的內容整份在記憶體裡、這麼大以上時不等每日寫入額度（3.7.3；分片是寫的時候才產生，不佔記憶體）
+const HELD_BYTES_MIN: usize = 64 << 10;
+
+/// 是不是 CDN 網域資料庫的分片
+fn is_shard(name: &str) -> bool {
+    kuroshio_cdn::db::parse_shard_file(name).is_some()
+}
+
 /// 沒寫的可省略檔最多留多少給擁有者收回（合計；超過就丟最舊的）
 pub const DROPPED_OPTIONAL_MAX: u64 = 8 << 20;
 
@@ -1027,26 +1038,38 @@ impl Persister {
         self.roll_day(now);
         let interval = effective_interval(&self.policy, self.mem);
         let critical = self.mem.pressure() == Pressure::Critical;
-        // （有沒有先後順序，關機時的先後：0 有學到東西的、1 再問一次就有的、2 只有計數，關機時的大小，名稱）
+        // （有沒有先後順序，先後，同一級裡的先後，名稱）
+        // 關機時：0 有學到東西的、1 再問一次就有的、2 只有計數；同一級小的先
+        // 平常（3.7.3）：0 CDN 網域分片以外的檔、1 有學到東西的分片、2 再問一次就有的分片；同一級放最久的先
         let mut names: Vec<(bool, u8, u64, String)> = self
             .entries
             .iter()
             .filter(|(k, _)| only.is_none_or(|o| o.contains(k.as_str())))
             .filter_map(|(k, e)| {
-                let size = if shutdown.is_some() { self.size_estimate(k, e) } else { 0 };
-                e.pending.as_ref().map(|p| {
-                    let rank = match (shutdown.is_some(), p.opts.lazy, p.opts.relearn) {
-                        (false, _, _) | (_, false, false) => 0,
-                        (_, false, true) => 1,
-                        (_, true, _) => 2,
+                let p = e.pending.as_ref()?;
+                let (rank, key) = if shutdown.is_some() {
+                    let rank = match (p.opts.lazy, p.opts.relearn) {
+                        (false, false) => 0,
+                        (false, true) => 1,
+                        (true, _) => 2,
                     };
-                    (!p.opts.after.is_empty(), rank, size, k.clone())
-                })
+                    (rank, self.size_estimate(k, e))
+                } else {
+                    let rank = match (is_shard(k), p.opts.relearn) {
+                        (false, _) => 0,
+                        (true, false) => 1,
+                        (true, true) => 2,
+                    };
+                    (rank, p.since)
+                };
+                Some((!p.opts.after.is_empty(), rank, key, k.clone()))
             })
             .collect();
         // 有先後順序的（分片清單）放最後。關機時重要變動先寫、其中小檔先寫：排程紀錄這類小檔不會排在幾百份 CDN 分片後面；
         // 只有計數變動的（`lazy`）排在所有重要變動之後（3.5.0 C5）；重要變動裡沒有驗證結果的（`relearn`）
-        // 排在有的後面（3.6.9：CR6608 洪水後 10 秒寫不完 250 份，沒寫到的要是最不可惜的）。平常照名稱，每日寫入額度的分配不變
+        // 排在有的後面（3.6.9：CR6608 洪水後 10 秒寫不完 250 份，沒寫到的要是最不可惜的）。
+        // 平常以前照名稱：`cdn/domains/` 的幾百片排最前面，一次就把每天的額度用完，排程紀錄、節點池與清單副本都延後到
+        // 最久未存上限，而且每天寫到的都是編號小的那幾片（3.7.2 CR6608 長測，10.5 萬個網域）
         names.sort();
         // 批次模式（關機）：先寫暫存檔，最後一起落地、改名
         let mut staged: Vec<Staged> = Vec::new();
@@ -1065,7 +1088,7 @@ impl Persister {
         // 一份寫失敗：放回待寫、繼續寫下一份（不讓後面的檔整輪都寫不到），最後回報第一個錯誤
         let mut first_err: Option<std::io::Error> = None;
         for (_, rank, _, name) in names {
-            let lazy_late = rank == 2;
+            let lazy_late = shutdown.is_some() && rank == 2;
             // 有人在等這把鎖（記憶體控制移出 CDN 冷資料）：先停，沒寫的下一輪寫（3.6.8）
             if stop.is_some_and(|f| f()) {
                 debug!("寫快照：讓位給移出 CDN 冷資料，已寫 {n} 份，其他的下一輪寫");
@@ -1129,7 +1152,16 @@ impl Persister {
                     _ => interval,
                 };
                 let due = e.written_at == 0 || now.saturating_sub(e.written_at) >= wait;
-                let over = self.policy.class == StorageClass::Flash && self.stats.bytes_today + size > self.policy.daily_budget;
+                // 分片最多用到額度的 7/8，留一點給當天稍後才有變動的小檔（3.7.3）
+                let budget = match is_shard(&name) {
+                    true => self.policy.daily_budget - self.policy.daily_budget / SMALL_FILES_SHARE,
+                    false => self.policy.daily_budget,
+                };
+                // 大份的內容（過濾清單副本）等著寫的時候整份佔著記憶體：不等額度（3.7.3）。這種檔一天本來就會寫一次
+                // （不寫也會到最久未存上限），所以不會多寫；離上次寫不到上限的一半時照舊等，改得很勤也不會一直寫
+                let holds_memory = matches!(&p.data, Data::Bytes(_, b) if b.len() >= HELD_BYTES_MIN)
+                    && (e.written_at == 0 || now.saturating_sub(e.written_at) >= self.policy.max_age / 2);
+                let over = self.policy.class == StorageClass::Flash && !holds_memory && self.stats.bytes_today + size > budget;
                 let why = if force {
                     Some(Why::Shutdown)
                 } else if p.opts.lazy {
@@ -1767,6 +1799,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 3.7.3：分片再多也不會把排程紀錄這類小檔擠到最久未存上限；額度先給有學到東西的、放最久的分片
+    #[test]
+    fn shards_do_not_starve_small_files() {
+        let dir = tmpdir("share");
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 8)); // 每天 8 KB：分片最多 7 KB
+        let t = 5_000 * 86400;
+        let shard = |i: usize| format!("cdn/domains/16-{i:03}.json");
+        let kb = |b: u8| Snapshot::Bytes(vec![b; 1000]);
+        for i in 0..10 {
+            let opts = Opts {
+                relearn: i < 2, // 編號最小的兩片只是新看到的網域
+                ..Opts::default()
+            };
+            p.stage_with(&shard(i), kb(i as u8), opts, t + 100 - i as u64); // 編號大的放比較久
+        }
+        p.stage_with("jobs.json", kb(99), Opts::default(), t + 100);
+        p.flush(t + 200).unwrap();
+        assert!(!p.is_pending("jobs.json"), "小檔先寫");
+        let left: Vec<usize> = (0..10).filter(|i| p.is_pending(&shard(*i))).collect();
+        assert_eq!(left, [0, 1, 2, 3], "先寫放最久的；再問一次就有的排最後");
+        // 當天稍後才變動的小檔還有額度，分片沒有
+        p.stage_with("pools.json", kb(98), Opts::default(), t + 7 * 3600);
+        assert_eq!(p.flush(t + 7 * 3600).unwrap(), 1);
+        assert!(!p.is_pending("pools.json"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 3.7.3：額度用完時，佔著記憶體的大份內容（過濾清單副本）照樣寫出；改得很勤時照舊等額度
+    #[test]
+    fn large_held_content_does_not_wait_for_budget() {
+        let dir = tmpdir("held");
+        let mut p = Persister::new(&dir, Policy::new(StorageClass::Flash, 0, 1)); // 每天 1 KB
+        let t = 6_000 * 86400;
+        let list = |b: u8| Snapshot::Bytes(vec![b; HELD_BYTES_MIN]);
+        p.stage_with("a", Snapshot::Bytes(vec![1; 1000]), Opts::default(), t);
+        p.flush(t).unwrap();
+        p.stage_with("filter-lists/x.zst", list(1), Opts::default(), t);
+        p.stage_with("z", Snapshot::Bytes(vec![1; 1000]), Opts::default(), t);
+        assert_eq!(p.flush(t + 300).unwrap(), 1, "清單副本寫出，小的照舊等額度");
+        assert!(p.is_pending("z"));
+        p.stage_with("filter-lists/x.zst", list(2), Opts::default(), t + 7 * 3600);
+        assert_eq!(p.flush(t + 7 * 3600).unwrap(), 0, "7 小時前才寫過：等額度");
+        assert_eq!(p.flush(t + 13 * 3600).unwrap(), 1, "過了上限的一半就寫");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn age_text_uses_minutes_below_an_hour() {
         assert_eq!(fmt_age(600), "10 分鐘");
@@ -1791,7 +1869,8 @@ mod tests {
         assert_eq!(p.oldest_unsaved(t0 + 20 * 3600), 20 * 3600);
         // 隔天額度又被別的檔用掉
         p.stage_with("big", Snapshot::Bytes(vec![1; 1000]), Opts::default(), t0 + 22 * 3600);
-        assert_eq!(p.flush(t0 + 23 * 3600 + 1).unwrap(), 1, "big 先用掉隔天的額度");
+        let big = std::collections::HashSet::from(["big".to_string()]);
+        assert_eq!(p.flush_only(t0 + 23 * 3600 + 1, &big).unwrap(), 1, "big 先用掉隔天的額度");
         assert_eq!(p.flush(t0 + 23 * 3600 + 2).unwrap(), 0, "other 還沒滿 24 小時");
         assert_eq!(p.flush(t0 + 24 * 3600).unwrap(), 1, "滿 24 小時：不管額度直接寫");
         assert_eq!(std::fs::read(dir.join("other")).unwrap(), vec![9; 900]);
