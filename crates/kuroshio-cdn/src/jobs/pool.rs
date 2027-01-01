@@ -803,7 +803,7 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
         ..Default::default()
     };
     let w = cdn.cfg.peak_weight;
-    let _watching = ctx.watch_line(CONNS_PER_SEC).await;
+    let _watching = ctx.watch_line("cdn-pool", CONNS_PER_SEC).await;
 
     for prov in providers::PROVIDERS {
         let name = prov.name;

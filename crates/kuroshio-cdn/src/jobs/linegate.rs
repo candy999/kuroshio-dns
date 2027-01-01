@@ -10,7 +10,8 @@
 //! 只調快慢，要量的東西一樣不少。速率最低留 [`MIN_PCT`]，線路一直很忙時也做得完。
 
 use crate::net::Net;
-use std::collections::VecDeque;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -118,6 +119,13 @@ impl St {
     }
 }
 
+/// 各工作最近一次的結果（`/api/status` 的 `cdn.line`，3.7.4）：日誌等級調高的機器看不到那行 INFO。行程層級，重新載入不歸零
+static LAST: Mutex<BTreeMap<&'static str, Value>> = Mutex::new(BTreeMap::new());
+
+pub fn status() -> Value {
+    json!(*LAST.lock().unwrap())
+}
+
 pub struct LineGate {
     net: Arc<dyn Net>,
     st: Mutex<St>,
@@ -125,6 +133,7 @@ pub struct LineGate {
 
 /// 量延遲的背景工作：放掉就停
 pub struct Watching {
+    job: &'static str,
     task: Option<tokio::task::JoinHandle<()>>,
     gate: Arc<LineGate>,
 }
@@ -135,6 +144,11 @@ impl Drop for Watching {
             t.abort();
         }
         let st = self.gate.st.lock().unwrap();
+        // `watched`：有沒有節點可以量延遲（沒有就不會放慢）
+        LAST.lock().unwrap().insert(
+            self.job,
+            json!({ "at": crate::util::now_ms(), "watched": self.task.is_some(), "slowed": st.slowed, "lowestPct": st.lowest }),
+        );
         if st.slowed > 0 {
             info!(
                 "背景量測期間線路延遲升高，放慢了 {} 次（最低到平常的 {}%）；要量的一樣都有量",
@@ -167,7 +181,7 @@ impl LineGate {
     }
 
     /// 開始一個工作：每秒最多 `per_sec` 條新連線；`targets` 是（節點，節點池上次量到的延遲），先各量一次，再邊做邊量
-    pub async fn watch(self: &Arc<Self>, per_sec: u32, targets: Vec<(IpAddr, f64)>) -> Watching {
+    pub async fn watch(self: &Arc<Self>, job: &'static str, per_sec: u32, targets: Vec<(IpAddr, f64)>) -> Watching {
         self.st.lock().unwrap().per_sec = per_sec.max(1);
         let mut ts: Vec<Target> = Vec::new();
         for (ip, usual) in targets {
@@ -183,7 +197,11 @@ impl LineGate {
         }
         let me = self.clone();
         let task = (!ts.is_empty()).then(|| tokio::spawn(async move { me.sample_loop(ts).await }));
-        Watching { task, gate: self.clone() }
+        Watching {
+            job,
+            task,
+            gate: self.clone(),
+        }
     }
 
     async fn sample_loop(&self, mut ts: Vec<Target>) {
@@ -375,12 +393,18 @@ mod tests {
         let net = MockNet::new();
         *net.ping.lock().unwrap() = Box::new(|_| crate::tests::lat(150.0));
         let g = LineGate::new(net);
-        let w = g.watch(200, vec![("192.0.2.1".parse().unwrap(), 5.0)]).await;
+        let w = g.watch("test-busy", 200, vec![("192.0.2.1".parse().unwrap(), 5.0)]).await;
         tokio::time::sleep(Duration::from_secs(30)).await;
         assert_eq!(g.level().0, MIN_PCT);
         tokio::time::sleep(BASE_SPAN * 2).await;
         assert_eq!(g.level().0, 100);
         drop(w);
+        let s = &status()["test-busy"];
+        assert_eq!(
+            (s["watched"].as_bool(), s["lowestPct"].as_u64()),
+            (Some(true), Some(u64::from(MIN_PCT)))
+        );
+        assert!(s["slowed"].as_u64() >= Some(1));
     }
 
     #[tokio::test(start_paused = true)]

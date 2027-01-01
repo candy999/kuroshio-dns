@@ -138,7 +138,9 @@ pub static PROVIDERS: &[Provider] = &[
         alias: true,
         // 節點池裡沒有台灣節點時才用（3.7.0）
         ecs_trial: true,
-        probe: Some(("cdn.gcore.com", "/")),
+        // 3.7.4：以前用 `cdn.gcore.com`，現在節點收到這個名稱就直接斷線、沒有任何標頭，每次掃描都判成「沒有回應」。
+        // `gcore.com` 從各網段的節點都有回（301，帶 `x-id-fe`）。台灣的線路目前多半連到 `cc1`（東京），不是台灣
+        probe: Some(("gcore.com", "/")),
         speed_url: Some("https://cc1-speedtest.tools.gcore.com/speedtest-backend/garbage.php?cors=true&ckSize=100"),
         seed_hosts: &["gcore.com", "cdn.gcore.com"],
         ..base("gcore", "Gcore", &["gcdn.co", "gcorelabs.net", "gcore.com"])
@@ -1046,6 +1048,8 @@ mod tests {
         assert_eq!(g.pop(&h(&[("x-id", "fr5-hw-edge-gc17")]), ""), "FR");
         assert_eq!(g.pop(&h(&[("x-id", ""), ("x-id-fe", "tpe1-up-gc23")]), ""), "TPE");
         assert_eq!(g.pop(&h(&[("x-id", "-x")]), ""), "");
+        // `cc1` 是東京（Gcore 測速頁的機房名單），不是台灣
+        assert!(!is_tw_pop(&g.pop(&h(&[("x-id-fe", "cc1-hw-edge-gc12")]), "")));
         let az = get("azure").unwrap();
         assert_eq!(
             az.pop(&h(&[("x-azure-ref", "0abc Ref A: 123 Ref B: TPE30EDGE0108 Ref C: 2026")]), ""),

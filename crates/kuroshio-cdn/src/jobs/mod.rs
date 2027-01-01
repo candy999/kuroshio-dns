@@ -65,7 +65,7 @@ impl JobCtx {
     }
 
     /// 開始量線路的延遲：最多 3 家 CDN 各拿一個目前在用的 IPv4 台灣節點當標準
-    pub(crate) async fn watch_line(&self, per_sec: u32) -> linegate::Watching {
+    pub(crate) async fn watch_line(&self, job: &'static str, per_sec: u32) -> linegate::Watching {
         let targets: Vec<(std::net::IpAddr, f64)> = {
             let st = self.cdn.state();
             crate::providers::PROVIDERS
@@ -74,7 +74,7 @@ impl JobCtx {
                 .take(3)
                 .collect()
         };
-        self.gate.watch(per_sec, targets).await
+        self.gate.watch(job, per_sec, targets).await
     }
 
     /// 有優先的工作在等

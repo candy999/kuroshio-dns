@@ -234,7 +234,7 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
     let out_dir = ctx.cdn.paths.state_dir.join("cdn").join("scan");
     let per_sec = effective_per_sec(jc.scan_max_per_sec, ctx.cdn.cfg.lite);
     // 每家 CDN 共用同一個守門：整個工作每秒最多開始 per_sec 個探測，線路變慢時再放慢（3.7.3）
-    let _watching = ctx.watch_line(per_sec).await;
+    let _watching = ctx.watch_line("cdn-scan", per_sec).await;
     let week = util::now_ms() / (7 * 86_400_000);
     let mut report = Report::default();
     for prov in providers::PROVIDERS {
@@ -330,7 +330,15 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
         };
         // 安全檢查：完全沒抓到 POP（回應都不是這家 CDN，可能被中間設備攔截），不覆蓋舊結果
         if top.is_empty() {
-            let msg = format!("沒有任何回應帶有 {} 的 POP 特徵，疑似網路被攔截，不覆蓋舊結果", prov.label);
+            // 一個都沒回：別家掃得到的話，多半是探測用的網站停用了（3.7.4：Gcore 換過一次），不是網路被攔截
+            let msg = if ps.global == 0 {
+                format!(
+                    "沒有任何節點回應 {} 的探測（{host}），不覆蓋舊結果；別家 CDN 正常的話，可能是這個網站停用了",
+                    prov.label
+                )
+            } else {
+                format!("沒有任何回應帶有 {} 的 POP 特徵，疑似網路被攔截，不覆蓋舊結果", prov.label)
+            };
             info!("[{name}] {msg}");
             ps.note = Some(msg);
             report.providers.push(ps);
@@ -381,7 +389,7 @@ mod tests {
 
     async fn gate(per_sec: u32) -> Arc<LineGate> {
         let g = LineGate::new(crate::tests::MockNet::new());
-        drop(g.watch(per_sec, vec![]).await);
+        drop(g.watch("test", per_sec, vec![]).await);
         g
     }
 
