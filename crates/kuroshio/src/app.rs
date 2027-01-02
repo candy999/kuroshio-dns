@@ -1529,7 +1529,7 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
             })
         });
     }
-    // 啟動 2 分鐘後先複驗一次：種子資料裡過期的驗證結果不用等一小時
+    // 啟動 2 分鐘後先複驗一次：停機期間過期的驗證結果不用等一小時
     periodic(Duration::from_secs(120), Duration::from_secs(3600), |c| {
         Box::pin(async move {
             // 3.5.1：分批走過全部網域、批與批之間會停一下：放在 blocking 執行緒上
@@ -1592,6 +1592,10 @@ pub fn spawn_wan_subnet(resolver: Arc<Resolver>, first_delay: u64, notified: boo
             }
             // 3.5.0 E10：ISP 群組跟著對外 IP 重算（只在這裡與台灣 IP 資料換新時做一次區間查找）
             crate::observe::set_isp_sources(Some(subnet), resolver.access.get().and_then(|a| a.data()));
+            // 附帶的節點庫是不是同一家電信量的（3.8.0）
+            if let Some(c) = resolver.cdn() {
+                c.set_line_asns(&crate::observe::isp_group_asns().map(|x| x.1).unwrap_or_default());
+            }
             info!(
                 "本機對外 IP 的 ECS 子網路 {net}/24（Cloudflare 目前分配到 {}）",
                 field("colo=").unwrap_or_default()
@@ -2850,7 +2854,7 @@ pub async fn start(cfg: &Value) -> Result<Started> {
             );
         }
     }
-    // 第一次啟動：state 還是空的就帶入種子資料（節點池、IPv6 節點、網站驗證紀錄）
+    // 第一次啟動：state 還是空的就帶入種子資料（節點池、IPv6 節點；3.8.0 起不帶網站紀錄，改附唯讀的節點庫）
     // （apply_seeds 自己會記錄帶入了哪些）
     let _ = kuroshio_jobs::apply_seeds(&persist_dir(cfg), &share_dir(cfg).join("seed"));
     // 還沒有評測結果：初始上游用預設名單的 A 級（3.5.0；以前用種子裡別條線路的評測結果）。

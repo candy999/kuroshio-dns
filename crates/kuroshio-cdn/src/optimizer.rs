@@ -682,6 +682,11 @@ impl Cdn {
             }
             EcsPlan::Pending => {
                 res.check = Check::Pending;
+                // 附帶的節點庫有這一家（3.8.0）：多半幾秒內就有結果，不讓裝置把原本的答案記太久
+                if self.nodelib.as_ref().is_some_and(|l| l.has(provider)) {
+                    let cap = self.cfg.trial_ttl;
+                    res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
+                }
                 if qtype == rtype::A && !ips4.is_empty() {
                     probe(tasks);
                 }

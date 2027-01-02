@@ -106,7 +106,7 @@ Rust 版對齊前，在真實路由器上**同時跑兩個版本**：
 | 3 | 私鑰 `certs/` 移出 repo、`.gitignore` 排除 `*.pem` | ✅（舊 repo 歷史仍有，D11） |
 | 4 | 換掉開發期用過的憑證與私鑰 | ⬜ |
 | 5 | `q.exe`（第三方執行檔）、`AdGuard.json`（個人設定）、IIS 檔案移除 | ✅ |
-| 6 | 種子資料 `data/seed/cdn-domains.json`：維護者決定公開（新安裝不用從零學習） | ✅ |
+| 6 | 種子資料 `data/seed/cdn-domains.json`：維護者決定公開（新安裝不用從零學習）。3.8.0 拿掉，改附節點庫 `cdn-nodes.bin`（沒有網站名稱） | ✅ |
 | 7 | 程式、測試、文件裡的個人網域改成 `example.com` 或設定值 | ✅ |
 | 8 | 新的公開 repo（乾淨歷史）、README | ✅（貢獻說明、Issue 範本待補） |
 | 9 | 預設自訂規則 `rules/default-custom-rules.txt` 隨專案以 GPL 釋出 | ✅（你自己寫的規則） |

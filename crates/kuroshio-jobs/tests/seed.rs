@@ -1,4 +1,4 @@
-//! 種子資料：state 空白才帶入、不覆蓋已有的、CDN 網域的 lastSeen 設成現在
+//! 種子資料：state 空白才帶入、不覆蓋已有的、不帶網站紀錄
 
 use kuroshio_jobs::seed::{apply_initial_upstreams, apply_seeds, apply_seeds_with, initial_upstreams, INITIAL_SPARES, SEEDS};
 use kuroshio_jobs::time::ManualClock;
@@ -38,10 +38,8 @@ fn seeds_fill_empty_state_only() {
         &json!({ "providers": { "cloudflare": { "v4": [{ "ip": "104.16.1.1" }] } } }),
     );
     write(&seed.join("v6-nodes.json"), &json!({ "providers": {} })); // 種子本身是空的 → 不用
-    write(
-        &seed.join("cdn-domains.json"),
-        &json!({ "domains": [{ "d": "a.com", "lastSeen": 1 }, { "d": "b.com" }], "extra": 1 }),
-    );
+                                                                     // 3.8.0 起不帶網站紀錄：舊安裝目錄留著這個檔也不用
+    write(&seed.join("cdn-domains.json"), &json!({ "domains": [{ "d": "www.example.com" }] }));
     // state 已有評測結果 → 不覆蓋；節點池是空的 → 帶入
     write(
         &state.join("upstreams.json"),
@@ -54,17 +52,14 @@ fn seeds_fill_empty_state_only() {
 
     let clock = ManualClock::new(1_794_240_000_000);
     let used = apply_seeds_with(&state, &seed, &SEEDS, &clock);
-    assert_eq!(used, vec!["台灣節點池", "CDN 網域驗證紀錄"]);
+    assert_eq!(used, vec!["台灣節點池"]);
     assert_eq!(read(&state.join("upstreams.json"))["selected"][0]["id"], "8.8.8.8");
     assert_eq!(
         read(&state.join("cdn/pools.json"))["providers"]["cloudflare"]["v4"][0]["ip"],
         "104.16.1.1"
     );
     assert!(!state.join("cdn/v6-nodes.json").exists());
-    let d = read(&state.join("cdn-domains.json"));
-    assert_eq!(d["extra"], 1);
-    assert_eq!(d["domains"][0]["lastSeen"], 1_794_240_000_000u64);
-    assert_eq!(d["domains"][1]["lastSeen"], 1_794_240_000_000u64);
+    assert!(!state.join("cdn-domains.json").exists());
     // 第二次：都有資料了
     assert!(apply_seeds(&state, &seed).is_empty());
 
@@ -81,18 +76,18 @@ fn seeds_fill_empty_state_only() {
     let _ = std::fs::remove_dir_all(&state);
 }
 
-/// 3.5.0：種子不再帶上游評測結果（那是別條線路上的結果）；CDN 的三份照舊
+/// 3.5.0：種子不再帶上游評測結果（那是別條線路上的結果）；3.8.0：也不再帶網站紀錄
 #[test]
 fn repository_seed_data_loads() {
     let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/seed");
     assert!(!seed.join("upstreams.json").exists(), "種子不帶上游評測結果");
     let state = tmp("repo");
     let used = apply_seeds(&state, &seed);
-    assert_eq!(used, vec!["台灣節點池", "永久 IPv6 節點", "CDN 網域驗證紀錄"]);
+    assert_eq!(used, vec!["台灣節點池", "永久 IPv6 節點"]);
     assert!(!state.join("upstreams.json").exists());
     assert!(!read(&state.join("cdn/pools.json"))["providers"].as_object().unwrap().is_empty());
     assert!(!read(&state.join("cdn/v6-nodes.json"))["providers"].as_object().unwrap().is_empty());
-    assert!(!read(&state.join("cdn-domains.json"))["domains"].as_array().unwrap().is_empty());
+    assert!(!seed.join("cdn-domains.json").exists() && !state.join("cdn-domains.json").exists());
     let _ = std::fs::remove_dir_all(&state);
 }
 

@@ -21,7 +21,7 @@ pub const FILE: &str = "manifest.json";
 
 /// 舊版附帶、這一版已經不讀的檔（相對 data/）：（路徑, 從哪一版起不用）。
 /// 解壓覆蓋舊的 data/ 時會留下來（Windows、Linux 通用包）；OpenWrt 套件升級會自己移除
-pub const RETIRED: &[(&str, &str)] = &[("seed/upstreams.json", "3.5.0")];
+pub const RETIRED: &[(&str, &str)] = &[("seed/upstreams.json", "3.5.0"), ("seed/cdn-domains.json", "3.8.0")];
 
 /// 檢查結果
 #[derive(Debug, Clone, PartialEq)]

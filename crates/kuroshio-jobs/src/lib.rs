@@ -3,7 +3,7 @@
 //! - `scheduler`：排程器。工作在核心裡以 tokio task 執行（2.x 是子程序），同一時間只跑一個。
 //!   其他 crate（例如 `kuroshio-cdn` 的 cdn-ranges / cdn-scan / cdn-pool）的工作也註冊進同一個排程器。
 //! - `benchmark`：每日上游評測，結果寫 `state/upstreams.json`（格式同 2.x，伺服器照讀）。
-//! - `seed`：第一次啟動時帶入種子資料（CDN 節點池、IPv6 節點、網域紀錄），以及預設名單 A 級的初始上游（3.5.0）。
+//! - `seed`：第一次啟動時帶入種子資料（CDN 節點池、IPv6 節點；3.8.0 起不帶網域紀錄），以及預設名單 A 級的初始上游（3.5.0）。
 //! - `twip`：台灣 IP 清單 `tw-ip.json` 的產生（指令列 `tw-ip` 與每月排程工作 `tw-ip` 共用，規格 08）。
 //!
 //! 32 位元 MIPS 沒有 64 位元原子操作，這個 crate 不用 `AtomicU64` / `AtomicI64`。

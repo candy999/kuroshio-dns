@@ -325,6 +325,8 @@ pub struct Cdn {
     pub cfg: Arc<CdnConfig>,
     pub paths: Paths,
     pub(crate) net: Arc<dyn Net>,
+    /// 附帶的節點庫（3.8.0，唯讀；沒有檔案或 `cdn.ecs.learn` 關掉時是 `None`）
+    pub(crate) nodelib: Option<crate::nodelib::NodeLib>,
     state: Mutex<State>,
     /// IP 分類的唯讀快照：`apply()` 先用它判斷回應是不是 CDN，不是的話完全不碰 `state` 的鎖
     classifier: RwLock<Arc<Classifier>>,
@@ -583,15 +585,6 @@ impl Cdn {
                         .unwrap_or_default()
                 };
                 let store = db.load_store(read, &list);
-                if db.domains.is_empty() {
-                    // 匯入時把「最後出現時間」設成現在：每小時的複驗只處理最近 3 天出現過的網域
-                    if let Some(b) = seed("cdn-domains.json") {
-                        if db.load_domains(&b, true).map(|n| n > 0).unwrap_or(false) {
-                            db.dirty = true;
-                            used.push("CDN 網域驗證紀錄");
-                        }
-                    }
-                }
                 db.plan_after_load(&store);
                 if store.legacy {
                     info!("CDN 網域資料庫搬進分片（{} 片、壓縮）：寫完之後刪掉舊的 {}", db.shards, db::FILE);
@@ -608,6 +601,10 @@ impl Cdn {
         if !used.is_empty() {
             info!("第一次啟動，帶入種子資料：{}", used.join("、"));
         }
+
+        let nodelib = (c.enabled && c.ecs.learn)
+            .then(|| crate::nodelib::NodeLib::open(&paths.seed_dir.join(crate::nodelib::FILE)))
+            .flatten();
 
         let classifier = Arc::new(pools.classifier());
         let mut line = crate::reach::Line::default();
@@ -653,6 +650,7 @@ impl Cdn {
             cfg: c,
             paths,
             net,
+            nodelib,
             bg: Mutex::new(Bg {
                 record: None,
                 verify: HashSet::new(),
@@ -1727,6 +1725,15 @@ impl Cdn {
         v["forgotOneShot"] = json!(self.forgot_one_shot.load(Ordering::Relaxed));
         v["yieldedForSpace"] = json!(self.yielded_for_space.load(Ordering::Relaxed));
         self.cap_pruned_json(v);
+    }
+
+    /// 這條線路是哪些 AS 號碼（3.8.0，主程式依對外 IP 查）：附帶的節點庫是不是同一家電信量的。查不到給空的
+    pub fn set_line_asns(&self, asns: &[u32]) {
+        let same = self.nodelib.as_ref().is_some_and(|l| asns.contains(&l.asn));
+        let mut st = self.state();
+        if st.nodes.fit.same_isp != same {
+            st.nodes.fit.same_isp = same;
+        }
     }
 
     /// 把網域資料庫（`cdn-domains.json`，內容同 `snapshots`）邊序列化邊寫出：分批拿鎖，

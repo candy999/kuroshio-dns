@@ -22,7 +22,9 @@ fn seed_paths(tag: &str) -> Paths {
 /// 種子資料載入後，把所有判定的有效期限往後延（模擬「驗證都還有效」的穩定狀態）
 fn seeded() -> Arc<Cdn> {
     let cfg = kuroshio_config::build(&json!({}));
-    let c = Cdn::load(&cfg, seed_paths("bench"), MockNet::new());
+    let paths = seed_paths("bench");
+    put_domains(&paths.state_dir);
+    let c = Cdn::load(&cfg, paths, MockNet::new());
     let far = now_ms() + 30 * 86_400_000;
     c.with_state(|st| {
         for e in st.db.domains.values_mut() {
@@ -257,7 +259,7 @@ fn bench_db_size() {
 
 /// 用種子資料做出 `n` 筆「像真的」網域：名稱不同、時間 / 次數 / IP 最後一段打散（壓縮率才不會好得不真實）
 pub fn synthetic_domains(n: usize) -> Vec<u8> {
-    let seed: Value = serde_json::from_slice(&std::fs::read(repo().join("data/seed/cdn-domains.json")).unwrap()).unwrap();
+    let seed = domains_json(4000);
     let base = seed["domains"].as_array().unwrap();
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut rnd = move || {
@@ -314,13 +316,13 @@ pub fn synthetic_domains(n: usize) -> Vec<u8> {
 #[ignore]
 fn bench_persist() {
     use crate::statefile;
-    let seed = std::fs::read(repo().join("data/seed/cdn-domains.json")).unwrap();
+    let seed = serde_json::to_vec(&domains_json(4000)).unwrap();
     for level in [1, 3, 9] {
         let t = Instant::now();
         let z = zstd::bulk::compress(&seed, level).unwrap();
         println!(
             "種子 {} 筆 {} KB → zstd {level}：{} KB（{:.1} 倍，{:.0} ms）",
-            3961,
+            4000,
             seed.len() / 1024,
             z.len() / 1024,
             seed.len() as f64 / z.len() as f64,
@@ -407,5 +409,47 @@ fn bench_persist() {
             z_max / 1024,
         );
         drop(db);
+    }
+}
+
+/// 附帶的節點庫（3.8.0）：檔案大小、開機讀檔頭、每家解一次要多少記憶體與時間
+/// `cargo test -p kuroshio-cdn --release --lib bench_nodelib -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_nodelib() {
+    use crate::nodelib::{NodeLib, FILE};
+    let rss = |k: &str| -> i64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let l = s.lines().find(|l| l.starts_with(k)).unwrap();
+        l.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let f = repo().join("data/seed").join(FILE);
+    let (r0, t) = (rss("VmRSS:"), Instant::now());
+    let l = NodeLib::open(&f).unwrap();
+    println!(
+        "檔案 {} bytes、{} 個；讀檔頭 {:.2} ms，常駐 {} KB → {} KB",
+        std::fs::metadata(&f).unwrap().len(),
+        l.total(),
+        t.elapsed().as_secs_f64() * 1000.0,
+        r0,
+        rss("VmRSS:")
+    );
+    for (p, k) in [
+        ("cdn77", "rsc.cdn77.org"),
+        ("cloudfront", "cloudfront.net"),
+        ("alibaba", "w.kunluncan.com"),
+        ("other:example.net", ""),
+    ] {
+        let (r, t) = (rss("VmRSS:"), Instant::now());
+        let n = l.pick(p, k).unwrap().list.len();
+        let first = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        l.pick(p, k).unwrap();
+        println!(
+            "{p}：{n} 個候選，第一次 {first:.2} ms、之後 {:.4} ms；常駐 {r} → {} KB（最高 {} KB）",
+            t.elapsed().as_secs_f64() * 1000.0,
+            rss("VmRSS:"),
+            rss("VmHWM:")
+        );
     }
 }

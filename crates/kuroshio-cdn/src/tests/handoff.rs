@@ -31,7 +31,7 @@ fn persisted(tag: &str, cfg: &Value) -> (Paths, Arc<Cdn>) {
     let paths = paths_no_seed(tag);
     let dir = paths.state_dir.clone();
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(repo().join("data/seed/cdn-domains.json"), dir.join(db::FILE)).unwrap();
+    put_domains(&dir);
     let c = Cdn::load(cfg, paths.clone(), MockNet::new());
     let (_, ch) = c.snapshots_sharded(false);
     write_changes(&c, &dir, &ch);

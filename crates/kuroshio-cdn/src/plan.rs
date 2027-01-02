@@ -364,16 +364,16 @@ impl Cdn {
         if kuroshio_net::comm::is_comm(name) {
             return Some(EcsOff::Comm);
         }
+        // 同一個主網域最近試了很多次都沒有用（3.8.0）：這個主網域先停，同一家的其他網站照試
+        let zone_off = || {
+            let key = crate::ecs::node_key(name, provider, cname);
+            st.nodes.zone_paused(key.as_deref().unwrap_or(provider), name, now)
+        };
         match self.net.cached(ip) {
-            // 同一個主網域最近試了很多次都沒有用（3.8.0）：這個主網域先停，同一家的其他網站照試
-            Some(c) if c.ok && c.ms >= self.cfg.cross.min_orig_ms => {
-                let zone_off = match crate::ecs::node_key(name, provider, cname) {
-                    Some(k) => st.nodes.zone_paused(&k, name, now),
-                    None => st.nodes.zone_paused(provider, name, now),
-                };
-                zone_off.then_some(EcsOff::Paused)
-            }
+            Some(c) if c.ok && c.ms >= self.cfg.cross.min_orig_ms => zone_off().then_some(EcsOff::Paused),
             Some(_) => Some(EcsOff::Fast),
+            // 附帶的節點庫有這一家（3.8.0）：不必先量一次、等下一次查詢，探測時原本的也一起量（原本就快就不找了）
+            None if self.nodelib.as_ref().is_some_and(|l| l.has(provider)) => zone_off().then_some(EcsOff::Paused),
             // 會走跨 CDN 的，那邊本來就會排一次量測
             None => Some(EcsOff::Unmeasured((no_cross || !self.cfg.cross.enabled).then_some(ip))),
         }

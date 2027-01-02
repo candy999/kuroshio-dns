@@ -10,6 +10,7 @@
 //!
 //! 另外記每一家「試了有沒有用」：只認得的 CDN 連續試很多個網站都沒有更近的節點，就停一週再試（不重複做沒有用的查詢）。
 
+use crate::nodelib::tune;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -47,8 +48,8 @@ const PAUSE_MIN: u32 = 7 * 24 * 60;
 const NEAR_LEARNED: u32 = 6;
 /// 連續問了幾次都沒有用，也改成只問幾個
 const NEAR_IDLE: u16 = 12;
-/// 拿別的網站的節點來試，連續幾次都不行就改成每 8 次試一次
-const BORROW_FAILS: u16 = 12;
+/// 每家最多記幾種 CNAME 類型（3.8.0）
+const KINDS_MAX: usize = 64;
 
 /// 一個節點：（延遲毫秒，上次量的時間（分鐘），連續連不上，連續太慢）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -71,10 +72,24 @@ pub struct Prov {
     pub near: IndexMap<String, u32>,
     /// 上次鄰近網段成功之後，又問了幾次鄰近網段
     near_idle: u16,
-    /// 拿別的網站的節點來試，連續幾次不行
-    borrow_fails: u16,
     /// 輪流用的計數
     turn: u16,
+    /// 節點服務過哪一種 CNAME 類型（3.8.0，[`crate::nodelib::kind_of`]）：（類型 → 節點）。沒有列的是不明
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    kinds: IndexMap<String, Vec<IpAddr>>,
+    /// 台灣沒有節點的業者（3.8.0）：上次把台灣網段全部問一遍的時間（分鐘）；自己問到過台灣的節點
+    #[serde(skip_serializing_if = "is_zero")]
+    tw_full: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tw_found: bool,
+    /// 拿已知的節點（自己收的、節點庫的）給別的網站，哪一種類型連續幾次不行：（次數，輪流的計數）。
+    /// 分類型記（3.8.0）：一種類型的憑證不通用，不影響同一家的其他類型
+    #[serde(skip)]
+    borrow: IndexMap<String, (u16, u16)>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// 一個主網域試了沒有用：（主網域的雜湊，連續幾次，停到什麼時候（分鐘；0 = 沒有停），有沒有算進這一家的 `fails`）。
@@ -98,9 +113,29 @@ pub struct Nodes {
     /// 沒收錄的這一小時試了幾個：（第幾個小時，次數）
     #[serde(skip)]
     other_hour: (u32, u8),
+    /// 附帶的節點庫跟這條線路合不合（3.8.0，`nodelib.rs`）
+    #[serde(skip)]
+    pub fit: crate::nodelib::LibFit,
     /// 節點的品質分數（越低越好）與量的時間（分鐘）
     #[serde(skip)]
     quality: std::collections::HashMap<IpAddr, (f64, u32)>,
+}
+
+impl Prov {
+    fn forget_kind(&mut self, ip: IpAddr) {
+        self.kinds.values_mut().for_each(|l| l.retain(|x| *x != ip));
+        self.kinds.retain(|_, l| !l.is_empty());
+    }
+
+    fn remove(&mut self, ip: IpAddr) {
+        self.nodes.swap_remove(&ip);
+        self.forget_kind(ip);
+    }
+}
+
+/// 節點少、試幾個就知道有沒有用的
+fn is_rare(provider: &str) -> bool {
+    provider.starts_with(crate::providers::OTHER_KEY) || crate::providers::get(provider).is_some_and(|p| p.rare)
 }
 
 /// 記錄一次量測的結果
@@ -129,6 +164,12 @@ impl Nodes {
             p.nodes.retain(|_, x| x.0.is_finite() && x.0 >= 0.0);
             p.nodes.truncate(MAX_PER_PROVIDER);
             p.zones.truncate(ZONES_MAX);
+            p.kinds.truncate(KINDS_MAX);
+            let nodes = &p.nodes;
+            p.kinds.values_mut().for_each(|l| {
+                l.retain(|ip| nodes.contains_key(ip));
+                l.truncate(MAX_PER_PROVIDER);
+            });
         }
         Ok(n)
     }
@@ -162,7 +203,7 @@ impl Nodes {
                 // 滿了：換掉這一家最慢的（新的要比較快才換）
                 let worst = p.nodes.iter().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|(k, v)| (*k, v.0));
                 match worst {
-                    Some((k, w)) if w > ms as f32 => p.nodes.swap_remove(&k),
+                    Some((k, w)) if w > ms as f32 => p.remove(k),
                     _ => return Noted::Skipped,
                 };
             }
@@ -184,7 +225,7 @@ impl Nodes {
         };
         let p = self.prov(provider);
         if next.2 >= STRIKES || next.3 >= STRIKES {
-            p.nodes.swap_remove(&ip);
+            p.remove(ip);
             self.dirty = true;
             return Noted::Dropped;
         }
@@ -196,17 +237,50 @@ impl Nodes {
         Noted::Kept
     }
 
-    /// 挑幾個候選給這個網站試：上次用的 → 最快的 → 最久沒量的一個（輪流重新量，全部都會輪到）
-    pub fn pick(&mut self, provider: &str, used: &[IpAddr], skip: &[IpAddr], n: usize) -> Vec<IpAddr> {
-        let Some(p) = self.providers.get_mut(provider).filter(|p| !p.nodes.is_empty()) else {
+    /// 這些節點服務過 `kind` 這種類型的網站（3.8.0）。一個節點只記最近的一種；還沒收的不記
+    pub fn set_kind(&mut self, provider: &str, kind: &str, ips: &[IpAddr]) {
+        let Some(p) = self.providers.get_mut(provider).filter(|_| !kind.is_empty()) else {
+            return;
+        };
+        for ip in ips {
+            if !p.nodes.contains_key(ip) || p.kinds.get(kind).is_some_and(|l| l.contains(ip)) {
+                continue;
+            }
+            p.forget_kind(*ip);
+            if p.kinds.len() >= KINDS_MAX && !p.kinds.contains_key(kind) {
+                p.kinds.shift_remove_index(0);
+            }
+            p.kinds.entry(kind.to_string()).or_default().push(*ip);
+            self.dirty = true;
+        }
+    }
+
+    /// 現在要不要拿已知的節點給這種類型的網站試：連續很多次都不行就每 8 次試一次
+    pub fn borrow_ready(&mut self, provider: &str, kind: &str) -> bool {
+        let Some(x) = self.providers.get_mut(provider).and_then(|p| p.borrow.get_mut(kind)) else {
+            return true;
+        };
+        if x.0 < tune::BORROW_FAILS {
+            return true;
+        }
+        x.1 = x.1.wrapping_add(1);
+        x.1.is_multiple_of(8)
+    }
+
+    /// 挑幾個候選給這個網站試：上次用的 → 同一種類型最快的 → 類型不明的 → 最久沒量的一個（輪流重新量，全部都會輪到）。
+    /// 只服務過別種類型的不試（3.8.0：憑證多半不通用）；`kind` 是空的 = 不分類型
+    pub fn pick(&mut self, provider: &str, kind: &str, used: &[IpAddr], skip: &[IpAddr], n: usize) -> Vec<IpAddr> {
+        let Some(p) = self.providers.get(provider).filter(|p| !p.nodes.is_empty()) else {
             return vec![];
         };
-        if p.borrow_fails >= BORROW_FAILS {
-            p.turn = p.turn.wrapping_add(1);
-            if !p.turn.is_multiple_of(8) {
-                return vec![];
-            }
-        }
+        // 0 = 同一種、1 = 不明、2 = 別種
+        let group: std::collections::HashMap<IpAddr, u8> = p
+            .kinds
+            .iter()
+            .filter(|_| !kind.is_empty())
+            .flat_map(|(k, l)| l.iter().map(move |ip| (*ip, if k == kind { 0 } else { 2 })))
+            .collect();
+        let of = |ip: &IpAddr| group.get(ip).copied().unwrap_or(1);
         let mut out: Vec<IpAddr> = used
             .iter()
             .copied()
@@ -216,10 +290,11 @@ impl Nodes {
         let mut rest: Vec<(IpAddr, Node)> = p
             .nodes
             .iter()
-            .filter(|(ip, _)| !skip.contains(ip) && !out.contains(ip))
+            .filter(|(ip, _)| !skip.contains(ip) && !out.contains(ip) && of(ip) < 2)
             .map(|(ip, x)| (*ip, *x))
             .collect();
-        rest.sort_by(|a, b| (a.1 .2, a.1 .0).partial_cmp(&(b.1 .2, b.1 .0)).unwrap_or(std::cmp::Ordering::Equal));
+        let key = |x: &(IpAddr, Node)| (x.1 .2, of(&x.0), x.1 .0);
+        rest.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
         let fast = n.saturating_sub(out.len() + 1);
         out.extend(rest.iter().take(fast).map(|x| x.0));
         if let Some(x) = rest.iter().skip(fast).min_by_key(|x| x.1 .1) {
@@ -229,7 +304,48 @@ impl Nodes {
         out
     }
 
-    /// 拿別的網站的節點來試的結果
+    /// 已知的節點給這個網站試（3.8.0）：自己收過的，加上附帶的節點庫裡同類的，合起來最多 [`tune::KNOWN_TRY`] 個。
+    /// 回（IP，節點庫裡的毫秒；自己的是 `None`）。自己量過的優先，節點庫只補自己不知道的；
+    /// 自己最快的比節點庫的明顯慢時，位子讓給節點庫的（不然自己只收過日本的，就永遠不會試到台灣的）。
+    /// `good`：這個延遲比原本的明顯快
+    pub fn known(
+        &mut self,
+        provider: &str,
+        kind: &str,
+        used: &[IpAddr],
+        skip: &[IpAddr],
+        lib: Option<&crate::nodelib::Picked>,
+        good: impl Fn(f64) -> bool,
+    ) -> Vec<(IpAddr, Option<u16>)> {
+        let own = self.pick(provider, kind, used, skip, tune::KNOWN_TRY);
+        let nodes = self.providers.get(provider).map(|p| &p.nodes);
+        let fastest = own
+            .iter()
+            .filter_map(|ip| nodes?.get(ip))
+            .map(|n| n.0 as f64)
+            .fold(f64::INFINITY, f64::min);
+        let list: Vec<_> = lib
+            .iter()
+            .flat_map(|l| &l.list)
+            .filter(|c| {
+                let ip = IpAddr::V4(c.ip);
+                !skip.contains(&ip) && !nodes.is_some_and(|n| n.contains_key(&ip))
+            })
+            .copied()
+            .collect();
+        let tries = lib.map_or(0, |l| l.share.tries());
+        let slower = list.first().is_some_and(|c| fastest > (c.ms + tune::GRADE_MS) as f64);
+        let keep = if slower && self.fit.trusted() {
+            tune::KNOWN_TRY - tries.min(tune::KNOWN_TRY - 1)
+        } else {
+            tune::KNOWN_TRY
+        };
+        let mut out: Vec<_> = own.into_iter().take(keep).map(|ip| (ip, None)).collect();
+        let n = tries.min(tune::KNOWN_TRY - out.len());
+        out.extend(self.fit.choose(&list, n, good).iter().map(|c| (IpAddr::V4(c.ip), Some(c.ms))));
+        out
+    }
+
     /// 沒收錄的 CDN 現在能不能再試一個網站：沒有停著、這一小時的次數與家數都還沒滿（只看，不算次數）
     pub fn other_ready(&self, key: &str, now: u32) -> bool {
         if self.paused(key, now) || (self.other_hour.0 == now / 60 && self.other_hour.1 >= OTHER_PER_HOUR) {
@@ -273,9 +389,42 @@ impl Nodes {
         self.quality.insert(ip, (score, now));
     }
 
-    pub fn borrowed(&mut self, provider: &str, ok: bool) {
+    /// 拿已知的節點來試的結果。只記「這種類型借不借得到」：憑證不符是節點不服務這個網站，不是節點壞了，
+    /// 不動節點、也不影響同一家的其他類型
+    pub fn borrowed(&mut self, provider: &str, kind: &str, ok: bool) {
         let p = self.prov(provider);
-        p.borrow_fails = if ok { 0 } else { p.borrow_fails.saturating_add(1) };
+        if ok {
+            p.borrow.swap_remove(kind);
+            return;
+        }
+        if p.borrow.len() >= KINDS_MAX && !p.borrow.contains_key(kind) {
+            p.borrow.shift_remove_index(0);
+        }
+        let x = p.borrow.entry(kind.to_string()).or_default();
+        x.0 = x.0.saturating_add(1);
+    }
+
+    /// 台灣沒有節點的業者（3.8.0）：這次要不要把台灣網段全部問一遍。一週一次；自己問到過台灣節點的一律要
+    pub fn tw_full(&mut self, provider: &str, now: u32) -> bool {
+        let p = self.prov(provider);
+        if p.tw_found {
+            return true;
+        }
+        if p.tw_full != 0 && now.saturating_sub(p.tw_full) < tune::TW_FULL_MIN {
+            return false;
+        }
+        p.tw_full = now;
+        self.dirty = true;
+        true
+    }
+
+    /// 帶台灣網段問到了台灣的節點
+    pub fn tw_seen(&mut self, provider: &str) {
+        let p = self.prov(provider);
+        if !p.tw_found {
+            p.tw_found = true;
+            self.dirty = true;
+        }
     }
 
     /// 這一家現在停著嗎（連續試了很多個網站都沒有用）
@@ -296,7 +445,6 @@ impl Nodes {
     /// 一個網站試完了：有沒有找到更近的節點、是哪個鄰近網段的。
     /// 「連續幾個網站沒有用」同一個主網域只算一個（3.8.0，所有 CDN 一樣）
     pub fn tried(&mut self, provider: &str, site: &str, ok: bool, near: Option<&str>, now: u32) {
-        let rare = provider.starts_with(crate::providers::OTHER_KEY) || crate::providers::get(provider).is_some_and(|p| p.rare);
         let zone = zone_hash(site);
         let p = self.prov(provider);
         if ok {
@@ -311,6 +459,16 @@ impl Nodes {
             }
             self.dirty = true;
         } else {
+            self.missed(provider, site, true, now);
+        }
+    }
+
+    /// 一個網站試完沒有找到更近的。`whole`：算不算進這一家的「連續沒有用」；不算的只記這個主網域
+    pub fn missed(&mut self, provider: &str, site: &str, whole: bool, now: u32) {
+        let rare = is_rare(provider);
+        let zone = zone_hash(site);
+        let p = self.prov(provider);
+        {
             let at = match p.zones.iter().position(|z| z.0 == zone) {
                 Some(i) => i,
                 None => {
@@ -325,10 +483,10 @@ impl Nodes {
             };
             let z = &mut p.zones[at];
             z.1 = z.1.saturating_add(1);
-            z.3 = true;
+            z.3 |= whole;
             let stop_zone = z.1 >= if rare { RARE_FAILS as u8 } else { ZONE_FAILS };
             if stop_zone {
-                *z = Miss(zone, 0, now + PAUSE_MIN, true);
+                *z = Miss(zone, 0, now + PAUSE_MIN, z.3);
             }
             p.fails = p.zones.iter().filter(|z| z.3).count() as u16;
             let limit = match (p.wins, rare) {
@@ -370,11 +528,13 @@ impl Nodes {
     /// 換了線路：「試了沒用」要重來，節點與有用過的鄰近網段留著（用之前本來就會重新量）
     pub fn wan_changed(&mut self) {
         self.quality.clear();
+        self.fit.reset();
         for p in self.providers.values_mut() {
             p.fails = 0;
             p.zones.clear();
             p.pause_until = 0;
-            p.borrow_fails = 0;
+            p.borrow.clear();
+            (p.tw_full, p.tw_found) = (0, false);
         }
         self.dirty = true;
     }
@@ -464,18 +624,56 @@ mod tests {
             n.note("x", ip(i), Some(10.0 + i as f64), 10.0, 100 - i);
         }
         assert_eq!(
-            n.pick("x", &[ip(4)], &[ip(0)], 4),
+            n.pick("x", "", &[ip(4)], &[ip(0)], 4),
             [ip(4), ip(1), ip(2), ip(5)],
             "上次用的、最快的、最久沒量的"
         );
-        assert!(n.pick("y", &[], &[], 4).is_empty());
+        assert!(n.pick("y", "", &[], &[], 4).is_empty());
         // 一直不行：改成偶爾試
-        for _ in 0..BORROW_FAILS {
-            n.borrowed("x", false);
+        for _ in 0..tune::BORROW_FAILS {
+            assert!(n.borrow_ready("x", "a.example.net"));
+            n.borrowed("x", "a.example.net", false);
         }
-        assert_eq!((0..16).filter(|_| !n.pick("x", &[], &[], 4).is_empty()).count(), 2);
-        n.borrowed("x", true);
-        assert!(!n.pick("x", &[], &[], 4).is_empty());
+        assert_eq!((0..16).filter(|_| n.borrow_ready("x", "a.example.net")).count(), 2);
+        assert!(n.borrow_ready("x", "b.example.net"), "同一家的其他類型不受影響");
+        assert!(!n.paused("x", 100), "也不讓整家停掉");
+        n.borrowed("x", "a.example.net", true);
+        assert!(n.borrow_ready("x", "a.example.net"));
+    }
+
+    /// 3.8.0：同一種 CNAME 類型的先試，類型不明的其次，只服務過別種的不試
+    #[test]
+    fn same_kind_goes_first_and_other_kinds_are_left_out() {
+        let mut n = Nodes::default();
+        for i in 0..4 {
+            n.note("x", ip(i), Some(10.0 + i as f64), 10.0, 100);
+        }
+        n.set_kind("x", "b.example.net", &[ip(0), ip(9)]);
+        n.set_kind("x", "a.example.net", &[ip(3)]);
+        assert_eq!(n.pick("x", "a.example.net", &[], &[], 3), [ip(3), ip(1), ip(2)]);
+        assert_eq!(n.pick("x", "b.example.net", &[], &[], 3), [ip(0), ip(1), ip(2)]);
+        assert_eq!(n.pick("x", "", &[], &[], 9).len(), 4, "不知道類型：全部都可以");
+        assert_eq!(n.pick("x", "a.example.net", &[ip(0)], &[], 3)[0], ip(0), "這個網站自己用過的照試");
+        // 改記最近的一種；存檔、讀回一樣；節點淘汰時一起拿掉；舊檔沒有這一欄照讀
+        n.set_kind("x", "a.example.net", &[ip(0)]);
+        assert_eq!(n.providers["x"].kinds.len(), 1);
+        n.providers.insert("cdn77".into(), n.providers["x"].clone());
+        assert_eq!(Nodes::from_json(&n.to_json()).unwrap().providers["cdn77"], n.providers["cdn77"]);
+        for k in 1..=3 {
+            n.note("x", ip(0), None, 10.0, 100 + k * 60);
+        }
+        assert_eq!(n.providers["x"].kinds["a.example.net"], [ip(3)]);
+    }
+
+    /// 3.8.0：台灣沒有節點的業者一週全部問一次；問到過台灣的節點就照常問
+    #[test]
+    fn taiwan_is_asked_in_full_once_a_week_until_found() {
+        let mut n = Nodes::default();
+        assert!(n.tw_full("x", 1000));
+        assert!(!n.tw_full("x", 1001) && !n.tw_full("x", 999 + tune::TW_FULL_MIN));
+        assert!(n.tw_full("x", 1000 + tune::TW_FULL_MIN));
+        n.tw_seen("x");
+        assert!(n.tw_full("x", 1001 + tune::TW_FULL_MIN) && n.tw_full("x", 1002 + tune::TW_FULL_MIN));
     }
 
     #[test]

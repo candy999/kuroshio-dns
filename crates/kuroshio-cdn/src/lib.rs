@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod linewatch;
 pub mod marks;
 pub mod net;
+pub mod nodelib;
 pub mod nodes;
 pub mod optimizer;
 pub mod pace;

@@ -26,7 +26,7 @@ fn seed_state_with_unknowns(state: &std::path::Path) -> HashMap<&'static str, Va
     v6["futureTop"] = json!(true);
     let first = v6["providers"]["cloudflare"].as_object().unwrap().keys().next().unwrap().clone();
     v6["providers"]["cloudflare"][&first]["futureNode"] = json!({ "k": "v" });
-    let mut dom: Value = parse(&std::fs::read(seed.join("cdn-domains.json")).unwrap());
+    let mut dom = domains_json(4000);
     dom["futureTop"] = json!(1);
     dom["domains"][0]["futureDomain"] = json!("y");
     let i = dom["domains"]
@@ -157,27 +157,15 @@ fn round_trip_keeps_format_and_unknown_fields() {
 fn seed_used_when_state_empty() {
     let d = tmpdir("seed");
     let paths = Paths::new(d.join("state"), repo().join("data"));
-    let before = now_ms();
     let c = Cdn::load(&full_cfg(), paths, MockNet::new());
     let snap: HashMap<String, Vec<u8>> = c.snapshots().into_iter().collect();
-    for k in ["cdn/pools.json", "cdn/v6-nodes.json", "cdn-domains.json"] {
+    for k in ["cdn/pools.json", "cdn/v6-nodes.json"] {
         assert!(snap.contains_key(k), "種子帶入後要寫入 {k}");
     }
     assert!(c.snapshots().is_empty(), "取出後不再重複");
     let st = c.state();
-    assert!(
-        st.db.domains.values().all(|e| e.last_seen >= before),
-        "匯入時把最後出現時間設成現在"
-    );
-    // 種子裡「通過」的結果是別台機器驗證的：匯入後都不在有效期內，自己驗證過才換節點
-    let now = now_ms() + 1;
-    for e in st.db.domains.values() {
-        for v in [&e.v4, &e.v6].into_iter().flatten() {
-            assert!(!(v.is("ok") && v.valid(now)), "{} 的種子判定不能直接生效", e.name);
-        }
-        assert!(!e.ecs.as_ref().is_some_and(|x| x.is("ok") && x.until.unwrap_or(0) > now));
-        assert!(!e.cross4.as_ref().is_some_and(|x| x.is("ok") && x.until.unwrap_or(0) > now));
-    }
+    assert!(st.db.domains.is_empty(), "3.8.0 起不帶網站紀錄");
+    assert!(c.nodelib.as_ref().is_some_and(|l| l.has("tencent")), "附帶的節點庫");
     assert!(!st.pools.serve_ips("cloudflare", 4).is_empty());
     // 種子的節點也會被分類成 Cloudflare 台灣節點（data/cdn 的範圍與分類）
     let first = st.pools.serve_ips("cloudflare", 4)[0];
@@ -230,6 +218,7 @@ fn chunked_domains_snapshot_matches_single_pass() {
     // snapshots() 分批寫的網域資料庫，內容要跟一次寫完（snapshots_all()，關機時用）完全一樣
     let d = tmpdir("chunked");
     let paths = Paths::new(d.join("state"), repo().join("data"));
+    put_domains(&paths.state_dir);
     let c = Cdn::load(&full_cfg(), paths, MockNet::new());
     c.with_state(|st| {
         assert!(st.db.domains.len() > 1000, "種子要夠多筆才會分好幾批");
@@ -277,6 +266,7 @@ fn streamed_domains_snapshot_matches_single_pass() {
     // 網域資料庫邊序列化邊寫（write_domains）：內容要跟一次寫完的完全一樣，讀得回來
     let d = tmpdir("streamed");
     let paths = Paths::new(d.join("state"), repo().join("data"));
+    put_domains(&paths.state_dir);
     let c = Cdn::load(&full_cfg(), paths, MockNet::new());
     c.with_state(|st| {
         st.db.dirty = true;
@@ -348,7 +338,7 @@ fn shards_migrate_and_track_changes() {
     let paths = paths_no_seed("shards");
     let dir = paths.state_dir.clone();
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(repo().join("data/seed/cdn-domains.json"), dir.join(crate::db::FILE)).unwrap();
+    put_domains(&dir);
     let c = Cdn::load(&full_cfg(), paths.clone(), MockNet::new());
     let n = c.state().db.domains.len();
     assert!(n > 1000);
@@ -489,7 +479,7 @@ fn cold_entries_evicted_after_persist_and_lazily_reloaded() {
     let paths = paths_no_seed("cold");
     let dir = paths.state_dir.clone();
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(repo().join("data/seed/cdn-domains.json"), dir.join(crate::db::FILE)).unwrap();
+    put_domains(&dir);
     let c = Cdn::load(&full_cfg(), paths.clone(), MockNet::new());
     let n = c.state().db.domains.len();
     let mut names: Vec<String> = c.state().db.domains.keys().map(|k| k.to_string()).collect();
@@ -646,7 +636,7 @@ fn seeded_shards(tag: &str) -> (Paths, usize, usize) {
     let paths = paths_no_seed(tag);
     let dir = paths.state_dir.clone();
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(repo().join("data/seed/cdn-domains.json"), dir.join(crate::db::FILE)).unwrap();
+    put_domains(&dir);
     let c = Cdn::load(&full_cfg(), paths.clone(), MockNet::new());
     assert_eq!(c.budget_limit(), None, "預設（auto 還沒換算、或大磁碟）沒有預算");
     // 3.5.1 L1／L2：載入時清掉種子裡的舊資料之後分片變小，多放一些問過幾次的網域，讓磁碟上照樣超過 512 KB 的預算

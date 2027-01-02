@@ -1,8 +1,8 @@
 //! 種子資料（對齊 2.x `lib/seed.js`）：`seed/` 裡是正式伺服器累積的資料（`kuroshio export-seed` 匯出）。
 //! 新安裝的機器第一次啟動時，state 對應的檔案不存在或是空的，就先用種子資料，
-//! 不用等每日評測、節點池重建、逐一驗證網站才開始加速；之後各工作照常更新。
+//! 不用等節點池重建才開始加速；之後各工作照常更新。
 //!
-//! 2.x 是在伺服器啟動時集中處理四個檔案（上游評測、節點池、IPv6 節點、CDN 網域），這裡照做；
+//! 2.x 是在伺服器啟動時集中處理四個檔案（上游評測、節點池、IPv6 節點、CDN 網域），現在只剩節點池與 IPv6 節點；
 //! 3.5.0 起上游評測結果不再用種子（那是某一條線路上的評測結果），改由 [`initial_upstreams`] 從預設名單的 A 級產生。
 //! CDN 模組自己的讀取器若也會在 state 空白時退回種子，兩邊並存也沒關係：這裡先寫入後，
 //! state 已經不是空的，CDN 那邊就不會再動。只想處理部分檔案時用 `apply_seeds_with`。
@@ -56,23 +56,10 @@ fn v6_empty(d: &Value) -> bool {
             .unwrap_or(false)
 }
 
-fn domains_empty(d: &Value) -> bool {
-    d.is_null() || arr_len(d.get("domains")) == 0
-}
-
-/// 匯入時把「最後出現時間」設成現在：每小時的複驗只處理最近 3 天出現過的網域，
-/// 這樣熱門網站過期的驗證結果會在背景重新驗證，而不是等有人查到才開始
-fn touch_domains(d: &mut Value, now: u64) {
-    if let Some(list) = d.get_mut("domains").and_then(Value::as_array_mut) {
-        for e in list.iter_mut().filter_map(Value::as_object_mut) {
-            e.insert("lastSeen".into(), Value::from(now));
-        }
-    }
-}
-
 /// 2.x 的 `SEEDS`（3.5.0 起不帶上游評測結果：那是別條線路上的結果，第一次啟動改用預設名單的 A 級，
-/// 見 [`initial_upstreams`]）
-pub const SEEDS: [SeedSpec; 3] = [
+/// 見 [`initial_upstreams`]；3.8.0 起不帶網站的驗證紀錄：一定會過期，而且都要重新驗證才能用。
+/// 改成附帶節點庫 `cdn-nodes.bin`，唯讀、不寫進 state，見 `kuroshio-cdn` 的 `nodelib.rs`）
+pub const SEEDS: [SeedSpec; 2] = [
     SeedSpec {
         seed: "cdn-pools.json",
         state: "cdn/pools.json",
@@ -88,14 +75,6 @@ pub const SEEDS: [SeedSpec; 3] = [
         empty: v6_empty,
         transform: None,
         present: &[],
-    },
-    SeedSpec {
-        seed: "cdn-domains.json",
-        state: "cdn-domains.json",
-        label: "CDN 網域驗證紀錄",
-        empty: domains_empty,
-        transform: Some(touch_domains),
-        present: &["cdn/domains/manifest.json"],
     },
 ];
 
