@@ -34,8 +34,6 @@ pub mod decision {
     pub const POLICY_ALWAYS: &str = "policy-always";
     /// 網站自己在多家 CDN 之間分流：不替它換到別家（3.5.0 B3）
     pub const MULTI_CDN: &str = "multi-cdn";
-    /// App 自己選節點的服務：只辨識、不改寫（3.5.0 B3）
-    pub const APP_LAYER: &str = "app-layer";
     /// 內建一定通過的服務（時間同步、連線偵測、憑證撤銷、地震速報）：不改寫、不擋（3.5.0 F11）
     pub const ESSENTIAL: &str = "essential";
     /// 業者專用 IP（GitHub Pages 這類）：只有那幾個位址服務它，照原本的答案（3.5.1 K2）
@@ -68,7 +66,7 @@ pub mod tw_first {
     pub const V4_NOT_TW: &str = "v4-not-tw";
     /// 這個網域最近的答案本來就沒有 IPv6（上游沒有 AAAA）：沒有東西要捨棄
     pub const NO_V6: &str = "no-v6";
-    /// 這個網域不做 CDN 改寫（手動不換、App 自選節點、業者專用 IP、台灣本地 CDN、記憶體最低限度）
+    /// 這個網域不做 CDN 改寫（手動不換、業者專用 IP、台灣本地 CDN、記憶體最低限度）
     pub const NOT_APPLICABLE: &str = "not-applicable";
     /// 串接中：由上游黑潮照這台的設定處理
     pub const CHAINED: &str = "chained";
@@ -109,7 +107,6 @@ pub fn text_of(decision: &str, label: &str, detail: &str) -> String {
         d::POLICY_NEVER => "這個網域被手動設成「不換」，照原本的答案。".into(),
         d::POLICY_ALWAYS => format!("這個網域被手動設成「一定換」，有 {label} 的台灣節點就換。"),
         d::MULTI_CDN => format!("這個網站自己在多家 CDN 之間分流（這次是 {label}）{detail}。黑潮不替它換到別家；回答來自驗證過的那一家時照常換成那一家的台灣節點。"),
-        d::APP_LAYER => format!("這個網域用 {label}，節點由 App 或服務自己選（影音、系統更新這類），黑潮只辨識、不改寫。要換可以把這個網域手動設成「一定換」。"),
         d::ESSENTIAL => format!("這個網域是內建的{label}服務：不改寫、不擋。"),
         d::DEDICATED => format!("這個網域用 {label} 的業者專用 IP（例如 GitHub Pages），別的節點不服務它，照原本的答案。"),
         d::CHAINED => "串接中：答案由上游黑潮換好台灣節點，這台不再做 CDN 處理。".into(),
@@ -349,7 +346,7 @@ impl Cdn {
             );
         }
         let skip = ctx.suspended
-            || matches!(decision, d::POLICY_NEVER | d::APP_LAYER | d::DEDICATED | d::ESSENTIAL)
+            || matches!(decision, d::POLICY_NEVER | d::DEDICATED | d::ESSENTIAL)
             || providers::get(provider).is_some_and(|p| p.tw_native);
         if skip {
             return (tf::NOT_APPLICABLE, format!("{pre}這個網域不做 CDN 改寫，IPv6 照常回。"));
@@ -455,7 +452,6 @@ impl Cdn {
             Plan4::Gate(g) => {
                 let (code, detail) = match g {
                     Gate::Never => (d::POLICY_NEVER, ""),
-                    Gate::AppLayer => (d::APP_LAYER, ""),
                     Gate::Dedicated => (d::DEDICATED, ""),
                     Gate::TwNative | Gate::Go => (d::ALREADY_TW, "台灣本地的 CDN"),
                 };

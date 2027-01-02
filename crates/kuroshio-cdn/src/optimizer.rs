@@ -402,7 +402,7 @@ impl Cdn {
                 res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
                 res.tags.push(format!("{}:拿掉連不上的節點", label_of(provider)));
             }
-            // 積極台灣節點（3.5.2）：只有 AAAA／HTTPS、只有走到改寫流程的 CDN 網域（手動「不換」、App 自選節點、
+            // 積極台灣節點（3.5.2）：只有 AAAA／HTTPS、只有走到改寫流程的 CDN 網域（手動「不換」、
             // 台灣本地 CDN、業者專用 IP、多來源沒有格子的不碰）。關掉時只多讀兩個設定
             let tw_first = prefs.tw_first.unwrap_or(self.cfg.tw_first);
             // IPv6 比較慢時先走 IPv4（3.7.0）：這家的旗標沒亮（絕大多數時候）就跟沒開一樣
@@ -526,8 +526,8 @@ impl Cdn {
         let now = now_ms();
         let st = self.state();
         let e = st.db.get(&name);
-        // 平常在收錄的 CDN 上、這次剛好回了別的：照以前不處理
-        if e.is_some_and(|e| e.provider().is_some_and(|p| p != OTHER)) {
+        // 平常在收錄的 CDN 上、這次剛好回了別的：照以前不處理。已經不收錄的（3.8.0 移除停止營運的）不算
+        if e.is_some_and(|e| e.provider().is_some_and(|p| p != OTHER && crate::providers::get(p).is_some())) {
             return None;
         }
         let ecs = e.and_then(|e| e.ecs.as_ref()).filter(|x| x.until.unwrap_or(0) > now);
@@ -581,12 +581,6 @@ impl Cdn {
         match gate {
             Gate::Go => {}
             Gate::Never => return false,
-            // 只辨識與統計，不改寫、不 ECS、不跨 CDN
-            Gate::AppLayer => {
-                res.tags.push(format!("{label}:App 自選節點→原始"));
-                st.stats.app_layer += 1;
-                return false;
-            }
             Gate::TwNative => {
                 res.tags.push(format!("{label}:已是台灣"));
                 return false;
@@ -732,7 +726,7 @@ impl Cdn {
             }
         }
 
-        // ---------- 只能用 CNAME 認出來的 CDN（Edgio、BunnyCDN、CDN77…）：原本就慢才試跨 CDN ----------
+        // ---------- 只能用 CNAME 認出來的 CDN（BunnyCDN、CDN77…）：原本就慢才試跨 CDN ----------
         if fam_q && !no_cross {
             self.cross_rewrite(st, msg, name, provider, qtype, &label, res, tasks, &|_| true);
         }

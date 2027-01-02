@@ -903,15 +903,21 @@ fn cdn_db_disk_budget_from_uci() {
     assert_eq!(g(&c, "cdn.dbDiskBudgetKB"), &json!("auto"));
 }
 
-/// 3.5.0 B3：`cdn.multiCdn`、`cdn.appLayer` 預設開；UCI 的 `option multi_cdn '0'`／`option app_layer '0'` 可以關
+/// 3.5.0 B3：`cdn.multiCdn` 預設開，UCI 的 `option multi_cdn '0'` 可以關。
+/// 3.8.0：取消的 `app_layer`、停止營運的業者，舊檔還有也照讀，略過、沒有警告
 #[test]
-fn cdn_multi_cdn_and_app_layer_from_uci() {
+fn cdn_multi_cdn_and_removed_options_from_uci() {
     let c = load("config cdn 'cdn'\n", &env());
     assert_eq!(g(&c, "cdn.multiCdn"), &json!(true));
-    assert_eq!(g(&c, "cdn.appLayer"), &json!(true));
-    let c = load("config cdn 'cdn'\n\toption multi_cdn '0'\n\toption app_layer '0'\n", &env());
+    let c = load("config cdn 'cdn'\n\toption multi_cdn '0'\n", &env());
     assert_eq!(g(&c, "cdn.multiCdn"), &json!(false));
-    assert_eq!(g(&c, "cdn.appLayer"), &json!(false));
+    let old = "config cdn 'cdn'\n\toption app_layer '0'\n\nconfig cdn_provider 'edgio'\n\toption enabled '1'\n\toption ecs '1'\n\n\
+               config cdn_provider 'stackpath'\n\toption enabled '0'\n\nconfig cdn_provider 'apple'\n\toption ecs '1'\n\n\
+               config cdn_provider 'cdn77'\n\toption ecs '0'\n";
+    let (o, warns) = kuroshio_config::uci::overrides_with_warnings(&parse_text(old).unwrap(), &env());
+    assert!(warns.is_empty(), "{warns:?}");
+    assert!(o["cdn"].get("appLayer").is_none(), "{o}");
+    assert_eq!(o["cdn"]["providers"], json!({ "apple": {}, "cdn77": { "ecs": false } }));
 }
 
 /// 3.8.0：線路與服務觀測預設開；UCI 是 `config linewatch`，外部來源可以個別關。附帶的預設 UCI 只寫註解

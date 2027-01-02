@@ -104,7 +104,7 @@ fn round_trip_keeps_format_and_unknown_fields() {
             assert_eq!(la.len(), lb.len());
             for (x, y) in la.iter().zip(&lb) {
                 assert_eq!(x.0, y.0);
-                // 3.5.1 L1／L2：載入時清掉的舊資料（App 層的驗證結果、不對的基準、過期很久的 ECS／跨 CDN、不成立的 best）
+                // 3.5.1 L1／L2：載入時清掉的舊資料（不收錄的業者、不對的基準、過期很久的 ECS／跨 CDN、不成立的 best）
                 // 可以少掉；其他欄位（含不認識的）一個都不能變
                 let (xo, yo) = (x.1.as_object().unwrap(), y.1.as_object().unwrap());
                 for (k, v) in xo {

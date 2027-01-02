@@ -101,7 +101,7 @@ fn same(c: &Arc<Cdn>) -> (String, String) {
         "no-tw-node" => r.rewritten.is_none() && !matches!(r.check, Check::Pending | Check::Trial),
         "already-tw" => r.rewritten.is_none() && r.check == Check::None && !probing,
         "policy-never" => r.manual_off && !probing,
-        "app-layer" | "dedicated-ip" => r.rewritten.is_none() && !probing && r.ttl_cap.is_none(),
+        "dedicated-ip" => r.rewritten.is_none() && !probing && r.ttl_cap.is_none(),
         _ => panic!("沒有列出的代碼：{why}"),
     };
     assert!(ok, "說明跟實際不一樣：{why}");

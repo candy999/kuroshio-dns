@@ -6,9 +6,11 @@
 
 var LABELS = {
 	cloudflare: 'Cloudflare', cloudfront: 'Amazon CloudFront', fastly: 'Fastly', gcore: 'Gcore', azure: 'Azure Front Door / CDN',
-	akamai: 'Akamai', other: _('其他 CDN'), edgio: 'Edgio / Edgecast', cdnetworks: 'CDNetworks', tencent: _('騰訊雲 CDN / EdgeOne'),
+	akamai: 'Akamai', other: _('其他 CDN'), cdnetworks: 'CDNetworks', tencent: _('騰訊雲 CDN / EdgeOne'),
 	alibaba: _('阿里雲 CDN'), wangsu: _('網宿'), bytedance: _('字節跳動 BytePlus'), apple: 'Apple CDN'
 };
+// 停止營運、3.8.0 移除的：舊設定檔還留著這幾段，不顯示
+var RETIRED = { edgio: 1, stackpath: 1 };
 var ANYCAST = { cloudflare: 1, cloudfront: 1, fastly: 1, gcore: 1, azure: 1 };
 
 // 瀏覽器快取：LuCI 用固定的 ?v=（LuCI 本身的版本）載入外掛的檔案，升級黑潮之後瀏覽器可能還拿到舊的 common.js，
@@ -127,10 +129,6 @@ return view.extend({
 				_('網站自己在多家 CDN 之間分流時，每一家各自驗證、各自換成那一家的台灣節點，不硬綁其中一家，也不替它換到別家；網站換了 CDN 或第一層 CNAME 時，舊的跨 CDN 與 ECS 結果失效、重新驗證。關掉＝3.4.x 的行為。'));
 			o.default = common.def('cdn.multiCdn') === false ? '0' : '1';
 			o.rmempty = false;
-			o = s.taboption('misc', form.Flag, 'app_layer', _('App 自己選節點的服務不改寫'),
-				_('影音、系統更新這類由 App 或服務自己決定連哪個節點的 CDN（目前：Google、Apple）只辨識與統計，不換節點。'));
-			o.default = common.def('cdn.appLayer') === false ? '0' : '1';
-			o.rmempty = false;
 			t('misc', 'max_entries', _('CDN 網域資料庫上限（筆）'), 'cdn.maxEntries', _('記憶體較小的機器可以調低。'));
 			t('misc', 'db_disk_budget_kb', _('CDN 網域資料的磁碟預算（KB）'), 'cdn.dbDiskBudgetKB', _('留空 = 自動：狀態目錄所在的儲存空間小於 64 MB（路由器的 Flash）時用總容量的 30%，超過時淘汰最久沒用的網域，把空間留給過濾清單的本機副本；64 MB 以上不限。0 = 不限。下限 512 KB。'));
 		}
@@ -140,6 +138,7 @@ return view.extend({
 			_('任播型（Cloudflare、CloudFront、Fastly、Gcore、Azure）用 IP 置換；DNS 分流型（Akamai 等）用 ECS 找台灣節點。'));
 		s.anonymous = false;
 		s.addremove = false;
+		s.filter = function(sid) { return !RETIRED[sid]; };
 		s.sectiontitle = function(sid) { return LABELS[sid] || sid; };
 
 		o = s.option(form.DummyValue, '_type', _('類型'));

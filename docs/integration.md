@@ -1132,7 +1132,6 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 | `cdn.verifyPacing` | 3.5.0 F12：新網域很多時 CDN 驗證自動減量（預設 `true`；UCI 是 `config cdn` 的 `option verify_pacing '0'`／`'1'`）。關掉＝只有 `cdn.lite` 有每分鐘 30 個的上限 |
 | `cdn.verifyPerMin` | 3.5.0 F12：CDN 驗證每分鐘上限。`auto`（預設：`cdn.lite` 30；沒有 AES 的核心數 × 30；有 AES 的核心數 × 60、最多 480）／數字（6～1,200）。UCI 是 `config cdn` 的 `option verify_per_min`。`kuroshio sysinfo` 印出換算的值 |
 | `cdn.multiCdn` | 3.5.0：尊重多來源 CDN、第一層 CNAME 變了就失效（預設 `true`；UCI 是 `config cdn` 的 `option multi_cdn '0'`／`'1'`）。關掉＝3.4.x：每個網域只記一家、業者欄位直接改寫 |
-| `cdn.appLayer` | 3.5.0：App 自己選節點的服務（目前 Google、Apple）只辨識、不改寫（預設 `true`；UCI 是 `option app_layer`） |
 | `cdn.twFirst` | 3.5.2：積極台灣節點（預設 `true`；UCI 是 `config cdn` 的 `option tw_first '0'`／`'1'`，OpenWrt、Padavan 一樣，不寫＝開）。CDN 網域的 IPv6 換不到台灣、IPv4 是台灣節點而且不塞時，AAAA 回空答案、HTTPS 記錄拿掉 `ipv6hint`（TTL 最多 60 秒）。狀態：`cdn.stats.aaaaSuppressed`、`aaaaKeptBusy`、`cdn.twFirst`；見下面「積極台灣節點」 |
 | `cdn.v6SlowSkip` | 3.7.0：IPv6 比較慢時先走 IPv4（預設 `true`；UCI 是 `config cdn` 的 `option v6_slow_skip '0'`／`'1'`，不寫＝開）。同一個網站（不限 CDN）的 IPv6 明顯比 IPv4 慢，或黑潮換上的台灣節點裡這家 CDN 的 IPv6 連續兩輪健檢明顯比較差時，先不回 IPv6（做法同 `cdn.twFirst`）。跟 `cdn.twFirst` 是分開的開關；偏好 IPv6 優先的關掉 |
 | `cdn.watch` | 3.7.0：節點故障時立刻換備用（預設 `true`；UCI 是 `config cdn` 的 `option watch '0'`／`'1'`，不寫＝開）。每 30 秒（`cdn.lite` 60 秒）對正在用的節點各連一次 TCP，連不上就改用這個網站驗證過的另一個，沒有就照原本的答案；換過節點的答案 TTL 最多 60 秒。狀態：`/api/status` 的 `cdn.watch`（`enabled`、`nodes`、`down`、`switched`）；`/api/cdn/status` 另有 `down[]`（`ip`、`since`、`times`） |
@@ -1243,7 +1242,6 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   | `ecs` | 帶台灣網段問到台灣節點（依查詢來源分流的 CDN）；`steps.ecs` 3.7.0 起多 `subnet`（空的＝用同一家 CDN 其他網站找到的節點）、`near`（換到的在鄰近國家，代碼是 `nearest`）、`ms`、`origMs` |
   | `policy-never`／`policy-always` | 手動設成不換／一定換 |
   | `multi-cdn` | 3.5.0：網站自己在多家 CDN 之間分流，不替它換到別家（回答來自驗證過的那一家時照常換，那時是 `rewritten`） |
-  | `app-layer` | 3.5.0：App 自己選節點的服務，只辨識、不改寫 |
   | `dedicated-ip` | 3.5.1：業者專用 IP（GitHub Pages 這類，只有那幾個位址服務它），照原本的答案 |
   | `chained` | 串接中：上游黑潮換好，這台不處理 |
   | `memory-floor` | 記憶體控制的最低限度：暫停 CDN 調整 |
@@ -1264,7 +1262,7 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
   - `alt`（只有 `/api/cdn/explain`，3.5.1）：另一家那一格的決定 `{ provider, providerLabel, decision, text, lastSeen, steps }`；跟目前這一格不同時，`text` 後面多一句「回答來自 B 時：…」。
   - `provs`：最近看到的業者，最多 3 個：`[{ "provider": "cloudfront", "lastSeen": 毫秒, "verified": true }]`。`verified: true` 是有自己一格驗證結果的（最多兩家），`false` 是沒有格子、照原始答案回的。
   - `/api/cdn/domain` 的 `src`：原始的來源紀錄（`alt` 是另一家的那一格：`provider`、`v4`、`v6`、`base`、`last`；`seen`、`pend` 是第一層 CNAME 的防抖動狀態；`multiAt`、`invalAt`、`slotAt` 是毫秒時間）。這些欄位 3.4.x 讀到會原樣保留。
-  - `/api/status` 的 `cdn.stats`：`srcInvalidated`（來源變了而清掉跨 CDN／ECS 的次數）、`multiHeld`（多來源沒有格子、照原始答案回的次數）、`appLayer`（App 層不改寫的次數）。
+  - `/api/status` 的 `cdn.stats`：`srcInvalidated`（來源變了而清掉跨 CDN／ECS 的次數）、`multiHeld`（多來源沒有格子、照原始答案回的次數）。
 - **跨 CDN 的實測分數**（3.5.0）：`/api/cdn/domain` 的 `cross4` 多 `score`（換過去那一家）與 `origScore`（原站）：連線＋TLS 握手的毫秒數（F13 起不含收到回應標頭的時間，那是原站產生內容的時間、只會蓋掉差距），各取兩次探測裡比較小的；`cross4.tried[]` 每一家多 `score`（第一次探測的）。`verdict` 是 `fail` 而且兩個分數都有＝「連線比較近，但握手沒有比較快」。舊資料（連線＋握手＋TTFB）在下一次每日複驗時被新的值蓋掉。`/api/cdn/explain` 的 `cross` 步驟一樣多這兩個欄位；`GET /api/cdn/cross` 多 `scoreRejected`（因為這個原因沒有採用的網域數）。探測量不到分段時間時沒有這些欄位，照 3.4.x 的規則判斷。
 - **節點池的測速欄位**（3.5.0）：`GET /api/cdn/pools` 每家多 `speedRef`（這一次節點池工作量到速度的節點的中位數，MB/s；量到的不到 3 個時是 `null`），每個節點多：
   - `slow`：`true`／`false`＝相對評分的結果（連加上誤差範圍都不到 `speedRef` 的一半、或低於 0.1 MB/s）；沒有這個欄位＝沒量過速度，或舊資料（那時照舊規則：`speed` 低於 1 MB/s 算慢）。

@@ -194,8 +194,6 @@ pub struct CdnConfig {
     pub peak_weight: f64,
     /// 尊重多來源 CDN、第一層 CNAME 變了就失效（3.5.0 B3，`cdn.multiCdn`，預設開）。關掉＝3.4.x 的行為
     pub multi_cdn: bool,
-    /// App 自己選節點的服務只辨識、不改寫（3.5.0 B3，`cdn.appLayer`，預設開）
-    pub app_layer: bool,
     /// 機房以本機量到的為準（3.5.0 E4，`cdn.popAudit`，預設開）：記下上游宣稱的機房、串接中搭既有抽查量機房。
     /// 關掉＝不記、不抽查（3.4.x 的行為）。第 5.2 節骨架，甲／乙批接上
     pub pop_audit: bool,
@@ -323,7 +321,6 @@ impl CdnConfig {
             peak_end: nn(c, "peak.endHour", 23.0) as u32,
             peak_weight: nn(c, "peak.weight", 2.0),
             multi_cdn: lite_value(c.get("multiCdn")) != Some(false),
-            app_layer: lite_value(c.get("appLayer")) != Some(false),
             pop_audit: lite_value(c.get("popAudit")) != Some(false),
             pop_switch: lite_value(c.get("popSwitch")) != Some(false),
             spread_prefixes: lite_value(c.get("spreadPrefixes")) != Some(false),

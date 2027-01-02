@@ -652,7 +652,8 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         }
     }
     let dcdn = d.get("cdn");
-    apply(&mut cdn, dcdn, Some(&Value::Object(plain_src)), &[], "cdn.", w);
+    // 3.8.0 取消的設定：舊檔還有也沒關係，略過
+    apply(&mut cdn, dcdn, Some(&Value::Object(plain_src)), &[("app_layer", None)], "cdn.", w);
     let mut cross = Map::new();
     apply(
         &mut cross,
@@ -668,13 +669,32 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     let mut providers = Map::new();
     for p in of_type("cdn_provider") {
         let name = p.get(".name").and_then(Value::as_str).unwrap_or("").to_string();
+        // 已經停止營運、3.8.0 移除的業者：舊檔的這兩段略過
+        if matches!(name.as_str(), "edgio" | "stackpath") {
+            continue;
+        }
         let mut cur = Map::new();
         let dp = dcdn
             .and_then(|c| c.get("providers"))
             .and_then(|ps| ps.get(&name))
             .cloned()
             .unwrap_or(json!({ "enabled": true }));
-        apply(&mut cur, Some(&dp), Some(p), &[("seed_v4", Some("seedV4"))], &format!("{name}."), w);
+        // 預設值裡沒寫 `ecs` 的也要轉成布林（只拿來看型別）
+        let mut like = json!({ "ecs": false });
+        crate::merge(&mut like, &dp);
+        apply(
+            &mut cur,
+            Some(&like),
+            Some(p),
+            &[("seed_v4", Some("seedV4"))],
+            &format!("{name}."),
+            w,
+        );
+        // 3.8.0 以前隨附的設定檔寫著 Apple 的 `ecs '1'`（當時整家不換，沒有作用），不是使用者選的：
+        // 照新的預設（原本就慢的才找），升級的跟全新安裝的一樣
+        if name == "apple" && cur.get("ecs") == Some(&json!(true)) {
+            cur.remove("ecs");
+        }
         providers.insert(name, Value::Object(cur));
     }
     if !providers.is_empty() {

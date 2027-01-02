@@ -780,11 +780,7 @@ mod tests {
             "惡意網站探測預設開（3.5.0 A5；F10 起探測網域從已下載的惡意類清單抽樣，probe.txt 可以留空）"
         );
         assert_eq!(get(&d, "cdn.multiCdn"), Some(&json!(true)), "尊重多來源 CDN（3.5.0 B3）");
-        assert_eq!(
-            get(&d, "cdn.appLayer"),
-            Some(&json!(true)),
-            "App 自己選節點的服務不改寫（3.5.0 B3）"
-        );
+        assert_eq!(get(&d, "cdn.appLayer"), None, "3.8.0 取消：Google、Apple 跟其他家同一套規則");
         assert_eq!(
             get(&d, "cdn.twFirst"),
             Some(&json!(true)),

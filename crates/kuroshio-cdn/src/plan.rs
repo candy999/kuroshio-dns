@@ -46,8 +46,6 @@ pub(crate) fn split(pools: &Pools, ips: &[IpAddr], provider: &str) -> Split {
 pub(crate) enum Gate {
     /// 手動「不換」
     Never,
-    /// App 自己選節點的服務（3.5.0 B3）
-    AppLayer,
     /// 台灣本地的 CDN（3.5.1）
     TwNative,
     /// 業者專用 IP（3.5.1 K2，GitHub Pages）：別的節點不服務它
@@ -152,9 +150,6 @@ impl Cdn {
             return Gate::Go;
         }
         let prov = providers::get(provider);
-        if self.cfg.app_layer && prov.is_some_and(|p| p.app_layer) {
-            return Gate::AppLayer;
-        }
         if prov.is_some_and(|p| p.tw_native) {
             return Gate::TwNative;
         }
@@ -370,7 +365,14 @@ impl Cdn {
             return Some(EcsOff::Comm);
         }
         match self.net.cached(ip) {
-            Some(c) if c.ok && c.ms >= self.cfg.cross.min_orig_ms => None,
+            // 同一個主網域最近試了很多次都沒有用（3.8.0）：這個主網域先停，同一家的其他網站照試
+            Some(c) if c.ok && c.ms >= self.cfg.cross.min_orig_ms => {
+                let zone_off = match crate::ecs::node_key(name, provider, cname) {
+                    Some(k) => st.nodes.zone_paused(&k, name, now),
+                    None => st.nodes.zone_paused(provider, name, now),
+                };
+                zone_off.then_some(EcsOff::Paused)
+            }
             Some(_) => Some(EcsOff::Fast),
             // 會走跨 CDN 的，那邊本來就會排一次量測
             None => Some(EcsOff::Unmeasured((no_cross || !self.cfg.cross.enabled).then_some(ip))),

@@ -278,7 +278,7 @@ fn explain_multi_source_describes_other_slot() {
         assert!(t.new_slot);
     });
     let v = c.explain(name, Context::default());
-    assert_eq!(v["decision"], "app-layer", "{v}");
+    assert_eq!(v["decision"], "multi-cdn", "{v}");
     assert_eq!(v["alt"]["provider"], "cloudflare", "{v}");
     assert_eq!(v["alt"]["decision"], "rewritten", "{v}");
     assert!(v["text"].as_str().unwrap().contains("回答來自 Cloudflare 時"), "{v}");

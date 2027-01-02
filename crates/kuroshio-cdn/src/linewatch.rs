@@ -518,11 +518,12 @@ pub(crate) fn pick_tracked(kept: &[Kept], cands: &[Cand], max: usize, idle: u64,
 /// `service`：內建服務的首頁常常轉址、擋機器人，3xx、401、403、404 都算有回應，不比內容
 pub(crate) fn judge(r: &ProbeResult, base: Option<&ProbeResult>, service: bool, usual: (Option<f64>, Option<f64>)) -> Meas {
     let t = &r.timing;
-    let base_ok = base.filter(|b| b.ok && b.status < 500);
+    let broken = |s: u16| s >= 500 && !crate::providers::any_challenge(s);
+    let base_ok = base.filter(|b| b.ok && !broken(b.status));
     // 403、429 多半是擋機器人：不能說是不同的網站
     let guard = |s: u16| s == 403 || s == 429;
     let differs = || !service && base_ok.is_some_and(|b| !guard(b.status) && !guard(r.status) && crate::cross::same_site(b, r).is_some());
-    let content = if !r.ok || r.status >= 500 {
+    let content = if !r.ok || broken(r.status) {
         Content::Error
     } else if crate::verifier::edge_refused_only(base, r) {
         Content::Refused

@@ -37,6 +37,10 @@ const QUALITY_MIN: u32 = 60;
 const QUALITY_MAX: usize = 256;
 /// 成功過的，連續幾個沒有用才停
 const PROVEN_FAILS: u16 = 60;
+/// 同一個主網域連續幾次沒有用，這個主網域就先停（3.8.0；沒收錄的用比較小的 [`RARE_FAILS`]）
+const ZONE_FAILS: u8 = 12;
+/// 每家最多記幾個沒有用的主網域（要比 [`PROVEN_FAILS`] 多）
+const ZONES_MAX: usize = 64;
 /// 停多久（分鐘）
 const PAUSE_MIN: u32 = 7 * 24 * 60;
 /// 鄰近網段成功幾次之後，只問有用過的那幾個
@@ -56,8 +60,11 @@ pub struct Prov {
     pub nodes: IndexMap<IpAddr, Node>,
     /// 找到更近節點的次數
     pub wins: u32,
-    /// 連續幾個網站沒有用
+    /// 連續幾個網站沒有用（同一個主網域的只算一個，3.8.0）
     fails: u16,
+    /// 最近沒有用的主網域（3.8.0）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    zones: Vec<Miss>,
     /// 停到什麼時候（分鐘；0 = 沒有停）
     pause_until: u32,
     /// 鄰近網段各成功幾次
@@ -68,6 +75,18 @@ pub struct Prov {
     borrow_fails: u16,
     /// 輪流用的計數
     turn: u16,
+}
+
+/// 一個主網域試了沒有用：（主網域的雜湊，連續幾次，停到什麼時候（分鐘；0 = 沒有停），有沒有算進這一家的 `fails`）。
+/// 影音這類一個主網域有很多網址，只算一次才不會一個網站就讓整家停掉；它自己試太多次也要停，不要一直重問
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Miss(u32, u8, u32, bool);
+
+/// 主網域的 FNV-1a 雜湊（不分大小寫、不配置）。撞到的機率很低，撞到也只是兩個主網域一起算
+fn zone_hash(name: &str) -> u32 {
+    crate::providers::zone_of(name).bytes().fold(0x811C_9DC5, |h, b| {
+        (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,9 +122,13 @@ fn slow_limit(best: f64) -> f64 {
 impl Nodes {
     pub fn from_json(b: &[u8]) -> anyhow::Result<Nodes> {
         let mut n: Nodes = serde_json::from_slice(b)?;
+        // 已經不收錄的業者（3.8.0：停止營運的）略過
+        n.providers
+            .retain(|k, _| k.starts_with(crate::providers::OTHER_KEY) || crate::providers::get(k).is_some());
         for p in n.providers.values_mut() {
             p.nodes.retain(|_, x| x.0.is_finite() && x.0 >= 0.0);
             p.nodes.truncate(MAX_PER_PROVIDER);
+            p.zones.truncate(ZONES_MAX);
         }
         Ok(n)
     }
@@ -260,20 +283,54 @@ impl Nodes {
         self.providers.get(provider).is_some_and(|p| p.pause_until > now)
     }
 
-    /// 一個網站試完了：有沒有找到更近的節點、是哪個鄰近網段的
-    pub fn tried(&mut self, provider: &str, ok: bool, near: Option<&str>, now: u32) {
+    /// 這個網站的主網域現在停著嗎（同一個主網域連續試了很多次都沒有用）。查詢路徑用：最多比 [`ZONES_MAX`] 個整數
+    pub fn zone_paused(&self, provider: &str, site: &str, now: u32) -> bool {
+        self.providers.get(provider).is_some_and(|p| {
+            p.zones.iter().any(|z| z.2 > now) && {
+                let h = zone_hash(site);
+                p.zones.iter().any(|z| z.0 == h && z.2 > now)
+            }
+        })
+    }
+
+    /// 一個網站試完了：有沒有找到更近的節點、是哪個鄰近網段的。
+    /// 「連續幾個網站沒有用」同一個主網域只算一個（3.8.0，所有 CDN 一樣）
+    pub fn tried(&mut self, provider: &str, site: &str, ok: bool, near: Option<&str>, now: u32) {
         let rare = provider.starts_with(crate::providers::OTHER_KEY) || crate::providers::get(provider).is_some_and(|p| p.rare);
+        let zone = zone_hash(site);
         let p = self.prov(provider);
         if ok {
             p.wins = p.wins.saturating_add(1);
             p.fails = 0;
+            // 這個主網域有用：重新算。其他主網域自己連續幾次照記，只是不再算進這一家的「連續」
+            p.zones.retain(|z| z.0 != zone);
+            p.zones.iter_mut().for_each(|z| z.3 = false);
             if let Some(s) = near {
                 *p.near.entry(s.to_string()).or_default() += 1;
                 p.near_idle = 0;
             }
             self.dirty = true;
         } else {
-            p.fails += 1;
+            let at = match p.zones.iter().position(|z| z.0 == zone) {
+                Some(i) => i,
+                None => {
+                    if p.zones.len() >= ZONES_MAX {
+                        // 滿了：換掉沒有算進去、也沒有停著的；都沒有就換最舊的
+                        let old = p.zones.iter().position(|z| !z.3 && z.2 <= now).unwrap_or(0);
+                        p.zones.remove(old);
+                    }
+                    p.zones.push(Miss(zone, 0, 0, false));
+                    p.zones.len() - 1
+                }
+            };
+            let z = &mut p.zones[at];
+            z.1 = z.1.saturating_add(1);
+            z.3 = true;
+            let stop_zone = z.1 >= if rare { RARE_FAILS as u8 } else { ZONE_FAILS };
+            if stop_zone {
+                *z = Miss(zone, 0, now + PAUSE_MIN, true);
+            }
+            p.fails = p.zones.iter().filter(|z| z.3).count() as u16;
             let limit = match (p.wins, rare) {
                 (0, true) => RARE_FAILS,
                 (0, false) => TRIAL_FAILS,
@@ -281,7 +338,10 @@ impl Nodes {
             };
             if p.fails >= limit {
                 p.fails = 0;
+                p.zones.clear();
                 p.pause_until = now + PAUSE_MIN;
+            }
+            if stop_zone || p.pause_until > now {
                 self.dirty = true; // 平常的「沒有用」不必寫檔（少寫 Flash）
             }
         }
@@ -312,6 +372,7 @@ impl Nodes {
         self.quality.clear();
         for p in self.providers.values_mut() {
             p.fails = 0;
+            p.zones.clear();
             p.pause_until = 0;
             p.borrow_fails = 0;
         }
@@ -345,6 +406,11 @@ mod tests {
 
     fn ip(n: u32) -> IpAddr {
         IpAddr::V4(std::net::Ipv4Addr::from(0xC633_6400u32 + n))
+    }
+
+    /// 每個號碼一個不同的主網域（`com.tw` 這類取三段）
+    fn site(i: u16) -> String {
+        format!("www.z{i}.com.tw")
     }
 
     #[test]
@@ -415,9 +481,9 @@ mod tests {
     #[test]
     fn useless_provider_pauses_and_comes_back() {
         let mut n = Nodes::default();
-        for _ in 0..TRIAL_FAILS {
+        for i in 0..TRIAL_FAILS {
             assert!(!n.paused("x", 10));
-            n.tried("x", false, None, 10);
+            n.tried("x", &site(i), false, None, 10);
         }
         assert!(n.paused("x", 10) && n.paused("x", 10 + PAUSE_MIN - 1));
         assert!(!n.paused("x", 10 + PAUSE_MIN), "一週後自己恢復");
@@ -435,12 +501,12 @@ mod tests {
         }
         assert!(!n.other_ready(&key(99), 60), "每小時有上限");
         assert!(n.other_ready(&key(99), 120), "下一個小時恢復");
-        for _ in 0..RARE_FAILS {
-            n.tried(&key(0), false, None, 120);
+        for i in 0..RARE_FAILS {
+            n.tried(&key(0), &site(i), false, None, 120);
         }
         assert!(n.paused(&key(0), 121));
         for i in 1..OTHER_MAX {
-            n.tried(&key(i), true, None, 120);
+            n.tried(&key(i), "www.example.com", true, None, 120);
         }
         assert!(!n.other_ready("other:new.example.net", 180), "滿了，而且都有用或停著");
         assert!(n.other_ready("other:new.example.net", 121 + PAUSE_MIN));
@@ -456,10 +522,10 @@ mod tests {
         let mut n = Nodes::default();
         assert_eq!(n.near_order("x", &l), l);
         for s in ["c", "c", "c", "a", "a"] {
-            n.tried("x", true, Some(s), 1);
+            n.tried("x", "www.example.com", true, Some(s), 1);
         }
         assert_eq!(n.near_order("x", &l), l, "還不夠多");
-        n.tried("x", true, Some("c"), 1);
+        n.tried("x", "www.example.com", true, Some("c"), 1);
         let mut extra = std::collections::HashSet::new();
         for _ in 0..6 {
             let o = n.near_order("x", &l);
@@ -477,18 +543,57 @@ mod tests {
             assert_eq!(n.near_order("x", &l).len(), 4);
         }
         assert_eq!(n.near_order("x", &l).len(), 1, "一次輪流問一個");
-        n.tried("x", true, Some("b"), 1);
+        n.tried("x", "www.example.com", true, Some("b"), 1);
         assert_eq!(n.near_order("x", &l).len(), 4, "有用了就恢復");
     }
 
     #[test]
     fn json_round_trip() {
         let mut n = Nodes::default();
-        n.note("x", ip(1), Some(5.5), 5.0, 100);
-        n.tried("x", true, Some("192.0.2.0/24"), 100);
+        n.note("cdn77", ip(1), Some(5.5), 5.0, 100);
+        n.tried("cdn77", "www.example.com", true, Some("192.0.2.0/24"), 100);
+        n.tried("other:example.net", "www.example.com", false, None, 100);
         let m = Nodes::from_json(&n.to_json()).unwrap();
         assert_eq!(m.providers, n.providers);
         assert!(Nodes::from_json(b"{}").unwrap().providers.is_empty());
         assert!(Nodes::from_json(b"[").is_err());
+        // 舊檔沒有 `zones`；停止營運、不再收錄的業者略過（3.8.0）
+        let old = br#"{"providers":{"edgio":{"nodes":{"192.0.2.9":[5.0,1,0,0]},"wins":3,"fails":2},
+            "cdn77":{"nodes":{"192.0.2.8":[5.0,1,0,0]},"wins":1,"fails":2,"pauseUntil":0}}}"#;
+        let o = Nodes::from_json(old).unwrap();
+        assert_eq!(o.providers.keys().collect::<Vec<_>>(), ["cdn77"]);
+        assert_eq!(o.providers["cdn77"].nodes.len(), 1);
+    }
+
+    /// 3.8.0：同一個主網域的很多個網址，「連續幾個網站沒有用」只算一個；它自己試太多次就只停它
+    #[test]
+    fn same_zone_counts_once_and_pauses_alone() {
+        let mut n = Nodes::default();
+        for i in 0..ZONE_FAILS {
+            assert!(!n.zone_paused("x", "new.media.example.com", 10));
+            n.tried("x", &format!("n{i}.media.example.com"), false, None, 10);
+        }
+        assert!(!n.paused("x", 10), "一個主網域不會讓整家停掉");
+        assert_eq!(n.providers["x"].fails, 1);
+        assert!(n.zone_paused("x", "New.Example.COM", 10) && !n.zone_paused("x", "www.example.net", 10));
+        assert!(!n.zone_paused("y", "www.example.com", 10));
+        assert!(!n.zone_paused("x", "www.example.com", 10 + PAUSE_MIN), "一週後自己恢復");
+        // 別的主網域成功了：這一家重新算，停著的主網域照停
+        n.tried("x", "www.example.net", true, None, 11);
+        assert_eq!(n.providers["x"].fails, 0);
+        assert!(n.zone_paused("x", "a.example.com", 11));
+        // 不同主網域照舊：成功過的要 60 個才停
+        for i in 0..PROVEN_FAILS {
+            assert!(!n.paused("x", 12), "{i}");
+            n.tried("x", &site(i), false, None, 12);
+        }
+        assert!(n.paused("x", 12));
+        assert!(n.providers["x"].zones.is_empty());
+        // 記的數量有上限
+        n.wan_changed();
+        for i in 0..500u16 {
+            n.tried("y", &site(i), i % 3 == 0, None, 13);
+        }
+        assert!(n.providers["y"].zones.len() <= ZONES_MAX);
     }
 }

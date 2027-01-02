@@ -349,7 +349,6 @@
     },
     "v6Policy": "drop",
     "multiCdn": true,
-    "appLayer": true,
     "popAudit": true,
     "popSwitch": true,
     "spreadPrefixes": true,
@@ -402,10 +401,6 @@
         "enabled": true,
         "ecs": true
       },
-      "edgio": {
-        "enabled": true,
-        "ecs": true
-      },
       "cdnetworks": {
         "enabled": true,
         "ecs": true
@@ -427,8 +422,7 @@
         "ecs": true
       },
       "apple": {
-        "enabled": true,
-        "ecs": true
+        "enabled": true
       }
     },
     "ecs": {

@@ -161,6 +161,14 @@ impl Cdn {
         if !v.ok {
             return Err(v.error.clone().unwrap_or_default());
         }
+        // 這一家的機器人檢查頁（3.8.0，騰雲 CDN 的 978）：兩邊都是同一種檢查頁，而且憑證相符（上面驗證過），就是同一個網站。
+        // 只有換過去的才是檢查頁：本來看得到的網站變成要檢查，不換
+        if crate::providers::is_challenge(provider, v.status) {
+            return match base {
+                Some(b) if b.status == v.status => same_site(b, &v).map_or(Ok(()), Err),
+                _ => Err(format!("HTTP {}（機器人檢查頁），原本的節點沒有", v.status)),
+            };
+        }
         if v.status >= 500 {
             return Err(format!("HTTP {}", v.status));
         }
@@ -251,7 +259,7 @@ impl Cdn {
                 };
                 // 只認得的 CDN 才算「連續沒有用」（算夠了停一週）；本來就走 ECS 的不停。節點壞了才重找的不算
                 if learn && (ok || (trial && !waiting)) {
-                    st.nodes.tried(&key, ok, near, now);
+                    st.nodes.tried(&key, name, ok, near, now);
                 }
             })
         };
@@ -263,7 +271,10 @@ impl Cdn {
         let mut all: Vec<IpAddr> = orig4.to_vec();
         push_new(&mut all, sets.iter().flat_map(|s| &s.1));
         // 2. 其他網站找到的節點
-        let pool = if learn && !orig4.is_empty() {
+        // 每個網站用自己 IP 的那一家（3.8.0，騰雲 CDN）不借用：別的網站的節點不服務它
+        let prov = crate::providers::get(&provider);
+        let share = !prov.is_some_and(|p| p.own_ip);
+        let pool = if learn && share && !orig4.is_empty() {
             let skip: Vec<IpAddr> = all.iter().chain(&down).copied().collect();
             self.with_state(|st| st.nodes.pick(&key, &used, &skip, POOL_TRY))
         } else {
@@ -303,7 +314,7 @@ impl Cdn {
         let had4 = self.net.uplink().ok_ago_sec(false).is_some();
         if had4 && !ms.values().any(|m| m.is_finite()) && !self.line_ok(false, since).await {
             offline.store(true, Relaxed);
-        } else if learn {
+        } else if learn && share {
             self.note_nodes(&provider, &key, &all, &ms, now);
         }
         if sets.is_empty() && pool.is_empty() {
@@ -321,7 +332,9 @@ impl Cdn {
         let mut picks: Vec<(f64, Option<String>, Vec<IpAddr>, bool)> = Vec::new();
         let near_sets = sets.split_off(near_from.min(sets.len()));
         let other = provider == OTHER;
-        for (group, compare, n) in [(sets, other, 2), (near_sets, true, 3)] {
+        // 有機器人檢查頁的那一家（3.8.0）：台灣網段問到的也要跟原本的比，才知道檢查頁是不是兩邊都有
+        let other_or_challenge = other || prov.is_some_and(|p| p.challenge != 0);
+        for (group, compare, n) in [(sets, other_or_challenge, 2), (near_sets, true, 3)] {
             let mut group: Vec<_> = group.into_iter().map(|(s, ips)| (best(&ms, &ips), s, ips)).collect();
             group.sort_by(|a, b| a.0.total_cmp(&b.0));
             let from = picks.len();

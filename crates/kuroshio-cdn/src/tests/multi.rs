@@ -449,51 +449,31 @@ async fn verify_result_goes_to_its_own_provider_slot() {
     assert_eq!(net.calls("https").len(), before);
 }
 
+/// 3.8.0：Google、Apple 沒有例外名單——原本就慢的才去找更近的，快的不動；舊設定的 `appLayer` 不影響；手動「不換」照舊
 #[test]
-fn app_layer_provider_never_rewritten_but_counted() {
-    // App 自己選節點的服務：只辨識與統計，不改寫、不 ECS、不跨 CDN
-    let (c, net) = setup(json!({ "providers": { "apple": { "enabled": true, "ecs": true } } }));
-    let name = "updates.example.com";
-    net.set_cached("192.0.2.20", 90.0);
-    let mk = || msg(name, 1, &["192.0.2.20"], vec![cname(name, "dl.example.aaplimg.com", 60)]);
-    let mut m = mk();
-    let r = c.apply(&mut m, name, 1);
-    assert_eq!(r.provider, Some("apple"), "照樣辨識（統計用）");
-    assert_eq!((r.rewritten, r.ttl_cap), (None, None));
-    assert_eq!(answer_ips(&m, 1), ["192.0.2.20"]);
-    assert!(c.take_tasks().is_empty(), "不 ECS、不跨 CDN");
-    assert_eq!(c.state().stats.app_layer, 1);
-    assert_eq!(c.state().db.get(name).unwrap().hits, 1, "資料庫照樣記");
-    assert_eq!(c.explain(name, Context::default())["decision"], "app-layer");
-
-    // `cdn.appLayer: false`：同 3.4.x（Apple 設成 ecs 時會排 ECS 突破）
-    let (c, _) = setup(json!({ "appLayer": false, "providers": { "apple": { "enabled": true, "ecs": true } } }));
-    let mut m = mk();
-    c.apply(&mut m, name, 1);
-    assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })));
-}
-
-#[test]
-fn policy_override_still_wins() {
-    let (c, _net) = setup(json!({ "providers": { "apple": { "enabled": true, "ecs": true } } }));
-    let name = "mine.example.com";
-    let mk = || msg(name, 1, &["192.0.2.20"], vec![cname(name, "dl.example.aaplimg.com", 60)]);
-    // 手動「一定換」：App 層的標記不擋（照一般流程，這裡是 ECS 突破）
-    c.with_state(|st| {
-        st.db.set_policy(name, Policy::Always);
-    });
-    let mut m = mk();
-    c.apply(&mut m, name, 1);
-    assert!(c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })));
-    assert_eq!(c.state().stats.app_layer, 0);
-    // 手動「不換」：照舊最優先
-    c.with_state(|st| {
-        st.db.set_policy(name, Policy::Never);
-    });
-    let mut m = mk();
-    let r = c.apply(&mut m, name, 1);
-    assert!(r.tags.iter().any(|t| t == "CDN-略過"));
-    assert!(c.take_tasks().is_empty());
+fn google_and_apple_follow_the_common_rules() {
+    for over in [json!({}), json!({ "appLayer": true }), json!({ "appLayer": false })] {
+        for (provider, target) in [("apple", "dl.example.aaplimg.com"), ("google", "x.googlehosted.com")] {
+            let (c, net) = setup(over.clone());
+            let name = "updates.example.com";
+            let ask = || {
+                let mut m = msg(name, 1, &["192.0.2.20"], vec![cname(name, target, 60)]);
+                let r = c.apply(&mut m, name, 1);
+                assert_eq!(r.provider, Some(provider));
+                assert_eq!(answer_ips(&m, 1), ["192.0.2.20"]);
+                (r, c.take_tasks().iter().any(|t| matches!(t, Task::Ecs { .. })))
+            };
+            net.set_cached("192.0.2.20", 9.0);
+            assert!(!ask().1, "{provider}：原本就快的不動");
+            net.set_cached("192.0.2.20", 90.0);
+            assert!(ask().1, "{provider}：慢的照樣去找");
+            c.with_state(|st| {
+                st.db.set_policy(name, Policy::Never);
+            });
+            let (r, tried) = ask();
+            assert!(!tried && r.tags.iter().any(|t| t == "CDN-略過"), "手動「不換」最優先");
+        }
+    }
 }
 
 #[test]

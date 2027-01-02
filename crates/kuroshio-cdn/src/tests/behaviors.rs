@@ -244,15 +244,13 @@ fn stale_learning_cleaned_on_load() {
         }))
     };
     c.with_state(|st| {
-        // App 層（只辨識不改寫）的格子：v4／v6／基準都清掉
-        st.db.touch("app.example.com", "google", "cname", &[], &[], None);
-        let e = st.db.get_mut("app.example.com").unwrap();
+        // 停止營運、不再收錄的業者（3.8.0）：業者與學習資料拿掉，網域與手動策略留著
+        st.db.touch("gone.example.com", "edgio", "cname", &[], &[], None);
+        st.db.set_policy("gone.example.com", Policy::Never);
+        let e = st.db.get_mut("gone.example.com").unwrap();
         e.v4 = ok();
         e.base = base("192.0.2.40");
-        // 手動「一定換」的 App 層不動
-        st.db.touch("app-always.example.com", "google", "cname", &[], &[], None);
-        st.db.set_policy("app-always.example.com", Policy::Always);
-        st.db.get_mut("app-always.example.com").unwrap().v4 = ok();
+        e.best = Some(Strategy::Alias);
         // 基準 IP 是 IPv6、不在這家的範圍：清掉；在範圍裡的留著
         for (n, b) in [
             ("b6.example.com", "2606:4700::5"),
@@ -283,15 +281,16 @@ fn stale_learning_cleaned_on_load() {
     assert_eq!(c.clean_stale_learning(), [1, 2, 1, 0, 2]);
     let st = c.state();
     let g = |n: &str| st.db.get(n).unwrap();
-    assert!(g("app.example.com").v4.is_none() && g("app.example.com").base.is_none());
-    assert!(g("app-always.example.com").v4.is_some());
+    let gone = g("gone.example.com");
+    assert!(gone.provider().is_none() && gone.v4.is_none() && gone.base.is_none() && gone.best.is_none());
+    assert_eq!(gone.policy(), Policy::Never);
     assert!(g("b6.example.com").base.is_none() && g("bout.example.com").base.is_none());
     assert!(g("bok.example.com").base.is_some());
     let s = g("stale.example.com");
     assert!(s.ecs.is_none() && s.best.is_none(), "到期超過 7 天的 ECS 清掉，best 跟著清");
     assert!(s.cross4.is_some(), "到期 6 天的留著");
     assert!(g("alias.example.com").best.is_none());
-    assert!(!crate::db::has_learning(g("app.example.com")));
+    assert!(!crate::db::has_learning(g("gone.example.com")));
     assert!(st.db.changed(), "清掉的要寫回去");
     drop(st);
     assert_eq!(c.clean_stale_learning(), [0; 5], "第二次沒有東西可以清");
@@ -1948,6 +1947,53 @@ async fn node_found_by_one_site_serves_another_after_its_own_check() {
     assert!(n.providers["cdn77"].nodes.contains_key(&ip("198.51.100.1")));
 }
 
+/// 騰雲 CDN（3.8.0）：機器人檢查頁（978）兩邊都有才換；每個網站有自己的 IP，不借用、也不收進共用的節點
+#[tokio::test]
+async fn tengyun_challenge_page_and_own_ips() {
+    let (c, net) = learn_setup();
+    c.with_state(|st| {
+        for n in ["t1.test", "t2.test"] {
+            st.db.touch(n, "tengyun", "cname", &[], &[], Some("x.gocname.com"));
+        }
+        // 就算存檔裡有這一家的節點也不拿來試
+        st.nodes.note("tengyun", ip("198.51.100.77"), Some(1.0), 1.0, 1);
+    });
+    net.set_cached("198.51.100.1", 5.0);
+    net.set_cached("198.51.100.77", 1.0);
+    // 兩邊都是檢查頁、憑證相符：換
+    net.on_https(|_, _| resp(978, &[("server", "CDNRay")], ""));
+    c.ecs_probe("t1.test", &ips(&["198.51.100.9"]), &[]).await;
+    let e = ecs_of(&c, "t1.test");
+    assert!(e.is("ok"), "{e:?}");
+    assert_eq!(e.ips4.as_deref(), Some(&ips(&["198.51.100.1"])[..]));
+    assert!(net.calls("https 198.51.100.77").is_empty(), "不借用別的網站的節點");
+    assert_eq!(c.state().nodes.providers["tengyun"].nodes.len(), 1, "也不收進共用的節點");
+    // 只有換過去的是檢查頁、或其他業者的 978、或一般的 5xx：不換
+    net.on_https(|i, _| resp(if i == ip("198.51.100.1") { 978 } else { 200 }, &[], ""));
+    c.ecs_probe("t2.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "t2.test").is("fail"));
+    net.on_https(|_, _| resp(503, &[], ""));
+    c.ecs_probe("t2.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "t2.test").is("fail"));
+    net.on_https(|_, _| resp(978, &[], ""));
+    c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+    assert!(ecs_of(&c, "a.test").is("fail"));
+}
+
+/// 舊的存檔還記著停止營運的業者：載入不出錯，這個網域照現在的答案重新認
+#[tokio::test]
+async fn retired_provider_in_old_state_is_skipped() {
+    let (c, net) = learn_setup();
+    c.with_state(|st| {
+        st.db.touch("old.test", "stackpath", "cname", &[], &[], Some("x.hwcdn.net"));
+    });
+    net.set_cached("198.51.100.9", 120.0);
+    let mut m = msg("x.hwcdn.net", 1, &["198.51.100.9"], vec![cname("old.test", "x.hwcdn.net", 60)]);
+    let r = c.apply(&mut m, "old.test", 1);
+    assert_eq!(r.provider, Some("other"), "當成沒收錄的照樣找");
+    assert!(c.explain("old.test", Default::default())["decision"].is_string());
+}
+
 #[tokio::test]
 async fn name_only_cdn_is_left_alone_when_fast_paused_or_disabled() {
     let q = || {
@@ -1969,7 +2015,12 @@ async fn name_only_cdn_is_left_alone_when_fast_paused_or_disabled() {
     assert!(queued(&c));
     // 連續試了都沒有用：停
     let now = (now_ms() / 60_000) as u32;
-    c.with_state(|st| (0..12).for_each(|_| st.nodes.tried("cdn77", false, None, now)));
+    // 同一個主網域試了 12 次：只停這個主網域（3.8.0）
+    c.with_state(|st| (0..12).for_each(|i| st.nodes.tried("cdn77", &format!("n{i}.a.test"), false, None, now)));
+    assert!(!queued(&c));
+    assert!(!c.state().nodes.paused("cdn77", now));
+    c.with_state(|st| (0..12).for_each(|i| st.nodes.tried("cdn77", &format!("www.z{i}.test"), false, None, now)));
+    assert!(c.state().nodes.paused("cdn77", now), "不同的網站都沒有用才停整家");
     assert!(!queued(&c));
     c.on_wan_changed();
     assert!(queued(&c), "換線路就重來");

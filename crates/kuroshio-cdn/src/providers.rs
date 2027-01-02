@@ -37,10 +37,6 @@ pub struct Provider {
     /// 不在官方清單、但由這家服務的客戶自有網段
     pub extra_v4: &'static [&'static str],
     pub extra_v6: &'static [&'static str],
-    /// App 自己選節點的服務（3.5.0 B3）：用戶端的 App 或服務自己的排程決定連哪個節點（影音、系統更新這類），
-    /// DNS 的答案只是它的起點。只辨識與統計，不改寫、不 ECS、不跨 CDN（`cdn.appLayer` 可以關，
-    /// 個別網域可以用 `/api/cdn/policy` 設成「一定換」）
-    pub app_layer: bool,
     /// 台灣本地的 CDN（3.5.1）：節點本來就在台灣（中華電信 HiNet CDN）。只辨識、標成「已是台灣」，
     /// 不換、不 ECS、不跨 CDN（個別網域可以用 `/api/cdn/policy` 設成「一定換」）
     pub tw_native: bool,
@@ -49,6 +45,10 @@ pub struct Provider {
     pub ecs_trial: bool,
     /// 調查時問哪裡都給同一組 IP 的、沒收錄的：也試，但連續幾個網站沒有用就停（比其他家早停，見 `nodes.rs`）
     pub rare: bool,
+    /// 每個客戶用自己的 IP（3.8.0，騰雲 CDN）：找到的節點只給那個網站，不收進共用的節點、也不拿別的網站的節點來試
+    pub own_ip: bool,
+    /// 節點的機器人檢查頁用的狀態碼（3.8.0，0 = 沒有）：不是故障。見 [`is_challenge`]
+    pub challenge: u16,
 }
 
 const fn base(name: &'static str, label: &'static str, cname: &'static [&'static str]) -> Provider {
@@ -67,20 +67,16 @@ const fn base(name: &'static str, label: &'static str, cname: &'static [&'static
         seed_hosts: &[],
         extra_v4: &[],
         extra_v6: &[],
-        app_layer: false,
         tw_native: false,
         ecs_trial: false,
         rare: false,
+        own_ip: false,
+        challenge: 0,
     }
 }
 
 const fn tw_native(mut p: Provider) -> Provider {
     p.tw_native = true;
-    p
-}
-
-const fn app_layer(mut p: Provider) -> Provider {
-    p.app_layer = true;
     p
 }
 
@@ -179,11 +175,6 @@ pub static PROVIDERS: &[Provider] = &[
         )
     },
     // ---- 以下只做蒐集分析（CNAME 辨識），設定開 ecs: true 也會嘗試 ECS 突破 ----
-    trial(base(
-        "edgio",
-        "Edgio / Edgecast / Limelight",
-        &["edgecastcdn.net", "systemcdn.net", "edgio.net", "llnwd.net", "llnwi.net", "edgecastdns.net", "transactcdn.com"],
-    )),
     trial(base("cdn77", "CDN77", &["cdn77.org", "cdn77.net", "rsc.cdn77.org"])),
     trial(base("bunny", "BunnyCDN", &["b-cdn.net", "bunnycdn.ru", "bunny.net"])),
     capable(base("cdnetworks", "CDNetworks", &["cdngc.net", "cdnetworks.net", "panthercdn.com", "gccdn.net", "cdnga.net"])),
@@ -273,17 +264,17 @@ pub static PROVIDERS: &[Provider] = &[
           // 3.7.0：權威 DNS 是 `bpldns`／`volc-dns`，SOA 跟 `bytefcdn.com` 一樣
           "bytefcdn-oversea.com", "bytefcdn-ttpeu.com", "bytefcdn-ttpus.com", "byteplusfcdn-oversea.com", "vedcdnlb.com", "vecdnlb.com"],
     )),
-    // Google（影音、更新下載）與 Apple（系統更新、App Store）：節點由服務自己排程，標成 App 層（3.5.0 B3）
-    app_layer(base(
+    // Google、Apple：3.8.0 起跟其他 CDN 同一套規則。App 自己挑節點的不會問黑潮，問到黑潮的就照一般的網站處理
+    trial(base(
         "google",
         "Google",
         &["googlehosted.com", "ghs.google.com", "googleusercontent.com", "gvt1.com", "l.google.com", "googlevideo.com"],
     )),
-    app_layer(capable(base(
+    trial(base(
         "apple",
         "Apple CDN",
         &["aaplimg.com", "apple-dns.net", "cdn-apple.com", "apple.com.edgekey.net"],
-    ))),
+    )),
     trial(base(
         "microsoft",
         "Microsoft",
@@ -301,7 +292,6 @@ pub static PROVIDERS: &[Provider] = &[
             "wac-msedge.net",
         ],
     )),
-    trial(base("stackpath", "StackPath / Highwinds", &["stackpathdns.com", "hwcdn.net", "netdna-cdn.com", "netdna-ssl.com"])),
     rare(base("imperva", "Imperva", &["incapdns.net", "impervadns.net"])),
     // `vercel-dns-0NN.com` 這類有編號的由 [`CNAME_PATTERNS`] 比對
     rare(base("vercel", "Vercel", &["vercel-dns.com", "vercel.app"])),
@@ -345,6 +335,12 @@ pub static PROVIDERS: &[Provider] = &[
     trial(base("kinx", "KINX CDN（韓國）", &["kinxcdn.com"])),
     trial(base("lguplus", "LG U+ CDN（韓國）", &["lgucdn.com"])),
     trial(base("reflected", "Reflected Networks", &["rncdn7.com"])),
+    // 3.8.0：台灣企業常用。每個網站有自己的 IP；部分網站對非瀏覽器回 978（機器人檢查頁）
+    Provider {
+        own_ip: true,
+        challenge: 978,
+        ..trial(base("tengyun", "騰雲 CDN", &["gocname.com"]))
+    },
     // 沒收錄的（3.7.0）：CNAME 指到別的網域、而且原本就慢的網站，見 [`other_zone`]
     rare(base(OTHER, "其他 CDN", &[])),
 ];
@@ -354,8 +350,19 @@ pub const OTHER: &str = "other";
 /// 自己收集節點時，沒收錄的 CDN 依 CNAME 的主網域分開記：`other:example.net`
 pub const OTHER_KEY: &str = "other:";
 
+/// 這個狀態碼是這一家的機器人檢查頁（3.8.0）：節點正常、只是不給非瀏覽器看，不算故障。黑潮不解那個檢查；
+/// 換節點時兩邊都要是同一種檢查頁、憑證相符，才當成同一個網站（`ecs.rs`）
+pub fn is_challenge(provider: &str, status: u16) -> bool {
+    status >= 500 && get(provider).is_some_and(|p| p.challenge == status)
+}
+
+/// 是不是任何一家的檢查頁（不知道是哪一家的地方用，`linewatch`）：這種狀態碼不在 HTTP 標準裡，不會是別的意思
+pub fn any_challenge(status: u16) -> bool {
+    status >= 500 && PROVIDERS.iter().any(|p| p.challenge == status)
+}
+
 /// 主網域：最後兩段；像 `com.tw`、`co.jp` 這種的取三段。只有一段回空字串。不配置記憶體
-fn zone_of(host: &str) -> &str {
+pub(crate) fn zone_of(host: &str) -> &str {
     let h = host.trim_end_matches('.');
     let Some(k) = last2(h) else { return "" };
     let mut it = k.split('.');
@@ -1000,10 +1007,10 @@ mod tests {
         for host in ["x.alicdn.com", "x.xwscncdn.com", "x.rncdn77.com"] {
             assert_eq!(provider_by_cname(host), None, "{host}");
         }
-        assert_eq!(PROVIDERS.len() - 1, 47, "文件（README、guide）寫的家數要一起改（不算「其他」）");
-        // 除了本來就走 ECS、App 自己選、台灣本地、節點到哪都一樣的任播（Cloudflare）、自己有最近節點做法的（Fastly）：全部都試
+        assert_eq!(PROVIDERS.len() - 1, 46, "文件（README、guide）寫的家數要一起改（不算「其他」）");
+        // 除了本來就走 ECS、台灣本地、節點到哪都一樣的任播（Cloudflare）、自己有最近節點做法的（Fastly）：全部都試
         for p in PROVIDERS {
-            let skip = p.ecs || p.app_layer || p.tw_native || ["cloudflare", "fastly"].contains(&p.name);
+            let skip = p.ecs || p.tw_native || ["cloudflare", "fastly"].contains(&p.name);
             assert!(!(skip && p.ecs_trial), "{}", p.name);
             assert!(skip || p.ecs_trial || p.ecs_capable, "{}：沒有辦法找更近的節點", p.name);
         }
@@ -1015,6 +1022,32 @@ mod tests {
             ("www.example.com", "localhost", None),
         ] {
             assert_eq!(other_zone(n, c), z, "{n} → {c}");
+        }
+    }
+
+    /// 3.8.0：Google、Apple 跟其他家同一套；騰雲 CDN；停止營運的兩家不再認得
+    #[test]
+    fn providers_changed_in_3_8_0() {
+        for n in ["google", "apple"] {
+            assert!(get(n).unwrap().ecs_trial, "{n}：原本就慢的才找，沒有例外名單");
+        }
+        assert_eq!(provider_by_cname("x.gocname.com"), Some("tengyun"));
+        let t = get("tengyun").unwrap();
+        assert!(t.own_ip && t.ecs_trial && !t.alias);
+        assert!(is_challenge("tengyun", 978));
+        for (p, s) in [
+            ("tengyun", 503),
+            ("tengyun", 200),
+            ("akamai", 978),
+            ("other", 978),
+            ("", 0),
+            ("akamai", 0),
+        ] {
+            assert!(!is_challenge(p, s), "{p} {s}");
+        }
+        assert!(get("edgio").is_none() && get("stackpath").is_none());
+        for h in ["x.edgecastcdn.net", "x.llnwd.net", "x.hwcdn.net", "x.stackpathdns.com"] {
+            assert_eq!(provider_by_cname(h), None, "{h}");
         }
     }
 

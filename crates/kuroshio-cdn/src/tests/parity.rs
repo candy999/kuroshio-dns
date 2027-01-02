@@ -65,6 +65,10 @@ fn parity_pure_functions() {
         );
         assert_eq!(d.pop, x["detect"]["pop"].as_str().unwrap(), "POP {}", x["headers"]);
         for (name, per) in x["per"].as_object().unwrap() {
+            // 2.x 有、3.8.0 移除的（停止營運）
+            if ["edgio", "stackpath"].contains(&name.as_str()) {
+                continue;
+            }
             let p = providers::get(name).unwrap();
             if !per["pop"].is_null() {
                 assert_eq!(p.pop(&h, body), per["pop"].as_str().unwrap(), "{name}.pop {}", x["headers"]);

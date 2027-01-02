@@ -576,7 +576,7 @@ impl Cdn {
                 let mut ok = true;
                 for site in &p.sites {
                     let r = self.net.https_probe(ip, site, "/", deep_opts()).await;
-                    ok = ok && r.ok && r.status < 500;
+                    ok = ok && r.ok && (r.status < 500 || crate::providers::is_challenge(p.provider, r.status));
                     if !ok {
                         break;
                     }
@@ -617,7 +617,11 @@ impl Cdn {
             return self.lw_check(&site, now, true).await;
         }
         // 節點自己的拒絕頁也算壞了（3.7.1）：以前只看 5xx，網站在這個節點上整個打不開也抓不到
-        let good = |r: &kuroshio_net::probe::ProbeResult| r.ok && r.status < 500 && !crate::verifier::edge_refused(r);
+        let prov = self.state().db.get(&site).and_then(|e| e.provider().map(crate::util::intern));
+        let prov = prov.as_deref().unwrap_or("");
+        let good = |r: &kuroshio_net::probe::ProbeResult| {
+            r.ok && (r.status < 500 || crate::providers::is_challenge(prov, r.status)) && !crate::verifier::edge_refused(r)
+        };
         let r = self.net.https_probe(ip, &site, "/", deep_opts()).await;
         // 連不上、逾時，而且這條路線正在變慢：是路線的問題，由 `linewatch` 的狀態機處理
         if good(&r) || (!r.ok && !r.tls_error && self.lw_handles(ip)) {
