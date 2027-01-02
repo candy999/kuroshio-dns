@@ -23,6 +23,7 @@ mod speed;
 mod stall;
 mod state;
 mod twfirst;
+mod webcheck;
 
 use crate::cdn::{Cdn, Paths};
 use crate::net::{BoxFut, Net};
