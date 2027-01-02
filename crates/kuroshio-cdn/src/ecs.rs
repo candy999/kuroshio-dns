@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
-fn fmt(v: f64) -> Num {
+pub(crate) fn fmt(v: f64) -> Num {
     if v.is_infinite() {
         Num::Inf
     } else {
@@ -36,7 +36,7 @@ fn fmt(v: f64) -> Num {
     }
 }
 
-fn fmt_s(v: f64) -> String {
+pub(crate) fn fmt_s(v: f64) -> String {
     if v.is_infinite() {
         "∞".into()
     } else {
@@ -78,6 +78,17 @@ pub(crate) fn is_public4(ip: &IpAddr) -> bool {
     }
 }
 
+/// 公開的位址（3.8.1）：IPv6 只收全球單點傳播（`2000::/3`），文件用的、6to4、Teredo 不收
+pub(crate) fn is_public(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => is_public4(ip),
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            s[0] >> 13 == 1 && s[0] != 0x2002 && !(s[0] == 0x2001 && s[1] == 0) && (cfg!(test) || !(s[0] == 0x2001 && s[1] == 0xdb8))
+        }
+    }
+}
+
 /// 節點記在哪一家：沒收錄的 CDN 依 CNAME 的主網域分開（`other:example.net`），其他就是那一家（回 None）
 pub(crate) fn node_key(name: &str, provider: &str, cname: &str) -> Option<String> {
     if provider != OTHER {
@@ -86,7 +97,7 @@ pub(crate) fn node_key(name: &str, provider: &str, cname: &str) -> Option<String
     other_zone(name, cname).map(|z| format!("{OTHER_KEY}{}", z.to_ascii_lowercase()))
 }
 
-fn best(ms: &HashMap<IpAddr, f64>, ips: &[IpAddr]) -> f64 {
+pub(crate) fn best(ms: &HashMap<IpAddr, f64>, ips: &[IpAddr]) -> f64 {
     ips.iter()
         .map(|ip| ms.get(ip).copied().unwrap_or(f64::INFINITY))
         .fold(f64::INFINITY, f64::min)
@@ -111,7 +122,6 @@ struct Probe<'a> {
     name: &'a str,
     provider: &'a str,
     orig4: &'a [IpAddr],
-    orig6: &'a [IpAddr],
     learn: bool,
     tw_far: f64,
     /// 量到的延遲（連不上是無限大）
@@ -201,7 +211,13 @@ impl Cdn {
     }
 
     /// 用這個網站的名稱驗證一個節點：憑證要對、狀態不能是 5xx。`base`（原本節點的回應）有給就再比是不是同一個網站
-    async fn ecs_check(&self, name: &str, provider: &str, ip: IpAddr, base: Option<&ProbeResult>) -> Result<ProbeResult, String> {
+    pub(crate) async fn ecs_check(
+        &self,
+        name: &str,
+        provider: &str,
+        ip: IpAddr,
+        base: Option<&ProbeResult>,
+    ) -> Result<ProbeResult, String> {
         let v = self.net.https_probe(ip, name, "/", ecs_opts(base.is_some())).await;
         if !v.ok {
             return Err(v.error.clone().unwrap_or_default());
@@ -231,7 +247,29 @@ impl Cdn {
     /// 3. 還是沒有夠近的（`cdn.cross.minOrigMs`），帶鄰近國家的網段再問一輪。
     ///
     /// 都用這條線路上量到的延遲比、都要明顯比原本快、都要用這個網站的名稱通過 HTTPS 驗證才換；一個都沒過就照原本的答案
+    ///
+    /// IPv6 接著自己走一輪（3.8.1，[`Cdn::ecs_probe6`]）。`orig4` 是空的 = 只找 IPv6（[`Cdn::want_v6`]）；
+    /// 這時還沒有 IPv4 的結果、也不知道 IPv4 是不是本來就快，就兩個都做
     pub async fn ecs_probe(self: &Arc<Self>, name: &str, orig4: &[IpAddr], orig6: &[IpAddr]) {
+        let mut seen4 = orig4.to_vec();
+        if orig4.is_empty() {
+            let st = self.state();
+            let e = st.db.get(name);
+            let live = e.and_then(|e| e.ecs.as_ref()).is_some_and(|x| x.until.unwrap_or(0) > now_ms());
+            let ips = e.map(|e| e.ips4.to_vec()).unwrap_or_default();
+            let fast = ips.first().and_then(|ip| self.net.cached(*ip));
+            if !live && !fast.is_some_and(|c| c.ok && c.ms < self.cfg.cross.min_orig_ms) {
+                seen4 = ips;
+            }
+        }
+        if !seen4.is_empty() {
+            self.ecs_probe4(name, &seen4).await;
+        }
+        let hint = self.state().db.get(name).and_then(|e| e.ecs.as_ref()?.subnet.clone());
+        self.ecs_probe6(name, orig6, hint.as_deref()).await;
+    }
+
+    async fn ecs_probe4(self: &Arc<Self>, name: &str, orig4: &[IpAddr]) {
         let cfg = &self.cfg.ecs;
         let ttl = (cfg.result_hours * HOUR_MS as f64) as u64;
         let now = (now_ms() / 60_000) as u32;
@@ -275,6 +313,10 @@ impl Cdn {
             let ok = e.is("ok");
             let offline = !ok && offline.load(Relaxed);
             self.with_state(|st| {
+                // IPv6 接著才找：找到之前先沿用上次的
+                if let Some(x) = st.db.get(name).and_then(|d| d.ecs.as_deref()) {
+                    (e.ips6, e.orig6_ms, e.ecs6_ms, e.near6) = (x.ips6.clone(), x.orig6_ms, x.ecs6_ms, x.near6);
+                }
                 // 等節點恢復的網站也一樣早點重找（3.8.0）：不然重新載入之後忘了它在等，要停用到 6～24 小時
                 if !ok && (offline || hit_down.load(Relaxed) || st.watch.holding(name)) {
                     e.until = e.until.map(|u| u.min(now_ms() + DOWN_RETRY_MS));
@@ -324,7 +366,6 @@ impl Cdn {
             name,
             provider: &provider,
             orig4,
-            orig6,
             learn,
             tw_far: self.tw_far_ms(),
             ms: HashMap::new(),
@@ -478,13 +519,6 @@ impl Cdn {
         picks.sort_by(|a, b| a.0.total_cmp(&b.0));
         let first = picks.first().map(|x| (x.0, x.1.clone()));
         won = self.ecs_verify(&mut p, picks, won).await;
-        // 選中的是已知的節點：IPv6 另外帶一個台灣網段問（問 DNS 找到的，上面已經用同一個網段問過）
-        if let Some((e, ..)) = won.as_mut().filter(|w| w.0.subnet.is_none() && !orig6.is_empty()) {
-            if let Some(s) = self.ecs_subnets().first().filter(|_| self.net.v6_usable() != Some(false)) {
-                e.ips6 = Some(self.ecs_v6(name, &provider, s, p.base.as_ref()).await);
-            }
-        }
-
         // 從來沒有 IPv4 的線路不算斷線（不然每半小時重找一次）
         let had4 = self.net.uplink().ok_ago_sec(false).is_some();
         if had4 && !p.ms.values().any(|m| m.is_finite()) && !self.line_ok(false, since).await {
@@ -531,7 +565,7 @@ impl Cdn {
     }
 
     /// `m` 比原本的明顯快（`minGainMs`、`minGainRatio`）
-    fn good_gain(&self, orig: f64, m: f64) -> bool {
+    pub(crate) fn good_gain(&self, orig: f64, m: f64) -> bool {
         let gain = orig - m;
         m.is_finite() && gain >= self.cfg.ecs.min_gain_ms && (orig.is_infinite() || gain / orig >= self.cfg.ecs.min_gain_ratio)
     }
@@ -652,7 +686,15 @@ impl Cdn {
                 let taiwan = p.ms[&ip] < p.tw_far;
                 let file = webcheck::static_path(p.name, &b.body);
                 let Some(text) = self
-                    .web_slow(p.name, (o, b), (ip, shots[0].0), taiwan, file, p.used.contains(&ip), &mut p.web_left)
+                    .web_slow(
+                        p.name,
+                        (o, b),
+                        (ip, shots[0].0),
+                        taiwan,
+                        file,
+                        p.used.contains(&ip),
+                        &mut p.web_left,
+                    )
                     .await
                 else {
                     break;
@@ -685,10 +727,6 @@ impl Cdn {
                 _ if spare_ok && subnet.is_none() && good.len() > 1 => Some(good.split_off(1)),
                 _ => None,
             };
-            let ips6 = match subnet.as_deref() {
-                Some(s) if !p.orig6.is_empty() && self.net.v6_usable() != Some(false) => self.ecs_v6(p.name, p.provider, s, base).await,
-                _ => vec![],
-            };
             let top = p.ms[&first];
             let near_net = subnet.as_deref().filter(|s| cfg.near_subnets.iter().any(|x| x == s));
             // 換過去的不在台灣：鄰近網段問到的，或延遲不像台灣的（帶台灣網段去問，CDN 也可能給鄰近國家的節點）。
@@ -711,7 +749,6 @@ impl Cdn {
                 subnet: subnet.as_deref().map(intern),
                 ips4: Some(good),
                 alt4,
-                ips6: Some(ips6),
                 gain_ms: Num::of(util::round(orig_best - top, 1)),
                 orig_ms: fmt(orig_best),
                 ecs_ms: Num::of(util::round(top, 1)),
@@ -797,30 +834,6 @@ impl Cdn {
         }
     }
 
-    /// IPv6：同一個網段再問一次 AAAA（取得的是 CDN 自己給那裡的用戶的 IPv6），一樣要驗證過才回
-    async fn ecs_v6(&self, name: &str, provider: &str, subnet: &str, base: Option<&ProbeResult>) -> Vec<IpAddr> {
-        let c6 = self.resolve_with_ecs(name, rtype::AAAA, Some(subnet)).await;
-        let mut out = Vec::new();
-        if c6.is_empty() {
-            return out;
-        }
-        let cand: Vec<IpAddr> = self
-            .net
-            .rank(&c6)
-            .await
-            .into_iter()
-            .filter(|x| x.1.ok)
-            .take(2)
-            .map(|x| x.0)
-            .collect();
-        for ip in cand {
-            if self.ecs_check(name, provider, ip, base).await.is_ok() {
-                out.push(ip);
-            }
-        }
-        out
-    }
-
     /// 多慢就不像在台灣（毫秒）：`cdn.cross.minOrigMs`；線路本來就慢的，照這條線到台灣節點池最快的往上加
     pub(crate) fn tw_far_ms(&self) -> f64 {
         let far = self.cfg.cross.min_orig_ms;
@@ -838,7 +851,7 @@ impl Cdn {
     }
 
     /// 節點的品質分數（中位數＋2×抖動＋掉包懲罰，越低越好；同節點池的算法）。一小時內量過的不重量
-    async fn node_quality(&self, ip: IpAddr, now: u32) -> f64 {
+    pub(crate) async fn node_quality(&self, ip: IpAddr, now: u32) -> f64 {
         if let Some(s) = self.state().nodes.quality(ip, now) {
             return s;
         }
@@ -851,7 +864,7 @@ impl Cdn {
         s
     }
 
-    async fn ecs_rank(&self, ips: &[IpAddr], ms: &mut HashMap<IpAddr, f64>) {
+    pub(crate) async fn ecs_rank(&self, ips: &[IpAddr], ms: &mut HashMap<IpAddr, f64>) {
         if ips.is_empty() {
             return;
         }
@@ -860,18 +873,19 @@ impl Cdn {
         }
     }
 
-    /// 這一輪量到的節點收起來（只收 IPv4）。一個都連不上（多半是本機網路）就不記；
+    /// 這一輪量到的節點收起來（一次只有一種位址）。一個都連不上（多半是本機網路）就不記；
     /// 落在別家 CDN 官方範圍裡的不收
-    fn note_nodes(&self, provider: &str, key: &str, ips: &[IpAddr], ms: &HashMap<IpAddr, f64>, now: u32) {
+    pub(crate) fn note_nodes(&self, provider: &str, key: &str, ips: &[IpAddr], ms: &HashMap<IpAddr, f64>, now: u32) {
         let fastest = ms.values().copied().fold(f64::INFINITY, f64::min);
         if !fastest.is_finite() {
             return;
         }
         self.with_state(|st| {
-            for ip in ips.iter().filter(|ip| is_public4(ip)) {
+            for ip in ips.iter().filter(|ip| is_public(ip)) {
                 let Some(m) = ms.get(ip).filter(|m| !resent(**m)) else { continue };
                 if st.pools.classify(*ip).is_none_or(|c| c.provider == provider) {
-                    st.nodes.note(key, *ip, m.is_finite().then_some(*m), fastest, now);
+                    let n = if ip.is_ipv6() { &mut st.nodes6 } else { &mut st.nodes };
+                    n.note(key, *ip, m.is_finite().then_some(*m), fastest, now);
                 }
             }
         });

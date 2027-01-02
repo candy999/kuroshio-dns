@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 pub const FILE: &str = "cdn/ecs-nodes.json";
+/// IPv6 的（3.8.1）
+pub const FILE6: &str = "cdn/ecs-nodes6.json";
 /// 每家最多留幾個
 pub const MAX_PER_PROVIDER: usize = 2000;
 /// 全部最多留幾個（一個約 50 bytes，滿了約 400 KB）
@@ -331,10 +333,7 @@ impl Nodes {
         let list: Vec<_> = lib
             .iter()
             .flat_map(|l| &l.list)
-            .filter(|c| {
-                let ip = IpAddr::V4(c.ip);
-                !skip.contains(&ip) && !nodes.is_some_and(|n| n.contains_key(&ip))
-            })
+            .filter(|c| !skip.contains(&c.ip) && !nodes.is_some_and(|n| n.contains_key(&c.ip)))
             .copied()
             .collect();
         let tries = lib.map_or(0, |l| l.share.tries());
@@ -346,7 +345,7 @@ impl Nodes {
         };
         let mut out: Vec<_> = own.into_iter().take(keep).map(|ip| (ip, None)).collect();
         let n = tries.min(tune::KNOWN_TRY - out.len());
-        out.extend(self.fit.choose(&list, n, good).iter().map(|c| (IpAddr::V4(c.ip), Some(c.ms))));
+        out.extend(self.fit.choose(&list, n, good).iter().map(|c| (c.ip, Some(c.ms))));
         out
     }
 
@@ -543,10 +542,17 @@ impl Nodes {
         self.dirty = true;
     }
 
-    /// 狀態輸出：每家（節點數、找到更近節點的次數、是不是停著）
-    pub fn status(&self, now: u32) -> serde_json::Value {
+    /// 狀態輸出：每家（節點數、找到更近節點的次數、是不是停著；`nodes6`、`best6Ms` = IPv6 的）
+    pub fn status(&self, six: &Nodes, now: u32) -> serde_json::Value {
+        let none = Prov::default();
+        let only6 = six
+            .providers
+            .keys()
+            .filter(|k| !self.providers.contains_key(*k))
+            .map(|k| (k, &none));
         self.providers
             .iter()
+            .chain(only6)
             .map(|(k, p)| {
                 let best = p.nodes.values().filter(|x| x.2 == 0).map(|x| x.0).fold(f32::INFINITY, f32::min);
                 let label = match k.strip_prefix(crate::providers::OTHER_KEY) {
@@ -556,6 +562,13 @@ impl Nodes {
                 let mut v = serde_json::json!({ "label": label, "nodes": p.nodes.len(), "wins": p.wins, "paused": p.pause_until > now });
                 if best.is_finite() {
                     v["bestMs"] = crate::util::round(best as f64, 1).into();
+                }
+                if let Some(s) = six.providers.get(k).filter(|s| !s.nodes.is_empty()) {
+                    v["nodes6"] = s.nodes.len().into();
+                    let best = s.nodes.values().filter(|x| x.2 == 0).map(|x| x.0).fold(f32::INFINITY, f32::min);
+                    if best.is_finite() {
+                        v["best6Ms"] = crate::util::round(best as f64, 1).into();
+                    }
                 }
                 (k.clone(), v)
             })

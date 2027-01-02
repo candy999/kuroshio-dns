@@ -309,9 +309,8 @@ impl PrevSlow {
     pub(crate) fn of(v: Option<&crate::db::Verdict>) -> PrevSlow {
         PrevSlow {
             // 網頁比較慢的有自己的確認次數（`webcheck`），不算握手的
-            was_slower: v.is_some_and(|v| {
-                v.extra.get(SLOWER).and_then(serde_json::Value::as_bool) == Some(true) && v.extra.get(WEB_SLOW).is_none()
-            }),
+            was_slower: v
+                .is_some_and(|v| v.extra.get(SLOWER).and_then(serde_json::Value::as_bool) == Some(true) && v.extra.get(WEB_SLOW).is_none()),
             slow1_at: v.and_then(slow1_at),
         }
     }
@@ -929,7 +928,10 @@ impl Cdn {
             }
             // 連握手都比較慢的，上面那條規則會處理（連續兩次才退回），這裡不搶先
             if let Some((b, o)) = web_base.filter(|_| chk.mark == SlowMark::Clear) {
-                if let Some(text) = self.pool_web_slow(name, (o, b), (ip, &r), prev_used.contains(&ip), &mut web_left).await {
+                if let Some(text) = self
+                    .pool_web_slow(name, (o, b), (ip, &r), prev_used.contains(&ip), &mut web_left)
+                    .await
+                {
                     web_veto = Some(WebVeto {
                         ip,
                         pop: Some(pop),

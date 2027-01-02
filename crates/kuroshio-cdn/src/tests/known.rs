@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::nodelib::tests::{block, write, N};
-use crate::nodelib::{tune, FILE};
-use crate::util::now_ms;
+use crate::nodelib::{tune, FILE, FILE6};
+use crate::util::{now_ms, Num};
 use crate::Task;
 use kuroshio_proto::message::rtype;
 
@@ -328,4 +328,136 @@ async fn serving_node_needs_two_slow_checks() {
     let now = now_ms() / 1000;
     assert!(!c.state().web.blocked("www.example.com", ip("198.51.100.1"), now));
     assert!(c.with_state(|st| st.web.slow("www.example.com", ip("198.51.100.1"), true, false, now + 601)));
+}
+
+// ---------------- IPv6 自己走一輪（3.8.1，`ecs6.rs`） ----------------
+
+const ORIG6: &str = "2001:db8:9::9";
+
+/// IPv6 節點庫也有 CDN77；IPv4 原本就快（5 毫秒），IPv6 原本 120 毫秒。DNS 的 AAAA 給 `2001:db8:a::1`
+fn six_setup(nodes: &[N]) -> (Arc<Cdn>, Arc<MockNet>) {
+    let mut paths = paths_no_seed("known6");
+    paths.seed_dir = paths.state_dir.join("../seed");
+    let b = block(&[(2, "rsc.cdn77.org")], nodes);
+    write(&paths.seed_dir.join(FILE6), 3462, &[("cdn77", 2, 2, nodes.len() as u32, b)]);
+    let net = MockNet::new();
+    let c = cdn_with(
+        json!({ "ecs": { "twSubnets": [format!("{TW}/24")], "nearSubnets": [], "resolvers": ["udp://192.0.2.53"] } }),
+        paths,
+        net.clone(),
+    );
+    c.set_line_asns(&[3462]);
+    net.on_dns(|_, name, qtype, _| {
+        let mut m = msg(name, qtype, &[], vec![]);
+        m.answers.push(Record::aaaa(name, 60, "2001:db8:a::1".parse().unwrap()));
+        Some(m)
+    });
+    net.set_cached(ORIG, 5.0);
+    net.set_cached(ORIG6, 120.0);
+    net.on_https(|_, _| resp(200, &[], "<title>x</title>"));
+    net.on_quality(|_| Quality {
+        ms: 30.0,
+        jitter: 0.0,
+        loss: 0.0,
+        n: 6,
+    });
+    c.with_state(|st| {
+        st.db.touch(SITE, "cdn77", "cname", &ips(&[ORIG]), &[], Some("x.rsc.cdn77.org"));
+    });
+    (c, net)
+}
+
+const SITE: &str = "www.example.com";
+
+/// 一次 AAAA 查詢：（給裝置的，排了哪些工作）
+fn ask6(c: &Arc<Cdn>) -> (Vec<String>, Vec<Task>) {
+    let mut m = msg(SITE, rtype::AAAA, &[], vec![cname(SITE, "x.rsc.cdn77.org", 60)]);
+    m.answers.push(Record::aaaa("x.rsc.cdn77.org", 60, ORIG6.parse().unwrap()));
+    c.take_tasks();
+    c.apply(&mut m, SITE, rtype::AAAA);
+    (answer_ips(&m, rtype::AAAA), c.take_tasks())
+}
+
+/// IPv4 本來就快、只有 IPv6 慢（3.8.0 以前完全不處理）：自己找 IPv6，只換 IPv6；之後不再重找
+#[tokio::test]
+async fn only_ipv6_is_slow() {
+    let (c, net) = six_setup(&[("2001:db8:1::1", 1, 3, 1), ("2001:db8:2::1", 2, 3, 1)]);
+    net.set_cached("2001:db8:1::1", 6.0);
+    net.set_cached("2001:db8:2::1", 9.0);
+    let (a, t) = ask6(&c);
+    assert_eq!(a, [ORIG6], "第一次照原本的答案");
+    let Some(Task::Ecs { name, ips4, ips6 }) = t.iter().find(|t| matches!(t, Task::Ecs { .. })) else {
+        panic!("{t:?}")
+    };
+    assert!(ips4.is_empty());
+    c.ecs_probe(name, ips4, ips6).await;
+    let e = c.state().db.get(SITE).unwrap().ecs.as_deref().cloned().unwrap();
+    assert!(e.is("none") && e.ips4.is_none(), "IPv4 不動");
+    assert_eq!(e.ips6, Some(ips(&["2001:db8:1::1", "2001:db8:2::1"])));
+    assert_eq!((e.orig6_ms, e.ecs6_ms, e.near6), (Num::V(120.0), Num::V(6.0), Some(false)));
+    assert!(net.calls("dns").is_empty(), "已知的夠近：不問 DNS");
+    let (a, t) = ask6(&c);
+    assert_eq!(a, ["2001:db8:1::1", "2001:db8:2::1"]);
+    assert!(t.is_empty(), "{t:?}");
+    let mut m = msg(SITE, 1, &[ORIG], vec![cname(SITE, "x.rsc.cdn77.org", 60)]);
+    c.apply(&mut m, SITE, 1);
+    assert_eq!(answer_ips(&m, 1), [ORIG]);
+    // 驗證過的收進自己的 IPv6 節點，不跟 IPv4 混在一起；存檔也分開
+    {
+        let st = c.state();
+        assert!(st.nodes6.providers["cdn77"].nodes.contains_key(&ip("2001:db8:1::1")));
+        assert!(!st.nodes.providers.values().any(|p| p.nodes.keys().any(|i| i.is_ipv6())));
+        assert_eq!(st.nodes.status(&st.nodes6, 1)["cdn77"]["nodes6"], 2, "原本的太慢，不收");
+    }
+    // 那個節點後來對這個網站出錯：只拿掉那一個
+    c.site_broken(SITE, ip("2001:db8:1::1"));
+    assert_eq!(ask6(&c).0, ["2001:db8:2::1"]);
+}
+
+/// 已知的沒有更近的：帶台灣網段問 AAAA；也沒有就記下來，不每次重找。原本就近的完全不動
+#[tokio::test]
+async fn ipv6_falls_back_to_dns_and_remembers() {
+    let far = [("2001:db8:1::1", 9, 3, 1)];
+    let (c, net) = six_setup(&far);
+    net.set_cached("2001:db8:1::1", 110.0);
+    net.set_cached("2001:db8:a::1", 7.0);
+    c.ecs_probe(SITE, &[], &ips(&[ORIG6])).await;
+    assert_eq!(ask6(&c).0, ["2001:db8:a::1"]);
+    let (c, net) = six_setup(&far);
+    net.set_cached("2001:db8:1::1", 110.0);
+    net.set_cached("2001:db8:a::1", 115.0);
+    c.ecs_probe(SITE, &[], &ips(&[ORIG6])).await;
+    let (a, t) = ask6(&c);
+    assert_eq!((a, t.len()), (vec![ORIG6.to_string()], 0));
+    assert!(net.calls("https").is_empty(), "沒有明顯更近的不驗證");
+    let (c, net) = six_setup(&far);
+    net.set_cached(ORIG6, 6.0);
+    assert!(ask6(&c).1.is_empty(), "已知夠近：不排");
+    c.ecs_probe(SITE, &[], &ips(&[ORIG6])).await;
+    assert_eq!(net.calls("rank").len(), 1, "{:?}", net.log.lock().unwrap());
+    assert_eq!(ask6(&c).0, [ORIG6]);
+}
+
+/// 憑證不符的不換；這台沒有 IPv6 就不找
+#[tokio::test]
+async fn ipv6_must_serve_the_site() {
+    let (c, net) = six_setup(&[("2001:db8:1::1", 1, 3, 1), ("2001:db8:2::1", 1, 3, 1)]);
+    net.set_cached("2001:db8:1::1", 6.0);
+    net.set_cached("2001:db8:2::1", 7.0);
+    net.set_cached("2001:db8:a::1", 118.0);
+    net.on_https(|i, _| {
+        if i == ip(ORIG6) {
+            resp(200, &[], "<title>x</title>")
+        } else {
+            ProbeResult::failed("ERR_TLS_CERT_ALTNAME_INVALID", true)
+        }
+    });
+    c.ecs_probe(SITE, &[], &ips(&[ORIG6])).await;
+    assert_eq!(ask6(&c).0, [ORIG6]);
+    assert_eq!(net.calls("https").len(), 2, "原本的一次、第一個憑證不符就停");
+    let (c, net) = six_setup(&[("2001:db8:1::1", 1, 3, 1)]);
+    *net.v6.lock().unwrap() = Some(false);
+    assert!(ask6(&c).1.is_empty());
+    c.ecs_probe(SITE, &[], &ips(&[ORIG6])).await;
+    assert!(net.log.lock().unwrap().is_empty());
 }

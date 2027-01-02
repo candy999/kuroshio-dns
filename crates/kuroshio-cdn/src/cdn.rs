@@ -193,6 +193,8 @@ pub struct State {
     pub v6: V6Store,
     /// 自己收集的 CDN 節點（3.7.0，`nodes.rs`）
     pub nodes: crate::nodes::Nodes,
+    /// IPv6 的（3.8.1）：另外一個檔，退回舊版不會混進 IPv4 的答案
+    pub nodes6: crate::nodes::Nodes,
     /// 網頁回應檢查的名額與否決紀錄（3.8.0，`webcheck.rs`）
     pub web: crate::webcheck::WebCheck,
     /// 清單標成台灣、這台量到不在台灣的網段（3.8.0，`farlabel.rs`）
@@ -333,6 +335,7 @@ pub struct Cdn {
     pub(crate) net: Arc<dyn Net>,
     /// 附帶的節點庫（3.8.0，唯讀；沒有檔案或 `cdn.ecs.learn` 關掉時是 `None`）
     pub(crate) nodelib: Option<crate::nodelib::NodeLib>,
+    pub(crate) nodelib6: Option<crate::nodelib::NodeLib>,
     state: Mutex<State>,
     /// IP 分類的唯讀快照：`apply()` 先用它判斷回應是不是 CDN，不是的話完全不碰 `state` 的鎖
     classifier: RwLock<Arc<Classifier>>,
@@ -459,13 +462,14 @@ pub struct DomainChanges {
 }
 
 /// 狀態檔（相對於狀態目錄）
-pub const STATE_FILES: [&str; 7] = [
+pub const STATE_FILES: [&str; 8] = [
     pools::FILE,
     v6store::FILE,
     db::FILE,
     db::HARVEST_FILE,
     pools::ZONE_FILE,
     crate::nodes::FILE,
+    crate::nodes::FILE6,
     crate::webcheck::FILE,
 ];
 
@@ -554,13 +558,12 @@ impl Cdn {
         }
 
         // 自己收集的節點（3.7.0）
-        let nodes = read(crate::nodes::FILE)
-            .and_then(|b| {
-                crate::nodes::Nodes::from_json(&b)
-                    .map_err(|e| warn!("{} 讀取失敗：{e}", crate::nodes::FILE))
-                    .ok()
-            })
-            .unwrap_or_default();
+        let nodes_of = |file: &str| {
+            read(file)
+                .and_then(|b| crate::nodes::Nodes::from_json(&b).map_err(|e| warn!("{file} 讀取失敗：{e}")).ok())
+                .unwrap_or_default()
+        };
+        let (nodes, nodes6) = (nodes_of(crate::nodes::FILE), nodes_of(crate::nodes::FILE6));
 
         let web = read(crate::webcheck::FILE)
             .map(|b| crate::webcheck::WebCheck::restore(&b, c.lite, now_ms() / 1000))
@@ -616,9 +619,12 @@ impl Cdn {
             info!("第一次啟動，帶入種子資料：{}", used.join("、"));
         }
 
-        let nodelib = (c.enabled && c.ecs.learn)
-            .then(|| crate::nodelib::NodeLib::open(&paths.seed_dir.join(crate::nodelib::FILE)))
-            .flatten();
+        let lib_of = |file: &str| {
+            (c.enabled && c.ecs.learn)
+                .then(|| crate::nodelib::NodeLib::open(&paths.seed_dir.join(file)))
+                .flatten()
+        };
+        let (nodelib, nodelib6) = (lib_of(crate::nodelib::FILE), lib_of(crate::nodelib::FILE6));
 
         let classifier = Arc::new(pools.classifier(None));
         let mut line = crate::reach::Line::default();
@@ -649,6 +655,7 @@ impl Cdn {
                 pools,
                 v6,
                 nodes,
+                nodes6,
                 web,
                 far: Default::default(),
                 watch: crate::watch::Watch::new(c.watch && c.enabled, c.lite),
@@ -667,6 +674,7 @@ impl Cdn {
             paths,
             net,
             nodelib,
+            nodelib6,
             bg: Mutex::new(Bg {
                 record: None,
                 verify: HashSet::new(),
@@ -1017,6 +1025,10 @@ impl Cdn {
             if all || st.nodes.dirty {
                 st.nodes.dirty = false;
                 out.push((crate::nodes::FILE.to_string(), st.nodes.to_json()));
+            }
+            if all || st.nodes6.dirty {
+                st.nodes6.dirty = false;
+                out.push((crate::nodes::FILE6.to_string(), st.nodes6.to_json()));
             }
             if all || st.web.dirty {
                 st.web.dirty = false;
@@ -1749,11 +1761,10 @@ impl Cdn {
 
     /// 這條線路是哪些 AS 號碼（3.8.0，主程式依對外 IP 查）：附帶的節點庫是不是同一家電信量的。查不到給空的
     pub fn set_line_asns(&self, asns: &[u32]) {
-        let same = self.nodelib.as_ref().is_some_and(|l| asns.contains(&l.asn));
+        let same = |l: &Option<crate::nodelib::NodeLib>| l.as_ref().is_some_and(|l| asns.contains(&l.asn));
         let mut st = self.state();
-        if st.nodes.fit.same_isp != same {
-            st.nodes.fit.same_isp = same;
-        }
+        st.nodes.fit.same_isp = same(&self.nodelib);
+        st.nodes6.fit.same_isp = same(&self.nodelib6);
     }
 
     /// 把網域資料庫（`cdn-domains.json`，內容同 `snapshots`）邊序列化邊寫出：分批拿鎖，
@@ -2227,7 +2238,7 @@ impl Cdn {
             "enabled": self.cfg.enabled, "stats": self.stats_of(&st), "pools": st.pools.status(), "domains": st.db.domains.len(),
             "cross": { "explored": st.cross_explored, "ok": st.cross_ok },
             "webCheck": st.web.status(self.cfg.lite, util::now_ms() / 1000),
-            "ecsNodes": st.nodes.status((util::now_ms() / 60_000) as u32),
+            "ecsNodes": st.nodes.status(&st.nodes6, (util::now_ms() / 60_000) as u32),
             "watch": st.watch.status(), "down": st.watch.down_list(),
         });
         drop(st);

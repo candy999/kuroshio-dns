@@ -13,6 +13,7 @@ pub mod config;
 pub mod cross;
 pub mod db;
 pub mod ecs;
+mod ecs6;
 pub mod explain;
 pub mod farlabel;
 mod health;

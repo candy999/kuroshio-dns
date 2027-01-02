@@ -1226,6 +1226,12 @@ pub async fn run(ctx: &JobCtx) -> Result<Report> {
             let mut c6: IndexSet<IpAddr> = cdn.state().db.harvest_of(name, true).into_iter().collect();
             c6.extend(prev.v6.iter().map(|x| x.ip));
             c6.extend(pc.seed_v6.iter().filter_map(|s| util::parse_ip(s)));
+            // 節點池還沒滿：附帶的 IPv6 節點庫裡最快的那幾個也量（3.8.1；已經滿了就不必每天重複量）
+            if prev.v6.len() < pool_size {
+                let far = cdn.cfg.cross.min_orig_ms;
+                let lib = cdn.nodelib6.as_ref().and_then(|l| l.pick(name, ""));
+                c6.extend(lib.iter().flat_map(|l| &l.list).filter(|c| (c.ms as f64) < far).map(|c| c.ip));
+            }
             for h in prov.seed_hosts {
                 c6.extend(
                     ecs_resolve(&cdn, h, rtype::AAAA, &subnets)

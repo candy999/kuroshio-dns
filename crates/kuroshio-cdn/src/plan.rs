@@ -298,15 +298,26 @@ impl Cdn {
     ) -> EcsPlan {
         let x = e.ecs.as_deref();
         let live = x.is_some_and(|x| x.until.unwrap_or(0) > now);
+        // IPv4 沒有換、只有 IPv6 換了（3.8.1）。已經換到別家 CDN 的照那邊的
+        let six = qtype == rtype::AAAA;
+        let has6 = six && x.is_some_and(|x| x.has6()) && !e.cross4.as_ref().is_some_and(|c| c.is("ok"));
+        let ok = |x: &crate::db::Ecs| x.is("ok") || has6;
         // 只認得的 CDN（3.7.0）：有結果就照結果；沒有結果時，原本就慢、而且這一家沒有停著才去試
         match self.cfg.ecs_mode(provider) {
             _ if qtype == rtype::HTTPS => return EcsPlan::Off(EcsOff::NotUsed),
             EcsMode::Off => return EcsPlan::Off(EcsOff::NotUsed),
             EcsMode::Trial if !live => {
-                if qtype != rtype::A {
+                if six && has6 {
+                    // 過期了也先沿用，下面再看過期多久
+                } else if qtype != rtype::A {
                     return EcsPlan::Off(EcsOff::NotUsed);
                 }
-                if let Some(why) = self.ecs_trial_off(st, name, provider, cname, ips4, no_cross, now) {
+                let why = if six {
+                    None
+                } else {
+                    self.ecs_trial_off(st, name, provider, cname, ips4, no_cross, now)
+                };
+                if let Some(why) = why {
                     return EcsPlan::Off(why);
                 }
             }
@@ -315,11 +326,11 @@ impl Cdn {
         // 結果過期（3.7.2）：重新檢查的這段時間先沿用上次找到的，不先回遠的節點再換回來。
         // 最多再一個有效期，太久沒用的不沿用
         let grace = (self.cfg.ecs.result_hours * util::HOUR_MS as f64) as u64;
-        let stale = x.is_some_and(|x| x.is("ok") && x.until.is_some_and(|u| u <= now && now - u < grace));
+        let stale = x.is_some_and(|x| ok(x) && x.until.is_some_and(|u| u <= now && now - u < grace));
         let Some(x) = x.filter(|_| live || stale) else {
             return EcsPlan::Pending;
         };
-        if !x.is("ok") {
+        if !ok(x) {
             return EcsPlan::Negative { fail: x.is("fail") };
         }
         let ips: Vec<IpAddr> = if qtype == rtype::A {
@@ -332,8 +343,12 @@ impl Cdn {
             gone: ips.is_empty() && qtype == rtype::A && x.ips4.as_ref().is_some_and(|l| !l.is_empty()),
             ips,
             stale,
-            near: x.near == Some(true),
-            gain_ms: x.gain_ms.get().filter(|g| *g != 0.0 && g.is_finite()),
+            near: x.near6.filter(|_| six).or(x.near) == Some(true),
+            gain_ms: match (six, x.orig6_ms.get(), x.ecs6_ms.get()) {
+                (true, Some(a), Some(b)) => Some(util::round(a - b, 1)),
+                _ => x.gain_ms.get(),
+            }
+            .filter(|g| *g != 0.0 && g.is_finite()),
         }
     }
 

@@ -47,11 +47,12 @@ pub fn tier_of(rel: &str) -> Tier {
     if base.starts_with("filter-lists/") {
         return Tier::Optional;
     }
-    const REBUILDABLE: [&str; 11] = [
+    const REBUILDABLE: [&str; 12] = [
         "cdn/harvest.json",
         "cdn/ip-zone.json",
         // 自己收集的 CDN 節點（3.7.0）：丟了只是重新收集
         "cdn/ecs-nodes.json",
+        "cdn/ecs-nodes6.json",
         // 網頁比較慢、先不用的節點（3.8.0）：丟了只是再比一次
         "cdn/web-check.json",
         // 線路與服務觀測的歷史（3.8.0）：丟了功能照常，歷史從零開始

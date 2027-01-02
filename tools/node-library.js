@@ -3,6 +3,7 @@
 //
 //   node tools/node-library.js library --results 結果.gz --names s1.tsv,s2.tsv --rules rules.tsv --share share.tsv \
 //        --asn 3462 --date 2027-01-01 [--ranges data/cdn/ranges] [--out data/seed/cdn-nodes.bin]
+//        加 --family 6 做 IPv6 的那一份（預設輸出 data/seed/cdn-nodes6.bin；--base-share 是 IPv4 的借用資料，IPv6 沒量過的類型用它）
 //   node tools/node-library.js seed --tiers 梯次.gz --date 2027-01-01 [--data data]
 //   node tools/node-library.js show [--file data/seed/cdn-nodes.bin] [--provider tencent]
 //
@@ -15,14 +16,16 @@
 //   梯次：業者、IP、網段、延遲、梯次、機房、國家、依據（第一行是欄位名稱）
 //
 // 輸出的節點庫裡沒有任何網站名稱：只有業者、CNAME 的最後三段（至少 MIN_SITES 個不同主網域的網站都用到的才記），
-// 沒收錄的 CDN 連主網域都不寫，只寫雜湊。只收 IPv4（IPv6 節點另外有 v6-nodes.json）。格式見 crates/kuroshio-cdn/src/nodelib.rs。
+// 沒收錄的 CDN 連主網域都不寫，只寫雜湊。IPv4、IPv6 各一個檔。格式見 crates/kuroshio-cdn/src/nodelib.rs。
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
 const ROOT = path.resolve(__dirname, '..');
 const MAGIC = 'KRNL';
-const FORMAT = 1;
+/// 格式：1＝IPv4、2＝IPv6（3.8.1；只有位址那一欄不同）
+const V6 = process.argv[process.argv.indexOf('--family') + 1] === '6';
+const FORMAT = V6 ? 2 : 1;
 /// 一種 CNAME 類型至少要有幾個不同主網域的網站用到才記（少的可能就是某個網站自己的名稱）
 const MIN_SITES = 5;
 /// 沒收錄的 CDN：節點至少服務過幾個不同主網域的網站才收（只服務一個的多半是那個網站自己的主機，別的網站用不到）
@@ -94,6 +97,9 @@ function v6num(s) {
 }
 const isV6 = ip => ip.includes(':');
 const seg24 = ip => ip.slice(0, ip.lastIndexOf('.'));
+/** 同網段：IPv4 看 /24，IPv6 看 /64 */
+const netOf = ip => (isV6(ip) ? String(v6num(ip) >> 64n) : seg24(ip));
+const less = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 /** 主網域：最後兩段；像 com.tw、co.jp 的取三段（同 providers.rs 的 zone_of） */
 function zone(h) {
     const p = h.replace(/\.$/, '').toLowerCase().split('.');
@@ -161,8 +167,9 @@ function loadRules(file) {
 }
 
 // ---------------- 可借用程度 ----------------
-/** 回（業者，類型）→ 程度；沒有指定類型的是整家。資料不夠的是「中間」 */
-function loadShare(file) {
+/** 回（業者，類型）→ 程度；沒有指定類型的是整家。資料不夠的看 `base`（IPv6 用 IPv4 的），都沒有是「中間」 */
+function loadShare(file, base) {
+    const other = base && loadShare(base);
     const by = new Map();
     const add = (k, ok) => { const x = by.get(k) || by.set(k, [0, 0]).get(k); x[0] += ok; x[1]++; };
     for (const l of file ? lines(file) : []) {
@@ -176,6 +183,7 @@ function loadShare(file) {
     }
     const level = k => {
         const [n, all] = by.get(k) || [0, 0];
+        if (all < SHARE_MIN && other) return other(...k.split('\t'));
         return all < SHARE_MIN ? MIDDLE : n / all >= SHARE_HIGH ? HIGH : n / all <= SHARE_LOW ? LOW : MIDDLE;
     };
     return (p, k) => level(k ? p + '\t' + k : p);
@@ -256,30 +264,30 @@ function library() {
         if (zones2.get(key(p, c)).size >= MIN_SITES) put(kinds, ip, p === 'other' ? hash(c) : c);
     });
     // 分業者。同類的節點開不了別的網站的（可借用程度低）不收節點，只在類型表裡留一筆，讀的人才知道不必試
-    const share = loadShare(args.share);
+    const share = loadShare(args.share, args['base-share']);
     const low = (p, k) => share(p, k) === LOW || (p === 'other' && cloud.has(k));
     const by = new Map();
     for (const [ip, n] of nodes) {
-        if (isV6(ip) || (n.p === 'other' && (!kinds.has(ip) || served.get(ip).size < OTHER_MIN_SITES))) continue;
+        if (isV6(ip) !== V6 || (n.p === 'other' && (!kinds.has(ip) || served.get(ip).size < OTHER_MIN_SITES))) continue;
         const b = by.get(n.p) || by.set(n.p, { v4: [], low: new Set() }).get(n.p);
         const all = [...(kinds.get(ip) || [])], ok = all.filter(k => !low(n.p, k)).sort();
         if (n.p !== 'other') for (const k of all) if (low(n.p, k)) b.low.add(k);
         if (all.length && !ok.length) continue;
         const pop = Math.min(7, 32 - Math.clz32(served.get(ip)?.size || 0));   // 服務過幾個網站：0、1、2～3、4～7…
-        b.v4.push({ ip, n: v4num(ip), ms: n.ms, pop, kinds: ok });
+        b.v4.push({ ip, n: V6 ? v6num(ip) : v4num(ip), ms: n.ms, pop, kinds: ok });
     }
     for (const b of by.values()) {
-        b.near = new Set(b.v4.filter(x => x.ms < TW_MS).map(x => seg24(x.ip))).size;
+        b.near = new Set(b.v4.filter(x => x.ms < TW_MS).map(x => netOf(x.ip))).size;
         // 代表：服務過比較多網站的、比較快的先留
         const seen = new Map();
-        b.v4 = b.v4.sort((x, y) => y.pop - x.pop || x.ms - y.ms || x.n - y.n).filter(x => {
-            const k = `${seg24(x.ip)} ${levelOf(x.ms)} ${x.kinds}`, n = (seen.get(k) || 0) + 1;
+        b.v4 = b.v4.sort((x, y) => y.pop - x.pop || x.ms - y.ms || less(x.n, y.n)).filter(x => {
+            const k = `${netOf(x.ip)} ${levelOf(x.ms)} ${x.kinds}`, n = (seen.get(k) || 0) + 1;
             seen.set(k, n);
             return n <= (x.ms < NEAR_MS ? KEEP_NEAR : KEEP_FAR);
-        }).sort((x, y) => x.n - y.n);
+        }).sort((x, y) => less(x.n, y.n));
     }
     const out = encode(by, share);
-    const file = args.out || path.join(ROOT, 'data/seed/cdn-nodes.bin');
+    const file = args.out || path.join(ROOT, V6 ? 'data/seed/cdn-nodes6.bin' : 'data/seed/cdn-nodes.bin');
     fs.writeFileSync(file, out);
     console.log('剔除或改記：', JSON.stringify(dropped));
     show(file);
@@ -305,6 +313,7 @@ const pack = raw => {
     const c = zlib.constants;
     return { raw: raw.length, z: raw.length ? zlib.zstdCompressSync(raw, { params: { [c.ZSTD_c_compressionLevel]: 22, [c.ZSTD_c_checksumFlag]: 1 } }) : raw };
 };
+const varint6 = (out, n) => { for (; n > 127n; n >>= 7n) out.push(Number(n & 127n) | 128); out.push(Number(n)); };
 const varint = (out, n) => { while (n > 127) { out.push((n % 128) | 128); n = Math.floor(n / 128); } out.push(n); };
 /** 一家的內容：類型表（可借用程度、名稱）、類型組合表，然後三欄（位址差、延遲級距＋服務過幾個網站、類型組合） */
 function block4(v4, low, share) {
@@ -321,8 +330,8 @@ function block4(v4, low, share) {
     for (const k of kinds) { o.push(share(k), k.length); o.push(...Buffer.from(k)); }
     varint(o, sets.length - 1);
     for (const s of sets.slice(1)) { const l = s.split(' '); varint(o, l.length); for (const k of l) varint(o, ki.get(k)); }
-    let prev = 0;
-    for (const x of v4) { varint(o, x.n - prev); prev = x.n; }
+    let prev = V6 ? 0n : 0;
+    for (const x of v4) { (V6 ? varint6 : varint)(o, x.n - prev); prev = x.n; }
     for (const x of v4) o.push((levelOf(x.ms) << 3) | x.pop);
     for (const x of v4) varint(o, si.get(x.kinds.join(' ')));
     return Buffer.from(o);
@@ -423,7 +432,7 @@ function show(file) {
     }
     console.table(rows);
     const sum = k => rows.reduce((a, r) => a + r[k], 0);
-    console.log(`AS${asn} ${date}：${rows.length} 家、${sum('節點')} 個 IPv4，檔案 ${b.length} bytes`);
+    console.log(`AS${asn} ${date}：${rows.length} 家、${sum('節點')} 個 ${b[4] === 2 ? 'IPv6' : 'IPv4'}，檔案 ${b.length} bytes`);
 }
 
 if (args._ === 'library') library();

@@ -663,6 +663,17 @@ impl Cdn {
         let family = if ip.is_ipv6() { 6 } else { 4 };
         let task = self.with_state(|st| {
             let e = st.db.get(site)?;
+            // 只有 IPv6 換的（3.8.1）：拿掉那一個就好
+            if let Some(x) = e.ecs.as_ref().filter(|x| !x.is("ok") && x.ips6.iter().flatten().any(|i| *i == ip)) {
+                let r = crate::db::Ecs6 {
+                    ips: x.ips6.iter().flatten().filter(|i| **i != ip).copied().collect(),
+                    orig_ms: x.orig6_ms,
+                    ms: x.ecs6_ms,
+                    near: x.near6,
+                };
+                st.db.set_ecs6(site, r);
+                return None;
+            }
             match e.best? {
                 Strategy::Ecs => {
                     let mut x = (**e.ecs.as_ref()?).clone();

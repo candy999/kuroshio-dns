@@ -1,4 +1,4 @@
-//! 附帶的節點庫（3.8.0）：`data/seed/cdn-nodes.bin`，由 `tools/node-library.js` 從實測結果產生。
+//! 附帶的節點庫（3.8.0）：`data/seed/cdn-nodes.bin`（IPv4）、`cdn-nodes6.bin`（IPv6，3.8.1），由 `tools/node-library.js` 從實測結果產生。
 //!
 //! 新安裝的機器第一次遇到一個網站時，從 CNAME 認出是哪一家、哪一種類型，就能從這裡拿幾個已知比較近的節點來量，
 //! 不必先帶好幾個網段問 DNS。裡面的延遲是別人家的線路量的，**只用來決定先試誰**：每個節點都要在這條線路上重新量、
@@ -8,22 +8,24 @@
 //! - 沒有檔案、檔案壞了、格式不認得：當成沒有節點庫，其他照常。
 //! - 內容當成不可信的輸入：每個長度都有上限、每次讀都檢查邊界。
 //!
-//! 檔案（數字都是小端序）：`KRNL`、格式 1、來源電信的 AS 號碼 u32、日期 u32（20270101）、業者數 u8，
+//! 檔案（數字都是小端序）：`KRNL`、格式（1 = IPv4、2 = IPv6）、來源電信的 AS 號碼 u32、日期 u32（20270101）、業者數 u8，
 //! 每家：名稱（u8 長度＋文字）、台灣有沒有 u8、可借用程度 u8、個數、解開、壓縮後大小各 u32；
 //! 接著依序是每家一段 zstd，解開後：類型表（可借用程度 u8、u8 長度＋文字）、類型組合表，
 //! 再來三欄：位址（跟前一個的差，varint）、延遲級距（高 5 位元）＋服務過幾個網站（低 3 位元）、類型組合的編號（varint）。
-//! 只有 IPv4：IPv6 的候選另外有 `v6-nodes.json`。同一種類型、同一個 /24、同一個級距只留代表。
+//! 同一種類型、同一個網段（IPv4 是 /24、IPv6 是 /64）、同一個級距只留代表。
 
 use crate::providers::zone_of;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
 /// 相對於 `seed/`
 pub const FILE: &str = "cdn-nodes.bin";
+/// IPv6 的（3.8.1）。另外一個檔：舊版不認得，退版也不會誤讀
+pub const FILE6: &str = "cdn-nodes6.bin";
 
 /// 找節點流程的參數（3.8.0）。依據是實測（規格 13 第 9 節），要調就改這裡
 pub mod tune {
@@ -105,14 +107,14 @@ struct Entry {
 /// 一個候選
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cand {
-    pub ip: Ipv4Addr,
+    pub ip: IpAddr,
     /// 來源線路上的延遲（級距的中間值）
     pub ms: u16,
     /// 已知服務過同一種類型；false = 類型不明，只知道是這一家的
     pub typed: bool,
 }
 
-/// 一種類型挑出來的結果（每個 /24 一個，照該試的順序）
+/// 一種類型挑出來的結果（每個網段一個，照該試的順序）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picked {
     pub share: Share,
@@ -124,6 +126,7 @@ type Kind = (String, String);
 
 pub struct NodeLib {
     file: PathBuf,
+    v6: bool,
     /// 資料是在哪個電信量的（AS 號碼）、日期（20270101）
     pub asn: u32,
     pub date: u32,
@@ -182,6 +185,21 @@ impl<'a> Cur<'a> {
         let n = self.u8()? as usize;
         std::str::from_utf8(self.take(n)?).ok()
     }
+    fn varint128(&mut self) -> Option<u128> {
+        let mut v = 0u128;
+        for i in 0..19 {
+            let b = self.u8()?;
+            let x = (b & 127) as u128;
+            if i == 18 && x > 3 {
+                return None;
+            }
+            v |= x << (7 * i);
+            if b < 128 {
+                return Some(v);
+            }
+        }
+        None
+    }
     fn varint(&mut self) -> Option<u32> {
         let mut v = 0u64;
         for i in 0..5 {
@@ -195,6 +213,46 @@ impl<'a> Cur<'a> {
     }
 }
 
+/// 位址的整數：IPv4 是 `u32`、IPv6 是 `u128`（分開編譯，IPv4 的不必用 128 位元算）
+trait Addr: Copy + Ord + Default {
+    fn read(c: &mut Cur) -> Option<Self>;
+    fn plus(self, d: Self) -> Option<Self>;
+    /// 網段：同一段只留一個
+    fn net(self) -> Self;
+    /// 公開位址；不是就不用
+    fn public(self) -> Option<IpAddr>;
+}
+
+impl Addr for u32 {
+    fn read(c: &mut Cur) -> Option<u32> {
+        c.varint()
+    }
+    fn plus(self, d: u32) -> Option<u32> {
+        self.checked_add(d)
+    }
+    fn net(self) -> u32 {
+        self >> 8
+    }
+    fn public(self) -> Option<IpAddr> {
+        Some(IpAddr::V4(Ipv4Addr::from(self))).filter(crate::ecs::is_public)
+    }
+}
+
+impl Addr for u128 {
+    fn read(c: &mut Cur) -> Option<u128> {
+        c.varint128()
+    }
+    fn plus(self, d: u128) -> Option<u128> {
+        self.checked_add(d)
+    }
+    fn net(self) -> u128 {
+        self >> 64
+    }
+    fn public(self) -> Option<IpAddr> {
+        Some(IpAddr::V6(Ipv6Addr::from(self))).filter(crate::ecs::is_public)
+    }
+}
+
 impl NodeLib {
     /// 只讀檔頭。沒有檔案回 None；檔案不對記一行警告、一樣回 None
     pub fn open(file: &Path) -> Option<NodeLib> {
@@ -204,9 +262,10 @@ impl NodeLib {
         match Self::read_head(file) {
             Ok(l) => {
                 info!(
-                    "附帶的節點庫：{} 家 CDN、{} 個 IPv4（AS{}，{}）",
+                    "附帶的節點庫：{} 家 CDN、{} 個 {}（AS{}，{}）",
                     l.index.len(),
                     l.total(),
+                    if l.v6 { "IPv6" } else { "IPv4" },
                     l.asn,
                     l.date
                 );
@@ -232,9 +291,14 @@ impl NodeLib {
 
     fn parse_head(b: &[u8], size: u64, file: &Path) -> Option<NodeLib> {
         let mut c = Cur(b);
-        if c.take(4)? != b"KRNL" || c.u8()? != 1 {
+        if c.take(4)? != b"KRNL" {
             return None;
         }
+        let v6 = match c.u8()? {
+            1 => false,
+            2 => true,
+            _ => return None,
+        };
         let (asn, date, n) = (c.u32()?, c.u32()?, c.u8()?);
         let mut list = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -270,6 +334,7 @@ impl NodeLib {
         // 檔案被截斷或後面多了東西：整個不用
         (at == size).then(|| NodeLib {
             file: file.to_path_buf(),
+            v6,
             asn,
             date,
             index,
@@ -307,6 +372,7 @@ impl NodeLib {
                 return Some(p);
             }
         }
+        let parse = if self.v6 { parse::<u128> } else { parse::<u32> };
         let p = match self.block(e).and_then(|b| parse(&b, e, &id.1, provider == crate::providers::OTHER)) {
             Some(p) => p,
             None => {
@@ -326,7 +392,7 @@ impl NodeLib {
         Some(p)
     }
 
-    /// 讀並解開一家的 IPv4
+    /// 讀並解開一家
     fn block(&self, e: &Entry) -> Option<Vec<u8>> {
         let mut f = std::fs::File::open(&self.file).ok()?;
         f.seek(SeekFrom::Start(e.at)).ok()?;
@@ -340,8 +406,8 @@ impl NodeLib {
     }
 }
 
-/// 從一家的內容挑出這一種類型的候選。位址是排好的，同一個 /24 連在一起：邊讀邊留每個 /24 最好的，不必整份展開
-fn parse(b: &[u8], e: &Entry, kind: &str, other: bool) -> Option<Picked> {
+/// 從一家的內容挑出這一種類型的候選。位址是排好的，同一個網段連在一起：邊讀邊留每個網段最好的，不必整份展開
+fn parse<A: Addr>(b: &[u8], e: &Entry, kind: &str, other: bool) -> Option<Picked> {
     let mut share = e.share;
     if b.is_empty() {
         return Some(Picked { share, list: vec![] });
@@ -391,20 +457,20 @@ fn parse(b: &[u8], e: &Entry, kind: &str, other: bool) -> Option<Picked> {
     let n = e.n as usize;
     let mut ips = Cur(c.0);
     for _ in 0..n {
-        c.varint()?;
+        A::read(&mut c)?;
     }
     let lv = c.take(n)?;
     // （組別，延遲分級，服務過的網站少的在後，毫秒，位址）：越小越先試
-    type Rank = (u8, u16, u8, u16, u32);
-    let mut best: Vec<Rank> = Vec::new();
-    let mut cur: [Option<Rank>; 2] = [None; 2];
-    let (mut ip, mut seg) = (0u32, 0u32);
+    type Rank<A> = (u8, u16, u8, u16, A);
+    let mut best: Vec<Rank<A>> = Vec::new();
+    let mut cur: [Option<Rank<A>>; 2] = [None; 2];
+    let (mut ip, mut seg) = (A::default(), A::default());
     for &l in lv {
-        ip = ip.checked_add(ips.varint()?)?;
+        ip = ip.plus(A::read(&mut ips)?)?;
         let g = *group.get(c.varint()? as usize)?;
-        if ip >> 8 != seg {
+        if ip.net() != seg {
             best.extend(cur.iter_mut().filter_map(Option::take));
-            seg = ip >> 8;
+            seg = ip.net();
         }
         let ms = level_ms(l >> 3);
         if g > 1 {
@@ -423,12 +489,15 @@ fn parse(b: &[u8], e: &Entry, kind: &str, other: bool) -> Option<Picked> {
     }
     best.sort_unstable();
     let mut list: Vec<Cand> = Vec::new();
+    let mut nets: Vec<A> = Vec::new();
     for (g, _, _, ms, ip) in best {
-        let ip = Ipv4Addr::from(ip);
-        // 同一個 /24 在兩組都有：只留前面那個
-        let s = u32::from(ip) >> 8;
-        if list.len() < tune::KEEP && !list.iter().any(|x| u32::from(x.ip) >> 8 == s) && crate::ecs::is_public4(&IpAddr::V4(ip)) {
-            list.push(Cand { ip, ms, typed: g == 0 });
+        // 同一個網段在兩組都有：只留前面那個
+        if list.len() >= tune::KEEP || nets.contains(&ip.net()) {
+            continue;
+        }
+        if let Some(a) = ip.public() {
+            nets.push(ip.net());
+            list.push(Cand { ip: a, ms, typed: g == 0 });
         }
     }
     Some(Picked { share, list })
@@ -495,7 +564,8 @@ pub(crate) mod tests {
     /// （IP、毫秒級距、服務過幾個、類型組合）
     pub type N<'a> = (&'a str, u8, u8, u8);
 
-    fn varint(o: &mut Vec<u8>, mut n: u32) {
+    fn varint(o: &mut Vec<u8>, n: impl Into<u128>) {
+        let mut n: u128 = n.into();
         while n > 127 {
             o.push((n & 127) as u8 | 128);
             n >>= 7;
@@ -513,10 +583,14 @@ pub(crate) mod tests {
         }
         varint(&mut o, kinds.len() as u32);
         for i in 0..kinds.len() {
-            varint(&mut o, 1);
+            varint(&mut o, 1u32);
             varint(&mut o, i as u32);
         }
-        let mut v: Vec<(u32, &N)> = nodes.iter().map(|n| (n.0.parse::<Ipv4Addr>().unwrap().into(), n)).collect();
+        let num = |s: &str| match s.parse().unwrap() {
+            IpAddr::V4(a) => u32::from(a) as u128,
+            IpAddr::V6(a) => a.into(),
+        };
+        let mut v: Vec<(u128, &N)> = nodes.iter().map(|n| (num(n.0), n)).collect();
         v.sort_by_key(|x| x.0);
         let mut prev = 0;
         for (ip, _) in &v {
@@ -528,9 +602,10 @@ pub(crate) mod tests {
         o
     }
 
-    /// 測試用的節點庫：（業者，台灣，可借用，個數，內容）
+    /// 測試用的節點庫：（業者，台灣，可借用，個數，內容）。檔名是 [`FILE6`] 的寫成 IPv6
     pub fn write(file: &Path, asn: u32, list: &[(&str, u8, u8, u32, Vec<u8>)]) {
-        let mut h = b"KRNL\x01".to_vec();
+        let mut h = b"KRNL".to_vec();
+        h.push(if file.ends_with(FILE6) { 2 } else { 1 });
         h.extend(asn.to_le_bytes());
         h.extend(20270101u32.to_le_bytes());
         h.push(list.len() as u8);
@@ -590,6 +665,24 @@ pub(crate) mod tests {
         assert!(l.pick("nobody", "").is_none());
     }
 
+    /// IPv6：同一個 /64 只留一個、不是公開位址的不要；檔頭寫的是哪一種就照哪一種解
+    #[test]
+    fn ipv6_one_per_64() {
+        let f = crate::tests::tmpdir("nodelib6").join(FILE6);
+        let b = block(
+            &[(2, "eo.example.net")],
+            &[
+                ("2001:db8:1::1", 6, 1, 1),
+                ("2001:db8:1::ffff", 6, 5, 1), // 同一個 /64：服務過比較多的留下
+                ("2001:db8:1:1::1", 1, 3, 1),
+                ("fd00::1", 1, 7, 1), // 內網的
+            ],
+        );
+        write(&f, 3462, &[("tencent", 1, 2, 4, b)]);
+        let p = NodeLib::open(&f).unwrap().pick("tencent", "eo.example.net").unwrap();
+        assert_eq!(ips(&p), ["2001:db8:1:1::1", "2001:db8:1::ffff"]);
+    }
+
     #[test]
     fn kinds() {
         for (c, k) in [
@@ -639,44 +732,53 @@ pub(crate) mod tests {
             for x in 0..=255u8 {
                 let mut b = b.clone();
                 b[i] = x;
-                let _ = parse(&b, &e, "eo.example.net", false);
-                let _ = parse(&b[..i], &e, "eo.example.net", false);
+                let _ = parse::<u32>(&b, &e, "eo.example.net", false);
+                let _ = parse::<u32>(&b[..i], &e, "eo.example.net", false);
+                let _ = parse::<u128>(&b, &e, "eo.example.net", false);
             }
         }
     }
 
-    /// 附帶的那一份：讀得了、每一家都解得開、沒有把網站名稱放進去
+    /// 附帶的那兩份：讀得了、每一家都解得開、沒有把網站名稱放進去
     #[test]
-    fn bundled_library_is_usable() {
-        let f = crate::tests::repo().join("data/seed").join(FILE);
-        assert!(std::fs::metadata(&f).unwrap().len() < 300_000);
-        let l = NodeLib::open(&f).unwrap();
-        assert!(l.asn == 3462 && l.total() > 40_000);
-        for (name, e) in &l.index {
-            let b = l.block(e).unwrap();
-            assert!(parse(&b, e, "", false).is_some(), "{name}");
-            let mut c = Cur(&b);
-            for _ in 0..c.varint().unwrap_or(0) {
-                c.u8().unwrap();
-                let k = c.text().unwrap();
-                if name.as_ref() == crate::providers::OTHER {
-                    assert!(k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()), "{k}");
+    fn bundled_libraries_are_usable() {
+        for (file, size, total) in [(FILE, 300_000, 40_000), (FILE6, 100_000, 8_000)] {
+            let f = crate::tests::repo().join("data/seed").join(file);
+            assert!(std::fs::metadata(&f).unwrap().len() < size);
+            let l = NodeLib::open(&f).unwrap();
+            assert!(l.asn == 3462 && l.total() > total && l.v6 == (file == FILE6));
+            for (name, e) in &l.index {
+                let b = l.block(e).unwrap();
+                let ok = if l.v6 {
+                    parse::<u128>(&b, e, "", false).is_some()
                 } else {
-                    // 有兩種是靠前面那一段認的（阿里的 a1.、Google 的 ghs.）
-                    let of = |p: &str| crate::providers::provider_by_cname(&format!("{p}.{k}"));
-                    assert!(["x", "a1", "ghs"].iter().any(|p| of(p) == Some(name.as_ref())), "{name} {k}");
+                    parse::<u32>(&b, e, "", false).is_some()
+                };
+                assert!(ok, "{name}");
+                let mut c = Cur(&b);
+                for _ in 0..c.varint().unwrap_or(0) {
+                    c.u8().unwrap();
+                    let k = c.text().unwrap();
+                    if name.as_ref() == crate::providers::OTHER {
+                        assert!(k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()), "{k}");
+                    } else {
+                        // 有兩種是靠前面那一段認的（阿里的 a1.、Google 的 ghs.）
+                        let of = |p: &str| crate::providers::provider_by_cname(&format!("{p}.{k}"));
+                        assert!(["x", "a1", "ghs"].iter().any(|p| of(p) == Some(name.as_ref())), "{name} {k}");
+                    }
                 }
             }
+            let p = l.pick("cloudfront", "cloudfront.net").unwrap();
+            assert!(p.share == Share::High && p.list.len() == tune::KEEP && p.list[0].ms < 15);
+            assert!(p.list.iter().all(|c| c.ip.is_ipv6() == l.v6));
         }
-        let p = l.pick("cloudfront", "cloudfront.net").unwrap();
-        assert!(p.share == Share::High && p.list.len() == tune::KEEP && p.list[0].ms < 15);
     }
 
     #[test]
     fn other_isp_samples_first_and_stops_following_when_far_off() {
         let list: Vec<Cand> = (0..9u8)
             .map(|i| Cand {
-                ip: Ipv4Addr::new(192, 0, i, 1),
+                ip: Ipv4Addr::new(192, 0, i, 1).into(),
                 ms: 10 + i as u16 * 10,
                 typed: true,
             })

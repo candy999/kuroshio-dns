@@ -421,7 +421,13 @@ async fn pool_sites_are_compared_too() {
     assert_eq!(c.verify(name, "cloudflare", 4, Some(ip(o))).await, Some("ok"));
     let v = c.state().db.get(name).unwrap().v4.clone().unwrap();
     assert!(v.ip != Some(first) && !v.ips.unwrap().contains(&first));
-    assert_eq!((v.conn_ms.get(), c.state().db.get(name).unwrap().base.as_ref().unwrap().conn_ms.get()), (Some(4.0), Some(130.0)));
+    assert_eq!(
+        (
+            v.conn_ms.get(),
+            c.state().db.get(name).unwrap().base.as_ref().unwrap().conn_ms.get()
+        ),
+        (Some(4.0), Some(130.0))
+    );
 
     // 手動「一定換」、本來就不慢：不重量
     for (always, ttfb) in [(true, 900.0), (false, 190.0)] {

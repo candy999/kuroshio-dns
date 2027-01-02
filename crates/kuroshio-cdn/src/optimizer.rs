@@ -480,7 +480,9 @@ impl Cdn {
                 }
                 res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
             }
-            if let Some(r) = res.rewritten {
+            // 只有 IPv6 換的（3.8.1）不算這個網站成功的方式：那是看 IPv4 的
+            let only6 = qtype == rtype::AAAA && st.db.get(&name).and_then(|e| e.ecs.as_ref()).is_some_and(|x| !x.is("ok"));
+            if let Some(r) = res.rewritten.filter(|r| !(only6 && matches!(r, Rewrite::Ecs))) {
                 st.db.set_best(
                     &name,
                     match r {
@@ -663,6 +665,7 @@ impl Cdn {
         let now = now_ms();
         let Some(entry) = st.db.get(name) else { return false };
         let plan = self.ecs_plan(st, entry, name, provider, cname, qtype, &ips4, no_cross, now);
+        let want6 = qtype == rtype::AAAA && self.want_v6(st, entry, cname, &ips6, now);
         if st.watch.holding(name) {
             // 在等壞掉的節點恢復：不讓裝置把原本的答案記太久
             res.ttl_cap = Some(crate::watch::SWITCH_TTL);
@@ -674,6 +677,18 @@ impl Cdn {
                 ips6: ips6.clone(),
             })
         };
+        if want6 {
+            // 只找 IPv6（3.8.1，`ecs6.rs`）：多半幾秒內就有結果
+            tasks.push(Task::Ecs {
+                name: name.to_string(),
+                ips4: vec![],
+                ips6: ips6.clone(),
+            });
+            if self.nodelib6.as_ref().is_some_and(|l| l.has(provider)) {
+                let cap = self.cfg.trial_ttl;
+                res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
+            }
+        }
         match plan {
             EcsPlan::Off(why) => {
                 if let EcsOff::Unmeasured(Some(ip)) = why {

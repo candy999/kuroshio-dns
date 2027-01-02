@@ -963,6 +963,7 @@ impl Cdn {
         self.with_state(|st| {
             st.line.wan_changed();
             st.nodes.wan_changed();
+            st.nodes6.wan_changed();
             st.watch.clear();
             st.far.clear(&mut st.pools);
             st.lw.wan_changed();

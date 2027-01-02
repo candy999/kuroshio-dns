@@ -445,6 +445,13 @@ pub struct Ecs {
     pub orig_ms: Num,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
     pub ecs_ms: Num,
+    /// IPv6 那一輪的（3.8.1，`ecs6.rs`）：原本的、換過去的延遲，換過去的是不是在鄰近國家。沒有 `orig6Ms` = 還沒看過
+    #[serde(default, skip_serializing_if = "Num::is_absent")]
+    pub orig6_ms: Num,
+    #[serde(default, skip_serializing_if = "Num::is_absent")]
+    pub ecs6_ms: Num,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_bool")]
+    pub near6: Option<bool>,
     /// 換過去的節點不在台灣（3.7.0：量到的延遲不像台灣，是鄰近國家裡最快的）
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_bool")]
     pub near: Option<bool>,
@@ -464,7 +471,20 @@ pub struct Ecs {
     pub extra: Extra,
 }
 
+/// IPv6 那一輪的結果（3.8.1）：記在 [`Ecs`] 的 `ips6` 那幾欄
+pub struct Ecs6 {
+    pub ips: Vec<IpAddr>,
+    pub orig_ms: Num,
+    pub ms: Num,
+    pub near: Option<bool>,
+}
+
 impl Ecs {
+    /// 有更近的 IPv6 可以給
+    pub fn has6(&self) -> bool {
+        self.ips6.as_ref().is_some_and(|l| !l.is_empty())
+    }
+
     pub fn is(&self, v: &str) -> bool {
         self.verdict.as_deref() == Some(v)
     }
@@ -3026,6 +3046,16 @@ impl Db {
         let Some(e) = self.domains.get_mut(name) else { return };
         ecs.at = Some(now_ms());
         e.ecs = Some(Box::new(ecs));
+        self.mark(name);
+    }
+
+    /// 只改 IPv6 那幾欄；IPv4 的結果、時間都不動
+    pub fn set_ecs6(&mut self, name: &str, r: Ecs6) {
+        let Some(x) = self.domains.get_mut(name).and_then(|e| e.ecs.as_mut()) else {
+            return;
+        };
+        x.ips6 = Some(r.ips);
+        (x.orig6_ms, x.ecs6_ms, x.near6) = (r.orig_ms, r.ms, r.near);
         self.mark(name);
     }
 
