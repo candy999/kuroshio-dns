@@ -16,6 +16,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const FX = require('./line-fixture.js');
+const { checkOtherParts } = require('./flow-check.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const DATA = path.join(ROOT, 'data');
@@ -194,6 +195,23 @@ function serve(port) {
             if (state === 'chained') check(/節點由上游黑潮選擇/.test(t) && !/可用率/.test(t) && !h.asked.includes('30d'), `${tag}：只有說明與官方燈號`);
             if (state === 'worse') check(/−0\.31/.test(t), `${tag}：比較差也照實寫`);
             await p.locator('#line').screenshot({ path: path.join(SHOTS, `home-${state}-${width}-${scheme}.png`) });
+            await h.close();
+        }
+
+        console.log('首頁的地圖：改走台灣或鄰近國家');
+        for (const [width, scheme] of [[1280, 'dark'], [1280, 'light'], [360, 'light']]) {
+            const h = await open('/', { width, scheme, tag: `地圖 ${width} ${scheme}` }), p = h.page;
+            await p.waitForTimeout(300);
+            if (width === 1280 && scheme === 'dark') for (const [ok, m, more] of await checkOtherParts(p, '首頁')) check(ok, m, more);
+            await p.evaluate(routes => {
+                for (let x = document.getElementById('map'); x; x = x.parentElement) x.hidden = false;
+                window.KuroshioDashboard.routeMap(document.getElementById('map'), document.getElementById('mapTable'), [{ pop: 'HKG', count: 21997, fixed: 14629 }, { pop: 'NRT', count: 15891, fixed: 9576 }, { pop: 'LAX', count: 3230, fixed: 1203 }], { TPE: 26000, KHH: 2400 }, document.getElementById('mapNote'), null, routes);
+            }, [{ to: 'TW', count: 25408, fromMs: 138, toMs: 4, pops: ['TPE', 'KHH'], from: [{ pop: 'HKG', count: 14629 }] }, { to: 'JP', count: 1030, fromMs: 140, toMs: 34, pops: ['NRT', 'KIX'], from: [{ pop: 'LAX', count: 820 }, { pop: 'SIN', count: 210 }] }, { to: 'HK', count: 240, fromMs: 92, toMs: 22, pops: [], from: [] }]);
+            await p.click('.map-seg [data-to="JP"]');
+            check(/改走東京約 34 ms，快了 106 ms/.test(await text(p, '.map-say')) && !(await overflow(p)), `地圖 ${width} ${scheme}：切換到日本`, await overflow(p));
+            const box = await p.locator('.map-seg button').first().boundingBox(); if (width < 500) check(box.height >= 40, '手機：切換鈕夠大好按', String(box.height));
+            check(await p.evaluate(() => localStorage.getItem('kuroshio-map')) === 'JP', `地圖 ${width} ${scheme}：記住上次選的`);
+            await p.locator('.card:has(#map)').screenshot({ path: path.join(SHOTS, `map-JP-${width}-${scheme}.png`) });
             await h.close();
         }
 

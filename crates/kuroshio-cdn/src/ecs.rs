@@ -156,7 +156,7 @@ impl Cdn {
     }
 
     /// 用這個網站的名稱驗證一個節點：憑證要對、狀態不能是 5xx。`base`（原本節點的回應）有給就再比是不是同一個網站
-    async fn ecs_check(&self, name: &str, provider: &str, ip: IpAddr, base: Option<&ProbeResult>) -> Result<(), String> {
+    async fn ecs_check(&self, name: &str, provider: &str, ip: IpAddr, base: Option<&ProbeResult>) -> Result<ProbeResult, String> {
         let v = self.net.https_probe(ip, name, "/", ecs_opts(base.is_some())).await;
         if !v.ok {
             return Err(v.error.clone().unwrap_or_default());
@@ -165,7 +165,7 @@ impl Cdn {
         // 只有換過去的才是檢查頁：本來看得到的網站變成要檢查，不換
         if crate::providers::is_challenge(provider, v.status) {
             return match base {
-                Some(b) if b.status == v.status => same_site(b, &v).map_or(Ok(()), Err),
+                Some(b) if b.status == v.status => same_site(b, &v).map_or(Ok(v), Err),
                 _ => Err(format!("HTTP {}（機器人檢查頁），原本的節點沒有", v.status)),
             };
         }
@@ -173,8 +173,8 @@ impl Cdn {
             return Err(format!("HTTP {}", v.status));
         }
         match base {
-            Some(b) => cross_broken(provider, &v).or_else(|| same_site(b, &v)).map_or(Ok(()), Err),
-            None => Ok(()),
+            Some(b) => cross_broken(provider, &v).or_else(|| same_site(b, &v)).map_or(Ok(v), Err),
+            None => Ok(v),
         }
     }
 
@@ -428,9 +428,15 @@ impl Cdn {
             };
             let mut good = Vec::new();
             let mut why = String::new();
+            let mut pop = String::new();
             for (i, &ip) in ips.iter().enumerate() {
                 match self.ecs_check(name, &provider, ip, base).await {
-                    Ok(()) => good.push(ip),
+                    Ok(r) => {
+                        if good.is_empty() {
+                            pop = crate::place::pop_of(&provider, &r);
+                        }
+                        good.push(ip);
+                    }
                     // DNS 給的：最快的那個不行就整組不用。別的網站找到的：各自獨立，最多試 2 個
                     Err(e) => {
                         why = e;
@@ -470,6 +476,7 @@ impl Cdn {
                 orig_ms: fmt(orig_best),
                 ecs_ms: Num::of(util::round(top, 1)),
                 near: near.then_some(true),
+                pop: (!pop.is_empty()).then(|| intern(&pop)),
                 until: Some(now_ms() + ttl),
                 ..Default::default()
             };

@@ -23,6 +23,7 @@ pub mod net;
 pub mod nodes;
 pub mod optimizer;
 pub mod pace;
+pub mod place;
 mod plan;
 pub mod pools;
 pub mod providers;

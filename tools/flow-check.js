@@ -110,11 +110,31 @@ async function checkOtherParts(page, tag) {
         const m = document.createElement('div'); m.className = 'mapwrap chart'; m.style.width = '800px'; host.appendChild(m);
         const t = document.createElement('table'), note = document.createElement('span');
         KD.routeMap(m, t, [{ pop: 'NRT', count: 50, fixed: 30 }, { pop: 'ZZZ', count: 7, fixed: 0 }], { TPE: 30 }, note, { pops: 4, count: 9, fixed: 2 });
-        const rows = [...t.rows].map(tr => tr.className + '|' + tr.textContent);
-        m.remove();
-        return { pairs, rows, note: note.textContent };
+        const rows = [...t.rows].map(tr => tr.className + '|' + tr.textContent), noteText = note.textContent;
+        // 3.8.0：改走哪裡的切換（只有台灣、兩個鄰近國家、看不出哪一國、完全沒有資料）
+        const box = document.createElement('div'); host.appendChild(box); m.textContent = ''; m.mapTabs = null; box.appendChild(m);
+        const lg = document.createElement('div'); lg.className = 'map-legend'; lg.appendChild(note); box.appendChild(lg);
+        const saved = localStorage.getItem('kuroshio-map');
+        const TW = { to: 'TW', count: 30, fromMs: 138, toMs: 3, pops: ['TPE'], from: [{ pop: 'NRT', count: 30 }] };
+        const JP = { to: 'JP', count: 40, fromMs: 140, toMs: 34, pops: ['NRT'], from: [{ pop: 'LAX', count: 36 }] }, HK = { to: 'HK', count: 20, fromMs: null, toMs: null, pops: [], from: [] }, UN = { to: 'other', count: 4, fromMs: 150, toMs: 40, pops: [], from: [{ pop: 'LAX', count: 4 }] };
+        const flows = [{ pop: 'LAX', count: 60, fixed: 0 }, { pop: 'NRT', count: 50, fixed: 30 }];
+        const draw = routes => { KD.routeMap(m, t, flows, { TPE: 30 }, note, null, routes); return look(); };
+        const look = () => { const tabs = [...box.querySelectorAll('.map-seg button')]; return { tabs: box.querySelector('.map-seg').hidden ? [] : tabs.map(b => b.textContent), on: (tabs.find(b => b.getAttribute('aria-pressed') === 'true') || {}).textContent, say: box.querySelector('.map-say').textContent, key: [...box.querySelectorAll('.map-key')].map(x => x.textContent).join('｜'), rows: [...t.rows].map(tr => tr.textContent) }; };
+        const press = i => { box.querySelectorAll('.map-seg button')[i].click(); return look(); };
+        const map = { tw: draw([TW]), two: draw([TW, JP, HK]), jp: press(1), again: draw([TW, JP, HK]), hk: press(2), gone: draw([TW]), other: (draw([TW, UN]), press(1)) };
+        KD.routeMap(m, t, [], {}, note, null, []); map.none = look(); map.old = (KD.routeMap(m, t, flows, {}, note, null), look());
+        box.querySelector('.map-seg button').click(); if (saved === null) localStorage.removeItem('kuroshio-map'); else localStorage.setItem('kuroshio-map', saved);
+        box.remove();
+        return { pairs, rows, note: noteText, map };
     });
+    const M = r.map;
     return [
+        [!M.tw.tabs.length && /^原本連到東京約 138 ms，改走台北約 3 ms，快了 135 ms（30 次查詢）/.test(M.tw.say), `${tag}：地圖只有台灣時不顯示切換鈕`, JSON.stringify(M.tw)],
+        [M.two.tabs.join() === '台灣 30,日本 40,香港 20' && M.two.on === '台灣 30' && M.two.rows.includes('洛杉磯 LAX240'), `${tag}：有兩個鄰近國家：台灣與鄰近分開計數`, JSON.stringify(M.two)],
+        [M.jp.on === '日本 40' && /原本連到洛杉磯約 140 ms，改走東京約 34 ms，快了 106 ms（40 次查詢）/.test(M.jp.say) && M.jp.key === '原本的機房 → 日本｜日本 → 台灣' && M.jp.rows.join() === '原本機房查詢次數已改走日本,洛杉磯 LAX3636,原本的機房不明44', `${tag}：切換到日本：說明、圖例、數據表一起換`, JSON.stringify(M.jp)],
+        [M.again.on === '日本 40' && M.gone.on === '台灣 30', `${tag}：重畫不跳回台灣；那個國家沒有資料時顯示台灣`, JSON.stringify([M.again, M.gone])],
+        [/還沒有前後的延遲可以比/.test(M.hk.say) && /^原本連到洛杉磯約 150 ms，改走其他鄰近/.test(M.other.say) && M.other.key === '原本的機房 → 其他鄰近', `${tag}：沒有延遲、看不出哪一國`, JSON.stringify([M.hk, M.other])],
+        [!M.none.tabs.length && !M.none.say && !M.old.tabs.length && M.old.rows.length === 3, `${tag}：完全沒有資料、舊版核心沒有這個欄位`, JSON.stringify([M.none, M.old])],
         [r.pairs.length === 3 && /unknown/.test(r.pairs[1]) && /未辨識的 CDN/.test(r.pairs[1]) && /other/.test(r.pairs[2]) && /其他 3 組/.test(r.pairs[2]),
             `${tag}：跨 CDN 配對的「未辨識」跟「其他 3 組」分開、其他排最後`, JSON.stringify(r.pairs)],
         [r.rows.length === 4 && /unknown/.test(r.rows[2]) && /ZZZ（沒辨識出位置/.test(r.rows[2]) && /other/.test(r.rows[3]) && /其他 4 個機房/.test(r.rows[3]),

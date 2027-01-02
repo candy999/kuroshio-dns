@@ -462,6 +462,7 @@ async fn public_stats_ranges() {
         "opportunity",
         "flows",
         "toPops",
+        "routes",
         "crossCdn",
         "realtime",
         "outcomes",
@@ -836,6 +837,12 @@ async fn csv_download_with_cdn() {
         json!([{ "pop": "SJC", "count": 5, "fixed": 5 }, { "pop": "HKG", "count": 1, "fixed": 0 }])
     );
     assert_eq!(v["toPops"], json!({ "TPE": 5 }));
+    // 3.8.0：只有台灣
+    assert_eq!(
+        v["routes"],
+        json!([{ "to": "TW", "count": 6, "fromMs": 150.0, "toMs": 20.0, "pops": ["TPE"],
+                 "from": [{ "pop": "SJC", "count": 5 }, { "pop": "HKG", "count": 1 }] }])
+    );
     assert_eq!(v["crossCdn"]["explored"], 1);
     assert_eq!(v["crossCdn"]["successRate"], 1.0);
     assert_eq!(
@@ -1092,12 +1099,15 @@ async fn line_page_and_api() {
         assert_eq!((r.status, &v["enabled"]), (200, &json!(true)));
         assert_eq!(v["range"], if range == "nonsense" { "24h" } else { range });
         assert!(v["sources"].as_array().unwrap().len() > 10);
-        assert!(v.get("tracked").is_none() && v.get("routes").is_none());
+        // 後台有的公開頁都有（3.8.0）
+        for k in ["tracked", "routes", "speeds", "alert", "budget", "ext", "web"] {
+            assert!(v.get(k).is_some(), "{k}：{v}");
+        }
     }
-    // 詳細頁給的也是公開的那一份；後台的才有個別網站與路線
+    // 詳細頁給的也是公開的那一份
     let v = json_of(&get(&s, "/detail/api/linewatch?range=7d").await.unwrap());
     assert_eq!((&v["enabled"], &v["range"]), (&json!(true), &json!("7d")));
-    assert!(v.get("tracked").is_none() && v.get("routes").is_none() && v.get("ext").is_none());
+    assert!(v["tracked"].is_array() && v["ext"]["atlas"].is_null(), "{v}");
     let q = [("range".to_string(), "30d".to_string())].into_iter().collect();
     let a = kuroshio::admin::route(&st, "/api/linewatch", &q).await.body;
     assert!(a["tracked"].is_array() && a["ext"].is_object() && a["range"] == "30d");
@@ -1158,5 +1168,68 @@ async fn public_detail_hides_lan_only_rewrites() {
         let raw = kuroshio::admin::route(&st, "/api/status", &Default::default()).await.body;
         assert!(raw["warnings"].to_string().contains("typo.example.com"));
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 地圖的國家切換（3.8.0）：換到鄰近國家的依機房代碼或網段分開計，認不出來的歸「other」；不含網域與 IP
+#[tokio::test]
+async fn nearby_countries_are_counted_apart_from_taiwan() {
+    let dir = tmp("near-country");
+    let cfg = config(&dir, json!({ "cdn": { "enabled": true } }));
+    let (s, st, _) = site(&cfg);
+    let net: Arc<dyn kuroshio_cdn::Net> = Arc::new(kuroshio_cdn::RealNet::new(st.resolver.iprank.clone()));
+    let paths = kuroshio_cdn::Paths::new(dir.join("state"), dir.join("data"));
+    st.resolver.set_cdn(Some(kuroshio_cdn::Cdn::load(&cfg, paths, net)));
+    let put = |name: &str, hits: u64, base: Value, ecs: Value| {
+        let x = json!({ "name": name, "provider": "cloudfront", "hits": hits, "base": base, "ecs": ecs });
+        let x: kuroshio_cdn::db::Domain = serde_json::from_value(x).unwrap();
+        st.resolver.cdn().unwrap().with_state(|t| t.db.domains.insert(x.name.clone(), x));
+    };
+    assert_eq!(s.public_stats("today")["routes"], json!([]), "完全沒有資料");
+    let ecs = |near: bool, pop: Option<&str>, net: &str, orig: f64, now: f64| json!({ "verdict": "ok", "near": near, "pop": pop, "subnet": net, "ips4": ["192.0.2.9"], "origMs": orig, "ecsMs": now });
+    let lax = json!({ "pop": "LAX", "ms": 140 });
+    put(
+        "a.example.com",
+        30,
+        lax.clone(),
+        ecs(true, Some("NRT"), "60.56.0.0/24", 140.0, 34.0),
+    );
+    put(
+        "b.example.com",
+        10,
+        lax.clone(),
+        ecs(true, Some("KIX"), "60.56.0.0/24", 180.0, 38.0),
+    );
+    put("c.example.com", 20, json!({}), ecs(true, None, "219.76.0.0/24", 90.0, 22.0));
+    put("d.example.com", 4, lax.clone(), ecs(true, None, "192.0.2.0/24", 150.0, 40.0));
+    put(
+        "e.example.com",
+        3,
+        lax.clone(),
+        ecs(false, Some("TPE"), "198.51.100.0/24", 130.0, 6.0),
+    );
+    // 沒有換成功的、本來就在台灣的不算
+    put("f.example.com", 99, lax.clone(), json!({ "verdict": "fail" }));
+    put(
+        "g.example.com",
+        99,
+        json!({ "pop": "TPE", "ms": 5 }),
+        ecs(false, None, "198.51.100.0/24", 30.0, 5.0),
+    );
+    let v = s.public_stats("7d");
+    assert_eq!(
+        v["routes"],
+        json!([
+            { "to": "TW", "count": 3, "fromMs": 130.0, "toMs": 6.0, "pops": ["TPE"], "from": [{ "pop": "LAX", "count": 3 }] },
+            { "to": "JP", "count": 40, "fromMs": 150.0, "toMs": 35.0, "pops": ["NRT", "KIX"], "from": [{ "pop": "LAX", "count": 40 }] },
+            { "to": "HK", "count": 20, "fromMs": 90.0, "toMs": 22.0, "pops": [], "from": [] },
+            { "to": "other", "count": 4, "fromMs": 150.0, "toMs": 40.0, "pops": [], "from": [{ "pop": "LAX", "count": 4 }] },
+        ])
+    );
+    let t = v["routes"].to_string();
+    assert!(
+        !t.contains("example") && !t.contains("192.0.2") && !t.contains("219.76"),
+        "不含網域與 IP：{t}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
