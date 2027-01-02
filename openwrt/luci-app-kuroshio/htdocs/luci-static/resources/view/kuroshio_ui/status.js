@@ -16,7 +16,7 @@ var MODES = {
 	'hijack': _('積極劫持'),
 	'exchange': _('取代 dnsmasq（53 埠）')
 };
-var JOBS = { 'dns-benchmark': _('DNS 評測'), 'cdn-ranges': _('CDN IP 範圍'), 'cdn-scan': _('CDN 網段分類'), 'cdn-pool': _('台灣節點池'), 'tw-ip': _('台灣 IP 清單') };
+var JOBS = { 'dns-benchmark': _('DNS 評測'), 'cdn-ranges': _('CDN IP 範圍'), 'cdn-scan': _('CDN 網段分類'), 'cdn-pool': _('台灣節點池'), 'cdn-recheck': _('CDN 節點重新驗證'), 'tw-ip': _('台灣 IP 清單') };
 
 function fmtNum(n) { return (n == null) ? '-' : Number(n).toLocaleString(); }
 // 百分比（3.5.1：ui-core.js 的 pct，不是全部最多 99.9%、不是 0 最少 <0.1%）

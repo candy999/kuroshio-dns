@@ -37,6 +37,7 @@ pub mod statefile;
 pub mod svcb;
 pub mod twfirst;
 pub mod util;
+pub mod v6comp;
 pub mod v6store;
 pub mod verifier;
 pub mod watch;

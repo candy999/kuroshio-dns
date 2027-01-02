@@ -2520,7 +2520,7 @@
 
 	// ---------------------------------------------------------------- 工具分頁
 	var toolsBuilt = false;
-	var JOBS = { 'dns-benchmark': 'DNS 評測', 'cdn-ranges': 'CDN IP 範圍', 'cdn-scan': 'CDN 網段分類', 'cdn-pool': '台灣節點池', 'tw-ip': '台灣 IP 清單' };
+	var JOBS = { 'dns-benchmark': 'DNS 評測', 'cdn-ranges': 'CDN IP 範圍', 'cdn-scan': 'CDN 網段分類', 'cdn-pool': '台灣節點池', 'cdn-recheck': 'CDN 節點重新驗證', 'tw-ip': '台灣 IP 清單' };
 	var QTYPES = ['A', 'AAAA', 'HTTPS', 'CNAME', 'MX', 'TXT', 'NS', 'SOA', 'SRV'];
 
 	function toolCard(id, title, desc, wide) {

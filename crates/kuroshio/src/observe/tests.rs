@@ -85,10 +85,18 @@ fn freshness_omits_disabled_features() {
     assert_eq!(keys(&fresh_items(&inp)), vec!["benchmark", "filter-lists"]);
     // 全部都有：固定順序
     let all = FreshInputs {
-        jobs: ["tw-ip", "cdn-pool", "cdn-scan", "cdn-ranges", "dns-benchmark", "unknown-job"]
-            .iter()
-            .map(|n| (n.to_string(), job(Some(NOW), false, 0, DAY)))
-            .collect(),
+        jobs: [
+            "tw-ip",
+            "cdn-recheck",
+            "cdn-pool",
+            "cdn-scan",
+            "cdn-ranges",
+            "dns-benchmark",
+            "unknown-job",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), job(Some(NOW), false, 0, DAY)))
+        .collect(),
         tw_ip_generated: Some("2026-11-01T00:00:00Z".into()),
         filter: Some((Some(NOW), 2, DAY)),
         path_checked: Some(0),
@@ -112,6 +120,7 @@ fn freshness_omits_disabled_features() {
             "cdn-ranges",
             "cdn-scan",
             "cdn-pool",
+            "cdn-recheck",
             "tw-ip",
             "filter-lists",
             "path-check",
@@ -119,17 +128,17 @@ fn freshness_omits_disabled_features() {
             "friends-sync"
         ]
     );
-    let tw = &items[4];
+    let tw = &items[5];
     assert_eq!(tw.note.as_deref(), Some("資料產生於 2026-11-01"));
-    let f = &items[5];
+    let f = &items[7];
     assert_eq!((f.failing, f.failing_items), (true, Some(2)));
-    let p = items[6].json(NOW);
+    let p = items[7].json(NOW);
     assert_eq!(
         (p["pending"].clone(), p["stale"].clone()),
         (json!(true), json!(false)),
         "路徑檢查還沒做過"
     );
-    let c = &items[7];
+    let c = &items[8];
     assert!(c.failing && c.chain);
     let fr = items[8].json(NOW);
     assert_eq!(fr["failingItems"], 1);

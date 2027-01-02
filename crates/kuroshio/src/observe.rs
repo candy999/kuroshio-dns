@@ -22,11 +22,12 @@ const PATH_EVERY_MS: u64 = 6 * 3600 * 1000;
 const CHAIN_SYNC_EVERY_MS: u64 = 6 * 3600 * 1000;
 
 /// 排程工作：（工作名稱、`key`、白話）；固定順序
-const JOBS: [(&str, &str, &str); 5] = [
+const JOBS: [(&str, &str, &str); 6] = [
     ("dns-benchmark", "benchmark", "每日評測"),
     ("cdn-ranges", "cdn-ranges", "CDN 範圍"),
     ("cdn-scan", "cdn-scan", "台灣網段掃描"),
     ("cdn-pool", "cdn-pool", "節點池"),
+    ("cdn-recheck", "cdn-recheck", "節點重新驗證"),
     ("tw-ip", "tw-ip", "台灣 IP 資料"),
 ];
 

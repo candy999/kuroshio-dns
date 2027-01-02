@@ -82,7 +82,7 @@ impl From<&ProbeResult> for Shot {
 
 impl Shot {
     /// 可以拿來比時間的數字：（合計，開始回應）
-    fn times(&self) -> Option<(f64, f64)> {
+    pub(crate) fn times(&self) -> Option<(f64, f64)> {
         let t = self.t;
         let sane = [t.connect_ms, t.tls_ms, t.ttfb_ms].iter().all(|x| x.is_finite() && *x >= 0.0);
         let status = (200..500).contains(&self.status) && !matches!(self.status, 403 | 429);
@@ -100,12 +100,12 @@ pub struct Pace {
 
 impl Pace {
     /// 合計或開始回應，有一個慢這麼多
-    fn slower_by(&self, orig: &Pace, ratio: f64, abs_ms: f64) -> bool {
+    pub(crate) fn slower_by(&self, orig: &Pace, ratio: f64, abs_ms: f64) -> bool {
         let slow = |c: f64, o: f64| c > o * ratio && c - o > abs_ms;
         slow(self.total_ms, orig.total_ms) || slow(self.ttfb_ms, orig.ttfb_ms)
     }
 
-    fn slower_than(&self, orig: &Pace) -> bool {
+    pub(crate) fn slower_than(&self, orig: &Pace) -> bool {
         self.slower_by(orig, SLOW_RATIO, SLOW_ABS_MS)
     }
 }
@@ -362,6 +362,13 @@ pub struct WebCheck {
     pub dirty: bool,
 }
 
+/// 一筆紀錄的對象：（是不是 IPv6，網段）。`ecs.rs` 用節點的網段；IPv4／IPv6 互比（`v6comp.rs`）用自己的編號，兩邊不會混在一起
+pub type Key = (bool, u128);
+
+fn key_of(ip: IpAddr) -> Option<Key> {
+    net_key(ip).map(|n| (ip.is_ipv6(), n))
+}
+
 fn secs(now: u64) -> u32 {
     u32::try_from(now).unwrap_or(u32::MAX)
 }
@@ -371,8 +378,8 @@ fn length(n: u8) -> u32 {
 }
 
 impl Row {
-    fn is(&self, site: &str, ip: IpAddr) -> bool {
-        &*self.site == site && self.v6 == ip.is_ipv6() && net_key(ip) == Some(self.net)
+    fn is(&self, site: &str, (v6, net): Key) -> bool {
+        self.v6 == v6 && self.net == net && &*self.site == site
     }
 
     /// 停用中。剩下的時間比最長的還長＝系統時間被往回調過，那一筆不算
@@ -426,11 +433,27 @@ impl WebCheck {
 
     /// 這個網站不用這個節點（同網段）到什麼時候；沒有回 0
     pub fn until(&self, site: &str, ip: IpAddr, now: u64) -> u64 {
+        key_of(ip).map_or(0, |k| self.until_key(site, k, now))
+    }
+
+    pub fn until_key(&self, site: &str, key: Key, now: u64) -> u64 {
         let now = secs(now);
         self.rows
             .iter()
-            .find(|r| r.is(site, ip) && r.active(now))
+            .find(|r| r.is(site, key) && r.active(now))
             .map_or(0, |r| u64::from(r.until))
+    }
+
+    /// 這個網站有一筆等第二次確認的（`key` 是要看的對象）：可以量第二次了 → true
+    pub fn waiting(&self, now: u64, key: impl Fn(Key) -> bool) -> Vec<Arc<str>> {
+        let now = secs(now);
+        let due = |r: &&Row| r.until == 0 && key((r.v6, r.net)) && r.alive(now) && now.saturating_sub(r.at) >= CONFIRM_GAP_SECS;
+        self.rows.iter().filter(due).map(|r| r.site.clone()).collect()
+    }
+
+    /// 停用中的有幾筆（`key` 是要看的對象）
+    pub fn count(&self, now: u64, key: impl Fn(Key) -> bool) -> usize {
+        self.rows.iter().filter(|r| key((r.v6, r.net)) && r.active(secs(now))).count()
     }
 
     pub fn blocked(&self, site: &str, ip: IpAddr, now: u64) -> bool {
@@ -439,20 +462,29 @@ impl WebCheck {
 
     /// 比過、沒有比較慢：連續次數重新算。停用中的不提早解除
     pub fn passed(&mut self, site: &str, ip: IpAddr, now: u64) {
+        if let Some(k) = key_of(ip) {
+            self.passed_key(site, k, now);
+        }
+    }
+
+    pub fn passed_key(&mut self, site: &str, key: Key, now: u64) {
         let now = secs(now);
         let n = self.rows.len();
-        self.rows.retain(|r| !r.is(site, ip) || r.active(now));
+        self.rows.retain(|r| !r.is(site, key) || r.active(now));
         self.dirty |= self.rows.len() != n;
     }
 
     /// 比過、比較慢。回 true＝不要用這個節點。
     /// `serving`：已經換過去了（複查）。這時要連續兩次、隔 10 分鐘以上才算，避免來回切換
     pub fn slow(&mut self, site: &str, ip: IpAddr, serving: bool, lite: bool, now: u64) -> bool {
-        let Some(net) = net_key(ip) else { return false };
+        key_of(ip).is_some_and(|k| self.slow_key(site, k, serving, lite, now))
+    }
+
+    pub fn slow_key(&mut self, site: &str, key: Key, serving: bool, lite: bool, now: u64) -> bool {
         let now = secs(now);
         self.dirty = true;
         self.rows.retain(|r| r.alive(now));
-        let i = self.rows.iter().position(|r| r.is(site, ip));
+        let i = self.rows.iter().position(|r| r.is(site, key));
         if let Some(r) = i.map(|i| &mut self.rows[i]) {
             if r.active(now) {
                 return true;
@@ -485,8 +517,8 @@ impl WebCheck {
         }
         self.rows.push(Row {
             site: site.into(),
-            v6: ip.is_ipv6(),
-            net,
+            v6: key.0,
+            net: key.1,
             at: now,
             until: if serving { 0 } else { now.saturating_add(length(1)) },
             n: u8::from(!serving),

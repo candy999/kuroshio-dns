@@ -711,6 +711,7 @@
             { "key": "jobs.cdn-scan.enabled", "type": "bool", "label": "CDN 網段分類（台灣 / 國外 / 失效）" },
             { "key": "jobs.cdn-scan.at", "type": "text", "label": "CDN 網段分類時間", "help": "HH:MM", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$", "patternMsg": "格式：HH:MM" },
             { "key": "jobs.cdn-pool.enabled", "type": "bool", "label": "重建台灣節點池（延遲、掉包、下載速度）" },
+            { "key": "jobs.cdn-recheck.enabled", "type": "bool", "label": "離峰重新驗證正在用的 CDN 的節點", "help": "每天凌晨 04:45 重新量最近 7 天有在用的 CDN 的節點（一晚最多 300 個，小機器 100 個），21:10 再量最快的前幾個在尖峰的表現。" },
             { "key": "jobs.cdn-pool.at", "type": "text", "label": "重建台灣節點池時間", "help": "HH:MM", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$", "patternMsg": "格式：HH:MM" }
           ]
         },

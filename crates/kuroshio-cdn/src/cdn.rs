@@ -195,6 +195,10 @@ pub struct State {
     pub nodes: crate::nodes::Nodes,
     /// IPv6 的（3.8.1）：另外一個檔，退回舊版不會混進 IPv4 的答案
     pub nodes6: crate::nodes::Nodes,
+    /// 同一個網站的 IPv4、IPv6 互比（3.8.1，`v6comp.rs`）
+    pub v6comp: crate::v6comp::V6Comp,
+    /// 離峰重新驗證最近一次的結果（3.8.1，狀態頁用）
+    pub recheck: Option<crate::jobs::recheck::Report>,
     /// 網頁回應檢查的名額與否決紀錄（3.8.0，`webcheck.rs`）
     pub web: crate::webcheck::WebCheck,
     /// 清單標成台灣、這台量到不在台灣的網段（3.8.0，`farlabel.rs`）
@@ -656,6 +660,8 @@ impl Cdn {
                 v6,
                 nodes,
                 nodes6,
+                recheck: None,
+                v6comp: Default::default(),
                 web,
                 far: Default::default(),
                 watch: crate::watch::Watch::new(c.watch && c.enabled, c.lite),
@@ -2239,6 +2245,8 @@ impl Cdn {
             "cross": { "explored": st.cross_explored, "ok": st.cross_ok },
             "webCheck": st.web.status(self.cfg.lite, util::now_ms() / 1000),
             "ecsNodes": st.nodes.status(&st.nodes6, (util::now_ms() / 60_000) as u32),
+            "v6Compare": st.v6comp.status(&st.web, self.cfg.lite, util::now_ms() / 1000),
+            "recheck": st.recheck.as_ref().map(|r| r.json()),
             "watch": st.watch.status(), "down": st.watch.down_list(),
         });
         drop(st);

@@ -149,7 +149,8 @@ var JOBS = {
 	dns_benchmark: _('DNS 評測（選出最佳上游組合、剔除汙染）'),
 	cdn_ranges: _('抓 CDN 官方 IP 範圍'),
 	cdn_scan: _('CDN 網段分類（台灣 / 國外 / 失效）'),
-	cdn_pool: _('重建台灣節點池（延遲、掉包、下載速度）')
+	cdn_pool: _('重建台灣節點池（延遲、掉包、下載速度）'),
+	cdn_recheck: _('離峰重新驗證正在用的 CDN 的節點')
 };
 
 // 瀏覽器快取：LuCI 用固定的 ?v=（LuCI 本身的版本）載入外掛的檔案，升級黑潮之後瀏覽器可能還拿到舊的 common.js，

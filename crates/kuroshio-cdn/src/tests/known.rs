@@ -461,3 +461,217 @@ async fn ipv6_must_serve_the_site() {
     c.ecs_probe(SITE, &[], &ips(&[ORIG6])).await;
     assert!(net.log.lock().unwrap().is_empty());
 }
+
+// ---------------- 離峰重新驗證（3.8.1，`jobs/recheck.rs`） ----------------
+
+use crate::jobs::{recheck, JobCtx};
+
+fn down() -> Latency {
+    Latency { ok: false, ..lat(1200.0) }
+}
+
+/// 這一家有一個正在用的網站（找過節點），自己收過的是 `own`（很久以前量的）
+fn in_use(c: &Arc<Cdn>, own: &[(&str, f64)]) -> JobCtx {
+    c.with_state(|st| {
+        st.db.touch(SITE, "cdn77", "cname", &ips(&[ORIG]), &[], Some("x.rsc.cdn77.org"));
+        st.db.set_ecs(
+            SITE,
+            crate::db::Ecs {
+                verdict: Some("none".into()),
+                until: Some(now_ms() + 1000),
+                ..Default::default()
+            },
+        );
+        for (i, ms) in own {
+            st.nodes.note("cdn77", ip(i), Some(*ms), 5.0, 1);
+        }
+        st.nodes.dirty = false;
+    });
+    JobCtx::new(json!({}), c.clone())
+}
+
+fn ms_of(c: &Arc<Cdn>, i: &str) -> Option<f32> {
+    c.state().nodes.providers["cdn77"].nodes.get(&ip(i)).map(|n| n.0)
+}
+
+/// 自己的重新量、節點庫的比較快而且驗證過才收；做完一輪，7 天內不重做
+#[tokio::test(start_paused = true)]
+async fn recheck_measures_own_and_adopts_better_library_nodes() {
+    let lib = [
+        ("198.51.101.1", 1, 3, 1), // 快，驗證通過
+        ("198.51.102.1", 2, 3, 1), // 快，但網站開不起來
+        ("198.51.103.1", 2, 2, 1), // 這條線路上很慢
+    ];
+    let (c, net) = lib_setup(2, 2, &lib, true);
+    let own = [("203.0.113.1", 40.0), ("203.0.113.2", 41.0), ("203.0.113.3", 42.0)];
+    let ctx = in_use(&c, &own);
+    net.on_ping(|i| match i.to_string().as_str() {
+        "198.51.101.1" => lat(6.0),
+        "198.51.102.1" => lat(7.0),
+        "203.0.113.1" => lat(30.0),
+        "203.0.113.2" => down(),
+        _ => lat(45.0),
+    });
+    net.on_https(|i, _| {
+        if i == ip("198.51.102.1") {
+            resp(503, &[], "")
+        } else {
+            resp(200, &[], "<title>x</title>")
+        }
+    });
+    let r = recheck::run_at(&ctx, false).await;
+    assert_eq!((r.kinds, r.measured, r.adopted, r.left, r.offline), (1, 6, 1, 0, false), "{r:?}");
+    assert_eq!((ms_of(&c, "203.0.113.1"), ms_of(&c, "198.51.101.1")), (Some(30.0), Some(6.0)));
+    assert_eq!((ms_of(&c, "198.51.102.1"), ms_of(&c, "198.51.103.1")), (None, None));
+    assert_eq!(
+        c.state().nodes.providers["cdn77"].nodes[&ip("203.0.113.2")].2,
+        1,
+        "連不上記一次，還不淘汰"
+    );
+    // 挑的時候新收的排最前面
+    let pick = c.with_state(|st| st.nodes.pick("cdn77", "rsc.cdn77.org", &[], &[], 1));
+    assert_eq!(pick, ips(&["198.51.101.1"]));
+    // 隔天：這一輪做完了，不重做；滿 7 天開始新的一輪
+    let r = recheck::run_at(&ctx, false).await;
+    assert_eq!(r.measured, 0);
+    c.with_state(|st| {
+        st.nodes.round.start -= 8 * 24 * 60;
+        st.nodes.providers["cdn77"].nodes.values_mut().for_each(|n| n.1 -= 8 * 24 * 60);
+    });
+    let b = c.state().nodes.to_json();
+    assert_eq!(
+        crate::nodes::Nodes::from_json(&b).unwrap().round,
+        c.state().nodes.round,
+        "進度存得住"
+    );
+    assert_eq!(recheck::run_at(&ctx, false).await.measured, 6);
+}
+
+/// 一晚有上限：小機器 100 個，沒做完的隔天接著做，不重複；線路不通時不記、也不淘汰
+#[tokio::test(start_paused = true)]
+async fn recheck_has_a_nightly_limit_and_resumes() {
+    let paths = paths_no_seed("recheck");
+    let net = MockNet::new();
+    let c = cdn_with(json!({ "lite": true }), paths, net.clone());
+    let own: Vec<String> = (0..130).map(|i| format!("198.51.100.{i}")).collect();
+    let own: Vec<(&str, f64)> = own.iter().map(|i| (i.as_str(), 10.0)).collect();
+    let ctx = in_use(&c, &own);
+    net.on_ping(|_| down());
+    let r = recheck::run_at(&ctx, false).await;
+    assert!(r.offline && r.measured == 0, "{r:?}");
+    assert!(c.state().nodes.providers["cdn77"].nodes.values().all(|n| n.1 == 1 && n.2 == 0));
+    net.on_ping(|_| lat(9.0));
+    let n = |v: &str| net.calls(v).len();
+    let r = recheck::run_at(&ctx, false).await;
+    assert_eq!((r.measured, r.left), (100, 30));
+    let r = recheck::run_at(&ctx, false).await;
+    assert_eq!((r.measured, r.left), (30, 0));
+    assert_eq!(n("https"), 0);
+    // 沒有在用的：一個都不量
+    c.with_state(|st| st.db.domains.get_mut(SITE).unwrap().last_seen = 1);
+    assert_eq!(recheck::run_at(&ctx, false).await.kinds, 0);
+}
+
+/// 晚上尖峰：只量最快的前 3 個；塞車的往後排；3 天內不重量
+#[tokio::test(start_paused = true)]
+async fn peak_hours_demote_congested_nodes() {
+    let (c, net) = lib_setup(1, 0, &[], true);
+    let own = [
+        ("203.0.113.1", 6.0),
+        ("203.0.113.2", 9.0),
+        ("203.0.113.3", 12.0),
+        ("203.0.113.4", 20.0),
+    ];
+    let ctx = in_use(&c, &own);
+    net.on_ping(|i| lat(if i == ip("203.0.113.1") { 60.0 } else { 10.0 }));
+    assert_eq!(recheck::run_at(&ctx, true).await.measured, 3);
+    let pick = |c: &Arc<Cdn>| c.with_state(|st| st.nodes.pick("cdn77", "rsc.cdn77.org", &[], &[], 3));
+    assert_eq!(pick(&c)[..2], ips(&["203.0.113.2", "203.0.113.3"]));
+    // 原本第 4 名的遞補進來，量一次；其他的 3 天內不重量
+    assert_eq!(recheck::run_at(&ctx, true).await.measured, 1);
+    assert_eq!(recheck::run_at(&ctx, true).await.measured, 0);
+}
+
+// ---------------- IPv4、IPv6 互比網頁（3.8.1，`v6comp.rs`） ----------------
+
+const SIX: [&str; 2] = ["2001:db8:1::1", "2001:db8:2::1"];
+
+/// 當成一小時前比的：紀錄往前調、今天比過的忘掉
+fn later(c: &Arc<Cdn>, secs: u64) {
+    c.with_state(|st| {
+        let now = now_ms() / 1000;
+        let mut v: Value = serde_json::from_slice(&st.web.snapshot(now)).unwrap();
+        for r in v["rows"].as_array_mut().unwrap() {
+            r[3] = (r[3].as_u64().unwrap() - secs).into();
+            r[4] = r[4].as_u64().unwrap().saturating_sub(secs).into();
+        }
+        st.web = crate::webcheck::WebCheck::restore(v.to_string().as_bytes(), false, now);
+        st.v6comp = Default::default();
+    });
+}
+
+fn v6_setup(slow: &'static [&'static str]) -> (Arc<Cdn>, Arc<MockNet>) {
+    let (c, net) = six_setup(&[]);
+    *net.v6.lock().unwrap() = Some(true);
+    SIX.iter().for_each(|i| net.set_cached(i, 6.0));
+    c.with_state(|st| {
+        for _ in 0..3 {
+            st.db
+                .touch(SITE, "cdn77", "cname", &ips(&[ORIG]), &ips(&SIX), Some("x.rsc.cdn77.org"));
+        }
+    });
+    net.on_https(move |i, _| timed(5.0, if slow.iter().any(|s| ip(s) == i) { 700.0 } else { 80.0 }));
+    (c, net)
+}
+
+fn aaaa(c: &Arc<Cdn>) -> Vec<String> {
+    let mut m = msg(SITE, rtype::AAAA, &[], vec![cname(SITE, "x.rsc.cdn77.org", 60)]);
+    for i in SIX {
+        m.answers.push(Record::aaaa("x.rsc.cdn77.org", 60, i.parse().unwrap()));
+    }
+    c.apply(&mut m, SITE, rtype::AAAA);
+    answer_ips(&m, rtype::AAAA)
+}
+
+/// 連線一樣快、IPv6 的網頁都慢：第二次也慢才先走 IPv4；一天後重新比，恢復了就放回來
+#[tokio::test(start_paused = true)]
+async fn slow_ipv6_pages_go_back_to_ipv4_after_two_checks() {
+    let (c, net) = v6_setup(&SIX);
+    c.v6_compare_tick().await;
+    assert_eq!(aaaa(&c), SIX, "第一次慢：還不動");
+    assert_eq!(net.calls("https").len(), 6, "三個位址各兩次");
+    c.v6_compare_tick().await;
+    assert_eq!(net.calls("https").len(), 6, "一小時內不重比");
+    later(&c, 3700);
+    c.v6_compare_tick().await;
+    assert!(aaaa(&c).is_empty());
+    let s = c.status()["v6Compare"].clone();
+    assert_eq!((s["slowSites"].clone(), s["pulled"].clone()), (json!(1), json!(0)));
+    // 停用期間不比；到期後恢復了
+    later(&c, 3700);
+    let n = net.calls("https").len();
+    c.v6_compare_tick().await;
+    assert_eq!(net.calls("https").len(), n);
+    later(&c, 90_000);
+    net.on_https(|_, _| timed(5.0, 80.0));
+    c.v6_compare_tick().await;
+    assert_eq!(aaaa(&c), SIX);
+    later(&c, 3700);
+    c.v6_compare_tick().await;
+    assert_eq!(aaaa(&c), SIX);
+}
+
+/// 只有一個 IPv6 特別慢：只拿掉那一個。這台沒有 IPv6、或這個功能關著就不比
+#[tokio::test(start_paused = true)]
+async fn only_the_slow_ipv6_is_pulled() {
+    let (c, net) = v6_setup(&SIX[..1]);
+    c.v6_compare_tick().await;
+    later(&c, 3700);
+    c.v6_compare_tick().await;
+    assert_eq!(aaaa(&c), [SIX[1]]);
+    assert_eq!(c.status()["v6Compare"]["pulled"], 1);
+    let (c, net2) = v6_setup(&SIX);
+    *net2.v6.lock().unwrap() = None;
+    c.v6_compare_tick().await;
+    assert!(net2.calls("https").is_empty() && !net.calls("https").is_empty());
+}

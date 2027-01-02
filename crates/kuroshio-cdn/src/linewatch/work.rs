@@ -130,7 +130,7 @@ impl Cdn {
     // ------------------------------------------------------------ 現在給哪個節點
 
     /// 現在會給這個網站的節點（空的 = 照原本的答案）。跟查詢路徑同一套判斷（`plan.rs`），不另外寫
-    fn lw_served(&self, st: &State, e: &Domain, v6: bool) -> Vec<IpAddr> {
+    pub(crate) fn lw_served(&self, st: &State, e: &Domain, v6: bool) -> Vec<IpAddr> {
         let now = now_ms();
         let Some(provider) = e.provider() else { return vec![] };
         let swap = |p: AliasPlan| match p {

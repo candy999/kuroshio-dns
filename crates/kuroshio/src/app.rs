@@ -1126,9 +1126,9 @@ fn cdn_job_ctx(ctx: kuroshio_jobs::JobCtx, cdn: Arc<kuroshio_cdn::Cdn>) -> kuros
     kuroshio_cdn::jobs::JobCtx::new(cfg, cdn).with_checkpoint(hook)
 }
 
-/// CDN 的三個背景工作（同 2.x `jobs/cdn-*.js`，但在同一個行程裡跑，直接更新記憶體裡的狀態）
+/// CDN 的背景工作（同 2.x `jobs/cdn-*.js`，但在同一個行程裡跑，直接更新記憶體裡的狀態）
 fn register_cdn_jobs(sched: &Arc<kuroshio_jobs::Scheduler>, cdn: &Arc<kuroshio_cdn::Cdn>) {
-    use kuroshio_cdn::jobs::{pool, ranges, scan};
+    use kuroshio_cdn::jobs::{pool, ranges, recheck, scan};
     let c = cdn.clone();
     sched.register("cdn-ranges", move |ctx: kuroshio_jobs::JobCtx| {
         let c = c.clone();
@@ -1213,6 +1213,15 @@ fn register_cdn_jobs(sched: &Arc<kuroshio_jobs::Scheduler>, cdn: &Arc<kuroshio_c
                 c.health_check().await;
                 c.quality_check().await;
             });
+            Ok(())
+        }
+    });
+    // 離峰重新驗證（3.8.1）：自己收集的節點是這台自己的，上游黑潮不提供，不略過
+    let c = cdn.clone();
+    sched.register("cdn-recheck", move |ctx: kuroshio_jobs::JobCtx| {
+        let c = c.clone();
+        async move {
+            recheck::log(&recheck::run(&cdn_job_ctx(ctx, c)).await);
             Ok(())
         }
     });
@@ -1526,6 +1535,14 @@ async fn start_cdn(cfg: &Value, resolver: &Arc<Resolver>, persister: &Arc<Mutex<
         periodic(Duration::from_secs(45), Duration::from_secs(every), |c| {
             Box::pin(async move {
                 c.watch_tick().await;
+            })
+        });
+    }
+    // 同一個網站的 IPv4、IPv6 互比網頁（3.8.1，`v6comp.rs`）：一次一兩個最近常用的網站，每天有上限
+    if cdn.cfg.enabled && cdn.cfg.v6_slow_skip {
+        periodic(Duration::from_secs(900), Duration::from_secs(600), |c| {
+            Box::pin(async move {
+                c.v6_compare_tick().await;
             })
         });
     }

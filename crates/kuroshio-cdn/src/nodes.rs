@@ -52,6 +52,9 @@ const NEAR_LEARNED: u32 = 6;
 const NEAR_IDLE: u16 = 12;
 /// 每家最多記幾種 CNAME 類型（3.8.0）
 const KINDS_MAX: usize = 64;
+/// 尖峰量到的延遲用多久、多久重量一次（分鐘）
+const PEAK_KEEP_MIN: u32 = 14 * 24 * 60;
+const PEAK_AGAIN_MIN: u32 = 3 * 24 * 60;
 
 /// 一個節點：（延遲毫秒，上次量的時間（分鐘），連續連不上，連續太慢）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -79,6 +82,9 @@ pub struct Prov {
     /// 節點服務過哪一種 CNAME 類型（3.8.0，[`crate::nodelib::kind_of`]）：（類型 → 節點）。沒有列的是不明
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     kinds: IndexMap<String, Vec<IpAddr>>,
+    /// 晚上尖峰量到的（3.8.1，`jobs/recheck.rs`）：（毫秒，量的時間（分鐘））。排快慢時跟平常的比，用比較差的那個
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    peak: IndexMap<IpAddr, (f32, u32)>,
     /// 台灣沒有節點的業者（3.8.0）：上次把台灣網段全部問一遍的時間（分鐘）；自己問到過台灣的節點
     #[serde(skip_serializing_if = "is_zero")]
     tw_full: u32,
@@ -110,10 +116,28 @@ pub(crate) fn fnv(s: &str) -> u32 {
     })
 }
 
+/// 離峰重新驗證的一輪：從什麼時候開始（分鐘），每一種（`業者|類型`）的節點庫試到第幾個
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Round {
+    pub start: u32,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub pos: IndexMap<String, u16>,
+}
+
+impl Round {
+    fn is_empty(&self) -> bool {
+        self.start == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Nodes {
     #[serde(default)]
     pub providers: IndexMap<String, Prov>,
+    /// 離峰重新驗證這一輪的進度（3.8.1，`jobs/recheck.rs`）
+    #[serde(default, skip_serializing_if = "Round::is_empty")]
+    pub round: Round,
     #[serde(skip)]
     pub dirty: bool,
     /// 沒收錄的這一小時試了幾個：（第幾個小時，次數）
@@ -135,7 +159,26 @@ impl Prov {
 
     fn remove(&mut self, ip: IpAddr) {
         self.nodes.swap_remove(&ip);
+        self.peak.swap_remove(&ip);
         self.forget_kind(ip);
+    }
+
+    /// 排快慢用的延遲：平常的、尖峰的（[`PEAK_KEEP_MIN`] 以內量的）取比較差的
+    fn score(&self, ip: &IpAddr, x: &Node) -> f32 {
+        let now = (crate::util::now_ms() / 60_000) as u32;
+        let peak = self.peak.get(ip).filter(|p| now.saturating_sub(p.1) < PEAK_KEEP_MIN);
+        peak.map_or(x.0, |p| p.0.max(x.0))
+    }
+
+    /// 這種類型可以用的：同一種的、類型不明的
+    fn of_kind<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = (&'a IpAddr, &'a Node)> {
+        let other: std::collections::HashSet<IpAddr> = self
+            .kinds
+            .iter()
+            .filter(|(k, _)| !kind.is_empty() && *k != kind)
+            .flat_map(|(_, l)| l.iter().copied())
+            .collect();
+        self.nodes.iter().filter(move |(ip, _)| !other.contains(*ip))
     }
 }
 
@@ -170,6 +213,8 @@ impl Nodes {
             p.nodes.retain(|_, x| x.0.is_finite() && x.0 >= 0.0);
             p.nodes.truncate(MAX_PER_PROVIDER);
             p.zones.truncate(ZONES_MAX);
+            let nodes = &p.nodes;
+            p.peak.retain(|ip, x| x.0.is_finite() && nodes.contains_key(ip));
             p.kinds.truncate(KINDS_MAX);
             let nodes = &p.nodes;
             p.kinds.values_mut().for_each(|l| {
@@ -299,7 +344,8 @@ impl Nodes {
             .filter(|(ip, _)| !skip.contains(ip) && !out.contains(ip) && of(ip) < 2)
             .map(|(ip, x)| (*ip, *x))
             .collect();
-        let key = |x: &(IpAddr, Node)| (x.1 .2, of(&x.0), x.1 .0);
+        let score: std::collections::HashMap<IpAddr, f32> = rest.iter().map(|(ip, x)| (*ip, p.score(ip, x))).collect();
+        let key = |x: &(IpAddr, Node)| (x.1 .2, of(&x.0), score[&x.0]);
         rest.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
         let fast = n.saturating_sub(out.len() + 1);
         out.extend(rest.iter().take(fast).map(|x| x.0));
@@ -308,6 +354,49 @@ impl Nodes {
         }
         out.truncate(n);
         out
+    }
+
+    /// 離峰重新驗證：這種類型裡這一輪還沒量過的，最久沒量的在前
+    pub fn due(&self, provider: &str, kind: &str) -> Vec<IpAddr> {
+        let Some(p) = self.providers.get(provider) else { return vec![] };
+        let mut l: Vec<_> = p
+            .of_kind(kind)
+            .filter(|x| x.1 .1 < self.round.start)
+            .map(|x| (x.1 .1, *x.0))
+            .collect();
+        l.sort_by_key(|x| x.0);
+        l.into_iter().map(|x| x.1).collect()
+    }
+
+    /// 這種類型現在連得上的有幾個、最快的多快
+    pub fn usable(&self, provider: &str, kind: &str) -> (usize, f64) {
+        let ok = self
+            .providers
+            .get(provider)
+            .into_iter()
+            .flat_map(|p| p.of_kind(kind))
+            .filter(|x| x.1 .2 == 0);
+        ok.fold((0, f64::INFINITY), |(n, m), x| (n + 1, m.min(x.1 .0 as f64)))
+    }
+
+    /// 尖峰要量的：這種類型最快的 `n` 個裡，最近沒有在尖峰量過的
+    pub fn peak_due(&self, provider: &str, kind: &str, n: usize, now: u32) -> Vec<IpAddr> {
+        let Some(p) = self.providers.get(provider) else { return vec![] };
+        let mut l: Vec<_> = p
+            .of_kind(kind)
+            .filter(|x| x.1 .2 == 0)
+            .map(|(ip, x)| (p.score(ip, x), *ip))
+            .collect();
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let fresh = |ip: &IpAddr| p.peak.get(ip).is_some_and(|x| now.saturating_sub(x.1) < PEAK_AGAIN_MIN);
+        l.into_iter().take(n).map(|x| x.1).filter(|ip| !fresh(ip)).collect()
+    }
+
+    pub fn set_peak(&mut self, provider: &str, ip: IpAddr, ms: f64, now: u32) {
+        if let Some(p) = self.providers.get_mut(provider).filter(|p| p.nodes.contains_key(&ip)) {
+            p.peak.insert(ip, (ms as f32, now));
+            self.dirty = true;
+        }
     }
 
     /// 已知的節點給這個網站試（3.8.0）：自己收過的，加上附帶的節點庫裡同類的，合起來最多 [`tune::KNOWN_TRY`] 個。
@@ -532,11 +621,13 @@ impl Nodes {
     pub fn wan_changed(&mut self) {
         self.quality.clear();
         self.fit.reset();
+        self.round = Round::default();
         for p in self.providers.values_mut() {
             p.fails = 0;
             p.zones.clear();
             p.pause_until = 0;
             p.borrow.clear();
+            p.peak.clear();
             (p.tw_full, p.tw_found) = (0, false);
         }
         self.dirty = true;

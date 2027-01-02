@@ -524,6 +524,16 @@
       "startDelaySec": 60,
       "timeoutMin": 240
     },
+    "cdn-recheck": {
+      "enabled": true,
+      "at": [
+        "04:45",
+        "21:10"
+      ],
+      "jitterMin": 20,
+      "startDelaySec": 1800,
+      "timeoutMin": 60
+    },
     "cdn-pool": {
       "enabled": true,
       "at": "05:30",

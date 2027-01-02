@@ -361,6 +361,13 @@ impl Cdn {
             );
             return (tf::V6_SLOW, text);
         }
+        if self.cfg.v6_slow_skip && crate::v6comp::site_slow(&st.web, name, now / 1000) {
+            let text = format!(
+                "這個網站用 IPv6 開，網頁比 IPv4 慢（連續量到兩次）：先不回 AAAA，讓裝置走 IPv4（TTL {} 秒），之後會再比一次。",
+                crate::twfirst::TW_FIRST_TTL
+            );
+            return (tf::V6_SLOW, text);
+        }
         // 這次 AAAA 會怎麼回（同查詢路徑）：用節點池換、用 ECS 找到的，或原本的答案
         let by_pool = self.uses_pool(pools, provider, rtype::AAAA);
         let (mut swapped, mut dropped, mut ecs6) = (false, None, None);

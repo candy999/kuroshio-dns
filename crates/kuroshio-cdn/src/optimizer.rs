@@ -416,11 +416,23 @@ impl Cdn {
                     .db
                     .get(&name)
                     .is_some_and(|e| crate::twfirst::v6_refused(e.v4.as_deref(), e.v6.as_deref(), now_ms()));
-            if refused {
+            // 比過網頁，這個網站的 IPv6 都比 IPv4 慢（3.8.1，`v6comp.rs`）；只有其中幾個慢的，拿掉那幾個
+            let web_slow = v6_skip
+                && eligible
+                && !refused
+                && (qtype == rtype::AAAA || qtype == rtype::HTTPS)
+                && crate::v6comp::site_slow(&st.web, &name, now_ms() / 1000);
+            if v6_skip && eligible && !refused && !web_slow && crate::v6comp::pull(msg, qtype, &st.web, &name, now_ms() / 1000) {
+                let cap = crate::twfirst::TW_FIRST_TTL;
+                res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
+                res.tags.push(format!("{}:拿掉比較慢的 IPv6", label_of(provider)));
+            }
+            if refused || web_slow {
                 if crate::twfirst::strip_v6(msg, qtype) {
                     let cap = crate::twfirst::TW_FIRST_TTL;
                     res.ttl_cap = Some(res.ttl_cap.map_or(cap, |c| c.min(cap)));
-                    res.tags.push(format!("{}:網站拒絕 IPv6→不回 IPv6", label_of(provider)));
+                    let why = if refused { "網站拒絕 IPv6" } else { "IPv6 網頁比較慢" };
+                    res.tags.push(format!("{}:{why}→不回 IPv6", label_of(provider)));
                     res.check = Check::V6Slow;
                     self.note_aaaa_slow();
                 }
