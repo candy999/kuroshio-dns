@@ -461,6 +461,7 @@
     "alert": true,
     "speed": "observe",
     "speedDailyMB": "auto",
+    "dailyMB": "auto",
     "external": {
       "status": true,
       "atlas": true,

@@ -55,6 +55,45 @@ pub const SPEED_SLOW_MBPS: f64 = 1.0;
 /// 第一次不能用之後多久再測一次
 pub const SPEED_RETEST_SECS: u64 = 60;
 pub const SPEED_BAD_EVERY_SECS: u64 = 300;
+/// 因為下載慢停著的：再測一次的間隔每次加倍，最多幾次（5、10、20、40 分鐘）。每測一次 512 KB，一直測同一個是浪費
+const SPEED_HELD_DOUBLE: u16 = 3;
+
+/// 完整檢查：平常多久一次（一般、小機器）；時段只確認連線。這些都是初值，要用實機資料修正
+pub const FULL_SECS: [u64; 2] = [900, 1_800];
+/// 這麼久沒有人查的網站：完整檢查再拉長到一小時一次
+pub const FULL_IDLE_AFTER: u64 = 1_800;
+pub const FULL_IDLE_SECS: u64 = 3_600;
+/// 完整檢查的接收緩衝區：大約是對方第一次送出來的量（10 個封包），不影響開始回應的時間，關掉前多收的最少
+pub const RCVBUF: u32 = 16 * 1024;
+/// 剛開始追蹤、剛換節點、上一次不正常：每個時段都完整檢查，直到連續正常幾次
+pub const FULL_NEED: u8 = 3;
+/// 一直不正常（例如原本的節點本來就打不開）：這麼多個時段之後回到平常的間隔，不一直重複做
+pub const FULL_BAD_MAX: u8 = 12;
+/// 例行測速多久一次（一般、小機器）；尖峰時段裡至少一次，離上一次至少多久
+pub const SPEED_EVERY: [u64; 2] = [14_400, 28_800];
+pub const SPEED_PEAK_GAP: u64 = 3_600;
+/// 今天用到上限的幾成就停例行的測速與外部資料（剩下的留給異常時的檢查）
+pub const SAVE_FRAC: [u32; 2] = [4, 5];
+
+/// 今天的流量用到哪裡了（`linewatch.dailyMB`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Save {
+    No,
+    /// 八成：停例行的測速與外部資料，例行的完整檢查拉長到一小時一次
+    Slow,
+    /// 用完：只確認連線
+    Limit,
+}
+
+impl Save {
+    pub fn name(self) -> &'static str {
+        match self {
+            Save::No => "none",
+            Save::Slow => "slow",
+            Save::Limit => "limit",
+        }
+    }
+}
 
 /// 一般與小機器不同的常數
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +112,7 @@ pub(crate) struct K {
     pub ext_day: u16,
     pub speed_every: u64,
     pub slot: u64,
+    pub full: u64,
 }
 
 impl K {
@@ -91,8 +131,9 @@ impl K {
             recheck: if c.lite { [3, 6, 24] } else { [8, 24, 96] },
             switch_day: if c.lite { 12 } else { 24 },
             ext_day: if c.lite { 3 } else { 6 },
-            speed_every: if c.lite { 21_600 } else { 7_200 },
+            speed_every: SPEED_EVERY[usize::from(c.lite)],
             slot: u64::from(c.slot_secs),
+            full: FULL_SECS[usize::from(c.lite)],
         }
     }
 }
@@ -131,9 +172,11 @@ pub(crate) struct Alert {
     pub want_held: bool,
     pub held_asked: u64,
     pub held_ok: u64,
+    pub held_tries: u16,
     /// 換過去的那條路線（一起縮短，才能很快換回來）
     pub alt: Option<NetKey>,
     pub switches: [u64; SWITCH_ROUTE_DAY],
+    /// 時好時壞（24 小時內換走 [`SWITCH_ROUTE_DAY`] 次）：固定用換過去的節點，次數降下來之前不放回來
     pub flapping: bool,
 }
 
@@ -192,6 +235,8 @@ pub(crate) struct In {
     pub used: bool,
     /// 有節點因為變慢停著
     pub held: bool,
+    /// 換過去的那條路線也停著了
+    pub alt_dead: bool,
     pub can: Can,
     /// 這一輪還可以有新的路線進入懷疑
     pub room: bool,
@@ -239,7 +284,8 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                 (true, true) => k.severe_confirm,
                 (true, false) => k.confirm,
             };
-            let may_ask = now >= a.asked + k.fast && (latency || now >= a.speed_bad + SPEED_RETEST_SECS);
+            let every = if a.rounds < k.fast_max { k.fast } else { k.slot };
+            let may_ask = now >= a.asked + every && (latency || now >= a.speed_bad + SPEED_RETEST_SECS);
             let c = a.confirm.filter(|c| now.saturating_sub(c.at) <= k.fast + k.tick);
             // 測速那一種：要等第二次測速的結果才算
             let c = c.filter(|c| latency || c.at >= a.speed_bad + SPEED_RETEST_SECS);
@@ -262,7 +308,6 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                 a.why = c.why;
                 a.rounds = 0;
                 out.push(Act::Log("degraded"));
-                flapping(a, &c, i.can, &mut out);
             }
         }
         RouteState::Degraded => {
@@ -282,7 +327,6 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                     hold(a, &c, now, &mut out);
                     return out;
                 }
-                flapping(a, &c, i.can, &mut out);
             }
             let every = if a.rounds < k.fast_max && a.why != WHY_SPEED {
                 k.fast
@@ -299,7 +343,13 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                 out.push(Act::Log("recovered"));
                 return out;
             }
-            if now.saturating_sub(a.since) >= NEW_NORMAL_SECS {
+            // 時好時壞：固定用換過去的。換過去的也壞了就不再固定，照一般的條件放回來；結束固定時重新計時
+            let fixed = a.switches_24h(now) >= SWITCH_ROUTE_DAY && !i.alt_dead;
+            if a.flapping && !fixed {
+                a.since = now;
+            }
+            a.flapping = fixed;
+            if !fixed && now.saturating_sub(a.since) >= NEW_NORMAL_SECS {
                 a.back_to_ok();
                 out.extend([Act::NewNormal, Act::Log("new-normal")]);
                 return out;
@@ -308,12 +358,20 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
             if a.rounds == 0 && now >= a.asked + k.fast {
                 a.ask(now);
             }
+            if fixed {
+                return out;
+            }
             // 快要可以恢復：先確認網站（與速度）真的正常
-            let every = if a.held_ok >= a.held_asked { k.fast } else { SPEED_BAD_EVERY_SECS };
+            let every = match a.why {
+                _ if a.held_ok >= a.held_asked => k.fast,
+                WHY_SPEED => SPEED_BAD_EVERY_SECS << a.held_tries.saturating_sub(1).min(SPEED_HELD_DOUBLE),
+                _ => SPEED_BAD_EVERY_SECS,
+            };
             let soon = CLEAR_SECS - (k.fast + k.tick).min(CLEAR_SECS);
             if i.clear_for >= soon && !a.want_held && now >= a.held_asked + every {
                 a.want_held = true;
                 a.held_asked = now;
+                a.held_tries = a.held_tries.saturating_add(1);
             }
         }
     }
@@ -328,16 +386,14 @@ fn hold(a: &mut Alert, c: &Confirm, now: u64, out: &mut Vec<Act>) {
     a.want = false;
     a.held_asked = 0;
     a.held_ok = 0;
+    a.held_tries = 0;
     a.alt = c.alt.and_then(crate::pools::net_key);
     if let Some(x) = a.switches.iter_mut().min() {
         *x = now;
     }
     out.extend([Act::Hold(c.why), Act::Log("switch")]);
-}
-
-fn flapping(a: &mut Alert, c: &Confirm, can: Can, out: &mut Vec<Act>) {
-    if c.better && can == Can::RouteMax && !a.flapping {
-        a.flapping = true;
+    a.flapping = a.switches_24h(now) >= SWITCH_ROUTE_DAY;
+    if a.flapping {
         out.push(Act::Log("flapping"));
     }
 }
@@ -345,7 +401,8 @@ fn flapping(a: &mut Alert, c: &Confirm, can: Can, out: &mut Vec<Act>) {
 impl Alert {
     /// 因為變慢停著的節點可以恢復了嗎（連得上之外的條件）
     pub fn clear(&self, clear_for: u64, now: u64) -> bool {
-        self.state != RouteState::Held || (clear_for >= CLEAR_SECS && self.held_ok != 0 && now.saturating_sub(self.held_ok) <= HELD_OK_SECS)
+        self.state != RouteState::Held
+            || (!self.flapping && clear_for >= CLEAR_SECS && self.held_ok != 0 && now.saturating_sub(self.held_ok) <= HELD_OK_SECS)
     }
 }
 
@@ -365,8 +422,12 @@ pub(crate) struct Quota {
     /// 測速用掉的（KiB）：例行、懷疑時的加測
     pub speed_routine: u32,
     pub speed_extra: u32,
-    /// 完整檢查（HTTPS）的次數
+    /// 完整檢查（HTTPS）的次數、用掉的（KiB）；只確認連線的次數
     pub https: u32,
+    pub https_kb: u32,
+    pub conns: u32,
+    /// 外部資料用掉的（KiB，主程式給）
+    pub ext_kb: u32,
 }
 
 impl Quota {
@@ -434,6 +495,21 @@ impl Quota {
         let kb = bytes.div_ceil(1024).min(u64::from(u32::MAX)) as u32;
         let x = if routine { &mut self.speed_routine } else { &mut self.speed_extra };
         *x = x.saturating_add(kb);
+    }
+
+    /// 算進每日上限的：完整檢查、測速、外部資料（只確認連線的一次不到 0.4 KB，不算）
+    pub fn total_kb(&self) -> u32 {
+        self.https_kb.saturating_add(self.speed_kb()).saturating_add(self.ext_kb)
+    }
+
+    pub fn save(&self, daily_mb: u32) -> Save {
+        let max = daily_mb.saturating_mul(1024);
+        match self.total_kb() {
+            _ if max == 0 => Save::No,
+            x if x >= max => Save::Limit,
+            x if x >= max / SAVE_FRAC[1] * SAVE_FRAC[0] => Save::Slow,
+            _ => Save::No,
+        }
     }
 
     pub fn speed_kb(&self) -> u32 {

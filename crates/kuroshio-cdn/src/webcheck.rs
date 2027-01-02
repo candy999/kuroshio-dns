@@ -43,8 +43,6 @@ pub const CONFIRM_TTL_SECS: u32 = 2 * 86_400;
 pub const ROWS: [usize; 2] = [512, 128];
 /// 狀態檔（相對於狀態目錄）
 pub const FILE: &str = "cdn/web-check.json";
-/// 重量一次大約多少流量（握手＋標頭＋已經送出來的前段；估計值）
-pub const SHOT_BYTES: u64 = 12 * 1024;
 /// 一輪找節點最多重量幾個候選
 pub const PER_PROBE: u32 = 2;
 /// 存檔的大小上限與版本

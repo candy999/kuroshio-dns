@@ -113,6 +113,11 @@ const HIST_SITES: usize = 32;
 const HIST_DAYS: usize = 31;
 /// 選上之後至少固定多久、多久沒有人用就放掉、不再被改寫多久就放掉（換回原本的答案時還要繼續比）
 const STICKY_SECS: u64 = 86_400;
+/// 有人用的網站比名額多時輪流：一個網站至少追蹤多久才換下一個
+const TURN_MIN_SECS: u64 = 3_600;
+/// 記得最近一天追蹤過哪些網站（只記雜湊）；讓出名額的網站，24 小時的格子最多留幾個（一般、小機器）
+const TURNS_MAX: usize = 256;
+const PARKED_MAX: [usize; 2] = [24, 9];
 const IDLE_SECS: u64 = 6 * 3600;
 const UNSWITCHED_SECS: u64 = 3600;
 /// 每條線各自的「平常」看最近幾個時段、至少幾個才算
@@ -234,6 +239,8 @@ pub(crate) struct Meas {
     pub slow: [bool; 2],
     /// 沒有收到 HTTP 回應，而且不是憑證的問題：像是路線的問題
     pub net_fail: bool,
+    /// 只確認了連線（沒有做 TLS 與網頁）
+    pub conn: bool,
 }
 
 /// 一條線
@@ -244,9 +251,16 @@ struct Line {
     cur: Option<Meas>,
     /// 這個時段的速度：不可用、變慢（沒有判斷出來就沒有）
     speed: Option<Slot>,
+    /// 最近一次完整檢查；最近一次（不管是完整檢查還是只確認連線）
     last: Option<Meas>,
-    /// 最近正常的幾個時段：（連線、第一個位元組）
-    base: VecDeque<(u16, u16)>,
+    now: Option<Meas>,
+    /// 上面兩個各是量哪個位址、在哪個時段量的。同一個時段裡會換節點：上一個節點的結果不能拿來判斷這一個
+    last_of: (Option<IpAddr>, u32),
+    now_of: (Option<IpAddr>, u32),
+    /// 這個時段量過幾個位址
+    tries: u8,
+    /// 最近正常的幾個時段：連線、第一個位元組（後者只有完整檢查的時段有）
+    base: [VecDeque<u16>; 2],
     slow_run: u16,
 }
 
@@ -258,14 +272,25 @@ impl Line {
         }
         let net = |ip: Option<IpAddr>| ip.and_then(crate::pools::net_key);
         if net(self.ip) != net(ip) {
-            self.base.clear();
+            self.clear_base();
             self.slow_run = 0;
+            // 上一個節點內容不對，不代表這一個也是
+            self.last = self.last.filter(|m| m.content == Content::Ok);
         }
         self.ip = ip;
     }
 
+    /// 這個時段量到的、現在這個位址的結果
+    fn fresh(&self, slot: u32) -> Option<Meas> {
+        self.now.filter(|_| self.ip.is_some() && self.now_of == (self.ip, slot))
+    }
+
+    fn clear_base(&mut self) {
+        self.base.iter_mut().for_each(VecDeque::clear);
+    }
+
     fn usual(&self, ttfb: bool) -> Option<f64> {
-        let mut v: Vec<u16> = self.base.iter().map(|x| if ttfb { x.1 } else { x.0 }).filter(|x| *x != 0).collect();
+        let mut v: Vec<u16> = self.base[usize::from(ttfb)].iter().copied().collect();
         if v.len() < LINE_BASE_MIN {
             return None;
         }
@@ -280,20 +305,24 @@ impl Line {
 
     fn close(&mut self, new_normal_slots: u32) {
         let st = self.state();
-        if let Some(m) = self.cur.take() {
+        if self.cur.take().is_some() {
             self.slow_run = if st == Slot::Slow { self.slow_run.saturating_add(1) } else { 0 };
             if u32::from(self.slow_run) >= new_normal_slots {
-                self.base.clear();
+                self.clear_base();
                 self.slow_run = 0;
             }
-            if st == Slot::Up {
-                if self.base.len() >= LINE_BASE {
-                    self.base.pop_front();
+            // 平常只收現在這個位址的
+            if let Some(m) = self.now.filter(|_| st == Slot::Up && self.now_of.0 == self.ip) {
+                for (b, x) in self.base.iter_mut().zip([m.ms[0], m.ms[2]]).filter(|x| x.1 != 0) {
+                    if b.len() >= LINE_BASE {
+                        b.pop_front();
+                    }
+                    b.push_back(x);
                 }
-                self.base.push_back((m.ms[0], m.ms[2]));
             }
         }
         self.speed = None;
+        self.tries = 0;
     }
 }
 
@@ -313,9 +342,15 @@ pub(crate) struct Tracked {
     /// 從什麼時候開始沒有被改寫（0 = 有）
     off_since: u64,
     lines: [Line; 3],
+    /// 最近一次完整檢查的時段；還要連續正常幾次才改成平常的間隔；已經連續幾個時段不正常
+    full_slot: u32,
+    need: u8,
+    bad: u8,
+    /// 最近一次量到的「網頁開始回應」（0.1 毫秒）：第幾格、原本、黑潮
+    web: (u32, [u16; 2]),
     /// 換過節點（第一次選的那條線記下來了）是哪一天
     pinned_day: u32,
-    /// 24 小時的時段狀態：每條線 2 個位元
+    /// 24 小時的時段狀態：每條線 2 個位元；[`CONN_ONLY`]＝這個時段只確認了連線
     slots: Ring<u8>,
     /// 24 小時每個時段的連線毫秒：原本、黑潮（後台的圖）。內建服務不留；記憶體吃緊時放掉
     detail: Vec<Ring<u16>>,
@@ -326,14 +361,61 @@ impl Tracked {
         std::mem::size_of::<Tracked>()
             + self.slots.bytes()
             + self.detail.iter().map(Ring::bytes).sum::<usize>()
-            + self.lines.iter().map(|l| l.base.capacity() * 4).sum::<usize>()
+            + self.lines.iter().flat_map(|l| &l.base).map(|b| b.capacity() * 2).sum::<usize>()
             + self.site.len()
     }
 
     pub fn ip(&self, line: usize) -> Option<IpAddr> {
         self.lines[line].ip
     }
+
+    /// 黑潮給的節點換了網段：接下來幾個時段都完整檢查
+    fn set_served(&mut self, ip: IpAddr) {
+        let net = |ip: Option<IpAddr>| ip.and_then(crate::pools::net_key);
+        if net(self.ip(SERVED)) != net(Some(ip)) {
+            self.need = alert::FULL_NEED;
+            self.bad = 0;
+        }
+        self.lines[SERVED].set_ip(Some(ip));
+    }
+
+    /// 這個時段要不要做完整檢查（不做的只確認連線）
+    fn due_full(&self, k: &K, slot: u32, save: alert::Save, now: u64) -> bool {
+        if save == alert::Save::Limit {
+            return false;
+        }
+        // 這個時段已經做過一部分（節點換了位址）：同一個時段用同樣的方法
+        if self.full_slot == slot || (self.need > 0 && self.bad < alert::FULL_BAD_MAX) {
+            return true;
+        }
+        let idle = now.saturating_sub(self.last_used) > alert::FULL_IDLE_AFTER;
+        let every = if idle || save == alert::Save::Slow {
+            alert::FULL_IDLE_SECS
+        } else {
+            k.full
+        };
+        u64::from(slot.saturating_sub(self.full_slot)) * k.slot >= every
+    }
+
+    /// 時段結束：完整檢查正常就放寬一次，不正常就接下來每個時段都做
+    fn note_slot(&mut self, slot: u32) {
+        let full = self.full_slot == slot;
+        let l = self.lines.iter().filter_map(|l| l.cur);
+        if l.clone().next().is_none() {
+            return;
+        }
+        if !l.clone().all(|m| m.state == Slot::Up) {
+            self.need = alert::FULL_NEED;
+            self.bad = self.bad.saturating_add(u8::from(full)).min(alert::FULL_BAD_MAX);
+        } else if full {
+            self.need = self.need.saturating_sub(1);
+            self.bad = 0;
+        }
+    }
 }
+
+/// [`Tracked::slots`] 的記號：這個時段只確認了連線
+const CONN_ONLY: u8 = 0x40;
 
 /// 一個網站一天的時段數。`o`、`s`：原本與黑潮都量到的時段；`p`、`ps`：第一次選的與黑潮都量到的時段
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -350,6 +432,8 @@ pub(crate) struct SiteDay {
     worst: [u8; 2],
     /// 黑潮沒有換節點
     same: bool,
+    /// 只確認了連線的時段數
+    c: u16,
 }
 
 fn counts(n: u16, x: [u16; 2]) -> Counts {
@@ -467,6 +551,8 @@ pub(crate) struct Cand {
     pub last_used: u64,
     /// 先放（內建服務裡黑潮換過節點的）
     pub first: bool,
+    /// 最近一天還沒輪到過
+    pub waiting: bool,
 }
 
 /// 已經在追蹤的
@@ -478,32 +564,50 @@ pub(crate) struct Kept {
     pub last_used: u64,
     /// 沒有被改寫多久了（秒）
     pub off: u64,
+    /// 現在不正常：不讓出名額
+    pub odd: bool,
 }
 
 /// 挑追蹤網站：選上之後固定 24 小時（線才連得起來），之後跟其他候選一起排：`first` 的先放，
-/// 再每家業者各一個、依最近使用。超過 `idle` 秒沒有人用、或一小時沒有被改寫的放掉。
+/// 再每家業者各一個、依最近使用。有人用的網站比名額多時改成輪流：固定的時間照比例縮短（最短一小時），
+/// 讓每個網站一天至少輪到一次；正在出問題的不讓出。超過 `idle` 秒沒有人用、或一小時沒有被改寫的放掉。
 /// 一般網站的 `cands` 只放換過節點的
 pub(crate) fn pick_tracked(kept: &[Kept], cands: &[Cand], max: usize, idle: u64, now: u64) -> Vec<Arc<str>> {
     let mut out: Vec<(&Arc<str>, &'static str)> = Vec::with_capacity(max);
     let alive = |k: &&Kept| now.saturating_sub(k.last_used) <= idle && k.off < UNSWITCHED_SECS;
-    for k in kept.iter().filter(alive).filter(|k| now.saturating_sub(k.since) < STICKY_SECS) {
+    // 正在追蹤的（還在候選裡）就是輪到了，不算等待中
+    let held = |s: &Arc<str>| kept.iter().any(|k| k.site == *s);
+    let turn = if cands.iter().any(|c| c.waiting && !held(&c.site)) {
+        let all = kept.iter().filter(alive).count() + cands.iter().filter(|c| !held(&c.site)).count();
+        (STICKY_SECS / all.div_ceil(max.max(1)) as u64).max(TURN_MIN_SECS)
+    } else {
+        STICKY_SECS
+    };
+    for k in kept.iter().filter(alive).filter(|k| k.odd || now.saturating_sub(k.since) < turn) {
         if out.len() < max {
             out.push((&k.site, k.provider));
         }
     }
     // 一樣的話留原來的
-    let mut rest: Vec<(&Arc<str>, &'static str, u64, bool)> = kept
+    let mut rest: Vec<(&Arc<str>, &'static str, u64, bool, bool)> = kept
         .iter()
         .filter(alive)
-        .map(|k| (&k.site, k.provider, k.last_used, false))
+        .map(|k| (&k.site, k.provider, k.last_used, false, false))
         .collect();
-    rest.extend(cands.iter().map(|c| (&c.site, c.provider, c.last_used, c.first)));
+    rest.extend(
+        cands
+            .iter()
+            .map(|c| (&c.site, c.provider, c.last_used, c.first, c.waiting && !held(&c.site))),
+    );
     rest.sort_by_key(|x| std::cmp::Reverse(x.2));
-    for pass in 0..3 {
+    // 還沒輪到的先，各自再分：先放的、每家業者各一個、其他
+    for pass in 0..5 {
         for r in &rest {
             let skip = match pass {
                 0 => !r.3,
-                1 => out.iter().any(|x| x.1 == r.1),
+                1 => !r.4 || out.iter().any(|x| x.1 == r.1),
+                2 => !r.4,
+                3 => out.iter().any(|x| x.1 == r.1),
                 _ => false,
             };
             if out.len() < max && !skip && !out.iter().any(|x| x.0 == r.0) {
@@ -546,6 +650,25 @@ pub(crate) fn judge(r: &ProbeResult, base: Option<&ProbeResult>, service: bool, 
         content,
         slow,
         net_fail: !r.ok && !r.tls_error,
+        conn: false,
+    }
+}
+
+/// 只確認連線的結果算什麼狀態。`last` 是這條線最近一次完整檢查：那時候打不開、內容不對的，連得上也還是不對
+pub(crate) fn judge_conn(ok: bool, ms: f64, last: Option<Meas>, usual: Option<f64>) -> Meas {
+    let slow = ok && usual.is_some_and(|u| route::is_slow(ms, u));
+    let broken = last.filter(|m| ok && m.content != Content::Ok).map(|m| m.content);
+    Meas {
+        state: match () {
+            _ if !ok || broken.is_some() => Slot::Down,
+            _ if slow => Slot::Slow,
+            _ => Slot::Up,
+        },
+        ms: [if ok { enc(ms) } else { 0 }, 0, 0],
+        content: broken.unwrap_or(if ok { Content::Ok } else { Content::Error }),
+        slow: [slow, false],
+        net_fail: !ok,
+        conn: true,
     }
 }
 
@@ -561,6 +684,15 @@ pub struct LineWatch {
     speeds: Vec<SpeedNode>,
     /// 延遲的中位數（原本、黑潮在台灣、黑潮在鄰近國家）：每個時段、每小時、每天
     lat: [Ring<[u16; 3]>; 3],
+    /// 網頁開始回應（連線＋握手＋第一個位元組）的中位數，同樣三條：每個完整檢查的間隔、每小時、每天
+    web: [Ring<[u16; 3]>; 3],
+    /// `watch` 這一輪連線的結果（節點、連上了嗎、毫秒）與時間：只確認連線的時段直接沿用，不再連一次
+    seen: (u64, Vec<(IpAddr, bool, f64)>),
+    /// 最近一天追蹤過的網站（雜湊、什麼時候放掉的）；輪流讓出名額的網站 24 小時的格子（網站、兩條線一樣、格子）
+    turns: VecDeque<(u32, u64)>,
+    parked: VecDeque<(Arc<str>, bool, Ring<u8>)>,
+    /// 公開頁上「網站 N」的號碼：哪一天、第幾個是哪個網站
+    numbers: (u32, Vec<Arc<str>>),
     /// 每天：家裡斷線的時段、換走的次數
     days: Ring<[u16; 2]>,
     events: VecDeque<Event>,
@@ -574,7 +706,7 @@ pub struct LineWatch {
     picked: u32,
     started: u64,
     level: Level,
-    quota: Quota,
+    pub(crate) quota: Quota,
     tally: Tally,
     /// 正在縮短有效時間的網段（排好序），與最久到什麼時候（沒有人更新時自己失效）
     short: Vec<NetKey>,
@@ -583,6 +715,8 @@ pub struct LineWatch {
     hint_until: u64,
     hint_from: u64,
     stepped: u64,
+    /// 時鐘剛往回跳：停著的節點也要重算（[`crate::watch::Watch::clock_back`]）
+    rewound: bool,
 }
 
 impl LineWatch {
@@ -600,6 +734,15 @@ impl LineWatch {
             services: Vec::new(),
             speeds: Vec::new(),
             lat: [Ring::new(len(n)), Ring::new(len(168)), Ring::new(len(HIST_DAYS))],
+            web: [
+                Ring::new(len((86_400 / alert::FULL_SECS[usize::from(cfg.lite)]) as usize)),
+                Ring::new(len(168)),
+                Ring::new(len(HIST_DAYS)),
+            ],
+            seen: (0, Vec::new()),
+            turns: VecDeque::new(),
+            parked: VecDeque::new(),
+            numbers: (0, Vec::new()),
             days: Ring::new(len(HIST_DAYS)),
             events: VecDeque::new(),
             slot: 0,
@@ -616,6 +759,7 @@ impl LineWatch {
             hint_until: 0,
             hint_from: 0,
             stepped: 0,
+            rewound: false,
         }
     }
 
@@ -678,7 +822,7 @@ impl LineWatch {
         self.hint_until = 0;
         for t in &mut self.tracked {
             for l in &mut t.lines {
-                l.base.clear();
+                l.clear_base();
                 l.cur = None;
                 l.speed = None;
             }
@@ -693,8 +837,15 @@ impl LineWatch {
 
     /// 走到目前的時段：前一個時段結束就結算
     fn roll(&mut self, now: u64) {
-        self.quota.roll(now);
         let slot = (now / self.k.slot) as u32;
+        // 時鐘往回調一點點（校時）：留在目前的時段，等它走到
+        if slot + 1 == self.slot {
+            return;
+        }
+        if slot < self.slot {
+            self.clock_back(now, slot);
+        }
+        self.quota.roll(now);
         if slot == self.slot {
             return;
         }
@@ -718,6 +869,51 @@ impl LineWatch {
         self.routes.retain(|r| r.a.abnormal() || now.saturating_sub(r.last_at) < 86_400);
     }
 
+    /// 時鐘往回跳（以前的時間不對，現在校正了）：比現在晚的都不算。不處理的話，圖要等到時鐘追上才會再寫，
+    /// 預警會以為「剛剛才做過」一直不動。歷史與平常留著，進行中的事件重新判斷
+    fn clock_back(&mut self, now: u64, slot: u32) {
+        let (hour, day, bin) = ((now / 3600) as u32, (now / 86_400) as u32, (now / self.k.full) as u32);
+        for (r, to) in self.lat.iter_mut().zip([slot, hour, day]) {
+            r.rewind(to);
+        }
+        for (r, to) in self.web.iter_mut().zip([bin, hour, day]) {
+            r.rewind(to);
+        }
+        self.days.rewind(day);
+        self.down.rewind(slot);
+        for h in &mut self.hist {
+            h.days.retain(|d| u32::from(d.day) <= day);
+        }
+        self.hist.retain(|h| !h.days.is_empty());
+        self.events.retain(|e| e.at <= now);
+        self.parked.iter_mut().for_each(|p| p.2.rewind(slot));
+        self.turns.iter_mut().for_each(|t| t.1 = t.1.min(now));
+        for t in &mut self.tracked {
+            t.slots.rewind(slot);
+            t.detail.iter_mut().for_each(|d| d.rewind(slot));
+            t.since = t.since.min(now);
+            t.last_used = t.last_used.min(now);
+            t.off_since = t.off_since.min(now);
+            t.full_slot = 0;
+            t.web.0 = 0;
+            for l in &mut t.lines {
+                (l.last_of, l.now_of) = Default::default();
+                l.tries = 0;
+            }
+        }
+        for s in &mut self.services {
+            (s.used, s.asked) = (s.used.min(now), s.asked.min(now));
+        }
+        self.speeds.retain(|s| s.at <= now && s.retest <= now + alert::SPEED_RETEST_SECS);
+        self.routes.iter_mut().for_each(|r| r.clock_back(now, slot));
+        self.short.clear();
+        (self.hint_until, self.hint_from) = (0, 0);
+        self.seen.0 = 0;
+        self.started = self.started.min(now);
+        self.stepped = self.stepped.min(now);
+        self.rewound = true;
+    }
+
     fn close_slot(&mut self, slot: u32) {
         let start = u64::from(slot) * self.k.slot;
         let day = (start / 86_400) as u32;
@@ -734,7 +930,8 @@ impl LineWatch {
         let (mut orig, mut tw, mut near) = (vec![], vec![], vec![]);
         let long = (alert::NEW_NORMAL_SECS / self.k.slot) as u32;
         let quarter = ((start % 86_400) / 21_600) as u32;
-        let mut done: Vec<(Arc<str>, bool, [Slot; 3])> = Vec::new();
+        let mut done: Vec<(Arc<str>, bool, [Slot; 3], bool)> = Vec::new();
+        let bin = (start / self.k.full) as u32;
         for t in &mut self.tracked {
             let mut st = [t.lines[0].state(), t.lines[1].state(), t.lines[2].state()];
             // 原本的與黑潮的都量到才算；家裡斷線的都不算
@@ -743,7 +940,12 @@ impl LineWatch {
             }
             if st[SERVED] != Slot::NoData {
                 let bits = st.iter().enumerate().fold(0u8, |b, (i, s)| b | (*s as u8) << (i * 2));
-                t.slots.set(slot, bits);
+                let conn = t.lines[SERVED].cur.is_some_and(|m| m.conn);
+                t.slots.set(slot, bits | if conn { CONN_ONLY } else { 0 });
+                let w = [ORIG, SERVED].map(|i| t.lines[i].cur.map_or(0, |m| m.web()));
+                if !w.contains(&0) {
+                    t.web = (bin, w);
+                }
                 let c = |i: usize| t.lines[i].cur.map_or(0, |m| m.ms[0]);
                 for (d, line) in t.detail.iter_mut().zip([ORIG, SERVED]) {
                     d.set(slot, c(line));
@@ -756,7 +958,10 @@ impl LineWatch {
                         if t.tw { &mut tw } else { &mut near }.push(c(SERVED));
                     }
                 }
-                done.push((t.site.clone(), t.same, st));
+                done.push((t.site.clone(), t.same, st, conn));
+            }
+            if !self.line_down {
+                t.note_slot(slot);
             }
             for l in &mut t.lines {
                 l.close(long);
@@ -765,31 +970,23 @@ impl LineWatch {
         let m = |v: &mut Vec<u16>| median16(v).unwrap_or(0);
         let v = [m(&mut orig), m(&mut tw), m(&mut near)];
         self.lat[0].set(slot, v);
-        self.roll_up(slot);
-        for (site, same, st) in done {
-            self.add_hist(&site, same, st, day as u16, quarter);
+        roll_up(&mut self.lat, self.k.slot, slot);
+        // 一格一個網站一個數字：每個網站在同一格裡各量一次，中位數才不會跟著「這次輪到誰」跳
+        let mut w = [vec![], vec![], vec![]];
+        for t in self.tracked.iter().filter(|t| !t.same && t.web.0 == bin && t.web.1[0] != 0) {
+            w[0].push(t.web.1[0]);
+            w[if t.tw { 1 } else { 2 }].push(t.web.1[1]);
+        }
+        if !w[0].is_empty() {
+            self.web[0].set(bin, w.each_mut().map(m));
+            roll_up(&mut self.web, self.k.full, bin);
+        }
+        for (site, same, st, conn) in done {
+            self.add_hist(&site, same, st, conn, day as u16, quarter);
         }
     }
 
-    /// 每小時、每天的中位數（由底下那一層算）
-    fn roll_up(&mut self, slot: u32) {
-        let hour = (u64::from(slot) * self.k.slot / 3600) as u32;
-        let per = (3600 / self.k.slot) as u32;
-        let mid = |r: &Ring<[u16; 3]>, from: u32, n: u32| {
-            let mut out = [0u16; 3];
-            for (i, o) in out.iter_mut().enumerate() {
-                let mut v: Vec<u16> = (from..from + n).map(|x| r.get(x)[i]).filter(|x| *x != 0).collect();
-                *o = median16(&mut v).unwrap_or(0);
-            }
-            out
-        };
-        let h = mid(&self.lat[0], hour * per, per);
-        self.lat[1].set(hour, h);
-        let d = mid(&self.lat[1], hour / 24 * 24, 24);
-        self.lat[2].set(hour / 24, d);
-    }
-
-    fn add_hist(&mut self, site: &Arc<str>, same: bool, st: [Slot; 3], day: u16, quarter: u32) {
+    fn add_hist(&mut self, site: &Arc<str>, same: bool, st: [Slot; 3], conn: bool, day: u16, quarter: u32) {
         let i = match self.hist.iter().position(|h| h.site == *site) {
             Some(i) => i,
             None => {
@@ -818,6 +1015,7 @@ impl LineWatch {
         // 一天裡有換過就不算「一樣」
         d.same &= same;
         d.n = d.n.saturating_add(1);
+        d.c = d.c.saturating_add(u16::from(conn));
         bump(&mut d.o, st[ORIG]);
         bump(&mut d.s, st[SERVED]);
         if st[PINNED] != Slot::NoData {
@@ -834,16 +1032,28 @@ impl LineWatch {
 
     // ------------------------------------------------------------ 樣本
 
-    /// 一次完整檢查的結果：這個網站用到這個節點的每一條線都記（同一個時段留最差的）
+    /// 一次檢查的結果：這個網站用到這個節點的每一條線都記（同一個時段留最差的；一樣的話留完整檢查的）
     pub(crate) fn note_https(&mut self, site: &str, ip: IpAddr, m: Meas) {
+        let slot = self.slot;
         let Some(t) = self.tracked.iter_mut().find(|t| &*t.site == site) else {
             return;
         };
+        if !m.conn {
+            t.full_slot = slot;
+        }
         for l in t.lines.iter_mut().filter(|l| l.ip == Some(ip)) {
-            if l.cur.is_none_or(|c| m.state >= c.state) {
+            if l.cur
+                .is_none_or(|c| m.state > c.state || (m.state == c.state && (!m.conn || c.conn)))
+            {
                 l.cur = Some(m);
             }
-            l.last = Some(m);
+            if l.now_of != (Some(ip), slot) {
+                l.tries = l.tries.saturating_add(1);
+            }
+            (l.now, l.now_of) = (Some(m), (Some(ip), slot));
+            if !m.conn {
+                (l.last, l.last_of) = (Some(m), (Some(ip), slot));
+            }
         }
     }
 
@@ -921,7 +1131,14 @@ impl LineWatch {
 
     /// 走一步。`used(網段)`、`held(網段)`：這條路線有沒有正在用的節點、有沒有因為變慢停著的。
     /// 回傳要換走的、要放掉的路線。`frozen`：這個家族的線路剛斷，不動
-    pub(crate) fn step(&mut self, now: u64, used: &dyn Fn(NetKey) -> bool, held: &dyn Fn(NetKey) -> bool, frozen: [bool; 2]) -> Steps {
+    pub(crate) fn step(
+        &mut self,
+        now: u64,
+        used: &dyn Fn(NetKey) -> bool,
+        held: &dyn Fn(NetKey) -> bool,
+        dead: &dyn Fn(NetKey) -> bool,
+        frozen: [bool; 2],
+    ) -> Steps {
         let mut out = Steps::default();
         let dt = now.saturating_sub(self.stepped).min(120) as u32;
         self.stepped = now;
@@ -964,6 +1181,7 @@ impl LineWatch {
                 clear_for: r.clear_for(now),
                 used: used(r.net),
                 held: held(r.net),
+                alt_dead: r.a.alt.is_some_and(dead),
                 can: self.quota.can_switch(&r.a, &k, switched, now),
                 room: entered < alert::SUSPECT_PER_TICK,
             };
@@ -1153,7 +1371,10 @@ impl LineWatch {
                 .iter()
                 .map(|s| std::mem::size_of::<SpeedNode>() + s.ring.capacity() * 8)
                 .sum::<usize>()
-            + self.lat.iter().map(Ring::bytes).sum::<usize>()
+            + self.lat.iter().chain(&self.web).map(Ring::bytes).sum::<usize>()
+            + self.parked.iter().map(|p| 48 + p.0.len() + p.2.bytes()).sum::<usize>()
+            + self.turns.capacity() * 16
+            + self.seen.1.capacity() * std::mem::size_of::<(IpAddr, bool, f64)>()
             + self.days.bytes()
             + self.down.bytes()
             + self.events.capacity() * std::mem::size_of::<Event>()
@@ -1163,7 +1384,36 @@ impl LineWatch {
         for t in &mut self.tracked {
             t.detail = Vec::new();
         }
+        self.parked = VecDeque::new();
     }
+}
+
+impl Meas {
+    /// 網頁開始回應：連線＋握手＋第一個位元組（0.1 毫秒）；沒有量到、不正常的是 0
+    fn web(&self) -> u16 {
+        if self.conn || self.ms[2] == 0 || self.content != Content::Ok {
+            return 0;
+        }
+        self.ms.iter().map(|x| u32::from(*x)).sum::<u32>().min(32_767) as u16
+    }
+}
+
+/// 每小時、每天的中位數（由底下那一層算）。`step` 是最底下一格幾秒，剛寫進去的是第 `at` 格
+fn roll_up(l: &mut [Ring<[u16; 3]>; 3], step: u64, at: u32) {
+    let hour = (u64::from(at) * step / 3600) as u32;
+    let per = (3600 / step) as u32;
+    let mid = |r: &Ring<[u16; 3]>, from: u32, n: u32| {
+        let mut out = [0u16; 3];
+        for (i, o) in out.iter_mut().enumerate() {
+            let mut v: Vec<u16> = (from..from + n).map(|x| r.get(x)[i]).filter(|x| *x != 0).collect();
+            *o = median16(&mut v).unwrap_or(0);
+        }
+        out
+    };
+    let h = mid(&l[0], hour * per, per);
+    l[1].set(hour, h);
+    let d = mid(&l[1], hour / 24 * 24, 24);
+    l[2].set(hour / 24, d);
 }
 
 impl Event {

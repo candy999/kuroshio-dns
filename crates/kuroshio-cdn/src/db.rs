@@ -442,6 +442,14 @@ pub struct Ecs {
     /// 換過去的節點不在台灣（3.7.0：量到的延遲不像台灣，是鄰近國家裡最快的）
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_bool")]
     pub near: Option<bool>,
+    /// 換過去的節點在哪個機房（3.8.0：驗證時的回應標頭寫的，三個英文字母；沒有寫就沒有）
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_opt_arc",
+        deserialize_with = "de_opt_arc"
+    )]
+    pub pop: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_u64")]
     pub until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_u64")]

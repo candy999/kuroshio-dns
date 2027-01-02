@@ -24,6 +24,7 @@ fn input() -> In {
         clear_for: 0,
         used: true,
         held: false,
+        alt_dead: false,
         can: Can::Yes,
         room: true,
     }
@@ -233,8 +234,8 @@ fn route_flap_cap_4_per_day_then_finding() {
         confirm: Some(confirm(T)),
         ..suspect(300)
     };
-    assert_eq!(step(&mut b, &i, &k(), T), [Act::Log("degraded"), Act::Log("flapping")]);
-    assert!(b.flapping);
+    // 固定用的節點壞掉、放回來之後又慢：不再換走
+    assert_eq!(step(&mut b, &i, &k(), T), [Act::Log("degraded")]);
     // 同一輪已經換過別條：等下一輪，不降級
     let i = In { can: Can::Later, ..i };
     let mut b = suspect(300);
@@ -598,7 +599,7 @@ async fn speed_dead_twice_with_control_ok_switches_even_in_observe() {
     let mut t = WARM;
     while s.net.calls(&format!("speed {NODE}")).len() == n {
         t += 30;
-        assert!(t < WARM + 2 * 7200, "例行測速兩小時一次");
+        assert!(t < WARM + 14_400, "例行測速四小時一次");
         s.tick(t).await;
     }
     assert_eq!(s.served(), NODE, "一次不換");
@@ -613,7 +614,8 @@ async fn speed_dead_twice_with_control_ok_switches_even_in_observe() {
     s.run(t + 150, t + 1800).await;
     assert_eq!(s.state(NODE), "held");
     s.net.on_sample(|_, max| sample(5.0, max));
-    s.run(t + 1830, t + 2400).await;
+    // 一直不行就越隔越久才再測（最久 40 分鐘）
+    s.run(t + 1830, t + 1800 + 2700).await;
     assert_eq!((s.state(NODE).as_str(), s.served().as_str()), ("ok", NODE));
 }
 
@@ -628,7 +630,7 @@ async fn unusable_speed_counts_as_down() {
         ORIG => sample(0.4, max),
         _ => sample(5.0, max),
     });
-    s.run(WARM + 30, WARM + 9000).await;
+    s.run(WARM + 30, WARM + 16_000).await;
     assert_eq!((s.stat("switched"), s.state(NODE).as_str()), (0, "degraded"));
     let v = s.admin(Range::Day);
     assert!(v["summary"]["served"]["avail"].as_f64().unwrap() < 1.0);
@@ -655,7 +657,7 @@ async fn speed_relative_slow_observe_does_not_switch() {
         let s = warm(json!({ "linewatch": { "speed": mode } })).await;
         s.c.with_state(|st| {
             for i in 0..6 {
-                st.lw.note_speed(ip(NODE), false, &sample(5.0, 524_288), WARM - 7200 + i);
+                st.lw.note_speed(ip(NODE), false, &sample(5.0, 524_288), WARM - 14_400 + i);
             }
         });
         s.net
@@ -847,4 +849,163 @@ async fn event_2027_01_01_replay() {
     let n = sum["slots"].as_u64().unwrap() as f64;
     let down = |k: &str| ((1.0 - sum[k]["avail"].as_f64().unwrap()) * n).round() as u32;
     assert_eq!((down("orig"), down("pinned"), down("served")), (0, 2, 1), "{sum}");
+}
+
+// ============================================================ 獨立審查找到的
+
+/// 同一個時段裡換了節點：上一個節點的壞結果不能拿來判斷新的（節點＋備用、答案有兩個節點都試；每 30 秒一種時間點）
+#[tokio::test(start_paused = true)]
+async fn a_stale_result_never_removes_the_next_node() {
+    const NODE2: &str = "198.51.100.2";
+    for two in [false, true] {
+        let next = if two { NODE2 } else { ALT };
+        for start in (0u64..1800).step_by(30) {
+            let mut s = sim();
+            if two {
+                s.c.with_state(|st| {
+                    let mut e = ecs(NODE, ALT);
+                    e.ips4 = Some(ips(&[NODE, NODE2]));
+                    st.db.set_ecs(SITE, e);
+                });
+            }
+            s.used.push((SITE.into(), ip(next)));
+            s.run(DAY0, WARM + start).await;
+            s.net.on_https(|i, _| {
+                if i == ip(NODE) {
+                    resp(503, &[], "")
+                } else {
+                    page(usual(i), usual(i) * 3.0)
+                }
+            });
+            s.run(WARM + start + 30, WARM + start + 1200).await;
+            let e = s.c.state().db.get(SITE).unwrap().ecs.as_deref().cloned().unwrap();
+            assert_eq!(e.verdict.as_deref(), Some("ok"), "two={two} start={start}：{:?}", e.reason);
+            assert_eq!(s.served(), next, "two={two} start={start}");
+            // 換掉之前那次不可用照樣算進可用率
+            let v = s.admin(Range::Day);
+            assert!(v["summary"]["served"]["avail"].as_f64().unwrap() < 1.0, "two={two} start={start}");
+        }
+    }
+}
+
+/// 只確認連線的時段沿用的是舊的內容結論：不能拿來換節點
+#[tokio::test(start_paused = true)]
+async fn connection_only_slots_never_replace_a_node() {
+    let s = sim_with(json!({ "linewatch": { "dailyMB": 10 } }));
+    s.run(DAY0, WARM).await;
+    // 兩邊都打不開：不是節點的問題，不換
+    s.net.on_https(|_, _| resp(503, &[], ""));
+    s.run(WARM + 30, WARM + 1200).await;
+    assert_eq!(s.served(), NODE);
+    // 流量用完、原本的換了位址（沒有壞的紀錄）：只連得上，看不出誰好誰壞
+    s.c.with_state(|st| {
+        st.lw.quota.https_kb = 10 * 1024;
+        st.db.domains.get_mut(SITE).unwrap().ips4 = ips(&["192.0.2.5"]).into();
+    });
+    let n = s.net.calls("https ").iter().filter(|x| x.contains("192.0.2.5")).count();
+    s.run(WARM + 1230, WARM + 3000).await;
+    assert_eq!(s.net.calls("https ").iter().filter(|x| x.contains("192.0.2.5")).count(), n);
+    let v = s.admin(Range::Day);
+    assert_eq!(v["tracked"][0]["stages"]["served"]["content"], "error", "舊的結論還留著");
+    assert_eq!(
+        s.c.state().db.get(SITE).unwrap().ecs.as_deref().unwrap().verdict.as_deref(),
+        Some("ok")
+    );
+}
+
+/// 一天換走第 4 次之後固定用換過去的節點；24 小時內的次數降下來才放回來。換過去的壞了就不固定
+#[tokio::test(start_paused = true)]
+async fn flapping_route_stays_on_the_other_node() {
+    for alt_dies in [false, true] {
+        let s = warm(json!({})).await;
+        let first = WARM - 3000;
+        s.c.with_state(|st| st.lw.route_mut(ip(NODE)).unwrap().a.switches = [first, first + 1000, first + 2000, 0]);
+        ping(&s, slow_node);
+        s.run(WARM + 30, WARM + 300).await;
+        assert_eq!(s.served(), ALT);
+        assert_eq!(s.kinds().iter().filter(|k| k.starts_with("flapping")).count(), 1);
+        assert_eq!(s.c.linewatch_status()["flapping"], 1);
+        // 恢復了也不放回來
+        ping(&s, usual);
+        s.run(WARM + 330, WARM + 4 * 3600).await;
+        assert_eq!((s.served().as_str(), s.state(NODE).as_str()), (ALT, "held"));
+        if alt_dies {
+            s.net.on_ping(|i| {
+                if i == ip(ALT) {
+                    Latency {
+                        ok: false,
+                        ms: f64::INFINITY,
+                    }
+                } else {
+                    lat(usual(i))
+                }
+            });
+            s.run(WARM + 4 * 3600 + 30, WARM + 4 * 3600 + 1200).await;
+            assert_eq!(s.served(), NODE, "換過去的壞了：照常放回來");
+            assert_eq!(s.c.linewatch_status()["flapping"], 0);
+        } else {
+            s.run(WARM + 4 * 3600 + 30, first + 86_400 - 60).await;
+            assert_eq!(s.served(), ALT);
+            s.run(first + 86_400, first + 86_400 + 1200).await;
+            assert_eq!((s.served().as_str(), s.state(NODE).as_str()), (NODE, "ok"));
+            assert_eq!(s.c.linewatch_status()["flapping"], 0);
+        }
+    }
+}
+
+/// 系統時間往回跳一小時：圖繼續記、停著的節點會恢復、預警照常
+#[tokio::test(start_paused = true)]
+async fn clock_going_back_does_not_stall() {
+    let s = sim();
+    s.run(DAY0, DAY0 + 9000).await;
+    ping(&s, slow_node);
+    s.run(DAY0 + 9030, DAY0 + 9300).await;
+    assert_eq!(s.served(), ALT);
+    ping(&s, usual);
+    let t = DAY0 + 5400;
+    s.run(t, t + 900).await;
+    assert_eq!(s.served(), NODE, "停用不會等到時鐘追上");
+    let v = s.admin(Range::Day);
+    assert!(!v["latency"]["orig"].as_array().unwrap()[287].is_null(), "圖接著記");
+    assert_eq!(v["tracked"][0]["slots"], 20, "跳之前的歷史留著");
+    assert!(v["web"]["orig"].as_array().unwrap().iter().filter(|x| !x.is_null()).count() >= 6);
+    ping(&s, slow_node);
+    s.run(t + 930, t + 1300).await;
+    assert_eq!(s.served(), ALT, "預警照常");
+    // 校時只差幾秒、剛好跨過時段：不算往回跳
+    let n = s.admin(Range::Day)["tracked"][0]["slots"].as_u64().unwrap();
+    s.tick(t + 1500).await;
+    s.tick(t + 1499).await;
+    s.tick(t + 1530).await;
+    assert_eq!(s.admin(Range::Day)["tracked"][0]["slots"].as_u64().unwrap(), n + 1);
+}
+
+/// 懷疑期間一直沒有結論：確認最多 30 次，之後一個時段一次
+#[test]
+fn suspect_asks_at_most_fast_max_then_slows_down() {
+    let mut a = suspect(0);
+    a.rounds = 1;
+    let i = In { slow: true, ..input() };
+    let mut n = 0;
+    for t in (T..T + 7200).step_by(30) {
+        step(&mut a, &i, &k(), t);
+        n += usize::from(std::mem::take(&mut a.want));
+    }
+    assert!((45..=50).contains(&n), "30 分鐘 30 次，之後 90 分鐘 18 次：{n}");
+}
+
+/// 背景掃描很久：狀態停在懷疑，縮短的有效時間 30 分鐘內一定恢復
+#[tokio::test(start_paused = true)]
+async fn ttl_recovers_during_a_long_background_scan() {
+    let s = warm(json!({})).await;
+    let gate = crate::jobs::linegate::LineGate::new(s.net.clone());
+    let w = gate.watch("test", 10, vec![]).await;
+    ping(&s, slow_node);
+    s.run(WARM + 30, WARM + 300).await;
+    assert_eq!(s.ttl(NODE), 20);
+    s.run(WARM + 330, WARM + 2400).await;
+    assert_eq!((s.state(NODE).as_str(), s.ttl(NODE)), ("suspect", 60));
+    drop(w);
+    s.run(WARM + 2430, WARM + 2520).await;
+    assert_eq!(s.served(), ALT, "掃描結束就接著確認");
 }

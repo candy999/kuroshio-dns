@@ -735,7 +735,7 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
     out.insert("cdn".into(), Value::Object(cdn));
 
     // ---------------- 線路與服務觀測（3.8.0，規格 13） ----------------
-    // `config linewatch 'linewatch'`：enabled、lite、alert、speed、speed_daily_mb、public，外部來源是 ext_ 開頭的三個
+    // `config linewatch 'linewatch'`：enabled、lite、alert、speed、speed_daily_mb、daily_mb、public，外部來源是 ext_ 開頭的三個
     if let Some(Value::Object(l)) = sec("linewatch") {
         let (ext_src, plain): (Map<String, Value>, Map<String, Value>) = l
             .iter()

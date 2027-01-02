@@ -481,7 +481,7 @@
               { "value": "switch", "label": "比平常慢很多也換" },
               { "value": "off", "label": "不測" }
             ] },
-            { "key": "linewatch.public", "type": "bool", "label": "在公開頁顯示", "help": "公開頁的「線路」頁與首頁的摘要。只有合計與常用服務的數字，不含 IP、節點位址與查過的網域。關掉之後只有後台看得到。" }
+            { "key": "linewatch.public", "type": "bool", "label": "在公開頁顯示", "help": "公開頁的「線路」頁與首頁的摘要。內容跟後台的「線路與服務」一樣。服務對外開放時，使用者太少的網站不寫名稱與節點；不含這台的對外 IP 與裝置。關掉之後只有後台看得到。" }
           ]
         },
         {
@@ -496,7 +496,8 @@
           "title": "用量",
           "pro": true,
           "fields": [
-            { "key": "linewatch.speedDailyMB", "type": "int", "label": "測速每天最多用多少流量（MB）", "help": "留空 = 自動：一般機器 48、小機器 16。用完當天就不再測速，其他檢查照常；0 = 不測。", "min": 0 },
+            { "key": "linewatch.dailyMB", "type": "int", "label": "監控每天最多用多少流量（MB）", "help": "網站檢查、測速、外部資料加起來。留空 = 自動：一般機器 80、小機器 25；0 = 不限。用到八成先停測速與外部資料，用完後只確認連不連得上，發現異常仍然會換節點。", "min": 0 },
+            { "key": "linewatch.speedDailyMB", "type": "int", "label": "其中測速最多用多少（MB）", "help": "留空 = 自動：一般機器 24、小機器 10。用完當天就不再測速，其他檢查照常；0 = 不測。", "min": 0 },
             { "key": "linewatch.lite", "type": "select", "label": "減量", "help": "減量時檢查的網站比較少、間隔比較長，功能都還在。", "options": [
               { "value": "auto", "label": "自動（跟著小機器判斷）" },
               { "value": "true", "label": "減量" },

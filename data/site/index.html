@@ -559,9 +559,9 @@ footer { padding: 56px 0 48px; color: var(--text-3); font-size: 14px; }
       <div class="grid g2" style="margin-top:14px">
         <div class="card glass" style="grid-column:1/-1">
           <h3>原本會被送去哪裡</h3>
-          <p class="cap">實測各 CDN 原本分配的機房，以及改走的台灣節點（依查詢量加權）</p>
+          <p class="cap">實測各 CDN 原本分配的機房，以及改走的節點（依查詢量加權）。沒有台灣節點的 CDN 會改走鄰近國家</p>
           <div class="mapwrap chart" id="map"></div>
-          <div class="map-legend"><span><i></i>改走台灣的路線（越粗＝越多連線）</span><span id="mapNote"></span></div>
+          <div class="map-legend"><span class="map-key"><i></i>改走台灣的路線（越粗＝越多連線）</span><span id="mapNote"></span></div>
           <details class="table"><summary>數據表</summary><div class="tbl"><table id="mapTable"></table></div></details>
         </div>
       </div>
@@ -1049,7 +1049,7 @@ footer { padding: 56px 0 48px; color: var(--text-3); font-size: 14px; }
     });
 
     KD.cdnFlow($('#flow'), $('#flowTable'), s.routing || []);
-    KD.routeMap($('#map'), $('#mapTable'), s.flows || [], s.toPops || {}, $('#mapNote'), s.flowsOther);
+    KD.routeMap($('#map'), $('#mapTable'), s.flows || [], s.toPops || {}, $('#mapNote'), s.flowsOther, s.routes);
     KD.gauges($('#gauges'), s.routing || []);
     KD.crossCard($('#cross'), s.crossCdn);
 

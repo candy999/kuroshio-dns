@@ -954,14 +954,16 @@ fn linewatch_from_uci() {
     }
     assert_eq!(g(&c, "linewatch.speed"), &json!("observe"));
     assert_eq!(g(&c, "linewatch.speedDailyMB"), &json!("auto"));
+    assert_eq!(g(&c, "linewatch.dailyMB"), &json!("auto"));
     let c = load(
-        "config linewatch 'linewatch'\n\toption alert '0'\n\toption speed 'off'\n\toption speed_daily_mb '20'\n\toption ext_atlas '0'\n\tlist ext_skip 'zoom'\n",
+        "config linewatch 'linewatch'\n\toption alert '0'\n\toption speed 'off'\n\toption speed_daily_mb '20'\n\toption daily_mb '0'\n\toption ext_atlas '0'\n\tlist ext_skip 'zoom'\n",
         &env(),
     );
     assert_eq!(g(&c, "linewatch.enabled"), &json!(true));
     assert_eq!(g(&c, "linewatch.alert"), &json!(false));
     assert_eq!(g(&c, "linewatch.speed"), &json!("off"));
     assert_eq!(g(&c, "linewatch.speedDailyMB"), &json!(20));
+    assert_eq!(g(&c, "linewatch.dailyMB"), &json!(0));
     assert_eq!(
         (g(&c, "linewatch.external.status"), g(&c, "linewatch.external.atlas")),
         (&json!(true), &json!(false))

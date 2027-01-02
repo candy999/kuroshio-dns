@@ -58,6 +58,8 @@ pub struct MockNet {
     pub v6: Mutex<Option<bool>>,
     /// 呼叫紀錄
     pub log: Mutex<Vec<String>>,
+    /// 連線量測（TCP）量過哪些位址。另外放：很多測試用 `log` 是不是空的判斷
+    pub pings: Mutex<Vec<IpAddr>>,
     pub uplink: kuroshio_net::uplink::Uplink,
 }
 
@@ -75,6 +77,7 @@ pub fn resp(status: u16, headers: &[(&str, &str)], body: &str) -> ProbeResult {
         error: None,
         tls_error: false,
         timing: Default::default(),
+        bytes: 0,
     }
 }
 
@@ -106,6 +109,7 @@ impl MockNet {
             v6: Mutex::new(None),
             uplink: kuroshio_net::uplink::Uplink::new(Duration::ZERO),
             log: Mutex::new(Vec::new()),
+            pings: Mutex::new(Vec::new()),
         })
     }
 
@@ -166,6 +170,7 @@ impl Net for MockNet {
         Box::pin(async move { r })
     }
     fn tcp_ping(&self, ip: IpAddr, _t: Duration, _s: u32) -> BoxFut<'_, Latency> {
+        self.pings.lock().unwrap().push(ip);
         let r = (self.ping.lock().unwrap())(ip);
         Box::pin(async move { r })
     }

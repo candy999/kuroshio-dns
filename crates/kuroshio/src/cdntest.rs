@@ -110,6 +110,7 @@ pub fn ip(s: &str) -> IpAddr {
 /// Cloudflare 回應：`cf-ray` 帶機房代碼；`hs` 是連線＋TLS 握手的毫秒數（3.5.0 F9 比的就是它）
 pub fn cf_page(colo: &str, hs: f64) -> ProbeResult {
     ProbeResult {
+        bytes: 0,
         ok: true,
         status: 200,
         headers: vec![("cf-ray".into(), format!("8a-{colo}")), ("server".into(), "cloudflare".into())],

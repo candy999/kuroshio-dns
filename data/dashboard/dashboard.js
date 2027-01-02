@@ -227,19 +227,56 @@
   // 縮放狀態：每 15 秒重畫時保留，手勢進行中不重畫（一頁只有一張地圖）
   const MAPZ = { k: 1, tx: 0, ty: 0, W: 0 };
   let mapBusy = false, mapPending = null, mapUsed = false;
+  /** 地圖可以切換的國家（3.8.0）：名稱、不知道是哪個城市時畫在哪裡；`other` 是看不出哪一國的 */
+  const COUNTRY = { JP: ['日本', 'NRT'], HK: ['香港', 'HKG'], KR: ['南韓', 'ICN'], SG: ['新加坡', 'SIN'], PH: ['菲律賓', 'MNL'], CN: ['中國', 'CAN'], MO: ['澳門', 'MFM'], MY: ['馬來西亞', 'KUL'], TH: ['泰國', 'BKK'], VN: ['越南', 'SGN'], other: ['其他鄰近', ''] };
+  const mapPick = { to: null, get() { if (this.to === null) try { this.to = localStorage.getItem('kuroshio-map') || 'TW'; } catch (_) { this.to = 'TW'; } return this.to; }, set(v) { this.to = v; try { localStorage.setItem('kuroshio-map', v); } catch (_) { /* 無痕模式 */ } } };
+  /** 一句白話：原本連到哪裡多久、改走哪裡多久、快了多少 */
+  function routeSay(r, name) {
+    if (!r) return '';
+    const from = (r.from || []).map(f => f.pop).filter(p => POPS[p]).map(p => POPS[p][0]).filter((c, i, a) => a.indexOf(c) === i), to = (r.pops || []).filter(p => POPS[p]).map(p => POPS[p][0])[0] || name;
+    const n = `（${nf.format(r.count)} 次查詢）`, m = v => Math.round(v) + ' ms';
+    if (typeof r.fromMs !== 'number' || typeof r.toMs !== 'number') return `改走${to}的節點${n}，還沒有前後的延遲可以比。`;
+    const d = Math.round(r.fromMs) - Math.round(r.toMs);
+    return `原本${from.length ? '連到' + from[0] + (from.length > 1 ? '等地' : '') : ''}約 ${m(r.fromMs)}，改走${to}約 ${m(r.toMs)}，${d > 0 ? '快了 ' + m(d) : d < 0 ? '慢了 ' + m(-d) : '一樣快'}${n}。`;
+  }
+  /** 地圖上面的切換鈕：台灣，加上有資料的國家。每次重畫都重建，正在用鍵盤操作的那一顆保留焦點 */
+  function mapTabs(container, tw, near, cur, again) {
+    let g = container.mapTabs;
+    if (!g) { g = container.mapTabs = el('div', 'kd-seg map-seg'); g.setAttribute('role', 'group'); g.setAttribute('aria-label', '看改走哪裡'); container.parentNode.insertBefore(g, container); }
+    const focus = g.contains(document.activeElement) ? document.activeElement.dataset.to : '';
+    g.textContent = ''; g.hidden = !near.length;
+    [['TW', '台灣', tw]].concat(near.map(r => [r.to, COUNTRY[r.to][0], r.count])).forEach(([v, t, n]) => {
+      const b = el('button', '', t); b.type = 'button'; b.dataset.to = v; b.setAttribute('aria-pressed', String(v === cur));
+      if (n) b.appendChild(el('small', '', ' ' + compact(n)));
+      b.addEventListener('click', () => { mapPick.set(v); again(); }); g.appendChild(b); if (v === focus) b.focus();
+    });
+  }
   /**
    * 畫地圖。`note`：顯示「資料累積中」說明的元素（可省略）；`other`：前 12 個機房以外合併的合計（3.5.1，後端的 flowsOther）。
    * 機房代碼不在 POPS（沒有座標）的不上地圖、在數據表標「沒辨識出位置」；跟「其他」分開
+   * `routes`（3.8.0）：改走台灣與各個鄰近國家的合計；有鄰近國家的就可以切換，畫「原本的機房 → 那個國家 → 台灣」
    */
-  function routeMap(container, table, flows, toPops, note, other) {
-    if (mapBusy) { mapPending = [container, table, flows, toPops, note, other]; return; }
+  function routeMap(container, table, flows, toPops, note, other, routes) {
+    if (mapBusy) { mapPending = [container, table, flows, toPops, note, other, routes]; return; }
+    const all = [container, table, flows, toPops, note, other, routes];
+    const near = (routes || []).filter(r => r && COUNTRY[r.to] && r.count > 0), cur = near.find(r => r.to === mapPick.get()) || null, twr = (routes || []).find(r => r && r.to === 'TW');
+    const cName = cur ? COUNTRY[cur.to][0] : '台灣', nearN = near.reduce((a, r) => a + r.count, 0);
+    mapTabs(container, twr && twr.count, near, cur ? cur.to : 'TW', () => routeMap(...all));
+    let fromUnknown = 0;
+    if (cur) {
+      flows = (cur.from || []).map(f => ({ pop: f.pop, count: f.count, fixed: f.count })); other = null;
+      fromUnknown = Math.max(0, cur.count - flows.reduce((a, f) => a + f.count, 0));
+    } else if (near.length) {   // 改走鄰近國家的不算在台灣這一張
+      const moved = {}; near.forEach(r => (r.from || []).forEach(f => { moved[f.pop] = (moved[f.pop] || 0) + f.count; }));
+      flows = flows.map(f => Object.assign({}, f, { count: Math.max(f.fixed || 0, f.count - (moved[f.pop] || 0)) })).filter(f => f.count > 0);
+    }
     const coarse = matchMedia('(pointer: coarse)').matches;
     container.textContent = ''; table.textContent = '';
     const W = Math.max(320, Math.round(container.clientWidth || 900));
     MV = W < 600 ? VIEWS.narrow : VIEWS.wide;
     const H = Math.round(W * (MV.y1 - MV.y0) / (MV.x1 - MV.x0));
     if (MAPZ.W !== W) Object.assign(MAPZ, { k: 1, tx: 0, ty: 0, W });
-    const svg = sv('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'CDN 原本分配的國外機房與改走的台灣節點（可縮放、拖曳）' });
+    const svg = sv('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': cur ? `CDN 原本分配的機房與改走${cName}的節點（可縮放、拖曳）` : 'CDN 原本分配的國外機房與改走的台灣節點（可縮放、拖曳）' });
     const defs = sv('defs', {}, svg);
     const s = W / (MV.x1 - MV.x0);
     const tf = `matrix(${s} 0 0 ${s} ${-MV.x0 * s} ${-MV.y0 * s})`;
@@ -264,7 +301,9 @@
     // 台灣終點：太近（縮小的世界圖）就合併成一個「台灣」節點
     const tpe = proj(POPS.TPE[1], POPS.TPE[2], W, H), khh = proj(POPS.KHH[1], POPS.KHH[2], W, H);
     const nTpe = (toPops && (toPops.TPE || 0) + (toPops.TSA || 0) + (toPops.RMQ || 0)) || 0, nKhh = (toPops && toPops.KHH) || 0;
-    const ends = Math.hypot(tpe.x - khh.x, tpe.y - khh.y) < 26 || !nKhh
+    // 鄰近國家：先到那個國家的節點，再回台灣；看不出哪一國的直接畫到台灣
+    const at = cur && cur.to !== 'other' ? POPS[(cur.pops || []).find(p => POPS[p]) || COUNTRY[cur.to][1]] : null, via = at ? proj(at[1], at[2], W, H) : null, C1 = cur ? 'var(--s3)' : 'var(--s1)';
+    const ends = cur ? [{ p: proj(121, 24, W, H), name: '台灣', n: 0 }].concat(via ? [{ p: via, name: at[0], n: cur.count, c: 'var(--s3)' }] : []) : Math.hypot(tpe.x - khh.x, tpe.y - khh.y) < 26 || !nKhh
       ? [{ p: proj(121, 24, W, H), name: '台灣', n: nTpe + nKhh }]
       : [{ p: tpe, name: '台北', n: nTpe }, { p: khh, name: '高雄', n: nKhh }];
     // 同城市的多個機房代碼合併（例如 NRT / HND → 東京）
@@ -285,7 +324,7 @@
       const o = proj(f.lon, f.lat, W, H);
       const r = (small ? 3 : 4) + 3 * Math.sqrt(f.count / max);
       boxes.push({ x0: o.x - r, y0: o.y - r, x1: o.x + r, y1: o.y + r });
-      return { f, o, r, d: ends.length > 1 && i % 2 === 1 ? ends[1].p : ends[0].p };
+      return { f, o, r, d: cur ? ends[ends.length - 1].p : ends.length > 1 && i % 2 === 1 ? ends[1].p : ends[0].p };
     });
     ends.forEach(e => boxes.push({ x0: e.p.x - 8, y0: e.p.y - 8, x1: e.p.x + 8, y1: e.p.y + 8 }));
     function label(m, rows, maxR) {
@@ -309,13 +348,19 @@
       }
       ts.forEach(t => t.remove()); return false;
     }
+    if (via) {   // 那個國家 → 台灣
+      const t = ends[0].p, g = sv('linearGradient', { id: 'arv', gradientUnits: 'userSpaceOnUse', x1: via.x, y1: via.y, x2: t.x, y2: t.y }, defs);
+      sv('stop', { offset: '0', 'stop-color': 'var(--s3)' }, g); sv('stop', { offset: '1', 'stop-color': 'var(--s1)' }, g);
+      const a = { d: `M${via.x},${via.y} Q${(via.x + t.x) / 2},${Math.max(via.y, t.y) + Math.hypot(via.x - t.x, via.y - t.y) * .25} ${t.x},${t.y}`, fill: 'none', stroke: 'url(#arv)', 'stroke-width': small ? 3 : 4, 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' };
+      sv('path', { ...a, opacity: .4 }, gArc); sv('path', { ...a, 'stroke-dasharray': '6 22', class: 'flow' }, gArc);
+    }
     pts.forEach(({ f, o, r, d }, i) => {
       const mx = (o.x + d.x) / 2;
       const len = Math.hypot(d.x - o.x, d.y - o.y) || 1;
       const cy = Math.min(o.y, d.y) - Math.min(H * 0.32, len * 0.22);
       const id = 'ar' + i;
       const g = sv('linearGradient', { id, gradientUnits: 'userSpaceOnUse', x1: o.x, y1: o.y, x2: d.x, y2: d.y }, defs);
-      sv('stop', { offset: '0', 'stop-color': 'var(--s2)' }, g); sv('stop', { offset: '1', 'stop-color': 'var(--s1)' }, g);
+      sv('stop', { offset: '0', 'stop-color': 'var(--s2)' }, g); sv('stop', { offset: '1', 'stop-color': C1 }, g);
       const w = (small ? 1 : 1.2) + (small ? 3 : 4.5) * Math.sqrt(f.count / max);
       const dPath = `M${o.x},${o.y} Q${mx},${cy} ${d.x},${d.y}`;
       const arc = { fill: 'none', stroke: `url(#${id})`, 'stroke-width': w, 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' };
@@ -327,8 +372,8 @@
     // 台灣節點（脈衝）與標籤：先放，確保一定看得到
     const endMarks = ends.map(e => {
       const m = mark(e.p.x, e.p.y, 7, null);
-      sv('circle', { r: 6, fill: 'var(--s1)', opacity: .5, class: 'pulse' }, m.g);
-      sv('circle', { r: 6, fill: 'var(--s1)', stroke: '#fff', 'stroke-width': 2 }, m.g);
+      sv('circle', { r: 6, fill: e.c || 'var(--s1)', opacity: .5, class: 'pulse' }, m.g);
+      sv('circle', { r: 6, fill: e.c || 'var(--s1)', stroke: '#fff', 'stroke-width': 2 }, m.g);
       return m;
     });
     ends.forEach((e, i) => label(endMarks[i], [[e.name + (e.n ? ' ' + compact(e.n) : ''), 'map-city tw']], 7));
@@ -392,7 +437,7 @@
     function showTip(m) {
       if (!m) { tip.style.opacity = 0; return; }
       const r = svg.getBoundingClientRect();
-      tipRows(tip, `${m.f.city}（${m.f.codes.join(' / ')}）`, [[compact(m.f.count), '次查詢原本分配到這裡', 'var(--s2)'], [compact(m.f.fixed), '已驗證改走台灣', 'var(--s1)']]);
+      tipRows(tip, `${m.f.city}（${m.f.codes.join(' / ')}）`, [[compact(m.f.count), '次查詢原本分配到這裡', 'var(--s2)'], [compact(m.f.fixed), cur ? '改走' + cName : '已驗證改走台灣', C1]]);
       placeTip(tip, container, (m.x * Z.k + Z.tx) / W * r.width, (m.y * Z.k + Z.ty) / H * r.height);
     }
     // 指標事件：單指 / 滑鼠拖曳、雙指縮放；touch-action: none 讓手勢不會穿透成整頁捲動或縮放
@@ -467,15 +512,29 @@
     const oth = other && other.count > 0 ? other : null;
     if (note) {
       const parts = [];
-      if (!known.length) parts.push('資料累積中：驗證過的網站越多，這張圖越完整');
+      if (fromUnknown) parts.push(`${compact(fromUnknown)} 次查詢不知道原本是哪個機房，不在地圖上`);
+      if (!cur && nearN) parts.push(`另外有 ${compact(nearN)} 次查詢改走鄰近國家，按上面的按鈕看`);
+      if (!known.length && !cur) parts.push('資料累積中：驗證過的網站越多，這張圖越完整');
       if (unkN) parts.push(`${unk.length} 個機房代碼沒辨識出位置（${compact(unkN)} 次查詢），不在地圖上、列在數據表`);
       if (oth) parts.push(`前 ${flows.length} 個機房以外的 ${oth.pops} 個合併成「其他」（${compact(oth.count)} 次查詢）`);
       note.textContent = parts.join('；');
     }
-    if (flows.length) {
-      const hr = el('tr'); ['原本機房', '查詢次數', '已改走台灣'].forEach(h => hr.appendChild(el('th', '', h))); table.appendChild(hr);
+    // 圖例與一句話跟著切換
+    const lg = container.nextElementSibling;
+    if (lg && lg.classList.contains('map-legend')) {
+      [...lg.querySelectorAll('.map-key')].forEach(x => x.remove());
+      (cur ? [['var(--s2)', 'var(--s3)', `原本的機房 → ${cName}`]].concat(via ? [['var(--s3)', 'var(--s1)', `${cName} → 台灣`]] : []) : [['var(--s2)', 'var(--s1)', '改走台灣的路線（越粗＝越多連線）']]).reverse().forEach(([a, b, t]) => {
+        const k = el('span', 'map-key'), i = el('i'); i.style.background = `linear-gradient(90deg, ${a}, ${b})`; k.appendChild(i); k.appendChild(document.createTextNode(t)); lg.insertBefore(k, lg.firstChild);
+      });
+      let say = container.mapSay;
+      if (!say) { say = container.mapSay = el('p', 'map-say'); lg.parentNode.insertBefore(say, lg.nextSibling); }
+      say.textContent = routeSay(cur || twr, cName); say.hidden = !say.textContent;
+    }
+    if (flows.length || fromUnknown) {
+      const hr = el('tr'); ['原本機房', '查詢次數', '已改走' + cName].forEach(h => hr.appendChild(el('th', '', h))); table.appendChild(hr);
       const row = (cls, name, c, fx) => { const tr = el('tr', cls); [name, nf.format(c), nf.format(fx)].forEach(v => tr.appendChild(el('td', '', v))); table.appendChild(tr); };
       flows.forEach(f => row(POPS[f.pop] ? '' : 'unknown', POPS[f.pop] ? POPS[f.pop][0] + ' ' + f.pop : f.pop + '（沒辨識出位置，不在地圖上）', f.count, f.fixed));
+      if (fromUnknown) row('unknown', '原本的機房不明', fromUnknown, fromUnknown);
       if (oth) row('other', `其他 ${oth.pops} 個機房`, oth.count, oth.fixed);
     }
   }
@@ -834,7 +893,7 @@
   /** 最近 60 分鐘（公開頁的樣式） */
   function realtime(container, rows) { lineChart(container, rows, RT_SERIES, { xLabel: (d) => fmtHM(d.t), height: 200 }); }
 
-  Object.assign(KD, { niceTicks, tooltip, tipRows, placeTip, lineChart, lineChartCompact, routeMap, gauges, crossCard, rank, cdnOtherRow, outcomes, trend, realtime, POPS, flowRows, cdnFlow, samplesText, medianText, FLOW_TOP, FLOW_MIN });
+  Object.assign(KD, { niceTicks, tooltip, tipRows, placeTip, lineChart, lineChartCompact, routeMap, routeSay, gauges, crossCard, rank, cdnOtherRow, outcomes, trend, realtime, POPS, flowRows, cdnFlow, samplesText, medianText, FLOW_TOP, FLOW_MIN });
 
   // =====================================================================================
   // 表格類（詳細頁、管理介面）
@@ -1022,11 +1081,16 @@
   ];
   const lwHas = a => Array.isArray(a) && a.some(v => typeof v === 'number');
 
+  /** 延遲圖可以看的兩種：連線延遲；網頁開始回應（連線＋加密握手＋第一個位元組，只有完整檢查的時段有） */
+  const LW_METRICS = [['connect', '連線延遲'], ['web', '網頁開始回應']];
+
   /** 延遲折線圖：一個 Y 軸；十字線＋提示框（滑鼠、觸控、左右鍵）；超過上限的點畫在頂端並寫出數字 */
-  function lwLatency(box, table0, lat, events, range) {
+  function lwLatency(box, table0, lat, events, range, what) {
     const list = LW_SERIES.filter(s => lwHas(lat[s.key]));
     const n = Math.max(...list.map(s => lat[s.key].length)), t = i => lat.t0 + i * lat.stepSec * 1000;
     const daily = lat.stepSec >= 86400;
+    // 「網頁開始回應」不是每一格都量（沒有人用的網站一小時一次）：一小時以內的空格接起來，不當成沒有資料
+    const bridge = what === 'web' && !daily ? Math.max(0, Math.ceil(3600 / lat.stepSec)) : 0;
     const day = ms => { const d = new Date(ms); return (d.getMonth() + 1) + '/' + d.getDate(); };
     const when = i => range === '24h' ? fmtTime(t(i), 'time') : daily ? day(t(i)) : day(t(i)) + ' ' + fmtTime(t(i), 'time');
     const W = Math.max(280, Math.round(box.clientWidth || 700)), small = W < 620, H = small ? 220 : 300;
@@ -1036,7 +1100,7 @@
     const ax = niceTicks(Math.max(lwCap(list.flatMap(s => lat[s.key])), ...list.map(now)) || 1, false);
     const x = i => m.l + (n > 1 ? pw * i / (n - 1) : pw / 2), y = v => m.t + ph * (1 - Math.min(v, ax.top) / ax.top);
     const med = k => { const a = (lat[k] || []).filter(v => typeof v === 'number').sort((p, q) => p - q); return a[a.length >> 1]; };
-    const svg = sv('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${(RANGES.find(r => r[0] === range) || ['', ''])[1]}的連線延遲，中位數：` + list.map(s => `${s.short || s.name} ${lwMs(med(s.key))}`).join('、') + '。可以用左右鍵逐點查看' });
+    const svg = sv('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${(RANGES.find(r => r[0] === range) || ['', ''])[1]}的${(LW_METRICS.find(m => m[0] === what) || LW_METRICS[0])[1]}，中位數：` + list.map(s => `${s.short || s.name} ${lwMs(med(s.key))}`).join('、') + '。可以用左右鍵逐點查看' });
     ax.ticks.forEach((v, k) => {
       sv('line', { x1: m.l, x2: m.l + pw, y1: y(v), y2: y(v), stroke: k ? 'var(--grid)' : 'var(--line)', 'stroke-width': 1 }, svg);
       sv('text', { x: m.l - 7, y: y(v) + 4, 'text-anchor': 'end', class: 'axis' }, svg).textContent = v.toFixed(ax.digits);
@@ -1055,7 +1119,7 @@
       let first = 0, last = n - 1, gaps = [];
       while (first < n && none(first)) first++;
       while (last > first && none(last)) last--;
-      for (let i = first; i <= last; i++) if (none(i)) { const a = i; while (none(i)) i++; gaps.push([a, i - 1]); }
+      for (let i = first; i <= last; i++) if (none(i)) { const a = i; while (none(i)) i++; if (i - a > bridge) gaps.push([a, i - 1]); }
       gaps.forEach(([a, b], k) => {
         sv('rect', { x: x(a - .5), y: m.t, width: Math.max(3, x(b + .5) - x(a - .5)), height: ph, fill: 'var(--lw-none)', opacity: .7 }, svg);
         if (k === 0 && gaps.length < 4) { const r = x(b) < W * .7; sv('text', { x: r ? x(b + 1) + 3 : x(a - 1) - 3, y: m.t + 14, 'text-anchor': r ? 'start' : 'end', class: 'axis' }, svg).textContent = '沒有資料'; }
@@ -1067,9 +1131,10 @@
     marks.lines.forEach(l => sv('line', { x1: x(l.i), x2: x(l.i), y1: m.t, y2: m.t + ph, stroke: 'var(--text-3)', 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }, svg));
     // 背景線先畫，主角在上面
     list.slice().sort((a, b) => (b.thin ? 1 : 0) - (a.thin ? 1 : 0)).forEach(s => {
-      let d = '', pen = false;
+      let d = '', pen = false, at = -1;
       lat[s.key].forEach((v, i) => {
-        if (typeof v !== 'number') { pen = false; return; }
+        if (typeof v !== 'number') { if (i - at > bridge) pen = false; return; }
+        at = i;
         d += (pen ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + (!pen && typeof lat[s.key][i + 1] !== 'number' ? 'h.01' : '');
         pen = true;
       });
@@ -1203,13 +1268,25 @@
     };
     const details = (parent, label) => { const d = el('details', 'table'); d.appendChild(el('summary', '', label)); const w = el('div', 'tbl'), t = el('table'); w.appendChild(t); d.appendChild(w); parent.appendChild(d); return t; };
     const legend = (items) => { const lg = el('div', 'legend'); items.forEach(i => lg.appendChild(i)); return lg; };
+    /** 一排切換鈕：`list` 是 [值, 文字]；按下去呼叫 `pick(值)` */
+    const segOf = (label, list, cur, pick) => {
+      const g = el('div', 'kd-seg'); g.setAttribute('role', 'group'); g.setAttribute('aria-label', label);
+      list.forEach(([v, t]) => {
+        const b = el('button', '', t); b.type = 'button'; b.dataset.v = v; b.setAttribute('aria-pressed', String(v === cur));
+        b.addEventListener('click', () => { [...g.children].forEach(x => x.setAttribute('aria-pressed', String(x === b))); pick(v); }); g.appendChild(b);
+      });
+      return g;
+    };
     const key = (color, text, box) => { const s = el('span'), i = el('i', box ? 'box' : ''); i.style.background = color; s.appendChild(i); s.appendChild(document.createTextNode(text)); return s; };
     const empty = (text) => el('div', 'lw-empty', text);
 
     block('now', '現在的狀態');
     block('latency', '');
     const lb = B.latency.body, latLegend = el('div'), latBox = el('div', 'chart lw-chart'), latEmpty = el('div'); latBox.tabIndex = 0;
-    lb.appendChild(latLegend); lb.appendChild(latBox); lb.appendChild(latEmpty);
+    let metric = 'connect';
+    const latSeg = segOf('看哪一種時間', LW_METRICS, metric, v => { metric = v; latBox.lwAt = null; if (data) renderLatency(data); });
+    latSeg.style.marginBottom = '10px';
+    lb.appendChild(latSeg); lb.appendChild(latLegend); lb.appendChild(latBox); lb.appendChild(latEmpty);
     const latTable = details(lb, '顯示表格');
     block('slots', '可用時段', '每一格是一段時間裡最差的狀態，紅色是連不上或打不開。上面一條是原本的節點，下面一條是黑潮給的節點。');
     const slotBody = el('div', 'chart'); B.slots.body.appendChild(slotBody);
@@ -1219,11 +1296,13 @@
     block('cdn', 'CDN 燈號', '');
     block('services', '常用服務', '');
     block('events', '預警紀錄', '線路變慢時黑潮做了什麼。外部資料只會讓黑潮提早檢查，不會直接換節點。');
-    block('tracked', '追蹤中的網站', '只有設定頁看得到：正在量的網站與節點。公開頁只有合計。');
+    block('tracked', '追蹤中的網站', '');
     const trackedTable = details(B.tracked.body, ''); trackedTable.parentNode.parentNode.replaceWith(trackedTable.parentNode);
     block('routes', '路線狀態', '同一家 CDN、同一個網段算一條路線；要不要換節點是看整條路線，不是看單一網站。');
     const routesTable = details(B.routes.body, ''); routesTable.parentNode.parentNode.replaceWith(routesTable.parentNode);
-    block('budget', '今天用了多少', '檢查次數、流量與各種動作的上限。用完當天就停，隔天重新算。');
+    block('speeds', '測速節點', '用 CDN 業者自己提供的測速檔，一次最多 512 KB。有些節點反應很快但下載很慢，只看延遲看不出來。');
+    const speedsTable = details(B.speeds.body, ''); speedsTable.parentNode.parentNode.replaceWith(speedsTable.parentNode);
+    block('budget', '今天用了多少', '檢查次數、流量與各種動作的上限。用完之後只確認連線，隔天重新算。');
     block('sources', '資料來源與對外連線', '開啟這個功能後，這台黑潮會定時連到下面這些地方。');
 
     const seg = el('div', 'kd-seg'); seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', '期間');
@@ -1267,20 +1346,21 @@
 
     // ---- 2 延遲 ----
     function renderLatency(d) {
-      const lat0 = d.latency || {}, ch = d.chainedFromUpstream;
+      const ch = d.chainedFromUpstream, web = metric === 'web' && !ch, lat0 = (web ? d.web : d.latency) || {};
+      show(latSeg, !ch && !lwNoSites(d));
       const lat = ch ? { t0: lat0.t0, stepSec: lat0.stepSec, isp: lat0.isp } : lat0;
       const list = LW_SERIES.filter(s => lwHas(lat[s.key])), isp = lwHas(lat.isp);
       B.latency.h.textContent = ch ? '同電信其他人的出國延遲' : '延遲：原本與黑潮之後';
-      const ispText = lat0.ispNote || '同電信其他人到境外的延遲（RIPE Atlas），不是同一個目的地，只看走勢';
-      B.latency.c.textContent = ch ? `連線延遲（毫秒），越低越好。${ispText}。` : '連線延遲（毫秒），越低越好。彩色的線是這台自己量的' + (isp ? `；灰色是${ispText}。` : '。');
+      const ispText = (d.latency || {}).ispNote || '同電信其他人到境外的延遲（RIPE Atlas），不是同一個目的地，只看走勢';
+      B.latency.c.textContent = web ? '連線＋加密握手＋伺服器開始回應，合計幾毫秒，越低越好：打開網頁時真正要等的時間。做完整檢查的時段才有。' : ch ? `連線延遲（毫秒），越低越好。${ispText}。` : '連線延遲（毫秒），越低越好。彩色的線是這台自己量的' + (isp ? `；灰色是${ispText}。` : '。');
       show(B.latency.s, !ch || isp);
       const yes = list.length > 0 && !!lat.stepSec;
       [latLegend, latBox, latTable.parentNode.parentNode].forEach(n => show(n, yes)); show(latEmpty, !yes);
       latEmpty.textContent = '';
-      if (!yes) { latEmpty.appendChild(empty(lwNoSites(d) ? '沒有可以比較的網站，這裡沒有線可以畫。' : '還沒有資料。量到第一批數字後，這裡會出現折線。')); return; }
+      if (!yes) { latEmpty.appendChild(empty(lwNoSites(d) ? '沒有可以比較的網站，這裡沒有線可以畫。' : web && !lwFresh(d) ? '這段期間沒有「網頁開始回應」的資料。' : '還沒有資料。量到第一批數字後，這裡會出現折線。')); return; }
       latLegend.textContent = '';
       if (list.length > 1) latLegend.appendChild(legend(list.map(s => key(s.color, s.name))));
-      lwLatency(latBox, latTable, lat, d.events, d.range || range);
+      lwLatency(latBox, latTable, lat, d.events, d.range || range, metric);
     }
 
     // ---- 3 可用時段 ----
@@ -1485,31 +1565,48 @@
       }
     }
 
-    // ---- 設定頁才有：追蹤中的網站、路線、用量 ----
+    // ---- 追蹤中的網站、路線、測速、用量：公開頁跟設定頁一樣 ----
     function renderAdmin(d) {
       const own = !d.chainedFromUpstream;
-      show(B.tracked.s, own && Array.isArray(d.tracked)); show(B.routes.s, own && Array.isArray(d.routes)); show(B.budget.s, !!d.budget);
+      show(B.tracked.s, own && Array.isArray(d.tracked)); show(B.routes.s, own && Array.isArray(d.routes)); show(B.speeds.s, own && Array.isArray(d.speeds) && d.speeds.length > 0); show(B.budget.s, !!d.budget);
       const cdnName = p => LABEL[p] || p || '—', R = s => LW_ROUTE[s] || ['nodata', s || '—'];
+      const hidden = own && ['tracked', 'routes', 'speeds'].some(k => (d[k] || []).some(r => k === 'tracked' ? r.named === false : !(r.node || r.ip)));
+      const why = hidden ? '使用者太少的網站寫成「網站 1、2…」，不寫節點，避免看出是誰在用。' : '';
+      B.tracked.c.textContent = '正在量的網站與節點：原本的（DNS 上游給的）、第一次選的、現在實際給裝置的。五項依序是連線、加密握手、開始回應、下載速度、內容。' + why;
+      const avail = x => x && typeof x.avail === 'number' ? pct(x.avail, 2) : '—';
+      const five = s => { const w = el('span', 'lw-five'), st = (s || {}).states || {}; [['connect', '連線'], ['tls', '加密握手'], ['ttfb', '開始回應'], ['speed', '下載速度'], ['content', '內容']].forEach(([k, t]) => { const i = lwIcon(st[k] || 'nodata', false); i.setAttribute('role', 'img'); i.setAttribute('aria-label', t + lwSt(st[k] || 'nodata')[1]); const b = el('span'); b.title = t + '：' + lwSt(st[k] || 'nodata')[1]; b.appendChild(i); w.appendChild(b); }); return w; };
+      const two = (a, b) => { const w = el('div', 'lw-two'); w.appendChild(a); w.appendChild(b); return w; }, ms = s => lwMs((s || {}).connectMs);
       if (own && Array.isArray(d.tracked)) table(trackedTable, d.tracked, [
         { h: '網站', v: r => r.site, cls: 'mono' }, { h: 'CDN', v: r => cdnName(r.provider) },
         { h: '狀態', v: r => LW_ST[r.state] ? lwTag(r.state, false) : lwTag(R(r.state)[0], false, R(r.state)[1]) },
-        { h: '時段', v: r => nf.format(r.slots || 0), num: 1 },
+        { h: '時段', v: r => nf.format(r.slots || 0) + (r.connSlots ? `（${nf.format(r.connSlots)} 個只確認連線）` : ''), num: 1 },
+        { h: '可用率：原本', v: r => avail((r.avail || {}).orig), num: 1 }, { h: '第一次選的', v: r => avail((r.avail || {}).pinned), num: 1 }, { h: '黑潮', v: r => avail((r.avail || {}).served), num: 1 },
+        { h: '連線：原本', v: r => ms((r.stages || {}).orig), num: 1 }, { h: '黑潮', v: r => ms((r.stages || {}).served), num: 1 },
+        { h: '五項：原本／黑潮', v: r => two(five((r.stages || {}).orig), five((r.stages || {}).served)) },
+        { h: '地點', v: r => LW_CITY(r.place) || r.place },
         { h: '原本', v: r => r.orig, cls: 'mono' }, { h: '第一次選的', v: r => r.pinned, cls: 'mono' }, { h: '現在給的', v: r => r.served, cls: 'mono' },
         { h: '原本／黑潮', v: r => { const c = lwCells(r.strip), w = el('div', 'lw-mini'); if (!c.length) return '—'; w.appendChild(lwBand(c, 'o', '原本')); w.appendChild(lwBand(c, 'k', '黑潮')); return w; } }
       ], '目前沒有追蹤中的網站（沒有網站被換過節點，或最近沒有人用）');
       if (own && Array.isArray(d.routes)) table(routesTable, d.routes, [
-        { h: 'CDN', v: r => cdnName(r.provider) }, { h: '網段', v: r => r.net, cls: 'mono' }, { h: '地點', v: r => LW_CITY(r.place) || r.place },
+        { h: 'CDN', v: r => cdnName(r.provider) }, { h: '網段', v: r => r.net, cls: 'mono' }, { h: '節點', v: r => r.node, cls: 'mono' }, { h: '地點', v: r => LW_CITY(r.place) || r.place },
         { h: '狀態', v: r => lwTag(R(r.state)[0], false, R(r.state)[1]) }, { h: '原因', v: r => r.state === 'ok' || r.why === null || r.why === undefined ? '—' : LW_WHY[r.why] || r.why },
         { h: '平常', v: r => lwMs(r.usualMs), num: 1 }, { h: '現在', v: r => lwMs(r.lastMs), num: 1 },
         { h: '從', v: r => r.state !== 'ok' && r.since ? fmtTime(r.since) : '—' }, { h: '縮短有效時間到', v: r => r.ttlUntil > Date.now() ? fmtTime(r.ttlUntil, 'time') : '—' },
         { h: '24 小時換過', v: r => nf.format(r.switches24h || 0) + ' 次', num: 1 }
       ], '還沒有路線資料');
+      const mb = v => typeof v === 'number' ? v.toFixed(v < 10 ? 2 : 1) + ' MB/s' : '—';
+      if (own && Array.isArray(d.speeds)) table(speedsTable, d.speeds, [
+        { h: 'CDN', v: r => cdnName(r.provider) }, { h: '節點', v: r => r.ip, cls: 'mono' }, { h: '哪一邊', v: r => r.orig ? '原本' : '黑潮' },
+        { h: '最近一次', v: r => mb(r.mbps), num: 1 }, { h: '平常', v: r => mb(r.usualMbps), num: 1 }, { h: '時間', v: r => r.at ? fmtTime(r.at) : '—' }
+      ], '還沒有測速');
       if (!d.budget) return;
       const b = B.budget.body, g = d.budget, al = d.alert || {}, E = (d.ext || {}).sources || [];
       b.textContent = '';
       const req = E.reduce((a, s) => a + (s.requestsToday || 0), 0), cap = g.speedDailyMB * 1048576, tiles = el('div', 'lw-tiles');
       const tile = (l, v, n, m) => { const t = el('div', 'lw-tile'); t.appendChild(el('div', 'l', l)); t.appendChild(el('div', 'v', v)); if (m !== undefined) { const k = el('div', 'lw-track'), f = el('div'); f.style.width = Math.min(100, m * 100) + '%'; f.style.background = m >= 1 ? 'var(--lw-slow)' : 'var(--s1)'; k.appendChild(f); t.appendChild(k); } t.appendChild(el('div', 'n', n)); tiles.appendChild(t); };
-      if (own) tile('完整檢查', nf.format(g.httpsToday || 0) + ' 次', '今天對網站做的 HTTPS 檢查');
+      if (g.savingText) b.appendChild(el('p', 'lw-note', g.savingText + '。'));
+      if (typeof g.totalBytesToday === 'number') tile('今天全部的流量', lwBytes(g.totalBytesToday), g.dailyMB ? `每天上限 ${g.dailyMB} MB，早上 8 點重新計算` : '沒有設上限', g.dailyMB ? g.totalBytesToday / (g.dailyMB * 1048576) : undefined);
+      if (own) tile('完整檢查', nf.format(g.httpsToday || 0) + ' 次', (typeof g.httpsBytesToday === 'number' ? lwBytes(g.httpsBytesToday) + '；' : '') + `另外只確認連線 ${nf.format(g.connsToday || 0)} 次`);
       if (own) tile('測速流量', lwBytes(g.speedBytesToday), g.speedDailyMB ? `每天上限 ${g.speedDailyMB} MB` : '測速已關閉', g.speedDailyMB ? (g.speedBytesToday || 0) / cap : undefined);
       tile('外部公開資料', lwBytes(g.extBytesToday), E.length ? `${nf.format(req)} 個請求、${E.length} 個來源` : '今天讀取的流量');
       tile('寫入儲存空間', lwBytes(g.flashBytes), '紀錄檔的大小');
@@ -1522,7 +1619,7 @@
         b.appendChild(w);
       };
       if (own) chips('今天的動作與上限', al.quota, { switches: '換節點', recheckHour: '重新找節點（這一小時）', recheckDay: '重新找節點', external: '外部資料觸發的檢查', ttlGlobalSec: '全部縮短有效時間', speedRoutineBytes: '例行測速', speedExtraBytes: '懷疑時測速' });
-      if (own) chips('累計次數', al.stats, { suspect: '提早檢查', dismissed: '確認後沒事', lineBusy: '整條線變慢', switched: '換走', improved: '換走後有改善', bounced: '5 分鐘內又換回' });
+      if (own) chips('累計次數', al.stats, { suspect: '提早檢查', dismissed: '確認後沒事', lineBusy: '整條線變慢', switched: '換走', improved: '換走後有改善', bounced: '10 分鐘內又換走', severe: '嚴重變慢', severeFalse: '嚴重但很快恢復', cleared: '自己恢復', notConfirmed: '確認後正常', degraded: '沒有更好的可以換', recovered: '恢復使用', newNormal: '當成新的平常', hints: '外部提示' });
       const atlas = (d.ext || {}).atlas;
       if (atlas && E.some(s => s.id === 'atlas' && s.state !== 'off')) b.appendChild(el('p', 'muted lw-foot', `RIPE Atlas：同電信的探測點 ${atlas.probes || 0} 台` + ((atlas.measurements || []).length ? `，量測編號 ${atlas.measurements.join('、')}` : '') + (atlas.calibratedAt ? `，${lwAgo(atlas.calibratedAt)}重新挑選過` : '') + '。'));
       if (E.length) {
@@ -1541,7 +1638,7 @@
       const para = (t, ...xs) => { const p = el('p'); p.appendChild(el('b', '', t)); xs.forEach(x => p.appendChild(typeof x === 'string' ? document.createTextNode(x) : x)); b.appendChild(p); };
       const cdnIds = (d.cdn || []).map(c => 'status:' + c.id);
       const kind = s => s.kind || (s.id === 'atlas' ? 'line' : cdnIds.indexOf(s.id) >= 0 ? 'cdn' : 'svc');
-      if (own) para('這台黑潮自己量的（主要依據）', `：一直確認正在使用的 CDN 節點連不連得上；每 ${Math.round((d.slotSec || 300) / 60)} 分鐘對少數幾個正在使用的網站做一次完整檢查（連線、加密握手、第一個位元組、內容）；另外定時用 CDN 業者自己的測速檔量下載速度。「原本」是 DNS 上游給的節點，「黑潮」是實際給裝置的節點，同一條線路、同一個時段各量一次。要不要換節點，只看這些自己量到的結果。`);
+      if (own) para('這台黑潮自己量的（主要依據）', `：一直確認正在使用的 CDN 節點連不連得上；每 ${Math.round((d.slotSec || 300) / 60)} 分鐘比一次少數幾個正在使用的網站，平常只確認連線，${lwEvery((d.budget || {}).fullEverySec || 900)}做一次完整檢查（連線、加密握手、第一個位元組、內容），不正常時每次都做；另外定時用 CDN 業者自己的測速檔量下載速度。「原本」是 DNS 上游給的節點，「黑潮」是實際給裝置的節點，同一條線路、同一個時段各量一次。要不要換節點，只看這些自己量到的結果。`);
       else para('自己量的', '：這台接在另一台黑潮後面，節點的檢查由上游黑潮做，這台不重複做。');
       para('外部公開資料', '：只用來提早檢查與說明原因，不會直接換節點。對方看得到這台的對外 IP 位址與讀取時間，看不到你查過哪些網域，也看不到區域網路裡的裝置。');
       const status = s => s.state === 'off' ? '已關閉' : s.state === 'ok' ? (s.lastOk ? `${lwAgo(s.lastOk)}讀取成功` : '等第一次讀取') : !s.lastOk && s.state === 'pending' ? '等第一次讀取'
@@ -1567,7 +1664,7 @@
         }
       });
       const go = text => { const a = el('a', '', text); a.href = o.settings; return a; };
-      if (own) para('用多少流量', '：大部分是測速，每天有固定上限，用完當天就不再測；小型路由器會自動減量。可以在設定裡調低測速上限、關掉個別來源，或整個關閉；關閉後節點連不上時仍會自動換備用節點。', ...(o.settings ? [go('到設定頁調整')] : []));
+      if (own) para('用多少流量', `：完整檢查、測速、外部資料加起來${(d.budget || {}).dailyMB ? `每天最多 ${d.budget.dailyMB} MB` : '沒有設上限'}。用到八成先停例行測速與外部資料，用完之後只確認連線；小型路由器會自動減量。可以在設定裡調整上限、關掉個別來源，或整個關閉；關閉後節點連不上時仍會自動換備用節點。`, ...(o.settings ? [go('到設定頁調整')] : []));
       else if (o.settings) para('想關掉', '：可以關掉個別來源，或整個關閉。', go('到設定頁調整'));
       if (own) para('限制', '：可用率只算實際量到的時段，黑潮重新啟動、家裡線路中斷的時段不算進去。只量少數幾個正在使用的網站，不代表所有網站。已經給裝置的答案要等它過期（最多 60 秒，線路不穩時 20 秒），裝置才會換到新的節點。');
       b.appendChild(el('p', 'muted', '以上狀態取自各家公開的狀態頁，黑潮與這些公司沒有合作關係，名稱屬於各自的擁有者。'));
@@ -1801,9 +1898,9 @@
     }
     if (on('map')) {
       const c = card(sec.map);
-      c.appendChild(el('p', 'cap', '實測各 CDN 原本分配的機房，以及改走的台灣節點（依查詢量加權）'));
+      c.appendChild(el('p', 'cap', '實測各 CDN 原本分配的機房，以及改走的節點（依查詢量加權）。沒有台灣節點的 CDN 會改走鄰近國家'));
       sec.mapBox = el('div', 'mapwrap chart'); c.appendChild(sec.mapBox);
-      const lg = el('div', 'map-legend'); const sp = el('span'); sp.appendChild(el('i')); sp.appendChild(document.createTextNode('改走台灣的路線（越粗＝越多連線）')); lg.appendChild(sp);
+      const lg = el('div', 'map-legend'); const sp = el('span', 'map-key'); sp.appendChild(el('i')); sp.appendChild(document.createTextNode('改走台灣的路線（越粗＝越多連線）')); lg.appendChild(sp);
       sec.mapNote = el('span'); lg.appendChild(sec.mapNote); c.appendChild(lg);
       sec.mapTable = detTable(c, '數據表');
     }
@@ -1902,7 +1999,7 @@
       ], '資料累積中');
       if (sec.flowBox) cdnFlow(sec.flowBox, sec.flowTable, p.routing || []);
       if (sec.gauges) gauges(sec.gauges, p.routing || [], 'card glass empty');
-      if (sec.mapBox) routeMap(sec.mapBox, sec.mapTable, p.flows || [], p.toPops || {}, sec.mapNote, p.flowsOther);
+      if (sec.mapBox) routeMap(sec.mapBox, sec.mapTable, p.flows || [], p.toPops || {}, sec.mapNote, p.flowsOther, p.routes);
       if (sec.crossCard) crossCard(sec.crossCard, p.crossCdn);
       if (sec.crossSum && o.domainsMode === 'server') {
         const c = p.crossCdn || {};

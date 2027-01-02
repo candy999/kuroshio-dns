@@ -344,6 +344,23 @@ impl Watch {
         }
     }
 
+    /// 時鐘往回跳：停到「以後」的節點從現在重新算，不會停到時鐘追上才恢復
+    pub(crate) fn clock_back(&mut self, now: u64) {
+        for x in self.items.values_mut() {
+            for t in [&mut x.used, &mut x.deep, &mut x.last_down, &mut x.seen] {
+                *t = (*t).min(now);
+            }
+            if x.down != 0 {
+                x.down = x.down.min(now + HOLD_SECS);
+            }
+        }
+    }
+
+    /// 停著的節點（不管為什麼）
+    pub(crate) fn stopped(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.items.iter().filter(|(_, x)| x.down != 0).map(|(ip, _)| *ip)
+    }
+
     /// 只是留著次數、沒有人在用的（不看、也不算「正在用」）
     fn idle(x: &Item, now: u64) -> bool {
         x.down == 0 && now.saturating_sub(x.used) > IDLE_SECS

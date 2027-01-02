@@ -33,6 +33,10 @@ const HOLD_NODES: usize = 16;
 const HOLD_NODES_LITE: usize = 8;
 /// 主程式沒有給位址、資料庫也沒有的服務：多久解析一次
 const RESOLVE_SECS: u64 = 3600;
+/// 一個時段裡一條線最多量幾個位址（換了節點要量新的；答案一直輪替時不跟著一直量）
+const SLOT_TRIES: u8 = 3;
+/// 公開頁的「網站 N」一天最多編到幾號（比同時追蹤的上限大很多，正常用不完）
+const NUMBERS_MAX: usize = 99;
 
 /// 這一輪的完整檢查正在做：放掉就可以做下一輪
 pub(crate) struct Flight(Arc<Cdn>);
@@ -222,6 +226,7 @@ impl Cdn {
             return;
         }
         st.lw.roll(now);
+        st.lw.seen = (now, list.iter().map(|x| (x.0, x.1, x.2)).collect());
         let State {
             lw,
             pools,
@@ -261,6 +266,9 @@ impl Cdn {
         let frozen = [line.suspect(false), line.suspect(true)];
         let (tasks, notes) = self.with_state(|st| {
             st.lw.roll(now);
+            if std::mem::take(&mut st.lw.rewound) {
+                st.watch.clock_back(now);
+            }
             if line_down {
                 st.lw.note_line_down();
             }
@@ -271,7 +279,10 @@ impl Cdn {
             }
             let used: std::collections::HashSet<NetKey> = st.watch.in_use(now).filter_map(|x| net_key(x.0)).collect();
             let held: std::collections::HashSet<NetKey> = st.watch.slow_held().filter_map(|x| net_key(x.0)).collect();
-            let steps = st.lw.step(now, &|k| used.contains(&k), &|k| held.contains(&k), frozen);
+            let dead: std::collections::HashSet<NetKey> = st.watch.stopped().filter_map(net_key).collect();
+            let steps = st
+                .lw
+                .step(now, &|k| used.contains(&k), &|k| held.contains(&k), &|k| dead.contains(&k), frozen);
             let mut tasks = Vec::new();
             let mut notes = Vec::new();
             for (net, why) in steps.hold {
@@ -362,7 +373,14 @@ impl Cdn {
             .map(|i| {
                 let t = &st.lw.tracked[i];
                 let v = self.lw_view(st, &t.site);
-                let used = st.db.get(&t.site).map_or(0, |e| e.last_seen / 1000);
+                let e = st.db.get(&t.site);
+                let used = e.map_or(0, |e| e.last_seen / 1000);
+                // 原本的答案常常有好幾個位址輪流排第一個：還在裡面就繼續量同一個
+                let keep = t.ip(ORIG).filter(|ip| e.is_some_and(|e| e.ips4.contains(ip)));
+                let v = v.map(|v| match keep {
+                    Some(ip) if ip != v.served => View { orig: ip, ..v },
+                    _ => v,
+                });
                 (v, used)
             })
             .collect();
@@ -384,7 +402,7 @@ impl Cdn {
             t.provider = v.provider;
             t.tw = v.tw;
             t.lines[ORIG].set_ip(Some(v.orig));
-            t.lines[SERVED].set_ip(Some(v.served));
+            t.set_served(v.served);
             if v.switched {
                 t.off_since = 0;
                 // 第一次選的：選上的那一刻，之後每天重新記一次
@@ -419,6 +437,7 @@ impl Cdn {
                     provider: "",
                     last_used: used,
                     first: false,
+                    waiting: !st.lw.had_turn(site, now),
                 }),
             }
         }
@@ -442,6 +461,7 @@ impl Cdn {
                 } else {
                     now.saturating_sub(t.off_since)
                 },
+                odd: t.bad > 0 || t.ip(SERVED).and_then(|ip| st.lw.route(ip)).is_some_and(|r| r.a.abnormal()),
             })
             .collect()
         };
@@ -459,6 +479,8 @@ impl Cdn {
                     provider: v.as_ref().map_or("", |v| v.provider),
                     last_used: s.used,
                     first: v.is_some_and(|v| v.switched),
+                    // 服務照原本的固定一天：清單是固定的幾十個，最常用的就是要看的
+                    waiting: false,
                 })
             })
             .collect();
@@ -467,6 +489,7 @@ impl Cdn {
         let keep: Vec<Kept> = kept(true).into_iter().filter(|k| hosts.contains(&k.site)).collect();
         let svcs = pick_tracked(&keep, &svcs, self.cfg.linewatch.svc_max, 86_400, now);
         st.lw.set_tracked(sites, svcs, now);
+        st.lw.number(now);
     }
 
     // ------------------------------------------------------------ 網路的部分
@@ -512,14 +535,62 @@ impl Cdn {
     fn lw_opts() -> HttpsOpts {
         HttpsOpts {
             max_body: 4096,
+            rcvbuf: alert::RCVBUF,
             ..watch::deep_opts()
         }
+    }
+
+    /// 只確認連線：`watch` 剛連過的直接用，其他的用同樣的方法連一次（不行隔半秒再試）
+    async fn lw_conn(&self, ip: IpAddr) -> (bool, f64) {
+        let seen = {
+            let st = self.state();
+            let (at, l) = &st.lw.seen;
+            let fresh = st.lw.stepped.saturating_sub(*at) < st.lw.k.tick;
+            l.iter().find(|x| fresh && x.0 == ip).map(|x| (x.1, x.2))
+        };
+        if let Some(x) = seen {
+            return x;
+        }
+        let mut l = self.net.tcp_ping(ip, Duration::from_millis(1500), 1).await;
+        let mut n = 1;
+        if !l.ok {
+            tokio::time::sleep(Duration::from_millis(RETRY_MS)).await;
+            l = self.net.tcp_ping(ip, Duration::from_millis(2000), 2).await;
+            n = 3;
+        }
+        self.with_state(|st| st.lw.quota.conns += n);
+        (l.ok, l.ms)
+    }
+
+    /// 確認用的一次請求：平常是完整檢查；今天的流量用完了就只確認連線（回傳的樣子一樣，只有連線的時間）
+    async fn lw_probe(&self, ip: IpAddr, site: &str, full: bool) -> ProbeResult {
+        if full {
+            return self.lw_https(ip, site).await;
+        }
+        let (ok, ms) = self.lw_conn(ip).await;
+        if !ok {
+            return ProbeResult::failed("ECONN", false);
+        }
+        ProbeResult {
+            ok,
+            status: 200,
+            ms,
+            timing: kuroshio_net::probe::Timing {
+                connect_ms: ms,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn lw_save(&self) -> alert::Save {
+        self.state().lw.quota.save(self.cfg.linewatch.daily_mb)
     }
 
     /// 完整檢查的那一次請求；沒有連上的再試一次（掉一個封包不算不可用）
     async fn lw_https(&self, ip: IpAddr, site: &str) -> ProbeResult {
         let r = self.net.https_probe(ip, site, "/", Self::lw_opts()).await;
-        let mut n = 1;
+        let (mut n, mut bytes) = (1, r.bytes);
         let r = if r.ok || r.tls_error {
             r
         } else {
@@ -527,8 +598,10 @@ impl Cdn {
             n = 2;
             self.net.https_probe(ip, site, "/", Self::lw_opts()).await
         };
+        bytes = bytes.saturating_add(if n == 2 { r.bytes } else { 0 });
         self.with_state(|st| {
             st.lw.quota.https += n;
+            st.lw.quota.https_kb = st.lw.quota.https_kb.saturating_add(bytes.div_ceil(1024));
             // 順便從回應標頭知道是哪個機房
             let pools = &st.pools;
             let of_site = || st.db.get(site).and_then(Domain::provider).map_or(providers::OTHER, name_of);
@@ -622,9 +695,10 @@ impl Cdn {
     /// 確認一條路線：目前的節點、原本的、會換過去的，加上對照節點。都是實際連線
     async fn lw_confirm(self: &Arc<Self>, j: Job, now: u64, t0: Instant) {
         let site = j.site.as_deref();
+        let full = self.lw_save() != alert::Save::Limit;
         let get = |ip: Option<IpAddr>| async move {
             match (ip, site) {
-                (Some(ip), Some(s)) => Some(self.lw_https(ip, s).await),
+                (Some(ip), Some(s)) => Some(self.lw_probe(ip, s, full).await),
                 _ => None,
             }
         };
@@ -671,7 +745,7 @@ impl Cdn {
             .filter(|_| mode != SpeedMode::Off);
         let retest = j.speed_bad != 0 && now >= j.speed_bad + alert::SPEED_RETEST_SECS;
         let first = j.speed_bad == 0 && j.rounds <= 1 && j.state == RouteState::Suspect;
-        let ok = |n: u32| self.state().lw.quota.speed_ok(false, n, self.cfg.linewatch.speed_daily_mb, now);
+        let ok = |n: u32| full && self.state().lw.quota.speed_ok(false, n, self.cfg.linewatch.speed_daily_mb, now);
         if let Some(url) = url.filter(|_| (retest && ok(3)) || (first && ok(1))) {
             let in_time = t0.elapsed() < Duration::from_secs(WORK_SECS);
             if in_time {
@@ -730,7 +804,7 @@ impl Cdn {
             if let Some(s) = site {
                 for (ip, m) in [(Some(j.node), m_cur), (j.orig, m_orig), (j.alt.filter(|_| j.alt != j.orig), m_alt)] {
                     if let (Some(ip), Some(m)) = (ip, m) {
-                        st.lw.note_https(s, ip, m);
+                        st.lw.note_https(s, ip, Meas { conn: !full, ..m });
                     }
                 }
             }
@@ -778,9 +852,10 @@ impl Cdn {
         }) else {
             return;
         };
+        let full = self.lw_save() != alert::Save::Limit;
         let mut ok = match &site {
             Some(s) => {
-                let r = self.lw_https(ip, s).await;
+                let r = self.lw_probe(ip, s, full).await;
                 let usual = self.state().lw.usual_of(s, ip);
                 let m = judge(&r, None, service, usual);
                 // 網站自己的問題（5xx、憑證）不擋：那個由網站那一邊處理
@@ -790,7 +865,7 @@ impl Cdn {
         };
         let url = providers::get(provider).and_then(|p| p.speed_url).filter(|_| why == WHY_SPEED);
         if let Some(url) = url.filter(|_| ok) {
-            let quota = self.state().lw.quota.speed_ok(false, 1, self.cfg.linewatch.speed_daily_mb, now);
+            let quota = full && self.state().lw.quota.speed_ok(false, 1, self.cfg.linewatch.speed_daily_mb, now);
             if quota {
                 let s = self.lw_sample(ip, url, false, false, now).await;
                 ok = alert::measured(&s) && s.mbps >= alert::SPEED_POOR_MBPS;
@@ -820,21 +895,45 @@ impl Cdn {
         self.cfg.linewatch.enabled && self.state().lw.tracked.iter().any(|t| &*t.site == site && t.ip(SERVED) == Some(ip))
     }
 
-    /// 一個網站這個時段的完整檢查：缺哪幾條線就量哪幾條，同一個位址只量一次。
+    /// 一個網站這個時段的檢查：缺哪幾條線就量哪幾條，同一個位址只量一次。平常只確認連線，
+    /// 輪到的時段、上一次不正常、剛換節點的才做完整檢查（[`Tracked::due_full`]）；連線就不正常的當場做完整檢查。
     /// `deep`：這一次同時是 `watch` 的 HTTPS 檢查（預警關掉也要換掉壞掉的）
     pub(crate) async fn lw_check(self: &Arc<Self>, site: &str, now: u64, deep: bool) {
         let since = std::time::Instant::now();
-        let (todo, orig, served, service) = {
+        let save = self.lw_save();
+        let (todo, orig, served, service, mut full, tired) = {
             let st = self.state();
             let Some(t) = st.lw.tracked.iter().find(|t| &*t.site == site) else {
                 return;
             };
-            (t.missing(st.lw.slot), t.ip(ORIG), t.ip(SERVED), t.service.is_some())
+            let full = t.due_full(&st.lw.k, st.lw.slot, save, now);
+            let tired = save == alert::Save::Limit || t.bad >= alert::FULL_BAD_MAX;
+            (t.missing(st.lw.slot), t.ip(ORIG), t.ip(SERVED), t.service.is_some(), full, tired)
         };
+        let todo_empty = todo.is_empty();
+        if !full && !todo_empty {
+            let mut l = Vec::new();
+            for ip in &todo {
+                l.push((*ip, self.lw_conn(*ip).await));
+            }
+            self.with_state(|st| {
+                for (ip, (ok, ms)) in l {
+                    let t = st.lw.tracked.iter().find(|t| &*t.site == site);
+                    // 同一個位址上一次完整檢查的結論。一小時以前的（流量用完之後）不能再代表現在
+                    let recent = |slot: u32| u64::from(st.lw.slot.saturating_sub(slot)) * st.lw.k.slot <= 3600;
+                    let last = t.and_then(|t| t.lines.iter().find(|l| l.last_of.0 == Some(ip) && recent(l.last_of.1)));
+                    let last = last.and_then(|l| l.last);
+                    let m = judge_conn(ok, ms, last, st.lw.usual_of(site, ip).0);
+                    st.lw.note_https(site, ip, m);
+                    full |= m.state != Slot::Up && !tired;
+                }
+            });
+        }
         let mut got: Vec<(IpAddr, ProbeResult)> = Vec::new();
-        for ip in todo {
+        for ip in todo.into_iter().filter(|_| full) {
             got.push((ip, self.lw_https(ip, site).await));
         }
+        let fresh = !todo_empty;
         let base = got.iter().find(|x| Some(x.0) == orig).map(|x| x.1.clone());
         let ends = self.with_state(|st| {
             for (ip, r) in &got {
@@ -846,17 +945,20 @@ impl Cdn {
                     st.lw.ask_again(site, now);
                 }
             }
+            // 兩邊都要是這個時段量現在這個位址的：同一個時段裡剛換過節點，上一個節點的結果不算
             let t = st.lw.tracked.iter().find(|t| &*t.site == site)?;
-            Some((t.lines[ORIG].last?, t.lines[SERVED].last?))
+            let of = |i: usize, ip: Option<IpAddr>| t.lines[i].fresh(st.lw.slot).filter(|_| t.ip(i) == ip);
+            Some((of(ORIG, orig)?, of(SERVED, served)?))
         });
         let Some((o, s)) = ends else { return };
         // 原本的、黑潮給的都連不上：先問線路通不通，斷了就不算任何一邊
-        if !got.is_empty() && o.net_fail && s.net_fail && !self.line_ok(false, since).await {
+        if fresh && o.net_fail && s.net_fail && !self.line_ok(false, since).await {
             return self.with_state(|st| st.lw.note_line_down());
         }
         // 黑潮給的壞了、原本的正常：只換這個網站（跟 `watch_deep` 一樣）。像是路線的問題就交給狀態機
         let Some(ip) = served.filter(|ip| Some(*ip) != orig) else { return };
-        let bad = s.content != Content::Ok && s.content != Content::Mismatch;
+        // 只確認連線的不能用來換節點（內容是沿用上一次完整檢查的）
+        let bad = !s.conn && !o.conn && s.content != Content::Ok && s.content != Content::Mismatch;
         if bad && o.content == Content::Ok && (deep || self.cfg.linewatch.alert) && !(s.net_fail && self.lw_handles(ip)) {
             self.site_broken(site, ip);
         }
@@ -882,7 +984,12 @@ impl Cdn {
             return;
         }
         let Some((ip, url, orig, retest, controls)) = self.with_state(|st| {
+            // 今天的流量用到八成：停例行的；用完：再測的也停
+            let save = st.lw.quota.save(self.cfg.linewatch.daily_mb);
             let (ip, provider, orig, retest) = self.lw_next_speed(st, now)?;
+            if save >= if retest { alert::Save::Limit } else { alert::Save::Slow } {
+                return None;
+            }
             let n = if retest { 2 } else { 1 };
             if !st.lw.quota.speed_ok(!retest, n, c.speed_daily_mb, now) {
                 return None;
@@ -939,6 +1046,12 @@ impl Cdn {
     /// 下一個要測速的：（節點、業者、是原本的、是再測一次）。要再測的先，其他最久沒測的先
     fn lw_next_speed(&self, st: &State, now: u64) -> Option<(IpAddr, &'static str, bool, bool)> {
         let mut best: Option<(u64, IpAddr, &'static str, bool, bool)> = None;
+        let peak = self.cfg.is_peak(now * 1000);
+        // 隔了一般的間隔；或現在是尖峰、上一次不是在尖峰測的（晚上最容易塞，一天至少要有一次）
+        let due = |at: u64| {
+            let ago = now.saturating_sub(at);
+            ago >= st.lw.k.speed_every || (peak && ago >= alert::SPEED_PEAK_GAP && !self.cfg.is_peak(at * 1000))
+        };
         for t in &st.lw.tracked {
             for line in [SERVED, ORIG] {
                 let orig = line == ORIG && t.ip(ORIG) != t.ip(SERVED);
@@ -958,7 +1071,7 @@ impl Cdn {
                 let at = s.map_or(0, |s| s.at);
                 // 狀態機正在確認的由它測
                 let busy = !orig && st.lw.route(ip).is_some_and(|r| r.a.abnormal() || r.a.speed_bad != 0);
-                if busy || (!retest && at != 0 && (now.saturating_sub(at) < st.lw.k.speed_every || s.is_some_and(|s| s.retest != 0))) {
+                if busy || (!retest && at != 0 && (!due(at) || s.is_some_and(|s| s.retest != 0))) {
                     continue;
                 }
                 let key = if retest { 0 } else { at + 1 };
@@ -1015,6 +1128,20 @@ impl Cdn {
         self.with_state(|st| st.lw.ext_hint(hint, now));
     }
 
+    /// 外部資料今天用了多少（位元組）：算進 `linewatch.dailyMB`。回傳還能不能繼續讀（用到八成就先停）
+    pub fn linewatch_ext_bytes(&self, bytes: u64) -> bool {
+        self.linewatch_ext_bytes_at(bytes, now_ms() / 1000)
+    }
+
+    pub(crate) fn linewatch_ext_bytes_at(&self, bytes: u64, now: u64) -> bool {
+        let kb = bytes.div_ceil(1024).min(u64::from(u32::MAX)) as u32;
+        self.with_state(|st| {
+            st.lw.quota.roll(now);
+            st.lw.quota.ext_kb = st.lw.quota.ext_kb.max(kb);
+            st.lw.quota.save(self.cfg.linewatch.daily_mb) == alert::Save::No
+        })
+    }
+
     /// 記憶體壓力到 Critical：放掉只給圖表用的明細（時段狀態與歷史留著）
     pub fn linewatch_release_memory(&self) {
         self.with_state(|st| st.lw.release_memory());
@@ -1049,11 +1176,23 @@ impl Cdn {
         v
     }
 
-    /// 公開的那一份：從頭組，不含位址、網段、沒達到門檻的網站名稱。`shown(服務代號)`＝達到匿名門檻。
+    /// 追蹤中、事件紀錄裡的網站（主程式拿去查有幾個人用過，決定公開頁可不可以寫名稱）
+    pub fn linewatch_sites(&self) -> Vec<Arc<str>> {
+        let st = self.state();
+        let mut v: Vec<Arc<str>> = st.lw.tracked.iter().map(|t| t.site.clone()).collect();
+        v.extend(st.lw.events.iter().filter_map(|e| e.site.clone()));
+        v.extend(st.lw.routes.iter().filter_map(|r| r.site.clone()));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// 公開的那一份：從頭組，跟後台一樣完整，但沒達到門檻的網站不寫名稱與節點，時間只到小時。
+    /// `shown(服務代號)`＝達到匿名門檻；`named(網站)`＝達到門檻時公開用的名稱（主網域）。
     /// 主程式再併上外部資料（`isp`、`chainedFromUpstream`、`services[].official`、`cdn[].official`、`sources`）
-    pub fn linewatch_public(&self, range: Range, shown: &dyn Fn(&str) -> bool) -> Value {
+    pub fn linewatch_public(&self, range: Range, shown: &dyn Fn(&str) -> bool, named: &dyn Fn(&str) -> Option<String>) -> Value {
         let (lw, pops) = self.lw_copy();
-        lw.public_json(range, now_ms() / 1000, shown, &pops)
+        lw.public_json(range, now_ms() / 1000, shown, named, &pops)
     }
 
     /// 後台的那一份（要登入）：公開的全部，加上個別網站、路線、名額
@@ -1133,6 +1272,10 @@ impl Tracked {
             last_used: now,
             off_since: 0,
             lines: Default::default(),
+            full_slot: 0,
+            need: alert::FULL_NEED,
+            bad: 0,
+            web: (0, [0; 2]),
             pinned_day: 0,
             slots: Ring::new(slots),
             detail: (0..lines).map(|_| Ring::new(slots)).collect(),
@@ -1144,7 +1287,8 @@ impl Tracked {
         let mut out: Vec<IpAddr> = Vec::new();
         for i in 0..3 {
             let l = &self.lines[(i + slot as usize) % 3];
-            if let Some(ip) = l.ip.filter(|ip| l.cur.is_none() && !out.contains(ip)) {
+            let want = l.cur.is_none() || (l.now_of != (l.ip, slot) && l.tries < SLOT_TRIES);
+            if let Some(ip) = l.ip.filter(|ip| want && !out.contains(ip)) {
                 out.push(ip);
             }
         }
@@ -1153,6 +1297,38 @@ impl Tracked {
 }
 
 impl LineWatch {
+    /// 公開頁上沒有達到門檻的網站叫「網站 N」。一天換一次、同一天固定；同一批一起編號時照亂數排，
+    /// 從號碼看不出是哪一個網站，也看不出誰先誰後
+    fn number(&mut self, now: u64) {
+        use std::hash::{BuildHasher, RandomState};
+        let day = (now / 86_400) as u32;
+        if self.numbers.0 != day {
+            self.numbers = (day, Vec::new());
+        }
+        let rng = RandomState::new();
+        let mut new: Vec<(u64, Arc<str>)> = (self.tracked.iter())
+            .filter(|t| !self.numbers.1.contains(&t.site))
+            .map(|t| (rng.hash_one(&*t.site), t.site.clone()))
+            .collect();
+        new.sort_unstable();
+        // 一天裡換過很多批：最舊的號碼收回來從頭用
+        if self.numbers.1.len() + new.len() > NUMBERS_MAX {
+            self.numbers.1.clear();
+            return self.number(now);
+        }
+        self.numbers.1.extend(new.into_iter().map(|x| x.1));
+    }
+
+    pub(super) fn number_of(&self, site: &str) -> Option<usize> {
+        self.numbers.1.iter().position(|s| &**s == site).map(|i| i + 1)
+    }
+
+    /// 最近一天追蹤過
+    fn had_turn(&self, site: &str, now: u64) -> bool {
+        let h = crate::nodes::fnv(site);
+        self.turns.iter().any(|x| x.0 == h && now.saturating_sub(x.1) < STICKY_SECS)
+    }
+
     fn shortening(&self) -> bool {
         !self.short.is_empty()
     }
@@ -1169,17 +1345,38 @@ impl LineWatch {
             .into_iter()
             .map(|s| (s, None))
             .chain(services.into_iter().map(|s| (s.clone(), id(&s))));
+        let mut parked = std::mem::take(&mut self.parked);
         self.tracked = list
             .map(
                 |(site, service)| match old.iter().position(|t| t.site == site && t.service == service) {
                     Some(i) => old.swap_remove(i),
-                    None => Tracked::new(site, service, slots, now),
+                    None => {
+                        let mut t = Tracked::new(site, service, slots, now);
+                        // 又輪到了：24 小時的格子接著用
+                        if let Some(i) = parked.iter().position(|p| p.0 == t.site) {
+                            t.slots = parked.remove(i).map_or(t.slots, |p| p.2);
+                        }
+                        t
+                    }
                 },
             )
             .collect();
+        for t in old {
+            self.turns.push_back((crate::nodes::fnv(&t.site), now));
+            parked.push_back((t.site, t.same, t.slots));
+        }
+        let oldest = self.slot.saturating_sub(self.slots_per_day());
+        parked.retain(|p| p.2.span().1 > oldest);
+        while parked.len() > PARKED_MAX[usize::from(self.cfg.lite)] {
+            parked.pop_front();
+        }
+        self.parked = parked;
+        while self.turns.len() > TURNS_MAX || self.turns.front().is_some_and(|x| now.saturating_sub(x.1) > STICKY_SECS) {
+            self.turns.pop_front();
+        }
     }
 
-    /// 這個時段該做完整檢查、還沒做完的網站。分散在時段的前七成，不擠在一起
+    /// 這個時段還沒檢查完的網站。分散在時段的前七成，不擠在一起
     fn next_site(&self, now: u64) -> Option<Arc<str>> {
         let n = self.tracked.len() as u64;
         let into = now % self.k.slot;

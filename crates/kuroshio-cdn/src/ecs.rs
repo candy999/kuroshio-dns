@@ -631,7 +631,7 @@ impl Cdn {
                 match self.ecs_check(p.name, p.provider, ip, base).await {
                     Ok(r) => {
                         good.push(ip);
-                        shots.push(Shot::from(&r));
+                        shots.push((Shot::from(&r), crate::place::pop_of(p.provider, &r)));
                     }
                     // DNS 給的：最快的那個不行就整組不用。已知的節點：各自獨立，逐一試；憑證不符的話同類的多半都不行，不試了
                     Err(e) => {
@@ -651,7 +651,7 @@ impl Cdn {
             while let (Some(&ip), Some(b), Some(o), true) = (good.first(), base, p.base_ip, better && orig_best.is_finite()) {
                 let taiwan = p.ms[&ip] < p.tw_far;
                 let Some(text) = self
-                    .web_slow(p.name, (o, b), (ip, shots[0]), taiwan, p.used.contains(&ip), &mut p.web_left)
+                    .web_slow(p.name, (o, b), (ip, shots[0].0), taiwan, p.used.contains(&ip), &mut p.web_left)
                     .await
                 else {
                     break;
@@ -715,6 +715,7 @@ impl Cdn {
                 orig_ms: fmt(orig_best),
                 ecs_ms: Num::of(util::round(top, 1)),
                 near: near.then_some(true),
+                pop: shots.first().map(|x| &x.1).filter(|x| !x.is_empty()).map(|x| intern(x)),
                 until: Some(now_ms() + (cfg.result_hours * HOUR_MS as f64) as u64),
                 ..Default::default()
             };
@@ -759,6 +760,7 @@ impl Cdn {
                 Page::Home => "/",
                 Page::Static => file.as_deref().unwrap_or("/"),
             };
+            let mut bytes = 0;
             for side in s.order {
                 let to = if side == Side::Orig { orig_ip } else { ip };
                 let o = HttpsOpts {
@@ -766,9 +768,10 @@ impl Cdn {
                     ..ecs_opts(false)
                 };
                 let r = self.net.https_probe(to, name, path, o).await;
+                bytes += u64::from(r.bytes);
                 c.add(s.page, side, Shot::from(&r));
             }
-            self.with_state(|st| st.web.spend(2 * webcheck::SHOT_BYTES, now_ms() / 1000));
+            self.with_state(|st| st.web.spend(bytes, now_ms() / 1000));
         }
         let out = c.outcome();
         let now = now_ms() / 1000;

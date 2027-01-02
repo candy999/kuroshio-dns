@@ -1215,6 +1215,73 @@ fn routing_row(p: &str, label: &str, a: &[f64; 7]) -> Value {
     })
 }
 
+/// 一條「原本的國外機房 → 改走的國家」（3.8.0）。只有合計：不列網域與 IP
+#[derive(Default)]
+struct RouteAcc {
+    count: u64,
+    /// 改走後的機房（知道的才有）、原本的機房
+    pops: BTreeMap<String, u64>,
+    from: HashMap<String, u64>,
+    /// 前後都量到的：次數、原本與改走後的毫秒數（依次數加權）
+    timed: (f64, f64, f64),
+}
+
+/// 地圖上的國家代碼；不明的鄰近節點
+const NEAR_UNKNOWN: &str = "other";
+
+/// 這個網域現在改走哪裡：`(國家, 機房, 原本的毫秒數, 改走後的毫秒數)`；沒有換的是 `None`
+fn moved_to(e: &kuroshio_cdn::db::Domain) -> Option<(&'static str, &str, Option<f64>, Option<f64>)> {
+    use kuroshio_cdn::{db::Strategy, place, providers::is_tw_pop, util::Num};
+    let ms = |n: &Num| n.get().filter(|m| m.is_finite() && *m > 0.0);
+    let v4 = e.v4.as_deref().filter(|v| v.verdict.as_deref() == Some("ok"));
+    let ecs = e.ecs.as_deref().filter(|v| v.verdict.as_deref() == Some("ok"));
+    if let Some(x) = ecs.filter(|_| v4.is_none() || e.best == Some(Strategy::Ecs)) {
+        let (pop, to) = (x.pop.as_deref().unwrap_or(""), ms(&x.ecs_ms));
+        let c = match x.near {
+            Some(true) => place::near_country(pop, x.subnet.as_deref().unwrap_or(""), to).unwrap_or(NEAR_UNKNOWN),
+            _ => "TW",
+        };
+        return Some((c, pop, ms(&x.orig_ms), to));
+    }
+    // 沒有台灣節點的 CDN，節點池裡是鄰近國家的
+    let (v, pop) = (v4?, v4?.pop.as_deref().unwrap_or(""));
+    let c = if pop.is_empty() || is_tw_pop(pop) {
+        "TW"
+    } else {
+        place::near_country(pop, "", ms(&v.ms)).unwrap_or(NEAR_UNKNOWN)
+    };
+    Some((c, pop, e.base.as_ref().and_then(|b| ms(&b.ms)), ms(&v.ms)))
+}
+
+fn routes_json(routes: BTreeMap<&'static str, RouteAcc>) -> Vec<Value> {
+    let mut l: Vec<_> = routes.into_iter().collect();
+    // 台灣在最前面、不明的在最後，其他依次數
+    let rank = |c: &str| match c {
+        "TW" => 0,
+        NEAR_UNKNOWN => 2,
+        _ => 1,
+    };
+    l.sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then(b.1.count.cmp(&a.1.count)).then(a.0.cmp(b.0)));
+    l.into_iter()
+        .map(|(to, a)| {
+            let by_count = |m: Vec<(String, u64)>| {
+                let mut m = m;
+                m.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                m
+            };
+            let from = by_count(a.from.into_iter().collect());
+            let (n, x, y) = a.timed;
+            let avg = |s: f64| if n > 0.0 { json!(r1(s / n)) } else { Value::Null };
+            json!({
+                "to": to, "count": a.count, "fromMs": avg(x), "toMs": avg(y),
+                "pops": by_count(a.pops.into_iter().collect()).into_iter().map(|p| p.0).collect::<Vec<_>>(),
+                // 沒列到的（太少的、原本的機房不明的）＝ count − 這裡的合計
+                "from": from.iter().take(FLOWS_TOP).map(|(p, c)| json!({ "pop": p, "count": c })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
 /// 儀表板的統計（公開頁 `/api/public/stats` 與管理 API `/api/dashboard` 共用）。
 /// `range`：today / 7d / 30d（其他當成 today）；`min_clients`：網站排行最少要有幾位不同使用者；
 /// `top`：（熱門網站, 被擋網站）各列幾筆。內容只有彙總數字與網站名稱，不含任何 IP
@@ -1305,6 +1372,7 @@ pub fn dashboard_stats(state: &AppState, range: &str, min_clients: u64, top: (us
     let mut saved: Vec<f64> = Vec::new();
     let mut from_pops: HashMap<String, (u64, u64)> = HashMap::new();
     let mut to_pops: BTreeMap<String, u64> = BTreeMap::new();
+    let mut routes: BTreeMap<&'static str, RouteAcc> = BTreeMap::new();
     let mut cs = json!({ "explored": 0, "ok": 0, "fail": 0, "byTo": {}, "byFrom": {}, "also": {} });
     let mut paths = PathAcc::default();
     if let Some(c) = r.cdn() {
@@ -1330,6 +1398,20 @@ pub fn dashboard_stats(state: &AppState, range: &str, min_clients: u64, top: (us
             // 網站中位數（3.5.1）：跟「兩條路」（paths）同一個定義，兩邊都量到延遲的網站都算，台灣比較慢的也算（負的）
             if let Some(d) = saved_ms(e.base.as_deref(), e.v4.as_deref()) {
                 saved.push(d);
+            }
+            // 本來就在台灣的不算「改走」
+            if let Some((to, pop, before, after)) = moved_to(e).filter(|_| abroad || base_pop.is_none()) {
+                let (w, a) = ((e.hits as u64).max(1), routes.entry(to).or_default());
+                a.count += w;
+                if pop.len() >= 3 && to != NEAR_UNKNOWN {
+                    *a.pops.entry(pop.chars().take(3).collect()).or_default() += w;
+                }
+                if let Some(p) = base_pop {
+                    *a.from.entry(p.chars().take(3).collect()).or_default() += w;
+                }
+                if let (Some(x), Some(y)) = (before, after) {
+                    a.timed = (a.timed.0 + w as f64, a.timed.1 + x * w as f64, a.timed.2 + y * w as f64);
+                }
             }
             if let (true, Some(pop)) = (abroad, base_pop) {
                 let w = (e.hits as u64).max(1);
@@ -1450,7 +1532,7 @@ pub fn dashboard_stats(state: &AppState, range: &str, min_clients: u64, top: (us
             "twNodesV4": v4nodes, "twNodesV6": v6nodes,
         },
         "trend": trend, "cdn": cdn, "cdnOther": cdn_other, "routing": routing, "opportunity": opportunity,
-        "flows": flows, "flowsOther": flows_other,
+        "flows": flows, "flowsOther": flows_other, "routes": routes_json(routes),
         "toPops": Value::Object(to_pops.into_iter().map(|(k, v)| (k, json!(v))).collect::<Map<_, _>>()),
         "crossCdn": cross_cdn,
         "realtime": stats.realtime(),

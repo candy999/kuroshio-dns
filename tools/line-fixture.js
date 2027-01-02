@@ -80,6 +80,12 @@ const sources = () => [{ id: 'atlas', kind: 'line', name: 'RIPE Atlas', url: 'ht
         lastOk: NOW - (id === 'twitch' ? 9 * 60 : 12 + i) * MIN, state: id === 'twitch' ? 'failing' : 'ok', ...(id === 'twitch' ? { nextTry: NOW + 62 * MIN } : {})
     })));
 
+/** 網頁開始回應：24 小時只有完整檢查的時段有（每 15 分鐘）；7 天的前 4 天是升級前，沒有資料 */
+function web(range) {
+    const l = series(range), pick = (a, f) => a.map((v, i) => typeof v !== 'number' || (range === '24h' ? i % 3 : range === '7d' && i < 96) ? null : +f(v).toFixed(1));
+    return { t0: l.t0, stepSec: l.stepSec, orig: pick(l.orig, v => v * 3.1), servedTw: pick(l.servedTw, v => v * 3 + 18), servedNear: pick(l.servedNear, v => Math.min(v, 900) * 2.9) };
+}
+
 /** 7 天、30 天：官方每天的正常比例平均 */
 const withUptime = (d, range) => { if (range !== '24h') { d.services.forEach((v, i) => { if (v.official && i % 2 === 0) v.official.uptime = .9987; }); d.cdn.forEach(c => { if (c.official) c.official.uptime = .9969; c.pops.forEach(p => { if (p.official) p.uptime = p.official === 'maint' ? 0.6333 : 1; }); }); } return d; };
 
@@ -95,7 +101,7 @@ function normal(range = '24h') {
         enabled: true, generatedAt: NOW, startedAt: NOW - 40 * DAY, range, slotSec: 300, isp: 'cht', chainedFromUpstream: false, level: 'calm',
         levelText: '線路平穩。今天凌晨往新加坡的節點變慢過 10 分鐘，黑潮在 2 分鐘後換到東京。',
         summary: { sites, slots, lineDownSlots: down, orig: { avail: o, good: o - .02 }, pinned: { avail: p, good: p - .01 }, served: { avail: k, good: k - .008 }, verdict: 'better', deltaPp: dp, deltaMinutes: dm, switchDeltaPp: sp, switches: sw },
-        latency: series(range), services: sv,
+        latency: series(range), web: web(range), services: sv,
         others: { sites: 4, slots: 1144, orig: { avail: .9921 }, served: { avail: .9965 }, strip: { ...sv[0].strip, orig: strip(sv[0].strip.orig.length, [[20, 0], [12, 2], [45, 3], [46, 2]]), served: strip(sv[0].strip.orig.length, [[20, 0], [45, 3]]) } },
         cdn: cdn(),
         stages: {
@@ -107,7 +113,7 @@ function normal(range = '24h') {
     }, range);
 }
 
-const noOwn = d => { d.services.forEach(v => { v.measured = false; ['slots', 'orig', 'served', 'strip', 'same'].forEach(k => delete v[k]); }); delete d.others; d.cdn.forEach(c => { c.own = { state: 'nodata' }; c.pops.forEach(p => { p.own = 'nodata'; delete p.ownMs; }); }); d.stages = { site: null, orig: null, served: null }; d.events = []; return d; };
+const noOwn = d => { d.web = null; d.services.forEach(v => { v.measured = false; ['slots', 'orig', 'served', 'strip', 'same'].forEach(k => delete v[k]); }); delete d.others; d.cdn.forEach(c => { c.own = { state: 'nodata' }; c.pops.forEach(p => { p.own = 'nodata'; delete p.ownMs; }); }); d.stages = { site: null, orig: null, served: null }; d.events = []; return d; };
 const nul = a => a.map(() => null);
 
 const STATES = {
@@ -115,7 +121,7 @@ const STATES = {
     /** 剛安裝：還沒有任何時段，外部來源也還沒讀 */
     fresh(range) {
         const d = noOwn(normal(range));
-        Object.assign(d, { startedAt: NOW - 9 * MIN, levelText: '線路平穩。', latency: { t0: d.latency.t0, stepSec: d.latency.stepSec, orig: [], servedTw: [], servedNear: [], isp: [] }, summary: { sites: 0, slots: 0, lineDownSlots: 0, orig: null, pinned: null, served: null, verdict: 'insufficient', deltaPp: null, deltaMinutes: null, switchDeltaPp: null, switches: 0 } });
+        Object.assign(d, { startedAt: NOW - 9 * MIN, levelText: '線路平穩。', web: null, latency: { t0: d.latency.t0, stepSec: d.latency.stepSec, orig: [], servedTw: [], servedNear: [], isp: [] }, summary: { sites: 0, slots: 0, lineDownSlots: 0, orig: null, pinned: null, served: null, verdict: 'insufficient', deltaPp: null, deltaMinutes: null, switchDeltaPp: null, switches: 0 } });
         d.services.forEach(v => { if (v.official) v.official = { state: 'unknown', url: v.official.url }; }); d.cdn.forEach(c => { if (c.official) c.official = { state: 'unknown', url: c.official.url }; delete c.incidents; c.pops = []; });
         d.sources.forEach(s => { s.state = 'pending'; s.lastOk = null; delete s.nextTry; });
         return d;
@@ -177,25 +183,44 @@ const STATES = {
     }
 };
 
-/** 設定頁的 /api/linewatch：公開的全部，加上個別網站、節點、路線、名額與用量 */
+/** 設定頁的 /api/linewatch：合計以外，加上個別網站、節點、路線、測速、名額與用量 */
 function admin(d) {
     d = clone(d);
     if (!d.enabled) return d;
     const own = !d.chainedFromUpstream && d.summary.slots > 0, s0 = (d.services[0] || {}).strip;
+    const A = (orig, served) => ({ orig: { avail: orig, good: orig }, pinned: { avail: (orig + served) / 2, good: served }, served: { avail: served, good: served } });
+    const T = (site, provider, place, ips, state, slots, conn, avail) => ({ site, named: true, service: null, same: false, provider, place, tw: place === 'TPE', orig: ips[0], pinned: ips[1], served: ips[2], state, slots, connSlots: conn,
+        avail, verdict: 'better', stages: d.stages, strip: s0, connectMs: null, fullAt: NOW - 8 * MIN, fullNow: state !== 'ok' });
     d.tracked = own ? [
-        { site: 'shop.example.com', provider: 'cloudfront', orig: '198.51.100.7', pinned: '192.0.2.10', served: '192.0.2.10', route: 'cloudfront 192.0.2.0/24', state: 'ok', slots: 286, stages: d.stages, strip: s0 },
-        { site: 'www.example.com', provider: 'cloudflare', orig: '198.51.100.20', pinned: '192.0.2.40', served: '192.0.2.40', route: 'cloudflare 192.0.2.0/24', state: 'ok', slots: 286, stages: d.stages, strip: s0 },
-        { site: 'img.example.net', provider: 'fastly', orig: '2001:db8:1::7', pinned: '2001:db8:2::10', served: '2001:db8:2::44', route: 'fastly 2001:db8:2::/48', state: 'slow', slots: 240, stages: d.stages, strip: s0 }
+        T('shop.example.com', 'cloudfront', 'NRT', ['198.51.100.7', '192.0.2.10', '192.0.2.10'], 'ok', 286, 188, A(.9931, .9996)),
+        T('www.example.com', 'cloudflare', 'TPE', ['198.51.100.20', '192.0.2.40', '192.0.2.40'], 'ok', 286, 190, A(.9965, 1)),
+        T('img.example.net', 'fastly', 'HKG', ['2001:db8:1::7', '2001:db8:2::10', '2001:db8:2::44'], 'slow', 240, 120, A(.9912, .9958))
     ] : [];
+    const R = (node, provider, net, place, state, x) => ({ node, provider, net, place, tw: place === 'TPE', state, why: null, since: null, ttlUntil: null, heldUntil: null, lastAt: NOW, switches24h: 0, flapping: false, ...x });
     d.routes = own ? [
-        { provider: 'cloudfront', net: '192.0.2.0/24', place: 'SIN', state: 'held', why: 1, usualMs: 71, lastMs: 733, since: NOW - 89 * MIN, ttlUntil: NOW + 9 * MIN, heldUntil: NOW + 4 * MIN, switches24h: 1 },
-        { provider: 'cloudfront', net: '198.51.100.0/24', place: 'NRT', state: 'degraded', why: 1, usualMs: 38, lastMs: 108, since: NOW - 85 * MIN, ttlUntil: NOW + 9 * MIN, heldUntil: null, switches24h: 0 },
-        { provider: 'cloudflare', net: '192.0.2.128/25', place: 'TPE', state: 'ok', why: null, usualMs: 4.1, lastMs: 4.4, since: null, ttlUntil: null, heldUntil: null, switches24h: 0 }
+        R('192.0.2.10', 'cloudfront', '192.0.2.0/24', 'SIN', 'held', { why: 1, usualMs: 71, lastMs: 733, since: NOW - 89 * MIN, ttlUntil: NOW + 9 * MIN, heldUntil: NOW + 4 * MIN, switches24h: 1 }),
+        R('198.51.100.9', 'cloudfront', '198.51.100.0/24', 'NRT', 'degraded', { why: 1, usualMs: 38, lastMs: 108, since: NOW - 85 * MIN, ttlUntil: NOW + 9 * MIN }),
+        R('192.0.2.140', 'cloudflare', '192.0.2.128/25', 'TPE', 'ok', { usualMs: 4.1, lastMs: 4.4 })
     ] : [];
-    d.alert = { stats: { suspect: 41, dismissed: 33, lineBusy: 4, switched: 4, improved: 4, bounced: 0 }, quota: { switches: { used: 3, max: 24 }, recheckHour: { used: 0, max: 24 }, recheckDay: { used: 5, max: 96 }, external: { used: 1, max: 6 }, ttlGlobalSec: { used: 600, max: 3600 }, speedRoutineBytes: { used: 25165824, max: 33554432 }, speedExtraBytes: { used: 6291456, max: 16777216 } } };
-    d.ext = { sources: d.sources.map((s, i) => ({ ...s, fails: s.state === 'failing' ? 5 : 0, next: NOW + (i + 1) * MIN, requestsToday: 96 - i, bytesToday: 480000 - i * 9000, etag: true })), atlas: { probes: 6, measurements: [1013, 1009, 1012], calibratedAt: NOW - 2 * DAY } };
-    d.budget = { httpsToday: own ? 4870 : 0, speedBytesToday: own ? 31457280 : 0, speedDailyMB: 48, extBytesToday: 9961472, flashBytes: 41000 };
+    d.speeds = own ? [
+        { ip: '192.0.2.40', provider: 'cloudflare', orig: false, mbps: 9.4, usualMbps: 9.1, at: NOW - 70 * MIN },
+        { ip: '198.51.100.20', provider: 'cloudflare', orig: true, mbps: .8, usualMbps: 1.1, at: NOW - 130 * MIN }
+    ] : [];
+    d.alert = { stats: { suspect: 41, dismissed: 33, lineBusy: 4, switched: 4, improved: 4, bounced: 0 }, quota: { switches: { used: 3, max: 24 }, recheckHour: { used: 0, max: 24 }, recheckDay: { used: 5, max: 96 }, external: { used: 1, max: 6 }, ttlGlobalSec: { used: 600, max: 10800 }, speedRoutineBytes: { used: 12582912, max: 16777216 }, speedExtraBytes: { used: 2097152, max: 8388608 } } };
+    d.ext = { sources: d.sources.map((s, i) => ({ ...s, fails: s.state === 'failing' ? 5 : 0, next: NOW + (i + 1) * MIN, requestsToday: 48 - i, bytesToday: 240000 - i * 4500, etag: true })), atlas: { probes: 6, measurements: [1013, 1009, 1001], calibratedAt: NOW - 20 * HOUR } };
+    d.budget = { dailyMB: 80, totalBytesToday: own ? 68157440 : 4194304, httpsBytesToday: own ? 47185920 : 0, httpsToday: own ? 1640 : 0, connsToday: own ? 3510 : 0, speedBytesToday: own ? 14680064 : 0, speedDailyMB: 24, extBytesToday: 6291456, flashBytes: 41000,
+        slotSec: 300, fullEverySec: 900, fullIdleSec: 3600, speedEverySec: 14400, saving: own ? 'slow' : 'none', savingText: own ? '今天的流量用到八成了：先停例行的測速與外部資料，剩下的留給異常時的檢查' : '' };
     return d;
 }
 
-module.exports = { NOW, XSS, STATES, admin };
+/** 公開的那一份：欄位跟設定頁一樣；沒有達到人數門檻的網站不寫名稱與節點 */
+function pub(d) {
+    d = admin(d);
+    if (!d.enabled) return d;
+    if (d.tracked[1]) { Object.assign(d.tracked[0], { site: 'example.com' }); Object.assign(d.tracked[1], { site: '網站 1', named: false, orig: null, pinned: null, served: null }); Object.assign(d.routes[2], { node: null, net: null }); }
+    if (d.speeds[1]) d.speeds[1].ip = null;
+    d.ext.atlas = null;
+    return d;
+}
+
+module.exports = { NOW, XSS, STATES, admin, pub };

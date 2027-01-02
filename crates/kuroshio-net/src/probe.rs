@@ -7,8 +7,12 @@
 
 use anyhow::{anyhow, bail, Result};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 /// 跟 2.x 相同的瀏覽器 User-Agent（有些 CDN 對非瀏覽器回不同內容）
@@ -31,6 +35,8 @@ pub struct ProbeResult {
     pub tls_error: bool,
     /// 分段時間（3.5.0：量測基礎，同一條連線順便記，不多連線）
     pub timing: Timing,
+    /// 這次大約用了多少流量（3.8.0：上傳加下載，含 TCP/IP 標頭、TLS 握手；失敗的也算）。0 = 假的網路
+    pub bytes: u32,
 }
 
 /// 一次 HTTP(S) 探測的分段時間（毫秒）。0 = 沒量到（失敗、假的網路、舊資料）
@@ -133,6 +139,8 @@ pub struct HttpsOpts {
     pub method: &'static str,
     /// false = 不檢查憑證（2.x 的 `verifyCert: false`）
     pub verify: bool,
+    /// 接收緩衝區（3.8.0）：越小，關掉之前白送過來的越少
+    pub rcvbuf: u32,
 }
 
 impl Default for HttpsOpts {
@@ -142,6 +150,7 @@ impl Default for HttpsOpts {
             max_body: 16384,
             method: "GET",
             verify: true,
+            rcvbuf: crate::tls::PROBE_RCVBUF,
         }
     }
 }
@@ -292,6 +301,57 @@ fn tls_code(e: &rustls::Error) -> String {
     }
 }
 
+/// 數過去的位元組（上傳加下載）
+struct Counted {
+    s: TcpStream,
+    n: Arc<AtomicU32>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let old = buf.filled().len();
+        let r = Pin::new(&mut self.s).poll_read(cx, buf);
+        self.n.fetch_add((buf.filled().len() - old) as u32, Relaxed);
+        r
+    }
+}
+
+/// 關掉之前看一下已經送到、還沒讀的有多少：也算流量。對方一次送 16 KB，這種常常比讀過的多
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut b = vec![0u8; crate::tls::PROBE_RCVBUF as usize * 2];
+        let mut b = ReadBuf::new(&mut b);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        if let Poll::Ready(Ok(n)) = self.s.poll_peek(&mut cx, &mut b) {
+            self.n.fetch_add(n as u32, Relaxed);
+        }
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.s).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &r {
+            self.n.fetch_add(*n as u32, Relaxed);
+        }
+        r
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.s).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.s).poll_shutdown(cx)
+    }
+}
+
+/// 開一條 TCP 再關掉（七個封包、各約 52 位元組的標頭）
+pub const CONN_BYTES: u32 = 364;
+
+/// 內容 `n` 位元組在線路上大約多少：加上開關連線，與每 1,400 位元組一個封包、兩個封包一個回覆的標頭
+pub fn wire_bytes(n: u32) -> u32 {
+    n.saturating_add(CONN_BYTES).saturating_add(n / 1400 * 78)
+}
+
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -429,14 +489,23 @@ fn host_header(host: &str, port: u16, default: u16) -> String {
     }
 }
 
-async fn run(addr: SocketAddr, tls: Option<(&str, bool)>, req: String, timeout: Duration, max_body: usize, head_only: bool) -> ProbeResult {
+async fn run(
+    addr: SocketAddr,
+    tls: Option<(&str, bool, u32)>,
+    req: String,
+    timeout: Duration,
+    max_body: usize,
+    head_only: bool,
+) -> ProbeResult {
     let t0 = Instant::now();
     // 分段時間放在外面：逾時或中途失敗時，已經量到的那幾段不會用到（只有成功的回應才帶）
     let mut timing = Timing::default();
+    let n = Arc::new(AtomicU32::new(0));
+    let count = |s| Counted { s, n: n.clone() };
     let r = tokio::time::timeout(timeout, async {
         let mut s: Box<dyn Io> = match tls {
-            Some((sni, verify)) => {
-                let (s, tcp_ms) = crate::tls::connect_ip_timed(addr.ip(), addr.port(), sni, verify, timeout, true).await?;
+            Some((sni, verify, rcvbuf)) => {
+                let (s, tcp_ms) = crate::tls::connect_ip_wrapped(addr.ip(), addr.port(), sni, verify, timeout, Some(rcvbuf), count).await?;
                 timing.connect_ms = tcp_ms;
                 timing.tls_ms = (t0.elapsed().as_secs_f64() * 1000.0 - tcp_ms).max(0.0);
                 Box::new(s)
@@ -444,22 +513,25 @@ async fn run(addr: SocketAddr, tls: Option<(&str, bool)>, req: String, timeout: 
             None => {
                 let s = crate::tls::probe_tcp(addr).await?;
                 timing.connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                Box::new(s)
+                Box::new(count(s))
             }
         };
         exchange(&mut *s, req.as_bytes(), max_body, head_only, &mut timing.ttfb_ms).await
     })
     .await;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let bytes = wire_bytes(n.load(Relaxed));
     match r {
         Err(_) => ProbeResult {
             ms,
+            bytes,
             ..ProbeResult::failed("TIMEOUT", false)
         },
         Ok(Err(e)) => {
             let (code, tls_error) = classify_error(&e);
             ProbeResult {
                 ms,
+                bytes,
                 ..ProbeResult::failed(code, tls_error)
             }
         }
@@ -472,6 +544,7 @@ async fn run(addr: SocketAddr, tls: Option<(&str, bool)>, req: String, timeout: 
             error: None,
             tls_error: false,
             timing,
+            bytes,
         },
     }
 }
@@ -494,7 +567,7 @@ pub async fn https_probe(addr: SocketAddr, hostname: &str, path: &str, opts: &Ht
     );
     run(
         addr,
-        Some((hostname, opts.verify)),
+        Some((hostname, opts.verify, opts.rcvbuf)),
         req,
         opts.timeout,
         opts.max_body,

@@ -16,6 +16,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const FX = require('./line-fixture.js');
+const { checkOtherParts } = require('./flow-check.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const DATA = path.join(ROOT, 'data');
@@ -73,7 +74,7 @@ function serve(port) {
                 const range = u.searchParams.get('range'); h.asked.push(range);
                 if (h.state === 'error') return route.fulfill({ status: 503, body: 'no' });
                 const d = FX.STATES[h.state](range);
-                return route.fulfill(json(isAdmin && u.pathname.startsWith('/api') ? FX.admin(d) : d));
+                return route.fulfill(json(isAdmin && u.pathname.startsWith('/api') ? FX.admin(d) : FX.pub(d)));
             }
             if (u.pathname === '/api/session') return route.fulfill(json({ auth: false, loggedIn: true, mode: 'cmd', version: '3.8.0', os: 'test', configFile: 'config.json' }));
             if (u.pathname === '/api/config') return route.fulfill(json({ user: {}, defaults: { linewatch: { enabled: 'auto' } } }));
@@ -92,7 +93,9 @@ function serve(port) {
         return out.slice(0, 5).join('、');
     });
     const shot = (p, name) => p.screenshot({ path: path.join(SHOTS, name + '.png'), fullPage: true });
-    const BLOCKS = ['現在的狀態', '延遲：原本與黑潮之後', '可用時段', '五項檢查', 'CDN 燈號', '常用服務', '預警紀錄', '資料來源與對外連線'];
+    const BLOCKS = ['現在的狀態', '延遲：原本與黑潮之後', '可用時段', '五項檢查', 'CDN 燈號', '常用服務', '預警紀錄', '追蹤中的網站', '路線狀態', '測速節點', '今天用了多少', '資料來源與對外連線'];
+    /** 還沒量到東西時沒有測速節點 */
+    const NO_SPEED = BLOCKS.filter(b => b !== '測速節點');
     const visible = p => p.$$eval('.lw-card:not(.kd-hide) :is(h2, h3)', a => a.filter(x => x.offsetParent).map(x => x.textContent));
 
     try {
@@ -106,14 +109,14 @@ function serve(port) {
                 await shot(p, `line-${state}-${width}-${scheme}`);
                 if (width === 1280 && scheme === 'dark') {
                     const v = (await visible(p)).join('｜'), has = (re, m) => check(re.test(t), `${state}：${m}`);
-                    if (['normal', 'fresh', 'insufficient', 'stale', 'busy', 'worse', 'nosites', 'extoff'].includes(state)) check(v === BLOCKS.join('｜'), `${state}：八個區塊都在`, v);
+                    if (['normal', 'fresh', 'insufficient', 'stale', 'busy', 'worse', 'nosites', 'extoff'].includes(state)) check(v === (['fresh', 'nosites'].includes(state) ? NO_SPEED : BLOCKS).join('｜'), `${state}：跟後台一樣的區塊都在`, v);
                     if (state === 'normal') { has(/黑潮的可用率\s*99\.76%/, '黑潮的可用率'); has(/＋0\.55\s*個百分點，多了約 45 分鐘可用/, '差多少'); has(/途中自動切換的部分：＋0\.37/, '途中切換的部分'); has(/改用東京/, '圖上標出換節點'); has(/掛了 11 天/, '官方掛很久的寫出天數'); has(/沒有速度資料|9\.4 MB\/s/, '下載速度'); }
                     if (state === 'fresh') { has(/約 30 分鐘後有第一批數字/, '說明多久有資料'); check((await p.$$('.lw-chart svg')).length === 0, 'fresh：沒有空圖'); }
                     if (state === 'insufficient') has(/資料不足\s*已量到 168 個時段/, '資料不足');
                     if (state === 'off') { check(v === '' && (await p.$$('.lw-card:not(.kd-hide)')).length === 1, 'off：只有一張說明卡', v); has(/沒有開啟線路與服務觀測/, '說明'); }
                     if (state === 'stale') { has(/不明（9 小時前的資料）/, '舊的官方資料寫成不明'); check((await p.$$eval('.lw-off .lw-st', a => a.filter(x => /正常|異常|維護/.test(x.textContent)).length)) === 0, 'stale：官方燈號不沿用舊的顏色'); await p.evaluate(() => document.querySelectorAll('#lw-sources details').forEach(x => { x.open = true; })); check(/讀取失敗，上次成功是 9 小時前；60 分鐘後再試|讀取失敗，上次成功是 9 小時前；1 小時後再試/.test(await text(p, '#lw-sources')), 'stale：來源寫出讀取失敗與下次時間'); }
                     if (state === 'busy') has(/線路整體變慢，可能是家裡正在大量使用/, '整條線變慢');
-                    if (state === 'chained') { check(v === '同電信其他人的出國延遲｜CDN 燈號｜常用服務｜資料來源與對外連線', 'chained：自己量的區塊都收起來', v); has(/這台接在另一台黑潮後面，節點由上游黑潮選擇/, '說明'); check(!/這台量到|黑潮的可用率/.test(t), 'chained：沒有「這台量到」的欄位'); }
+                    if (state === 'chained') { check(v === '同電信其他人的出國延遲｜CDN 燈號｜常用服務｜今天用了多少｜資料來源與對外連線', 'chained：自己量的區塊都收起來', v); has(/這台接在另一台黑潮後面，節點由上游黑潮選擇/, '說明'); check(!/這台量到|黑潮的可用率/.test(t), 'chained：沒有「這台量到」的欄位'); }
                     if (state === 'error') has(/讀不到資料，稍後會自動重試/, '第一次就讀不到');
                     if (state === 'worse') has(/−0\.31\s*個百分點，少了約 26 分鐘可用/, '比較差也照實寫');
                     if (state === 'nosites') has(/目前沒有被黑潮換過節點的網站/, '沒有可以比較的網站');
@@ -130,6 +133,18 @@ function serve(port) {
             check((await text(p)).includes('<img src=x onerror='), '外來的 HTML 看得到原文');
             const links = await p.$$eval('.lw a', a => a.map(x => [x.href, x.target, x.rel]));
             check(links.length > 10 && links.every(l => /^https:\/\/([a-z]+\.status|atlas)\.example\.com\//.test(l[0]) && l[1] === '_blank' && /noopener/.test(l[2])), '官方連結：https、在來源清單裡、另開視窗', JSON.stringify(links.filter(l => !/^https:\/\/([a-z]+\.status|atlas)\.example\.com\//.test(l[0]))));
+            // 公開頁：今天的流量與放慢的原因、沒有達到人數門檻的網站不寫名稱與節點
+            const pt = await text(p), ptr = await text(p, '#lw-tracked');
+            check(/每天上限 80 MB/.test(pt) && /用到八成了/.test(pt) && /只確認連線 3,510 次/.test(pt), '公開頁：今天用了多少流量、為什麼放慢');
+            check(/網站 1/.test(ptr) && /192\.0\.2\.10/.test(ptr) && !/192\.0\.2\.40|www\.example\.com/.test(ptr) && /使用者太少的網站/.test(ptr), '公開頁：沒有達到門檻的網站不寫名稱與節點');
+            // 網頁開始回應
+            const d0 = await p.getAttribute('.lw-chart path', 'd');
+            await p.click('[data-v="web"]');
+            check(/網頁開始回應，中位數/.test(await p.getAttribute('.lw-chart svg', 'aria-label')) && await p.getAttribute('.lw-chart path', 'd') !== d0 && !(await p.$$('.lw-chart rect[opacity="0.7"]')).length, '切換成網頁開始回應：換一組線，15 分鐘一點不算斷掉');
+            await shot(p, 'line-web-1280-dark');
+            await p.click('[data-range="7d"]'); await p.waitForTimeout(200); await ready(p);
+            check(await p.getAttribute('[data-v="web"]', 'aria-pressed') === 'true' && /沒有資料/.test(await p.textContent('#lw-latency table')), '換期間記得選的種類；以前沒有的時段寫沒有資料');
+            await p.click('[data-range="24h"]'); await p.click('[data-v="connect"]'); await p.waitForTimeout(200); await ready(p);
             // 鍵盤十字線
             await p.focus('.lw-chart'); await p.keyboard.press('ArrowLeft'); await p.keyboard.press('ArrowLeft');
             const tip = p.locator('.lw-chart .tip');
@@ -183,12 +198,29 @@ function serve(port) {
             await h.close();
         }
 
+        console.log('首頁的地圖：改走台灣或鄰近國家');
+        for (const [width, scheme] of [[1280, 'dark'], [1280, 'light'], [360, 'light']]) {
+            const h = await open('/', { width, scheme, tag: `地圖 ${width} ${scheme}` }), p = h.page;
+            await p.waitForTimeout(300);
+            if (width === 1280 && scheme === 'dark') for (const [ok, m, more] of await checkOtherParts(p, '首頁')) check(ok, m, more);
+            await p.evaluate(routes => {
+                for (let x = document.getElementById('map'); x; x = x.parentElement) x.hidden = false;
+                window.KuroshioDashboard.routeMap(document.getElementById('map'), document.getElementById('mapTable'), [{ pop: 'HKG', count: 21997, fixed: 14629 }, { pop: 'NRT', count: 15891, fixed: 9576 }, { pop: 'LAX', count: 3230, fixed: 1203 }], { TPE: 26000, KHH: 2400 }, document.getElementById('mapNote'), null, routes);
+            }, [{ to: 'TW', count: 25408, fromMs: 138, toMs: 4, pops: ['TPE', 'KHH'], from: [{ pop: 'HKG', count: 14629 }] }, { to: 'JP', count: 1030, fromMs: 140, toMs: 34, pops: ['NRT', 'KIX'], from: [{ pop: 'LAX', count: 820 }, { pop: 'SIN', count: 210 }] }, { to: 'HK', count: 240, fromMs: 92, toMs: 22, pops: [], from: [] }]);
+            await p.click('.map-seg [data-to="JP"]');
+            check(/改走東京約 34 ms，快了 106 ms/.test(await text(p, '.map-say')) && !(await overflow(p)), `地圖 ${width} ${scheme}：切換到日本`, await overflow(p));
+            const box = await p.locator('.map-seg button').first().boundingBox(); if (width < 500) check(box.height >= 40, '手機：切換鈕夠大好按', String(box.height));
+            check(await p.evaluate(() => localStorage.getItem('kuroshio-map')) === 'JP', `地圖 ${width} ${scheme}：記住上次選的`);
+            await p.locator('.card:has(#map)').screenshot({ path: path.join(SHOTS, `map-JP-${width}-${scheme}.png`) });
+            await h.close();
+        }
+
         console.log('詳細頁');
         for (const width of [1280, 360]) {
             const h = await open('/detail/', { width, tag: `詳細頁 ${width}` }), p = h.page;
             await p.waitForSelector('#lw-card, .lw .lw-card:not(.kd-hide) h3'); await ready(p);
-            const v = await visible(p); check(v.join('｜') === BLOCKS.join('｜'), `詳細頁 ${width}：八個區塊`, v.join('｜'));
-            check(await p.$$eval('#line', a => a.length) === 1 && !(await p.$$('.lw .kd-seg')).length, `詳細頁 ${width}：用導覽列的期間`);
+            const v = await visible(p); check(v.join('｜') === BLOCKS.join('｜'), `詳細頁 ${width}：跟後台一樣的區塊`, v.join('｜'));
+            check(await p.$$eval('#line', a => a.length) === 1 && !(await p.$$('.lw .kd-seg [data-range]')).length, `詳細頁 ${width}：用導覽列的期間`);
             await p.click('[data-range="7d"]'); await p.waitForTimeout(300); check(h.asked.includes('7d'), `詳細頁 ${width}：期間一起換`);
             await p.locator('#line').screenshot({ path: path.join(SHOTS, `detail-normal-${width}-dark.png`) }); await h.close();
         }
@@ -199,7 +231,7 @@ function serve(port) {
             await p.waitForSelector('#line-root.lw'); await ready(p);
             const v = await visible(p), t = await text(p, '#tab-line'), o = await overflow(p);
             check(!o && !/undefined|NaN|\[object|null/.test(t), `${tag}：沒有超出畫面、沒有壞掉的數字`, o || (t.match(/.{0,30}(undefined|NaN|\[object|null).{0,30}/) || [''])[0]);
-            if (state === 'normal') check(v.length === 11 && /shop\.example\.com/.test(t) && /30 MB/.test(t) && /每天上限 48 MB/.test(t), `${tag}：多了網站、路線、用量`, v.join('｜'));
+            if (state === 'normal') check(v.join('｜') === BLOCKS.join('｜') && /shop\.example\.com/.test(t) && /198\.51\.100\.20/.test(t) && /每天上限 24 MB/.test(t), `${tag}：網站、路線、測速、用量`, v.join('｜'));
             if (state === 'chained') check(!v.includes('追蹤中的網站') && !v.includes('路線狀態') && /想關掉/.test(t), `${tag}：自己量的收起來`, v.join('｜'));
             await shot(p, `admin-${state}-${width}-${scheme}`);
             if (state === 'off') {
@@ -223,7 +255,7 @@ function serve(port) {
 /** 回應裡頁面一定要有的欄位（少了畫面會缺一塊） */
 function shape(d) {
     const miss = [], need = (o, ks, at) => ks.forEach(k => { if (!o || !(k in o)) miss.push(at + k); });
-    need(d, ['enabled', 'generatedAt', 'range', 'chainedFromUpstream', 'level', 'levelText', 'summary', 'latency', 'services', 'cdn', 'stages', 'events', 'sources'], '');
+    need(d, ['enabled', 'generatedAt', 'range', 'chainedFromUpstream', 'level', 'levelText', 'summary', 'latency', 'services', 'cdn', 'stages', 'events', 'sources', 'web', 'tracked', 'routes', 'speeds', 'alert', 'budget', 'ext'], '');
     need(d.summary, ['sites', 'slots', 'lineDownSlots', 'orig', 'pinned', 'served', 'verdict', 'deltaPp', 'deltaMinutes', 'switchDeltaPp', 'switches'], 'summary.');
     need(d.latency, ['t0', 'stepSec', 'orig', 'servedTw', 'servedNear'], 'latency.');
     (d.cdn || []).slice(0, 1).forEach(c => need(c, ['id', 'name', 'own', 'pops'], 'cdn[].'));
@@ -264,7 +296,7 @@ async function real(browser) {
             check(a.status === 200 && d && d.enabled === true && !shape(d), `/api/public/line?range=${r} 的欄位齊全`, `${a.status} ${d ? shape(d) || 'enabled=' + d.enabled : a.body.slice(0, 80)}`);
         }
         const a = await get(adm, '/api/linewatch?range=24h'), d = parse(a) || {};
-        check(a.status === 200 && ['tracked', 'routes', 'alert', 'ext', 'budget'].every(k => k in d), '/api/linewatch 多了後台的欄位', `${a.status} ${Object.keys(d).join('、')}`);
+        check(a.status === 200 && ['tracked', 'routes', 'alert', 'ext', 'budget'].every(k => k in d), '/api/linewatch 的欄位', `${a.status} ${Object.keys(d).join('、')}`);
         ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'zh-TW' });
         for (const [name, url] of [['公開頁', `http://127.0.0.1:${doh}/line`], ['設定頁', `http://127.0.0.1:${adm}/#line`]]) {
             const p = await ctx.newPage(), errs = [];

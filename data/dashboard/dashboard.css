@@ -284,6 +284,7 @@
 .lw-cells .c1 { background: var(--lw-ok); } .lw-cells .c2 { background: var(--lw-slow); } .lw-cells .c3 { background: var(--lw-down); }
 .lw-cells .c0 { background: linear-gradient(135deg, transparent 42%, var(--text-3) 42% 58%, transparent 58%), var(--lw-none); }
 .lw-mini { display: grid; gap: 2px; width: 150px; } .lw-mini .lw-cells { height: 7px; gap: 1px; } .lw-mini i { border-radius: 1px; }
+.lw-five { display: inline-flex; gap: 4px; } .lw-two { display: grid; gap: 3px; }
 
 .lw-cols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: 8px 28px; align-items: start; }
 .lw .lw-stages th, .lw .lw-stages td { white-space: normal; }
@@ -357,3 +358,13 @@
 @media (prefers-reduced-motion: reduce) { .lw-card { transition: none; } }
 /* 高對比模式：細帶的色塊會被系統拿掉顏色，改用框線分辨 */
 @media (forced-colors: active) { .lw-cells i, .lw-track > div, .lw-stack i { forced-color-adjust: none; } }
+
+/* 地圖：切換改走哪裡（3.8.0；首頁也用，不限 .kd） */
+.map-seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; margin: 0 0 10px; border-radius: 20px; background: var(--chip); max-width: 100%; }
+.map-seg[hidden], .map-say[hidden] { display: none; }
+.map-seg button { border: 0; background: transparent; color: var(--text-2); padding: 5px 14px; border-radius: 999px; font: inherit; font-size: 13.5px; cursor: pointer; }
+.map-seg button small { font-size: 12px; opacity: .8; }
+.map-seg button[aria-pressed="true"] { background: var(--btn); color: #fff; font-weight: 650; }
+.map-seg button:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.map-say { margin: 8px 0 0; font-size: 14px; color: var(--text); }
+@media (pointer: coarse), (max-width: 600px) { .map-seg button { min-height: 40px; } .kd .map-seg button { min-height: 40px; } }

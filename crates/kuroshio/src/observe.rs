@@ -928,7 +928,7 @@ pub fn rules(i: &FindInputs, samples: &[Sample]) -> (Vec<Obs>, Sample) {
         "linewatch-flapping",
         Sev::Warn,
         flapping > 0,
-        format!("有 {flapping} 條路線時好時壞：固定用換過去的節點，過一段時間再重新判斷"),
+        format!("有 {flapping} 條路線時好時壞（24 小時內換走 4 次）：固定用換過去的節點，次數降下來之後再重新判斷"),
     ));
     out.push(state(
         "linewatch-source-failing",

@@ -436,13 +436,18 @@ pub(crate) fn close_now(s: &TcpStream) {
 
 /// 探測用的 TCP 連線：接收緩衝區設成 [`PROBE_RCVBUF`]（要在連線前設，視窗大小在握手時就定了）
 pub async fn probe_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    probe_tcp_with(addr, PROBE_RCVBUF).await
+}
+
+/// 同 [`probe_tcp`]，接收緩衝區自己給
+pub async fn probe_tcp_with(addr: SocketAddr, rcvbuf: u32) -> std::io::Result<TcpStream> {
     let s = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
     // 設不了（少數平台）就用系統預設，不影響連線
-    let _ = s.set_recv_buffer_size(PROBE_RCVBUF);
+    let _ = s.set_recv_buffer_size(rcvbuf);
     let tcp = s.connect(addr).await?;
     tcp.set_nodelay(true)?;
     close_now(&tcp);
@@ -470,6 +475,19 @@ pub async fn connect_ip_timed(
     timeout: Duration,
     probe: bool,
 ) -> Result<(TlsStream<TcpStream>, f64)> {
+    connect_ip_wrapped(ip, port, sni, verify, timeout, probe.then_some(PROBE_RCVBUF), |s| s).await
+}
+
+/// 同 [`connect_ip_timed`]，TCP 連線先包一層再做 TLS（3.8.0：探測算流量用）。`probe`：探測用的接收緩衝區
+pub(crate) async fn connect_ip_wrapped<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ip: IpAddr,
+    port: u16,
+    sni: &str,
+    verify: bool,
+    timeout: Duration,
+    probe: Option<u32>,
+    wrap: impl FnOnce(TcpStream) -> S,
+) -> Result<(TlsStream<S>, f64)> {
     let name = match sni.parse::<IpAddr>() {
         Ok(ip) => ServerName::IpAddress(ip.into()),
         Err(_) => ServerName::try_from(sni.to_string()).context("主機名稱格式錯誤")?,
@@ -478,15 +496,15 @@ pub async fn connect_ip_timed(
     tokio::time::timeout(timeout, async {
         let addr = SocketAddr::new(ip, port);
         let t0 = std::time::Instant::now();
-        let tcp = if probe {
-            probe_tcp(addr).await?
+        let tcp = if let Some(n) = probe {
+            probe_tcp_with(addr, n).await?
         } else {
             let tcp = TcpStream::connect(addr).await?;
             tcp.set_nodelay(true)?;
             tcp
         };
         let tcp_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok::<_, anyhow::Error>((connector.connect(name, tcp).await?, tcp_ms))
+        Ok::<_, anyhow::Error>((connector.connect(name, wrap(tcp)).await?, tcp_ms))
     })
     .await
     .map_err(|_| anyhow!("連線逾時 {ip}:{port}"))?

@@ -98,6 +98,18 @@ impl<T: Copy + Default> Ring<T> {
         self.at = to;
     }
 
+    /// 往回走到第 `to` 格：之後的清掉，之前還留著的照留
+    pub fn rewind(&mut self, to: u32) {
+        let n = self.v.len() as u32;
+        if to >= self.at {
+            return;
+        }
+        for i in (to + 1..=self.at).take(n as usize) {
+            self.v[(i % n) as usize] = T::default();
+        }
+        self.at = to;
+    }
+
     pub fn set(&mut self, at: u32, x: T) {
         if at > self.at {
             self.advance(at);
@@ -316,6 +328,22 @@ impl Route {
         self.rebase(slot);
         self.win.clear();
         self.clear_since = 0;
+    }
+
+    /// 時鐘往回跳：比現在晚的樣本與時間不算；平常留著
+    pub fn clock_back(&mut self, now: u64, slot: u32) {
+        self.slots.rewind(slot);
+        self.win.clear();
+        self.cur.clear();
+        self.cur_slow = 0;
+        self.clear_since = 0;
+        self.last_at = self.last_at.min(now);
+        let mut switches = self.a.switches;
+        switches.iter_mut().filter(|t| **t > now).for_each(|t| *t = 0);
+        self.a = Alert {
+            switches,
+            ..Default::default()
+        };
     }
 
     pub fn bytes(&self) -> usize {

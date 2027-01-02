@@ -1286,20 +1286,25 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 | `linewatch.enabled` | `enabled` | `1` |
 | `linewatch.alert` | `alert` | `1` |
 | `linewatch.speed` | `speed`：`observe`／`switch`／`off` | `observe` |
-| `linewatch.speedDailyMB` | `speed_daily_mb`：`auto` 或數字 | `auto` |
+| `linewatch.dailyMB` | `daily_mb`：`auto`（80，小機器 25）或數字，`0` 不限 | `auto` |
+| `linewatch.speedDailyMB` | `speed_daily_mb`：`auto`（24，小機器 10）或數字，`0` 不測 | `auto` |
 | `linewatch.lite` | `lite`：`auto`／`1`／`0` | `auto` |
 | `linewatch.public` | `public` | `1` |
 | `linewatch.external.status` | `ext_status` | `1` |
 | `linewatch.external.atlas` | `ext_atlas` | `1` |
 | `linewatch.external.skip` | `list ext_skip` | 空的 |
 
-- 沒有這一段＝照預設（開）。韌體的介面至少放一個總開關（`enabled`）；空間夠再放 `speed` 與 `speed_daily_mb`。
+- 沒有這一段＝照預設（開）。韌體的介面至少放一個總開關（`enabled`）；空間夠再放 `speed`、`daily_mb` 與 `speed_daily_mb`。
 - 需要 CDN 置換與 `cdn.watch` 都開著；關掉其中一個，這個功能也不做。
 - 套件多一個資料夾 `data/linewatch/`（`sources.json`）。沒有放也能用，會用編進執行檔的同一份。
 
 ### `/api/linewatch?range=24h|7d|30d`
 
-後台用，rpcd 白名單要加這一個路徑。沒開時回 `{"enabled": false}`（HTTP 200）。畫面用共用儀表板的 `KuroshioDashboard.lineMount()` 就好（見「[網頁共用檔](#網頁共用檔自己的管理頁面要嵌入時)」），不用自己解析。公開的那一份在 DoH 埠的 `/api/public/line`。
+後台用，rpcd 白名單要加這一個路徑。沒開時回 `{"enabled": false}`（HTTP 200）。畫面用共用儀表板的 `KuroshioDashboard.lineMount()` 就好（見「[網頁共用檔](#網頁共用檔自己的管理頁面要嵌入時)」），不用自己解析。公開的那一份在 DoH 埠的 `/api/public/line`，欄位一樣，差別是沒達到 `site.minClients` 的網站不寫名稱與節點。
+
+`budget`：`dailyMB`、`totalBytesToday`（今天全部的流量）、`httpsBytesToday`、`extBytesToday`、`speedBytesToday`、`httpsToday`／`connsToday`（完整檢查、只確認連線的次數）、`saving`（`none`／`slow` 用到八成／`limit` 用完）與 `savingText`（給人看的說明）。
+
+地圖：`/api/dashboard` 與 `/api/public/stats` 多 `routes`（改走台灣與各鄰近國家的合計，見[規格 13 第 5.1 節](spec/13-v3.8.0.md)），當成 `KuroshioDashboard.routeMap()` 的第 7 個參數；沒有傳就跟以前一樣只有台灣。
 
 ### `/api/status` 的 `linewatch`
 
