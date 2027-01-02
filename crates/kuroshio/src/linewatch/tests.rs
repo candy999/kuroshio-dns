@@ -81,13 +81,21 @@ fn hub_reports_both_sides_and_hides_rare_sites() {
             "events",
             "sources",
             "chainedFromUpstream",
+            // 公開的跟後台一樣完整
+            "tracked",
+            "routes",
+            "speeds",
+            "alert",
+            "budget",
+            "ext",
+            "web",
         ] {
             assert!(v.get(k).is_some(), "少了 {k}");
         }
-        assert!(
-            v.get("tracked").is_none() && v.get("routes").is_none() && v.get("ext").is_none(),
-            "後台才有的"
-        );
+        // 外部來源：沒有錯誤原文（可能帶位址）、沒有 RIPE Atlas 探測點的編號
+        let src = v["ext"]["sources"].as_array().unwrap();
+        assert!(src.len() > 20 && src.iter().all(|s| s["error"] == ""));
+        assert_eq!(v["ext"]["atlas"], Value::Null);
         assert_eq!(
             v["latency"]["isp"].as_array().unwrap().len(),
             match r {
@@ -104,10 +112,21 @@ fn hub_reports_both_sides_and_hides_rare_sites() {
             "{text}"
         );
     }
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     let a = h.admin_json(Range::Day);
+    assert_eq!(keys(&a), keys(&h.public_json(Range::Day, 2)));
     assert!(a["ext"].is_object() && a["tracked"].is_array() && a["routes"].is_array());
     // 頁面「今天用了多少」要的欄位
-    for k in ["httpsToday", "speedBytesToday", "speedDailyMB", "extBytesToday", "flashBytes"] {
+    for k in [
+        "httpsToday",
+        "connsToday",
+        "speedBytesToday",
+        "speedDailyMB",
+        "extBytesToday",
+        "totalBytesToday",
+        "dailyMB",
+        "flashBytes",
+    ] {
         assert!(a["budget"][k].is_u64(), "budget.{k}：{}", a["budget"]);
     }
     let s = h.status_json();

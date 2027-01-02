@@ -1286,14 +1286,15 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 | `linewatch.enabled` | `enabled` | `1` |
 | `linewatch.alert` | `alert` | `1` |
 | `linewatch.speed` | `speed`：`observe`／`switch`／`off` | `observe` |
-| `linewatch.speedDailyMB` | `speed_daily_mb`：`auto` 或數字 | `auto` |
+| `linewatch.dailyMB` | `daily_mb`：`auto`（80，小機器 25）或數字，`0` 不限 | `auto` |
+| `linewatch.speedDailyMB` | `speed_daily_mb`：`auto`（24，小機器 10）或數字，`0` 不測 | `auto` |
 | `linewatch.lite` | `lite`：`auto`／`1`／`0` | `auto` |
 | `linewatch.public` | `public` | `1` |
 | `linewatch.external.status` | `ext_status` | `1` |
 | `linewatch.external.atlas` | `ext_atlas` | `1` |
 | `linewatch.external.skip` | `list ext_skip` | 空的 |
 
-- 沒有這一段＝照預設（開）。韌體的介面至少放一個總開關（`enabled`）；空間夠再放 `speed` 與 `speed_daily_mb`。
+- 沒有這一段＝照預設（開）。韌體的介面至少放一個總開關（`enabled`）；空間夠再放 `speed`、`daily_mb` 與 `speed_daily_mb`。
 - 需要 CDN 置換與 `cdn.watch` 都開著；關掉其中一個，這個功能也不做。
 - 套件多一個資料夾 `data/linewatch/`（`sources.json`）。沒有放也能用，會用編進執行檔的同一份。
 

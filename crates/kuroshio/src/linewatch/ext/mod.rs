@@ -37,11 +37,11 @@ pub const FILE: &str = "cdn/linewatch-ext.json";
 pub const TICK_SECS: u64 = 20;
 
 /// 一般機器、小機器多久讀一次狀態頁（秒）
-const EVERY_CDN: [u64; 2] = [900, 1800];
+const EVERY_CDN: [u64; 2] = [1800, 3600];
 const EVERY_SVC: [u64; 2] = [3600, 7200];
 /// Atlas：尖峰、其他時間
-const EVERY_PEAK: [u64; 2] = [240, 480];
-const EVERY_OFF: [u64; 2] = [720, 1800];
+const EVERY_PEAK: [u64; 2] = [600, 900];
+const EVERY_OFF: [u64; 2] = [1800, 3600];
 /// 第一次讀取錯開在這段時間裡
 const FIRST_SPREAD: u64 = 900;
 /// 超過幾倍間隔沒有成功就是「不知道」
@@ -396,6 +396,8 @@ struct AtlasSrc {
 struct Inner {
     cfg: ExtConfig,
     chained: bool,
+    /// 今天全部的流量用到八成了：先不讀
+    saving: bool,
     srcs: Vec<Src>,
     atlas: AtlasSrc,
     /// 補抓：先抓這些
@@ -487,6 +489,7 @@ impl ExtState {
         let mut g = Inner {
             cfg,
             chained: false,
+            saving: false,
             srcs,
             atlas: AtlasSrc {
                 a: Atlas::default(),
@@ -616,6 +619,18 @@ impl ExtState {
     /// 接在另一台黑潮後面：自己照讀，間隔改用小機器的
     pub fn set_chained(&self, on: bool) {
         self.lock().chained = on;
+    }
+
+    /// 今天全部的流量（`linewatch.dailyMB`）用到八成了：先不讀，換日之後再開始
+    pub fn set_saving(&self, on: bool) {
+        self.lock().saving = on;
+    }
+
+    /// 今天用了多少（位元組，含握手與標頭的估計）
+    pub fn bytes_today(&self, now: u64) -> u64 {
+        let mut g = self.lock();
+        g.roll(now);
+        g.bytes + g.reqs as u64 * OVERHEAD
     }
 
     /// WAN 變動：之前因為線路斷掉或被擋而拉長的等待重新開始（一小時最多一次）。電信有沒有換由 [`set_isp`](Self::set_isp) 告訴這裡
@@ -769,13 +784,15 @@ impl ExtState {
         })
     }
 
-    /// 後台（`/api/linewatch` 的 `ext`）：公開的以外，每個來源的排程、失敗與流量
-    pub fn admin_json(&self, now: u64) -> Value {
+    /// `/api/linewatch` 與公開的那一份的 `ext`：每個來源的排程、失敗與流量。公開的（`admin` 是假的）不含錯誤原文
+    /// （可能帶位址）與 RIPE Atlas 探測點的編號
+    pub fn report_json(&self, now: u64, admin: bool) -> Value {
         let g = self.lock();
         let lite = g.lite();
         let row = |id: &str, name: &str, every: u64, s: &Sched, state: &str, error: &str| {
             json!({ "id": id, "name": name, "everySec": every, "state": state, "lastOk": some_ms(s.last_ok),
-                    "lastTry": some_ms(s.last_try), "next": some_ms(s.next), "fails": s.fails, "error": error,
+                    "lastTry": some_ms(s.last_try), "next": some_ms(s.next), "fails": s.fails,
+                    "error": if admin { error } else { "" },
                     "etag": s.validators.etag.is_some(), "requestsToday": s.reqs,
                     "bytesToday": s.bytes as u64 + s.reqs as u64 * OVERHEAD })
         };
@@ -797,12 +814,12 @@ impl ExtState {
         });
         json!({
             "enabled": g.cfg.enabled, "lite": lite, "chained": g.chained,
-            "offline": g.streak >= OFFLINE_STREAK,
+            "offline": g.streak >= OFFLINE_STREAK, "saving": g.saving,
             "requestsToday": g.reqs, "requestsMax": DAY_MAX[lite as usize],
             "bytesToday": g.bytes + g.reqs as u64 * OVERHEAD,
             "alertsToday": g.alerts, "alertsMax": ALERT_DAY[lite as usize],
             "sources": std::iter::once(atlas).chain(srcs).collect::<Vec<_>>(),
-            "atlas": g.atlas.a.admin(now),
+            "atlas": if admin { g.atlas.a.admin(now) } else { Value::Null },
         })
     }
 
@@ -839,7 +856,7 @@ impl ExtState {
         };
         // 沒讀過的不存
         let list: Vec<Value> = g.srcs.iter().filter(|s| s.s.last_ok > 0 || s.s.fails > 0).map(src).collect();
-        json!({ "version": 1, "day": g.day, "requests": g.reqs, "alerts": g.alerts, "sources": list, "atlas": g.atlas.a.snapshot() })
+        json!({ "version": 1, "day": g.day, "requests": g.reqs, "bytes": g.bytes, "alerts": g.alerts, "sources": list, "atlas": g.atlas.a.snapshot() })
     }
 
     /// 讀回 [`snapshot`](Self::snapshot) 的內容（`new` 已經會做；備份還原時用）
@@ -904,7 +921,7 @@ impl Inner {
     fn plan(&mut self, now: u64) -> Option<Plan> {
         self.roll(now);
         let lite = self.lite();
-        if !self.cfg.enabled || now < self.hold_until || self.reqs >= DAY_MAX[lite as usize] {
+        if !self.cfg.enabled || self.saving || now < self.hold_until || self.reqs >= DAY_MAX[lite as usize] {
             return None;
         }
         if self.atlas_on() {
@@ -1156,6 +1173,7 @@ impl Inner {
         let same_day = v["day"].as_u64() == Some(today as u64);
         let count = |x: &Value| if same_day { x.as_u64().unwrap_or(0) as u32 } else { 0 };
         (self.day, self.reqs, self.alerts) = (today, count(&v["requests"]), count(&v["alerts"]));
+        self.bytes = if same_day { v["bytes"].as_u64().unwrap_or(0) } else { 0 };
         // 存檔的時間如果在未來（時鐘調過），一律當成現在以前
         let past = |x: &Value| x.as_u64().unwrap_or(0).min(now);
         let text = |x: &Value| formats::clean(x.as_str().unwrap_or(""));

@@ -202,7 +202,7 @@ return view.extend({
 		o.default = common.def('linewatch.speed') || 'observe';
 		o.depends('enabled', '1');
 		o = s.option(form.Flag, 'public', _('在公開頁顯示'),
-			_('只有合計與常用服務的數字，不含 IP、節點位址與查過的網域。'));
+			_('內容跟這裡的「線路」分頁一樣。服務對外開放時，使用者太少的網站不寫名稱與節點；不含這台的對外 IP 與裝置。'));
 		o.default = common.def('linewatch.public') === false ? '0' : '1';
 		o.rmempty = false;
 		o.depends('enabled', '1');
@@ -219,8 +219,14 @@ return view.extend({
 			o.depends('enabled', '1');
 			o = s.option(form.DynamicList, 'ext_skip', _('不讀取的來源'), _('來源代號，例如 zoom。'));
 			o.depends('enabled', '1');
-			o = s.option(form.Value, 'speed_daily_mb', _('測速每天最多用多少流量（MB）'),
-				_('留空 = 自動：一般機器 48、小機器 16。0 = 不測。'));
+			o = s.option(form.Value, 'daily_mb', _('監控每天最多用多少流量（MB）'),
+				_('網站檢查、測速、外部資料加起來。留空 = 自動：一般機器 80、小機器 25；0 = 不限。用到八成先停測速與外部資料，用完後只確認連不連得上。'));
+			o.placeholder = _('自動');
+			o.rmempty = true;
+			o.validate = function(id, v) { return !v || v === 'auto' || /^\d+$/.test(v) || _('請填 0 以上的整數，或留空（自動）'); };
+			o.depends('enabled', '1');
+			o = s.option(form.Value, 'speed_daily_mb', _('其中測速最多用多少（MB）'),
+				_('留空 = 自動：一般機器 24、小機器 10。0 = 不測。'));
 			o.placeholder = _('自動');
 			o.rmempty = true;
 			o.validate = function(id, v) { return !v || v === 'auto' || /^\d+$/.test(v) || _('請填 0 以上的整數，或留空（自動）'); };

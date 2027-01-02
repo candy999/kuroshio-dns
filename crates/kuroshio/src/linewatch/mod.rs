@@ -132,6 +132,8 @@ impl LineHub {
         // 串接中節點由上游選、這台不量：外部資料照讀（畫面還是看得到），但用小機器的間隔，也不發提示
         let chained = crate::chain::cdn_by_upstream();
         self.ext.set_chained(chained);
+        // 每天的流量上限（`linewatch.dailyMB`）是全部加起來的：用到八成就先不讀外部資料，留給異常時的檢查
+        self.ext.set_saving(!self.cdn.linewatch_ext_bytes(self.ext.bytes_today(t)));
         let cur = self.cdn.linewatch_suspects();
         let before = std::mem::replace(&mut *self.suspects.lock().unwrap(), cur.clone());
         for p in cur.iter().filter(|p| !before.contains(p)) {
@@ -200,17 +202,39 @@ impl LineHub {
 
     // ------------------------------------------------------------ 給畫面的 JSON
 
-    /// 公開的那一份（`/api/public/line`、詳細頁）：沒有位址與網段；常用服務達到 `min_clients` 位使用者才列自己量到的
+    /// 公開的那一份（`/api/public/line`、詳細頁）：內容跟後台一樣；網站、常用服務達到 `min_clients` 位使用者
+    /// （跟網站排行同一個門檻）才寫名稱與節點。門檻是 1（只給區網看）就全部都寫
     pub fn public_json(&self, range: Range, min_clients: u64) -> Value {
-        let reached = self.resolver.stats.services_reached(&self.hosts, self.ids.len(), min_clients);
+        let stats = &self.resolver.stats;
+        let reached = stats.services_reached(&self.hosts, self.ids.len(), min_clients);
         let shown = |id: &str| self.ids.iter().position(|x| x == id).is_some_and(|i| reached[i]);
-        self.merged(self.cdn.linewatch_public(range, &shown), range)
+        let sites: HashMap<String, usize> = match min_clients {
+            0 | 1 => HashMap::new(),
+            _ => (self.cdn.linewatch_sites().iter().enumerate())
+                .map(|(i, s)| (s.to_string(), i))
+                .collect(),
+        };
+        let known = stats.services_reached(&sites, sites.len(), min_clients);
+        // 門檻看的是主網域，寫的也是主網域：子網域可能是某個人專用的
+        let named = |s: &str| match min_clients {
+            0 | 1 => Some(s.to_string()),
+            _ => sites.get(s).filter(|i| known[**i]).and_then(|_| crate::stats::site_of(s)),
+        };
+        let v = self.merged(self.cdn.linewatch_public(range, &shown, &named), range);
+        self.with_usage(v, self.ext.report_json(now(), false))
     }
 
     /// 後台的那一份（`/api/linewatch`，要登入）
     pub fn admin_json(&self, range: Range) -> Value {
-        let mut v = self.merged(self.cdn.linewatch_admin(range), range);
-        let ext = self.ext.admin_json(now());
+        let v = self.merged(self.cdn.linewatch_admin(range), range);
+        self.with_usage(v, self.ext.report_json(now(), true))
+    }
+
+    /// 外部來源的狀況、今天的用量
+    fn with_usage(&self, mut v: Value, ext: Value) -> Value {
+        if v["enabled"] != true {
+            return v;
+        }
         v["budget"]["extBytesToday"] = ext["bytesToday"].clone();
         let size = |f: &str| {
             let (raw, zst) = (self.dir.join(f), self.dir.join(format!("{f}.zst")));

@@ -84,7 +84,11 @@ pub struct Miss(u32, u8, u32, bool);
 
 /// 主網域的 FNV-1a 雜湊（不分大小寫、不配置）。撞到的機率很低，撞到也只是兩個主網域一起算
 fn zone_hash(name: &str) -> u32 {
-    crate::providers::zone_of(name).bytes().fold(0x811C_9DC5, |h, b| {
+    fnv(crate::providers::zone_of(name))
+}
+
+pub(crate) fn fnv(s: &str) -> u32 {
+    s.bytes().fold(0x811C_9DC5, |h, b| {
         (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
     })
 }

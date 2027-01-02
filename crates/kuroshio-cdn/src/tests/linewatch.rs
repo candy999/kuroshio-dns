@@ -138,7 +138,7 @@ impl Sim {
 
     pub fn public(&self, range: Range, shown: &dyn Fn(&str) -> bool) -> Value {
         let now = *self.now.lock().unwrap();
-        self.c.state().lw.public_json(range, now, shown, &[])
+        self.c.state().lw.public_json(range, now, shown, &|_| None, &[])
     }
 
     /// 節點所在路線的狀態
@@ -247,6 +247,7 @@ fn tracked_sites_sticky_24h_and_capped() {
         provider: p,
         last_used: t,
         first: false,
+        waiting: false,
     };
     let now = 1_000_000;
     let l = [
@@ -267,6 +268,7 @@ fn tracked_sites_sticky_24h_and_capped() {
             since,
             last_used,
             off,
+            odd: false,
         }]
     };
     assert_eq!(pick(&k(now - 86_000, now - 3600, 0), 1, now), ["old.example.com"], "24 小時內固定");
@@ -290,8 +292,9 @@ async fn same_ip_measured_once_fills_both() {
     let s = sim();
     s.run(DAY0, DAY0 + 1770).await;
     let n = |ip: &str| s.net.calls(&format!("https {ip} {SITE}")).len();
-    // 6 個時段（第一個不完整的也量，只是不記）：第一次選的跟現在給的是同一個節點
-    assert_eq!((n(ORIG), n(NODE), n(ALT)), (6, 6, 0));
+    // 6 個時段（第一個不完整的也量，只是不記）：剛開始的 3 個與之後每 15 分鐘做完整檢查，其他只確認連線。
+    // 第一次選的跟現在給的是同一個節點
+    assert_eq!((n(ORIG), n(NODE), n(ALT)), (4, 4, 0));
     s.tick(DAY0 + 1800).await;
     let v = s.admin(Range::Day);
     assert_eq!(v["tracked"][0]["slots"], 5);
@@ -310,9 +313,9 @@ async fn same_ip_measured_once_fills_both() {
 #[tokio::test(start_paused = true)]
 async fn watch_deep_result_not_probed_twice() {
     let s = sim();
-    // `watch` 每 10 分鐘挑一個節點做 HTTPS：追蹤中的網站用同一個結果
+    // `watch` 每 10 分鐘挑一個節點做 HTTPS：追蹤中的網站用同一個結果（前 3 個時段，之後 15 分鐘一次）
     s.run(DAY0, DAY0 + 3570).await;
-    assert_eq!(s.net.calls(&format!("https {NODE} ")).len(), 12);
+    assert_eq!(s.net.calls(&format!("https {NODE} ")).len(), 6);
 }
 
 #[tokio::test(start_paused = true)]
@@ -425,7 +428,7 @@ async fn provider_without_speed_url_is_no_speed_data() {
 async fn strip_downsample_takes_worst() {
     let s = sim();
     s.run(DAY0, DAY0 + 600).await;
-    // 只壞一個時段；同一個半小時、同一天都要看得到
+    // 只壞一小段；同一個半小時、同一天都要看得到（15 分鐘的完整檢查一定碰得到）
     s.net.on_https(|i, _| {
         if i == ip(ORIG) {
             resp(502, &[], "")
@@ -433,9 +436,9 @@ async fn strip_downsample_takes_worst() {
             page(usual(i), usual(i) * 3.0)
         }
     });
-    s.run(DAY0 + 630, DAY0 + 1170).await;
+    s.run(DAY0 + 630, DAY0 + 1770).await;
     s.net.on_https(|i, _| page(usual(i), usual(i) * 3.0));
-    s.run(DAY0 + 1200, DAY0 + 4000).await;
+    s.run(DAY0 + 1800, DAY0 + 4000).await;
     let v = s.admin(Range::Day);
     assert_eq!((strip(&v, SITE, "orig"), strip(&v, SITE, "served")), ("311".into(), "111".into()));
     let t = &v["tracked"][0]["strip"];
@@ -498,7 +501,7 @@ async fn used_services_are_measured_once_and_marked_same() {
         _ => page(usual(i), usual(i) * 3.0),
     });
     s.run(DAY0, DAY0 + 1200).await;
-    assert_eq!(s.net.calls("https 192.0.2.50 one.example.net").len(), 5, "一個時段一次");
+    assert_eq!(s.net.calls("https 192.0.2.50 one.example.net").len(), 3, "一個時段最多一次");
     assert!(s.net.calls("https ").iter().all(|x| !x.contains("idle")), "沒有人用的不量");
     let v = s.admin(Range::Day);
     let of = |id: &str| v["services"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
@@ -526,7 +529,8 @@ async fn content_failure_replaces_only_the_site() {
             page(usual(i), usual(i) * 3.0)
         }
     });
-    s.run(DAY0 + 630, DAY0 + 900).await;
+    // 只確認連線的時段看不出來：最慢 15 分鐘，下一次完整檢查
+    s.run(DAY0 + 630, DAY0 + 1800).await;
     assert_eq!(s.served(), ALT, "改用備用的");
     assert_eq!(s.state(NODE), "ok");
     assert!(!s.c.state().pools.is_down(ip(NODE)));
@@ -585,8 +589,9 @@ async fn wan_change_clears_baselines() {
 async fn full(s: &Sim) {
     s.run(DAY0, DAY0 + 900).await;
     let day = DAY0 / 86_400;
-    let days: Vec<Value> = (0..31)
-        .map(|i| json!([day - 30 + i, 288, 11, 12, 13, 14, 288, 15, 16, 17, 18, 255, 255, 0]))
+    // 一天一組：幾天以前 × 2、時段數、…、最差的狀態、只確認連線的時段數
+    let days: Vec<u64> = (0..31)
+        .flat_map(|i| [(30 - i) * 2, 288, 11, 12, 13, 14, 0, 15, 16, 17, 18, 0xFFFF, 190])
         .collect();
     let hist: Vec<Value> = (0..32)
         .map(|i| json!([format!("a-rather-long-site-name-{i:03}.cdn.example.com"), days]))
@@ -608,9 +613,10 @@ async fn full(s: &Sim) {
             ])
         })
         .collect();
-    let v = json!({ "v": 1, "slotSec": 300, "hist": hist, "events": events,
-        "hour": [(DAY0 / 3600) - 167, vec![12_345; 168 * 3]], "day": [day - 30, vec![12_345; 31 * 3]], "days": [day - 30, vec![300; 31 * 2]],
-        "quota": [day, 3, 5, 1, 600, 2048, 1024, 99] });
+    let v = json!({ "v": 1, "slotSec": 300, "histDay": day, "hist": hist, "events": events,
+        "hour": [(DAY0 / 3600) - 167, vec![12_345; 168 * 3]], "day": [day - 30, vec![12_345; 31 * 3]],
+        "webHour": [(DAY0 / 3600) - 167, vec![12_345; 168 * 3]], "webDay": [day - 30, vec![12_345; 31 * 3]], "days": [day - 30, vec![300; 31 * 2]],
+        "quota": [day, 3, 5, 1, 600, 2048, 1024, 99, 5000, 400, 700] });
     let now = *s.now.lock().unwrap();
     s.c.with_state(|st| st.lw.restore(v.to_string().as_bytes(), now));
 }
@@ -629,11 +635,12 @@ async fn snapshot_roundtrip_and_size_under_64k() {
     assert_eq!(t.c.linewatch_snapshot(), a, "讀回來再存一樣");
     let (x, y) = (s.admin(Range::Month), t.admin(Range::Month));
     assert_eq!(
-        (&x["summary"]["slots"], &x["latency"], &x["events"]),
-        (&y["summary"]["slots"], &y["latency"], &y["events"])
+        (&x["summary"]["slots"], &x["latency"], &x["web"], &x["events"]),
+        (&y["summary"]["slots"], &y["latency"], &y["web"], &y["events"])
     );
     assert_eq!(y["alert"]["quota"]["switches"]["used"], 3, "重新啟動不會多出名額");
     assert_eq!(y["budget"]["speedBytesToday"], 3072 * 1024);
+    assert_eq!(y["budget"]["totalBytesToday"], x["budget"]["totalBytesToday"], "今天的流量也接著算");
     // 不認得的版本、壞掉的、時段長度不一樣的：整份不用
     for bad in [
         b"not json".to_vec(),
@@ -691,21 +698,30 @@ async fn memory_stays_within_the_plan() {
     }
 }
 
-/// 公開的那一份：整份掃一遍，不能有位址、網段、沒達到門檻的網站名稱
-#[tokio::test(start_paused = true)]
-async fn public_json_has_no_address_or_site_name() {
-    fn walk(v: &Value, f: &mut dyn FnMut(&str, bool)) {
-        match v {
-            Value::Object(m) => m.iter().for_each(|(k, v)| {
-                f(k, true);
-                walk(v, f);
-            }),
-            Value::Array(l) => l.iter().for_each(|v| walk(v, f)),
-            Value::String(s) => f(s, false),
-            _ => {}
-        }
+/// 整份掃一遍，每個字串（含欄位名稱）都看
+fn walk(v: &Value, f: &mut dyn FnMut(&str)) {
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, v)| {
+            f(k);
+            walk(v, f);
+        }),
+        Value::Array(l) => l.iter().for_each(|v| walk(v, f)),
+        Value::String(s) => f(s),
+        _ => {}
     }
-    let s = sim();
+}
+
+fn has_address(x: &str) -> bool {
+    x.contains("/24")
+        || x.contains("/48")
+        || x.split(|c: char| !(c.is_ascii_hexdigit() || ".:".contains(c)))
+            .any(|w| w.parse::<IpAddr>().is_ok())
+}
+
+/// 沒收錄的業者（名稱就是網站自己的網域）、預警、換節點、測速都有的一份
+async fn busy_sim() -> Sim {
+    let mut s = sim();
+    s.net.hosts.lock().unwrap().insert("svc.example.net".into(), ips(&["192.0.2.50"]));
     s.c.set_line_services(vec![LineService {
         id: "svc".into(),
         name: "服務".into(),
@@ -716,37 +732,351 @@ async fn public_json_has_no_address_or_site_name() {
         last_used: DAY0,
         ip: Some(ip("192.0.2.50")),
     }]);
+    add_site(&s.c, "www.example.org", "192.0.2.9", ecs("198.18.7.1", ""));
+    s.c.with_state(|st| {
+        st.db.domains.get_mut("www.example.org").unwrap().provider = crate::util::Field::Val(crate::util::intern("other:example.org"));
+    });
+    s.used.push(("www.example.org".into(), ip("198.18.7.1")));
     full(&s).await;
+    // 換走一次：事件、預警累計、測速都有資料
+    s.run(DAY0 + 930, DAY0 + 2400).await;
+    let slow = |i: IpAddr| usual(i) + if i == ip(NODE) { 500.0 } else { 0.0 };
+    s.net.on_ping(move |i| lat(slow(i)));
+    s.net.on_https(move |i, _| page(slow(i), slow(i) * 3.0));
+    s.run(DAY0 + 2430, DAY0 + 3000).await;
+    assert_eq!(s.stat("switched"), 1);
+    s
+}
+
+/// 公開的那一份跟後台一樣完整；沒達到門檻的網站：名稱、節點、網段、業者自己的網域都不會出現在任何地方
+#[tokio::test(start_paused = true)]
+async fn public_json_is_complete_but_hides_rare_sites() {
+    let s = busy_sim().await;
     for range in [Range::Day, Range::Week, Range::Month] {
-        let v = s.public(range, &|_| true);
-        assert_eq!(v["enabled"], true);
-        for k in ["tracked", "routes", "alert", "budget", "speeds"] {
-            assert_eq!(v.get(k), None, "{k}");
+        let (a, v) = (s.admin(range), s.public(range, &|_| true));
+        // 一樣多的欄位、一樣多的列
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&a), keys(&v));
+        for k in ["tracked", "routes", "speeds", "events"] {
+            let (x, y) = (a[k].as_array().unwrap(), v[k].as_array().unwrap());
+            assert!(!x.is_empty(), "{k}");
+            assert_eq!(x.len(), y.len(), "{k}");
+            if k != "events" {
+                assert_eq!(keys(&x[0]), keys(&y[0]), "{k}");
+            }
         }
-        assert!(!v["events"].as_array().unwrap().is_empty());
-        walk(&v, &mut |x, key| {
+        assert_eq!(a["budget"], v["budget"]);
+        walk(&v, &mut |x| {
             assert!(!x.contains("example."), "網站名稱：{x}");
-            assert!(
-                x.split(|c: char| !(c.is_ascii_hexdigit() || ".:".contains(c)))
-                    .all(|w| w.parse::<IpAddr>().is_err()),
-                "位址：{x}"
-            );
-            assert!(!x.contains("/24") && !x.contains("/48"), "網段：{x}");
-            assert!(
-                !key || !["node", "net", "route", "from", "to", "probe", "ip"].contains(&x),
-                "欄位：{x}"
-            );
+            assert!(!x.contains("other:"), "沒收錄的業者：{x}");
+            assert!(!has_address(x), "位址：{x}");
         });
-        assert_eq!(v["stages"]["site"], Value::Null);
-        // 後台的有
-        let a = s.admin(range).to_string();
-        assert!(a.contains(SITE) && a.contains(NODE) && a.contains("198.51.100.0/24"));
+        let text = a.to_string();
+        assert!(
+            text.contains(SITE) && text.contains(NODE) && text.contains("198.51.100.0/24"),
+            "後台的有"
+        );
+    }
+    // 24 小時的格子改成每小時一格、時間只到小時
+    let v = s.public(Range::Day, &|_| true);
+    for t in v["tracked"].as_array().unwrap() {
+        assert_eq!((&t["named"], &t["strip"]["stepSec"]), (&json!(false), &json!(3600)));
+        assert!(t["fullAt"].as_u64().is_none_or(|x| x % 3_600_000 == 0), "{t}");
+        assert!(t["connectMs"].is_null() || t["connectMs"]["stepSec"] == 3600);
+    }
+    for e in v["events"].as_array().unwrap().iter().filter(|e| !e["site"].is_null()) {
+        assert!(e["at"].as_u64().unwrap() % 3_600_000 == 0, "{e}");
     }
     let st = s.c.linewatch_status();
     assert_eq!(
         (&st["enabled"], &st["level"], &st["speed"]),
         (&json!(true), &json!("calm"), &json!("observe"))
     );
+}
+
+/// 達到門檻的（或只給區網看）：完全不簡化；同一份裡沒達到的照樣不出現
+#[tokio::test(start_paused = true)]
+async fn public_json_names_sites_over_the_threshold() {
+    let s = busy_sim().await;
+    let now = *s.now.lock().unwrap();
+    let st = s.c.state();
+    let of = |f: &dyn Fn(&str) -> Option<String>| st.lw.public_json(Range::Day, now, &|_| true, f, &[]);
+    // 全部都可以寫
+    let v = of(&|s| Some(s.to_string()));
+    let a = st.lw.admin_json(Range::Day, now, &[]);
+    for k in ["tracked", "routes", "speeds"] {
+        for (x, y) in a[k].as_array().unwrap().iter().zip(v[k].as_array().unwrap()) {
+            let same = [
+                "strip",
+                "fullAt",
+                "orig",
+                "served",
+                "pinned",
+                "node",
+                "net",
+                "ip",
+                "site",
+                "connectMs",
+                "lastAt",
+            ];
+            for f in same.iter().filter(|f| x.get(**f).is_some()) {
+                // 區網與保留給測試的位址不公開，其他一樣
+                assert!(x[*f] == y[*f] || y[*f].is_null(), "{k}.{f}：{} {}", x[*f], y[*f]);
+            }
+        }
+    }
+    assert!(v.to_string().contains(SITE));
+    // 只有一個達到：另一個不出現
+    let v = of(&|s| (s == SITE).then(|| "example.com".to_string()));
+    let text = v.to_string();
+    assert!(!text.contains("example.org") && !text.contains("198.18.7.") && !text.contains("192.0.2.9"));
+    assert!(!text.contains("shop."), "只寫主網域");
+    let t = v["tracked"].as_array().unwrap();
+    assert!(t
+        .iter()
+        .any(|t| t["site"] == "example.com" && t["named"] == true && t["strip"]["stepSec"] == 1800));
+    assert!(t.iter().any(|t| t["site"].as_str().unwrap().starts_with("網站 ")));
+}
+
+/// 「網站 N」：同一天固定，換日重編
+#[tokio::test(start_paused = true)]
+async fn anonymous_numbers_are_fixed_for_a_day() {
+    let s = busy_sim().await;
+    let names = |s: &Sim| -> Vec<String> {
+        let (a, p) = (s.admin(Range::Day), s.public(Range::Day, &|_| true));
+        let l = |v: &Value| -> Vec<String> {
+            let l = v["tracked"].as_array().unwrap().iter();
+            l.map(|t| t["site"].as_str().unwrap().to_string()).collect()
+        };
+        let mut v: Vec<String> = l(&a).into_iter().zip(l(&p)).map(|(a, p)| format!("{a}={p}")).collect();
+        v.sort();
+        v
+    };
+    let before = names(&s);
+    s.run(DAY0 + 3030, DAY0 + 6000).await;
+    assert_eq!(names(&s), before);
+    let n: std::collections::HashSet<_> = before.iter().map(|x| x.split('=').nth(1).unwrap()).collect();
+    assert_eq!(n.len(), before.len(), "不重複");
+}
+
+// ============================================================ 省流量（A14）
+
+/// 平常只確認連線的時段有標明；現用的節點沿用 `watch` 剛連過的結果，只補量原本的
+#[tokio::test(start_paused = true)]
+async fn quiet_slots_only_check_the_connection() {
+    let s = sim();
+    s.run(DAY0, DAY0 + 1200).await;
+    s.net.pings.lock().unwrap().clear();
+    let before = s.admin(Range::Day)["budget"]["connsToday"].as_u64().unwrap();
+    s.run(DAY0 + 1230, DAY0 + 1200 + 7200).await;
+    let pings = s.net.pings.lock().unwrap().clone();
+    let n = |x: &str| pings.iter().filter(|i| **i == ip(x)).count() as u64;
+    // `watch` 每 30 秒連一次現用的節點：一次都沒有多
+    assert_eq!(n(NODE), 240);
+    let v = s.admin(Range::Day);
+    let conns = v["budget"]["connsToday"].as_u64().unwrap() - before;
+    assert_eq!(conns, n(ORIG), "多連的只有原本的節點");
+    assert_eq!(conns, 16, "24 個時段裡 8 個是完整檢查");
+    let t = &v["tracked"][0];
+    assert!(t["connSlots"].as_u64().unwrap() >= 15, "{}", t["connSlots"]);
+    assert_eq!(t["slots"].as_u64().unwrap(), 27, "可用率照算");
+    assert_eq!(v["summary"]["served"]["avail"], 1.0);
+    assert_eq!(v["summary"]["connSlots"], t["connSlots"]);
+}
+
+/// 完整檢查不正常：接下來每個時段都完整檢查，到連續 3 次正常；一直不正常 12 次之後回到平常的間隔
+#[tokio::test(start_paused = true)]
+async fn failures_bring_back_full_checks() {
+    let s = sim();
+    s.run(DAY0, DAY0 + 1770).await;
+    s.net.on_https(|i, _| {
+        if i == ip(ORIG) {
+            resp(502, &[], "")
+        } else {
+            page(usual(i), usual(i) * 3.0)
+        }
+    });
+    let n = || s.net.calls(&format!("https {ORIG} {SITE}")).len();
+    s.run(DAY0 + 1800, DAY0 + 2670).await;
+    let a = n();
+    s.run(DAY0 + 2700, DAY0 + 2700 + 1470).await;
+    assert!((5..=6).contains(&(n() - a)), "每個時段：{}", n() - a);
+    // 好了：再 3 次就放寬
+    s.net.on_https(|i, _| page(usual(i), usual(i) * 3.0));
+    let t = DAY0 + 4200;
+    s.run(t, t + 1170).await;
+    let a = n();
+    s.run(t + 1200, t + 1200 + 3570).await;
+    assert!((3..=5).contains(&(n() - a)), "一小時 4 次：{}", n() - a);
+    // 一直不正常：不會一直每個時段都做
+    s.net.on_https(|i, _| {
+        if i == ip(ORIG) {
+            resp(502, &[], "")
+        } else {
+            page(usual(i), usual(i) * 3.0)
+        }
+    });
+    let t = t + 4800;
+    s.run(t, t + 7200).await;
+    let a = n();
+    s.run(t + 7230, t + 7230 + 3600).await;
+    assert!(n() - a <= 5, "回到 15 分鐘一次：{}", n() - a);
+    assert!(
+        s.admin(Range::Day)["summary"]["orig"]["avail"].as_f64().unwrap() < 0.7,
+        "不可用照實記"
+    );
+}
+
+/// 30 分鐘沒有人查：完整檢查一小時一次，連線確認照做
+#[tokio::test(start_paused = true)]
+async fn idle_sites_are_fully_checked_hourly() {
+    let mut s = sim();
+    s.run(DAY0, DAY0 + 1800).await;
+    s.used.clear();
+    s.run(DAY0 + 1830, DAY0 + 3600).await;
+    let (n, a) = (
+        s.net.calls("https ").len(),
+        s.admin(Range::Day)["tracked"][0]["slots"].as_u64().unwrap(),
+    );
+    s.run(DAY0 + 3630, DAY0 + 3600 + 4 * 3600).await;
+    let n = s.net.calls(&format!("https {ORIG} {SITE}")).len() * 2 - n;
+    assert!((6..=10).contains(&n), "4 小時 4 次、兩個節點：{n}");
+    let b = s.admin(Range::Day)["tracked"][0]["slots"].as_u64().unwrap();
+    assert_eq!(b - a, 48, "時段一個都沒少");
+}
+
+/// 換了節點：接下來的時段立刻做完整檢查
+#[tokio::test(start_paused = true)]
+async fn a_new_node_is_fully_checked() {
+    let mut s = sim();
+    s.run(DAY0, DAY0 + 3600).await;
+    s.c.with_state(|st| st.db.set_ecs(SITE, ecs(ALT, "")));
+    s.used = vec![(SITE.into(), ip(ALT))];
+    s.run(DAY0 + 3630, DAY0 + 4770).await;
+    assert!((3..=4).contains(&s.net.calls(&format!("https {ALT} {SITE}")).len()));
+}
+
+/// 今天的流量：八成先停例行測速與外部資料，用完只確認連線，但是變慢了仍然會換節點
+#[tokio::test(start_paused = true)]
+async fn daily_budget_slows_down_then_only_connects() {
+    let s = sim_with(json!({ "linewatch": { "dailyMB": 10 } }));
+    s.run(DAY0, DAY0 + 2400).await;
+    assert!(s.c.linewatch_ext_bytes_at(1000, DAY0 + 2400));
+    let set = |kb: u32| s.c.with_state(|st| st.lw.quota.https_kb = kb);
+    let b = |k: &str| s.admin(Range::Day)["budget"][k].clone();
+    assert_eq!(b("saving"), "none");
+    set(8 * 1024);
+    assert!(!s.c.linewatch_ext_bytes_at(1000, DAY0 + 2400), "外部資料先停");
+    assert_eq!(b("saving"), "slow");
+    let n = s.net.calls("speed ").len();
+    s.run(DAY0 + 2430, DAY0 + 20_000).await;
+    assert_eq!(s.net.calls("speed ").len(), n, "例行測速停了");
+    set(10 * 1024);
+    assert_eq!(b("saving"), "limit");
+    assert!(b("savingText").as_str().is_some_and(|x| !x.is_empty()));
+    let (n, slots) = (s.net.calls("https ").len(), s.admin(Range::Day)["tracked"][0]["slots"].clone());
+    s.run(DAY0 + 20_030, DAY0 + 24_000).await;
+    assert_ne!(s.admin(Range::Day)["tracked"][0]["slots"], slots, "可用率照算");
+    s.net.on_ping(|i| lat(usual(i) + if i == ip(NODE) { 500.0 } else { 0.0 }));
+    s.run(DAY0 + 24_030, DAY0 + 24_600).await;
+    let more = s.net.calls("https ").iter().skip(n).filter(|x| x.contains(SITE)).count();
+    assert_eq!(more, 0, "一次完整檢查都沒有");
+    assert_eq!(s.served(), ALT, "還是會換");
+    // 換日重新算
+    s.run(DAY0 + 86_400, DAY0 + 86_460).await;
+    assert_eq!(b("saving"), "none");
+}
+
+/// 有人用的網站比名額多：輪流，每個一天至少輪到一次；總量不變
+#[tokio::test(start_paused = true)]
+async fn busy_sites_take_turns() {
+    let mut s = sim();
+    for i in 0..20u8 {
+        let (site, node) = (format!("site{i}.example.com"), format!("198.18.{i}.1"));
+        add_site(&s.c, &site, ORIG, ecs(&node, ""));
+        s.used.push((site, ip(&node)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for t in (DAY0..DAY0 + 86_400).step_by(30) {
+        s.tick(t).await;
+        if t % 300 == 0 {
+            let l = s.admin(Range::Day)["tracked"].as_array().unwrap().clone();
+            assert!(l.len() <= 8);
+            seen.extend(l.iter().map(|x| x["site"].as_str().unwrap().to_string()));
+        }
+    }
+    assert_eq!(seen.len(), 21, "{seen:?}");
+}
+
+/// 「網頁開始回應」的歷史線：24 小時、7 天、30 天都有，存檔讀得回來
+#[tokio::test(start_paused = true)]
+async fn web_start_history() {
+    let s = sim();
+    s.run(DAY0, DAY0 + 7200).await;
+    let last = |v: &Value, k: &str| v["web"][k].as_array().and_then(|l| l.iter().rev().find(|x| !x.is_null()).cloned());
+    for r in [Range::Day, Range::Week, Range::Month] {
+        let v = s.admin(r);
+        // page(150, 450)：連線＋握手＋第一個位元組
+        assert_eq!(last(&v, "orig"), Some(json!(450.0)), "{r:?}");
+        assert_eq!(last(&v, "servedNear"), Some(json!(213.0)), "{r:?}");
+        assert_eq!(v["web"]["servedTw"], Value::Null, "沒有節點在台灣的網站");
+        assert_eq!(s.public(r, &|_| false)["web"], v["web"]);
+    }
+    assert_eq!(s.admin(Range::Day)["web"]["stepSec"], 900);
+    let empty = sim();
+    empty.tick(DAY0 + 30).await;
+    assert_eq!(empty.admin(Range::Month)["web"]["orig"], Value::Null, "沒有舊資料就是沒有資料");
+}
+
+/// 一天的請求數（改前：8 個換過的網站 × 2 個位址＋8 個服務，每 5 分鐘 24 次，一天 6,912 次）
+#[tokio::test(start_paused = true)]
+async fn a_whole_day_of_requests() {
+    for lite in [false, true] {
+        let (n_sites, n_svc) = if lite { (3u8, 3u8) } else { (8, 8) };
+        let mut s = sim_with(json!({ "linewatch": { "lite": lite }, "cdn": { "lite": lite } }));
+        s.used.clear();
+        s.c.with_state(|st| st.db.domains.clear());
+        for i in 0..n_sites {
+            let (site, node) = (format!("site{i}.example.com"), format!("198.18.{}.1", i + 20));
+            add_site(&s.c, &site, &format!("192.0.2.{}", i + 10), ecs(&node, ""));
+            s.used.push((site, ip(&node)));
+        }
+        let def = |i: u8| LineService {
+            id: format!("svc{i}"),
+            name: format!("服務 {i}"),
+            hosts: vec![format!("svc{i}.example.net")],
+        };
+        s.c.set_line_services((0..n_svc).map(def).collect());
+        for t in (DAY0..DAY0 + 86_400).step_by(30) {
+            // 白天有人用，台灣時間凌晨 1 點到 7 點沒有人
+            let night = (17..23).contains(&((t - DAY0) / 3600));
+            let used = std::mem::take(&mut s.used);
+            if !night {
+                s.used = used.clone();
+            }
+            if t % 300 == 0 && !night {
+                let l: Vec<ServiceUse> = (0..n_svc)
+                    .map(|i| ServiceUse {
+                        id: format!("svc{i}"),
+                        last_used: t,
+                        ip: Some(ip(&format!("192.0.2.{}", 50 + i))),
+                    })
+                    .collect();
+                s.c.note_services_used(&l);
+            }
+            s.tick(t).await;
+            s.used = used;
+        }
+        let b = s.admin(Range::Day)["budget"].clone();
+        let (https, conns) = (b["httpsToday"].as_u64().unwrap(), b["connsToday"].as_u64().unwrap());
+        println!(
+            "lite={lite} 完整檢查 {https} 次、只確認連線 {conns} 次、測速 {} KB",
+            b["speedBytesToday"].as_u64().unwrap() / 1024
+        );
+        // 一般機器少七成以上；小機器原本就 15 分鐘一次，少一半以上
+        let (before, most) = if lite { (9 * 96, 50) } else { (24 * 288, 30) };
+        assert!(https * 100 < before * most, "{https}／{before}");
+    }
 }
 
 #[test]

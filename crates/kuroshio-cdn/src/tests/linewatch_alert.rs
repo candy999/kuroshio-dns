@@ -598,7 +598,7 @@ async fn speed_dead_twice_with_control_ok_switches_even_in_observe() {
     let mut t = WARM;
     while s.net.calls(&format!("speed {NODE}")).len() == n {
         t += 30;
-        assert!(t < WARM + 2 * 7200, "例行測速兩小時一次");
+        assert!(t < WARM + 14_400, "例行測速四小時一次");
         s.tick(t).await;
     }
     assert_eq!(s.served(), NODE, "一次不換");
@@ -613,7 +613,8 @@ async fn speed_dead_twice_with_control_ok_switches_even_in_observe() {
     s.run(t + 150, t + 1800).await;
     assert_eq!(s.state(NODE), "held");
     s.net.on_sample(|_, max| sample(5.0, max));
-    s.run(t + 1830, t + 2400).await;
+    // 一直不行就越隔越久才再測（最久 40 分鐘）
+    s.run(t + 1830, t + 1800 + 2700).await;
     assert_eq!((s.state(NODE).as_str(), s.served().as_str()), ("ok", NODE));
 }
 
@@ -628,7 +629,7 @@ async fn unusable_speed_counts_as_down() {
         ORIG => sample(0.4, max),
         _ => sample(5.0, max),
     });
-    s.run(WARM + 30, WARM + 9000).await;
+    s.run(WARM + 30, WARM + 16_000).await;
     assert_eq!((s.stat("switched"), s.state(NODE).as_str()), (0, "degraded"));
     let v = s.admin(Range::Day);
     assert!(v["summary"]["served"]["avail"].as_f64().unwrap() < 1.0);
@@ -655,7 +656,7 @@ async fn speed_relative_slow_observe_does_not_switch() {
         let s = warm(json!({ "linewatch": { "speed": mode } })).await;
         s.c.with_state(|st| {
             for i in 0..6 {
-                st.lw.note_speed(ip(NODE), false, &sample(5.0, 524_288), WARM - 7200 + i);
+                st.lw.note_speed(ip(NODE), false, &sample(5.0, 524_288), WARM - 14_400 + i);
             }
         });
         s.net

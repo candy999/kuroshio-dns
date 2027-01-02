@@ -491,10 +491,10 @@ fn daily_request_count_within_table() {
         assert!(s.count("") <= DAY_MAX[lite as usize] as usize);
         assert!(t.values().sum::<usize>() + ALERT_DAY[lite as usize] as usize * 4 <= DAY_MAX[lite as usize] as usize);
         // 每天的計數跟實際一樣，換日歸零
-        let a = s.ext.admin_json(s.now - 1);
+        let a = s.ext.report_json(s.now - 1, true);
         assert_eq!(a["requestsToday"], s.count(""));
         s.run(TICK_SECS, healthy);
-        assert!(s.ext.admin_json(s.now)["requestsToday"].as_u64().unwrap() <= 1);
+        assert!(s.ext.report_json(s.now, true)["requestsToday"].as_u64().unwrap() <= 1);
     }
 }
 
@@ -552,8 +552,8 @@ fn lite_intervals() {
     let mut s = Sim::new(cfg(), None, MIDNIGHT);
     s.ext.set_chained(true);
     s.run(6 * 3600, healthy);
-    assert!(gaps(&s, "akamaistatus").iter().all(|&x| x >= 1800));
-    assert_eq!(s.ext.admin_json(s.now)["chained"], true);
+    assert!(gaps(&s, "akamaistatus").iter().all(|&x| x >= EVERY_CDN[1]));
+    assert_eq!(s.ext.report_json(s.now, true)["chained"], true);
 }
 
 #[test]
@@ -568,9 +568,9 @@ fn peak_and_offpeak_intervals() {
         let v: Vec<u64> = t.iter().copied().filter(|x| (a..b).contains(x)).collect();
         v.windows(2).map(|w| w[1] - w[0]).collect()
     };
-    assert!(g(0, peak).iter().all(|&x| (720..800).contains(&x)), "{:?}", g(0, peak));
-    let p = g(peak + 720, peak + 3 * 3600);
-    assert!(p.len() > 30 && p.iter().all(|&x| (240..300).contains(&x)), "{p:?}");
+    assert!(g(0, peak).iter().all(|&x| (1800..1900).contains(&x)), "{:?}", g(0, peak));
+    let p = g(peak + 1800, peak + 3 * 3600);
+    assert!(p.len() > 12 && p.iter().all(|&x| (600..680).contains(&x)), "{p:?}");
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn body_over_limit_aborts() {
         .map(|s| s.max_bytes() + 1000)
         .sum();
     assert!(*s.fake.sent.lock().unwrap() <= max);
-    let a = s.ext.admin_json(s.now);
+    let a = s.ext.report_json(s.now, true);
     assert!(a["sources"][1]["error"].as_str().unwrap().contains("上限"), "{a}");
     assert_eq!(a["sources"][1]["fails"], 1);
 }
@@ -677,7 +677,7 @@ fn line_down_probes_one_at_a_time_and_recovers_fast() {
     s.run(8 * 3600, |_| |_: &str, _: &Validators| net_down());
     let tries = s.count("") - n;
     assert!((60..110).contains(&tries), "斷線 8 小時試了 {tries} 次");
-    assert_eq!(s.ext.admin_json(s.now)["offline"], true);
+    assert_eq!(s.ext.report_json(s.now, true)["offline"], true);
     let v = s.ext.public_json(s.now, Grid::default(), 0);
     assert_eq!(cdn_of(&v, "akamai")["official"]["state"], "unknown");
     // 線路回來：不用等 6 小時
@@ -770,7 +770,7 @@ fn alert_fetches_one_round_with_daily_cap() {
         extra += (s.count("measurements") >= a + 3 && s.count("akamaistatus") > c) as u32;
     }
     assert!((4..=6).contains(&extra), "{extra}");
-    assert_eq!(s.ext.admin_json(s.now)["alertsToday"], 6);
+    assert_eq!(s.ext.report_json(s.now, true)["alertsToday"], 6);
 }
 
 #[test]
@@ -828,7 +828,7 @@ fn public_json_has_no_ip_and_no_probe_id() {
     });
     for v in [
         s.ext.public_json(s.now, Grid::default(), 30),
-        s.ext.admin_json(s.now),
+        s.ext.report_json(s.now, true),
         s.ext.status_json(s.now),
     ] {
         let t = v.to_string();

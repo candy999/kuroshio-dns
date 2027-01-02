@@ -91,6 +91,8 @@ pub struct LineWatchCfg {
     pub speed: SpeedMode,
     /// 每天測速最多收多少（MiB；0 = 不測）
     pub speed_daily_mb: u32,
+    /// 每天全部加起來最多用多少（MiB；0 = 不限）：完整檢查、測速、外部資料。八成停例行的測速與外部資料，用完只確認連線
+    pub daily_mb: u32,
     /// 一個時段幾秒（對齊 UTC 整點）
     pub slot_secs: u32,
     /// 最多追蹤幾個換過節點的網站、幾個內建服務、幾條路線
@@ -120,6 +122,9 @@ impl LineWatchCfg {
             speed_daily_mb: kuroshio_config::num_or_auto(l.get("speedDailyMB"))
                 .unwrap_or(if lite { LINE_SPEED_MB_LITE } else { LINE_SPEED_MB })
                 .min(u64::from(LINE_SPEED_MB_MAX)) as u32,
+            daily_mb: kuroshio_config::num_or_auto(l.get("dailyMB"))
+                .unwrap_or(if lite { LINE_DAILY_MB_LITE } else { LINE_DAILY_MB })
+                .min(u64::from(LINE_DAILY_MB_MAX)) as u32,
             slot_secs: if lite { 900 } else { 300 },
             track_max: if lite { 3 } else { 8 },
             svc_max: if lite { 3 } else { 8 },
@@ -133,9 +138,13 @@ impl LineWatchCfg {
 }
 
 /// `linewatch.speedDailyMB` 是 `"auto"` 時：一般、小機器；填數字的上限（MiB）
-pub const LINE_SPEED_MB: u64 = 48;
-pub const LINE_SPEED_MB_LITE: u64 = 16;
+pub const LINE_SPEED_MB: u64 = 24;
+pub const LINE_SPEED_MB_LITE: u64 = 10;
 pub const LINE_SPEED_MB_MAX: u32 = 1024;
+/// `linewatch.dailyMB` 是 `"auto"` 時：一般、小機器；填數字的上限（MiB）
+pub const LINE_DAILY_MB: u64 = 80;
+pub const LINE_DAILY_MB_LITE: u64 = 25;
+pub const LINE_DAILY_MB_MAX: u32 = 10_240;
 
 /// 小機器減量：驗證每分鐘最多幾個（3.4.2；padavan-tw 的 D3 單獨運作每秒 10 筆新網域時約每分鐘 150 個）
 pub const LITE_VERIFY_PER_MIN: u32 = 30;
@@ -486,13 +495,17 @@ mod tests {
         let l = |v: Value| CdnConfig::from_value(&v).linewatch;
         let d = l(json!({ "cdn": {} }));
         assert!(d.enabled && d.alert && !d.lite);
-        assert_eq!((d.speed, d.speed_daily_mb, d.slot_secs), (SpeedMode::Observe, 48, 300));
+        assert_eq!((d.speed, d.speed_daily_mb, d.slot_secs), (SpeedMode::Observe, 24, 300));
+        assert_eq!(d.daily_mb, 80);
         assert_eq!((d.track_max, d.svc_max, d.route_max), (8, 8, 64));
         let d = l(json!({ "cdn": { "lite": true }, "linewatch": { "lite": "auto", "speedDailyMB": "auto", "speed": "x" } }));
         assert_eq!(
             (d.lite, d.speed, d.speed_daily_mb, d.slot_secs),
-            (true, SpeedMode::Observe, 16, 900)
+            (true, SpeedMode::Observe, 10, 900)
         );
+        assert_eq!(d.daily_mb, 25);
+        assert_eq!(l(json!({ "linewatch": { "dailyMB": 0 } })).daily_mb, 0);
+        assert_eq!(l(json!({ "linewatch": { "dailyMB": "40" } })).daily_mb, 40);
         assert_eq!((d.track_max, d.svc_max, d.route_max), (3, 3, 24));
         let d = l(json!({ "cdn": { "lite": true }, "linewatch": { "lite": "false", "speedDailyMB": 0, "speed": "switch", "alert": "0" } }));
         assert_eq!((d.lite, d.speed, d.speed_daily_mb, d.alert), (false, SpeedMode::Switch, 0, false));

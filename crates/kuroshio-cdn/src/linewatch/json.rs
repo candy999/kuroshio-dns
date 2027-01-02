@@ -24,6 +24,42 @@ pub(crate) struct Pop {
     pub ms: Option<f64>,
 }
 
+/// 這一份給誰看：後台全部都有；公開的照匿名門檻
+#[derive(Clone, Copy)]
+struct Who<'a> {
+    admin: bool,
+    /// 常用服務達到門檻
+    shown: &'a dyn Fn(&str) -> bool,
+    /// 網站達到門檻時用的名稱
+    named: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl Who<'_> {
+    /// 節點的位址。沒有達到門檻的網站不寫（網段也可能就看得出是哪一個網站）；區網裡的位址（分割 DNS）不公開
+    fn node(&self, ip: Option<IpAddr>, named: bool) -> Value {
+        match ip {
+            Some(ip) if self.admin || (named && public_ip(&ip)) => json!(ip),
+            _ => Value::Null,
+        }
+    }
+
+    /// 時間（毫秒）：沒有達到門檻的只到小時，看不出家裡幾點幾分有人上網
+    fn at(&self, secs: u64, named: bool) -> Value {
+        match secs {
+            0 => Value::Null,
+            t if named => json!(t * 1000),
+            t => json!(t / 3600 * 3_600_000),
+        }
+    }
+}
+
+fn public_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => crate::ecs::is_public4(ip),
+        IpAddr::V6(x) => x.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
 /// 一段期間合計：原本、黑潮；第一次選的、同一批時段的黑潮
 #[derive(Default, Clone, Copy)]
 struct Total {
@@ -31,6 +67,8 @@ struct Total {
     s: Counts,
     p: Counts,
     ps: Counts,
+    /// 只確認了連線的時段
+    conn: u32,
 }
 
 impl Total {
@@ -39,6 +77,7 @@ impl Total {
         if st[SERVED] == Slot::NoData {
             return;
         }
+        self.conn += u32::from(bits & CONN_ONLY != 0);
         self.o.add(st[ORIG]);
         self.s.add(st[SERVED]);
         if st[PINNED] != Slot::NoData {
@@ -51,6 +90,7 @@ impl Total {
         self.s.merge(x.s);
         self.p.merge(x.p);
         self.ps.merge(x.ps);
+        self.conn += x.conn;
     }
     fn of_day(d: &SiteDay) -> Total {
         Total {
@@ -58,6 +98,7 @@ impl Total {
             s: counts(d.n, d.s),
             p: counts(d.pn, d.p),
             ps: counts(d.pn, d.ps),
+            conn: u32::from(d.c),
         }
     }
 }
@@ -281,12 +322,18 @@ impl LineWatch {
         self.slot.saturating_sub(self.slots_per_day())..self.slot
     }
 
+    /// 24 小時的格子：追蹤中的、剛輪流讓出名額的
+    fn day_slots(&self, site: &str) -> Option<&Ring<u8>> {
+        let t = self.tracked.iter().find(|t| &*t.site == site).map(|t| &t.slots);
+        t.or_else(|| self.parked.iter().find(|p| &*p.0 == site).map(|p| &p.2))
+    }
+
     /// 一個網站在這段期間的合計
     fn total_of(&self, site: &str, range: Range, now: u64) -> Total {
         let mut t = Total::default();
         if range == Range::Day {
-            if let Some(x) = self.tracked.iter().find(|x| &*x.site == site) {
-                self.slot_span().for_each(|i| t.add(x.slots.get(i)));
+            if let Some(x) = self.day_slots(site) {
+                self.slot_span().for_each(|i| t.add(x.get(i)));
             }
         } else if let Some(h) = self.hist.iter().find(|h| &*h.site == site) {
             let span = self.day_span(range, now);
@@ -302,7 +349,9 @@ impl LineWatch {
     fn sites(&self, range: Range, now: u64) -> Vec<(Arc<str>, bool, bool)> {
         let svc = |site: &str| self.services.iter().any(|s| s.def.hosts.first().is_some_and(|h| h == site));
         let l: Vec<(Arc<str>, bool, bool)> = if range == Range::Day {
-            self.tracked.iter().map(|t| (t.site.clone(), t.service.is_some(), t.same)).collect()
+            let parked = self.parked.iter().filter(|p| !self.tracked.iter().any(|t| t.site == p.0));
+            let now = self.tracked.iter().map(|t| (t.site.clone(), t.service.is_some(), t.same));
+            now.chain(parked.map(|p| (p.0.clone(), svc(&p.0), p.1))).collect()
         } else {
             let span = self.day_span(range, now);
             self.hist
@@ -317,9 +366,10 @@ impl LineWatch {
     }
 
     /// 一排格子：每一格是那段時間裡最差的狀態
-    fn strip(&self, sites: &[&str], range: Range, now: u64) -> Value {
-        let worst = |get: &dyn Fn(&str, u32, usize) -> Slot, from: u32, n: u32| -> [String; 2] {
-            [ORIG, SERVED].map(|line| {
+    /// 24 小時每半小時一格；`hourly`＝每小時一格（公開頁上沒有達到門檻的網站）
+    fn strip(&self, sites: &[&str], range: Range, now: u64, hourly: bool) -> Value {
+        let worst = |get: &dyn Fn(&str, u32, usize) -> Slot, from: u32, n: u32| -> [String; 3] {
+            [ORIG, SERVED, PINNED].map(|line| {
                 (from..from + n)
                     .map(|i| {
                         let s = sites.iter().map(|s| get(s, i, line)).max().unwrap_or(Slot::NoData);
@@ -328,19 +378,21 @@ impl LineWatch {
                     .collect()
             })
         };
-        let (t0, step, [o, s]) = match range {
+        let (t0, step, [o, s, p]) = match range {
             Range::Day => {
-                // 每半小時一格，對齊整點與半點，最後一格是現在這半小時
-                let per = (1800 / self.k.slot).max(1) as u32;
-                let from = (now / 1800 + 1) as u32 - 48;
+                // 對齊整點與半點，最後一格是現在這半小時
+                let step = if hourly { 3600 } else { 1800 };
+                let n = (86_400 / step) as u32;
+                let per = (step / self.k.slot).max(1) as u32;
+                let from = (now / step + 1) as u32 - n;
                 let get = |site: &str, i: u32, line: usize| {
-                    let Some(t) = self.tracked.iter().find(|t| &*t.site == site) else {
+                    let Some(t) = self.day_slots(site) else {
                         return Slot::NoData;
                     };
                     let at = (i * per..(i + 1) * per).filter(|x| *x < self.slot);
-                    at.map(|x| Slot::of(t.slots.get(x) >> (line * 2))).max().unwrap_or(Slot::NoData)
+                    at.map(|x| Slot::of(t.get(x) >> (line * 2))).max().unwrap_or(Slot::NoData)
                 };
-                (u64::from(from) * 1800, 1800, worst(&get, from, 48))
+                (u64::from(from) * step, step, worst(&get, from, n))
             }
             Range::Week => {
                 let from = (now / 21_600 + 1) as u32 - 28;
@@ -353,7 +405,9 @@ impl LineWatch {
                 (u64::from(from) * 86_400, 86_400, worst(&get, from, 30))
             }
         };
-        json!({ "t0": t0 * 1000, "stepSec": step, "orig": o, "served": s })
+        // 第一次選的那條線只有 24 小時有細格（每天的合計另外有可用率）
+        let p = if range == Range::Day { json!(p) } else { Value::Null };
+        json!({ "t0": t0 * 1000, "stepSec": step, "orig": o, "served": s, "pinned": p })
     }
 
     fn day_worst(&self, site: &str, day: u32, line: usize, quarter: Option<u32>) -> Slot {
@@ -361,6 +415,9 @@ impl LineWatch {
         let Some(d) = h.and_then(|h| h.days.iter().find(|d| u32::from(d.day) == day)) else {
             return Slot::NoData;
         };
+        if line == PINNED {
+            return Slot::NoData;
+        }
         let w = d.worst[usize::from(line == SERVED)];
         match quarter {
             Some(q) => Slot::of(w >> (q * 2)),
@@ -392,7 +449,7 @@ impl LineWatch {
         let minutes = (i64::from(t.o.down) - i64::from(t.s.down)) * (self.k.slot / 60) as i64;
         let switch_pp = pp(t.ps, t.p);
         json!({
-            "sites": sites.len(), "slots": t.s.n(), "lineDownSlots": down,
+            "sites": sites.len(), "slots": t.s.n(), "connSlots": t.conn, "lineDownSlots": down,
             "orig": avail(t.o), "pinned": avail(t.p), "served": avail(t.s),
             "verdict": v.name(),
             "deltaPp": if enough { pp(t.s, t.o) } else { Value::Null },
@@ -402,11 +459,18 @@ impl LineWatch {
         })
     }
 
-    fn latency_json(&self, range: Range, now: u64) -> Value {
+    /// 延遲（`web` 是假的）或網頁開始回應的三條線
+    fn series_json(&self, web: bool, range: Range, now: u64) -> Value {
+        let rings = if web { &self.web } else { &self.lat };
+        let upto = |step: u64, n: u32| {
+            let to = (now / step + 1) as u32;
+            to.saturating_sub(n)..to
+        };
         let (ring, step, span) = match range {
-            Range::Day => (&self.lat[0], self.k.slot, self.slot_span()),
-            Range::Week => (&self.lat[1], 3600, (now / 3600 + 1) as u32 - 168..(now / 3600 + 1) as u32),
-            Range::Month => (&self.lat[2], 86_400, (now / 86_400 + 1) as u32 - 30..(now / 86_400 + 1) as u32),
+            Range::Day if web => (&rings[0], self.k.full, upto(self.k.full, rings[0].len() as u32)),
+            Range::Day => (&rings[0], self.k.slot, self.slot_span()),
+            Range::Week => (&rings[1], 3600, upto(3600, 168)),
+            Range::Month => (&rings[2], 86_400, upto(86_400, 30)),
         };
         // 一條都沒有資料：整條是 null，頁面不畫
         let line = |i: usize| {
@@ -436,7 +500,7 @@ impl LineWatch {
                 "id": d.id, "name": d.name, "measured": true, "slots": t.s.n(),
                 "orig": avail(t.o), "served": avail(t.s),
                 "verdict": verdict(t.o, t.s, self.slots_per_day() < 288).name(),
-                "strip": self.strip(&[host], range, now),
+                "strip": self.strip(&[host], range, now, false),
             });
             if same {
                 v["same"] = json!(true);
@@ -455,7 +519,7 @@ impl LineWatch {
         }
         let mut t = Total::default();
         sites.iter().for_each(|s| t.merge(&self.total_of(s, range, now)));
-        json!({ "sites": sites.len(), "slots": t.s.n(), "orig": avail(t.o), "served": avail(t.s), "strip": self.strip(&sites, range, now) })
+        json!({ "sites": sites.len(), "slots": t.s.n(), "orig": avail(t.o), "served": avail(t.s), "strip": self.strip(&sites, range, now, false) })
     }
 
     /// 每家 CDN 這台量到的：正在用的節點（路線）與台灣機房的健檢
@@ -507,7 +571,12 @@ impl LineWatch {
             None if m < alert::SPEED_POOR_MBPS => Slot::NoData,
             None => Slot::Up,
         });
-        Some((l.last?, mbps, slot))
+        // 握手、第一個位元組、內容是最近一次完整檢查的；連線用最近一次的（可能是只確認連線的那一次）
+        let mut m = l.last.or(l.now)?;
+        if let Some(n) = l.now.filter(|n| n.conn) {
+            (m.ms[0], m.slow[0], m.net_fail) = (n.ms[0], n.slow[0], n.net_fail);
+        }
+        Some((m, mbps, slot))
     }
 
     fn stages(&self, list: &[&Tracked], now: u64) -> Value {
@@ -518,7 +587,7 @@ impl LineWatch {
         json!({ "site": null, "orig": of(ORIG), "served": of(SERVED) })
     }
 
-    fn events_json(&self, range: Range, now: u64, admin: bool) -> Value {
+    fn events_json(&self, range: Range, now: u64, who: Who) -> Value {
         let secs = match range {
             Range::Day => 86_400,
             Range::Week => 7 * 86_400,
@@ -527,14 +596,19 @@ impl LineWatch {
         let l = self.events.iter().rev().filter(|e| now.saturating_sub(e.at) < secs);
         l.map(|e| {
             let mut m = event_json(e);
-            if admin {
-                if let Some(s) = &e.site {
-                    m.insert("site".into(), json!(&**s));
-                }
-                for (k, ip) in [("from", e.node), ("to", e.to)] {
-                    if let Some(ip) = ip {
-                        m.insert(k.into(), json!(ip));
-                    }
+            let name = e.site.as_ref().and_then(|s| (who.named)(s));
+            let named = name.is_some();
+            if !named && e.site.is_some() {
+                m.insert("at".into(), who.at(e.at, false));
+            }
+            let shown = name.or_else(|| self.number_of(e.site.as_ref()?).map(|n| format!("網站 {n}")));
+            if let Some(s) = shown {
+                m.insert("site".into(), json!(s));
+            }
+            for (k, ip) in [("from", e.node), ("to", e.to)] {
+                let v = who.node(ip, named);
+                if !v.is_null() {
+                    m.insert(k.into(), v);
                 }
             }
             Value::Object(m)
@@ -561,8 +635,25 @@ impl LineWatch {
         }
     }
 
-    /// 公開的那一份。`shown(服務代號)`＝最近 24 小時的人數達到匿名門檻
-    pub(crate) fn public_json(&self, range: Range, now: u64, shown: &dyn Fn(&str) -> bool, pops: &[Pop]) -> Value {
+    /// 公開的那一份。`shown(服務代號)`＝最近 24 小時的人數達到匿名門檻；`named(網站)`＝達到門檻時公開用的名稱
+    pub(crate) fn public_json(
+        &self,
+        range: Range,
+        now: u64,
+        shown: &dyn Fn(&str) -> bool,
+        named: &dyn Fn(&str) -> Option<String>,
+        pops: &[Pop],
+    ) -> Value {
+        let who = Who {
+            admin: false,
+            shown,
+            named,
+        };
+        self.page_json(range, now, who, pops)
+    }
+
+    /// 兩份共用：每個欄位都在這裡列出來，跟名稱、位址有關的一律經過 [`Who`]
+    fn page_json(&self, range: Range, now: u64, who: Who, pops: &[Pop]) -> Value {
         if !self.on() {
             return json!({ "enabled": false });
         }
@@ -572,11 +663,17 @@ impl LineWatch {
             "enabled": true, "generatedAt": now * 1000, "range": range.name(), "slotSec": self.k.slot,
             "level": self.level_name(), "levelText": self.level_text(now),
             "summary": self.summary_json(range, now),
-            "latency": self.latency_json(range, now),
-            "services": self.services_json(range, now, shown),
+            "latency": self.series_json(false, range, now),
+            "web": self.series_json(true, range, now),
+            "services": self.services_json(range, now, who.shown),
             "cdn": self.cdn_json(now, pops),
             "stages": self.stages(&list, now),
-            "events": self.events_json(range, now, false),
+            "events": self.events_json(range, now, who),
+            "tracked": self.tracked_json(range, now, who),
+            "routes": self.routes_json(now, who),
+            "speeds": self.speeds_json(who),
+            "alert": self.alert_json(),
+            "budget": self.budget_json(),
         });
         if self.started != 0 {
             v["startedAt"] = json!(self.started * 1000);
@@ -588,75 +685,129 @@ impl LineWatch {
         v
     }
 
-    /// 後台的那一份：全部服務，加上個別網站、路線、名額與用量
+    /// 後台的那一份：同樣的內容，網站寫完整名稱、節點寫完整位址
     pub(crate) fn admin_json(&self, range: Range, now: u64, pops: &[Pop]) -> Value {
-        let mut v = self.public_json(range, now, &|_| true, pops);
-        if !self.on() {
-            return v;
-        }
-        v["events"] = self.events_json(range, now, true);
+        let who = Who {
+            admin: true,
+            shown: &|_| true,
+            named: &|s| Some(s.to_string()),
+        };
+        self.page_json(range, now, who, pops)
+    }
+
+    /// 追蹤中的網站：三條線、五項檢查、可用率、格子與這一天的連線時間
+    fn tracked_json(&self, range: Range, now: u64, who: Who) -> Value {
         let route = |ip: Option<IpAddr>| ip.and_then(|ip| self.route(ip));
-        v["tracked"] = self
-            .tracked
-            .iter()
+        let mut names: Vec<String> = Vec::new();
+        let mut l: Vec<(u32, &Tracked, String, bool)> = (self.tracked.iter())
             .map(|t| {
+                let Some(mut s) = (who.named)(&t.site) else {
+                    let n = self.number_of(&t.site).unwrap_or(0);
+                    return (n as u32 + 1, t, format!("網站 {n}"), false);
+                };
+                // 公開的只寫主網域：同一個主網域有兩個網址時加上編號分開
+                names.push(s.clone());
+                let n = names.iter().filter(|x| **x == s).count();
+                if n > 1 {
+                    s = format!("{s}（{n}）");
+                }
+                (0, t, s, true)
+            })
+            .collect();
+        // 沒有名稱的照編號排，順序不透露什麼
+        l.sort_by_key(|x| x.0);
+        l.into_iter()
+            .map(|(_, t, name, named)| {
                 let r = route(t.ip(SERVED));
                 let t24 = self.total_of(&t.site, range, now);
-                let last = t.lines[SERVED].last.map_or(Slot::NoData, |m| m.state);
+                let last = t.lines[SERVED].now.map_or(Slot::NoData, |m| m.state);
                 let state = match r.map(|r| r.a.state) {
                     Some(s) if s != RouteState::Ok => state_name(s),
                     _ => slot_name(last),
                 };
                 let mut stages = self.stages(&[t], now);
-                stages["site"] = json!(&*t.site);
-                let n = self.slot_span();
+                stages["site"] = json!(name);
+                // 沒有達到門檻的：每小時一格（那一小時的中位數）
+                let per = if named { 1 } else { (3600 / self.k.slot) as u32 };
+                let n = if named {
+                    self.slot_span()
+                } else {
+                    let to = (now / 3600 + 1) as u32;
+                    (to - 24) * per..to * per
+                };
                 let line = |i: usize| {
                     let d = t.detail.get(i)?;
-                    Some(n.clone().map(|x| dec(d.get(x))).collect::<Vec<_>>())
+                    let one = |x: u32| {
+                        let mut v: Vec<u16> = (x..x + per).map(|x| d.get(x)).filter(|x| *x != 0).collect();
+                        median16(&mut v).and_then(dec)
+                    };
+                    Some(n.clone().step_by(per as usize).map(one).collect::<Vec<_>>())
                 };
+                let full_at = u64::from(t.full_slot) * self.k.slot;
                 json!({
-                    "site": &*t.site, "service": t.service.as_deref(), "same": t.same, "provider": t.provider,
-                    "orig": t.ip(ORIG), "pinned": t.ip(PINNED), "served": t.ip(SERVED),
-                    "route": r.map(|r| format!("{} {}", r.provider, net_text(r.net, r.v6()))),
-                    "state": state, "slots": t24.s.n(), "stages": stages,
-                    "strip": self.strip(&[&t.site], range, now),
+                    "site": name, "named": named, "service": t.service.as_deref().filter(|_| named), "same": t.same,
+                    "provider": t.provider, "place": r.and_then(|r| place_str(&r.place)), "tw": t.tw,
+                    "orig": who.node(t.ip(ORIG), named), "pinned": who.node(t.ip(PINNED), named), "served": who.node(t.ip(SERVED), named),
+                    "route": r.filter(|r| who.admin || (named && public_ip(&r.node))).map(|r| format!("{} {}", r.provider, net_text(r.net, r.v6()))),
+                    "state": state, "slots": t24.s.n(), "connSlots": t24.conn, "stages": stages,
+                    "avail": { "orig": avail(t24.o), "pinned": avail(t24.p), "served": avail(t24.s) },
+                    "verdict": verdict(t24.o, t24.s, self.slots_per_day() < 288).name(),
+                    "fullAt": who.at(full_at, named),
+                    "fullNow": t.need > 0 && t.bad < alert::FULL_BAD_MAX,
+                    "strip": self.strip(&[&t.site], range, now, !named),
                     "connectMs": if range == Range::Day && t.detail.len() == 2 {
-                        json!({ "t0": u64::from(n.start) * self.k.slot * 1000, "stepSec": self.k.slot, "orig": line(0), "served": line(1) })
+                        json!({ "t0": u64::from(n.start) * self.k.slot * 1000, "stepSec": self.k.slot * u64::from(per), "orig": line(0), "served": line(1) })
                     } else {
                         Value::Null
                     },
                 })
             })
             .collect::<Vec<_>>()
-            .into();
-        let ms = |t: u64| if t == 0 { Value::Null } else { json!(t * 1000) };
-        v["routes"] = self
-            .routes
-            .iter()
-            .map(|r| {
-                let odd = r.a.abnormal();
-                json!({
-                    "provider": r.provider, "net": net_text(r.net, r.v6()), "place": place_str(&r.place), "tw": r.tw,
-                    "state": state_name(r.a.state), "why": if odd { json!(r.a.why) } else { Value::Null },
-                    "usualMs": r.usual(), "lastMs": r.last(), "lastAt": ms(r.last_at),
-                    "since": if odd { ms(r.a.since) } else { Value::Null },
-                    "ttlUntil": if odd { ms(r.a.ttl_until) } else { Value::Null },
-                    "heldUntil": ms(r.held_until), "switches24h": r.a.switches_24h(now), "flapping": r.a.flapping,
-                })
+            .into()
+    }
+
+    /// 這條路線上有沒有達到門檻的網站：都沒有的話，網段與節點不寫
+    fn route_named(&self, r: &Route, who: Who) -> bool {
+        let on = |t: &&Tracked| t.lines.iter().any(|l| l.ip.and_then(crate::pools::net_key) == Some(r.net));
+        let used = self.tracked.iter().filter(on).map(|t| &t.site).chain(&r.site);
+        who.admin || used.into_iter().any(|s| (who.named)(s).is_some())
+    }
+
+    fn routes_json(&self, now: u64, who: Who) -> Value {
+        let l = self.routes.iter().map(|r| {
+            let odd = r.a.abnormal();
+            let named = self.route_named(r, who);
+            let net = (who.admin || (named && public_ip(&r.node))).then(|| net_text(r.net, r.v6()));
+            let when = |t: u64| who.at(if odd { t } else { 0 }, named);
+            json!({
+                "node": who.node(Some(r.node), named), "provider": r.provider, "net": net, "place": place_str(&r.place), "tw": r.tw,
+                "state": state_name(r.a.state), "why": if odd { json!(r.a.why) } else { Value::Null },
+                "usualMs": r.usual(), "lastMs": r.last(), "lastAt": who.at(r.last_at, named),
+                "since": when(r.a.since), "ttlUntil": when(r.a.ttl_until),
+                "heldUntil": who.at(r.held_until, named), "switches24h": r.a.switches_24h(now), "flapping": r.a.flapping,
             })
-            .collect::<Vec<_>>()
-            .into();
-        v["speeds"] = self
-            .speeds
-            .iter()
-            .map(|s| {
-                let last = s.last();
-                json!({ "ip": s.ip, "orig": s.orig, "mbps": last.map(|x| x.1), "usualMbps": s.usual(), "at": last.map(|x| u64::from(x.0) * 60_000) })
+        });
+        l.collect::<Vec<_>>().into()
+    }
+
+    fn speeds_json(&self, who: Who) -> Value {
+        let l = self.speeds.iter().map(|s| {
+            let last = s.last();
+            // 有達到門檻的網站用它，才寫位址
+            let of: Vec<&Tracked> = self.tracked.iter().filter(|t| t.lines.iter().any(|l| l.ip == Some(s.ip))).collect();
+            let named = who.admin || of.iter().any(|t| (who.named)(&t.site).is_some());
+            let provider = self.route(s.ip).map(|r| r.provider).or_else(|| of.first().map(|t| t.provider));
+            json!({
+                "ip": who.node(Some(s.ip), named), "provider": provider, "orig": s.orig, "mbps": last.map(|x| x.1),
+                "usualMbps": s.usual(), "at": who.at(last.map_or(0, |x| u64::from(x.0) * 60), named),
             })
-            .collect::<Vec<_>>()
-            .into();
+        });
+        l.collect::<Vec<_>>().into()
+    }
+
+    fn alert_json(&self) -> Value {
         let t = &self.tally;
-        v["alert"] = json!({
+        json!({
             "stats": {
                 "suspect": t.suspect, "severe": t.severe, "severeFalse": t.severe_false, "cleared": t.cleared,
                 "dismissed": t.not_confirmed + t.cleared, "notConfirmed": t.not_confirmed, "lineBusy": t.line_busy,
@@ -664,13 +815,26 @@ impl LineWatch {
                 "recovered": t.recovered, "newNormal": t.new_normal, "hints": t.hints,
             },
             "quota": self.quota.json(&self.k, self.cfg.speed_daily_mb),
-        });
-        v["budget"] = json!({
-            "httpsToday": self.quota.https, "speedBytesToday": u64::from(self.quota.speed_kb()) * 1024,
+        })
+    }
+
+    /// 今天用掉的流量與現在的間隔
+    fn budget_json(&self) -> Value {
+        let (q, mb) = (&self.quota, self.cfg.daily_mb);
+        let save = q.save(mb);
+        let why = match save {
+            alert::Save::No => "",
+            alert::Save::Slow => "今天的流量用到八成了：先停例行的測速與外部資料，剩下的留給異常時的檢查",
+            alert::Save::Limit => "今天的流量用完了：只確認連線，台灣時間早上 8 點重新計算",
+        };
+        json!({
+            "dailyMB": mb, "totalBytesToday": u64::from(q.total_kb()) * 1024, "httpsBytesToday": u64::from(q.https_kb) * 1024,
+            "extBytesToday": u64::from(q.ext_kb) * 1024, "saving": save.name(), "savingText": why,
+            "httpsToday": q.https, "connsToday": q.conns, "speedBytesToday": u64::from(q.speed_kb()) * 1024,
+            "slotSec": self.k.slot, "fullEverySec": self.k.full, "fullIdleSec": alert::FULL_IDLE_SECS,
             "speedDailyMB": self.cfg.speed_daily_mb, "speedEverySec": self.k.speed_every, "speedBadEverySec": SPEED_BAD_EVERY_SECS,
             "memoryBytes": self.approx_bytes(),
-        });
-        v
+        })
     }
 
     /// `/api/status` 的 `linewatch`（主程式再補 `ext`）
@@ -703,35 +867,31 @@ impl LineWatch {
 
     fn snapshot_json(&self, keep: usize) -> Value {
         let today = self.hist.iter().filter_map(|h| h.days.last()).map(|d| d.day).max().unwrap_or(0);
+        // 一天 13 個數字，全部排成一列（32 個網站 × 31 天，多一層括號就多好幾 KB）。第一個＝幾天以前 × 2＋兩條線一樣；
+        // 第一次選的那條線記「少幾個時段」，平常是 0
         let day = |d: &SiteDay| {
-            json!([
-                d.day,
+            [
+                (today - d.day.min(today)) * 2 + u16::from(d.same),
                 d.n,
                 d.o[0],
                 d.o[1],
                 d.s[0],
                 d.s[1],
-                d.pn,
+                d.n.saturating_sub(d.pn),
                 d.p[0],
                 d.p[1],
                 d.ps[0],
                 d.ps[1],
-                d.worst[0],
-                d.worst[1],
-                u8::from(d.same)
-            ])
+                u16::from_le_bytes(d.worst),
+                d.c,
+            ]
         };
         let hist: Vec<Value> = self
             .hist
             .iter()
             .map(|h| {
-                let days: Vec<Value> = h
-                    .days
-                    .iter()
-                    .filter(|d| usize::from(today - d.day.min(today)) < keep)
-                    .map(day)
-                    .collect();
-                json!([&*h.site, days])
+                let days = h.days.iter().filter(|d| usize::from(today - d.day.min(today)) < keep);
+                json!([&*h.site, days.flat_map(day).collect::<Vec<u16>>()])
             })
             .collect();
         let events: Vec<Value> = self
@@ -755,10 +915,11 @@ impl LineWatch {
             .collect();
         let q = &self.quota;
         json!({
-            "v": VERSION, "slotSec": self.k.slot, "hist": hist,
+            "v": VERSION, "slotSec": self.k.slot, "histDay": today, "hist": hist,
             "hour": ring_json(&self.lat[1]), "day": ring_json(&self.lat[2]), "days": ring_json(&self.days),
+            "webHour": ring_json(&self.web[1]), "webDay": ring_json(&self.web[2]),
             "events": events,
-            "quota": [q.day, q.switches, q.recheck_day, q.ext, q.ttl_global, q.speed_routine, q.speed_extra, q.https],
+            "quota": [q.day, q.switches, q.recheck_day, q.ext, q.ttl_global, q.speed_routine, q.speed_extra, q.https, q.https_kb, q.conns, q.ext_kb],
         })
     }
 
@@ -776,23 +937,27 @@ impl LineWatch {
         let n = |v: &Value| v.as_u64().unwrap_or(0);
         let n16 = |v: &Value| n(v).min(65_535) as u16;
         let n32 = |v: &Value| n(v).min(u64::from(u32::MAX)) as u32;
+        let last = n16(&v["histDay"]);
         self.hist = list(&v["hist"])
             .iter()
             .filter_map(|h| {
                 let site = h[0].as_str().filter(|s| !s.is_empty() && s.len() <= 253)?;
-                let mut days: Vec<SiteDay> = list(&h[1])
+                let all: Vec<u16> = list(&h[1]).iter().map(n16).collect();
+                let mut days: Vec<SiteDay> = all
+                    .as_chunks::<13>()
+                    .0
                     .iter()
-                    .filter(|d| d.as_array().is_some_and(|a| a.len() == 14))
                     .map(|d| SiteDay {
-                        day: n16(&d[0]),
-                        n: n16(&d[1]),
-                        o: [n16(&d[2]), n16(&d[3])],
-                        s: [n16(&d[4]), n16(&d[5])],
-                        pn: n16(&d[6]),
-                        p: [n16(&d[7]), n16(&d[8])],
-                        ps: [n16(&d[9]), n16(&d[10])],
-                        worst: [n16(&d[11]) as u8, n16(&d[12]) as u8],
-                        same: n(&d[13]) == 1,
+                        day: last.saturating_sub(d[0] / 2),
+                        n: d[1],
+                        o: [d[2], d[3]],
+                        s: [d[4], d[5]],
+                        pn: d[1].saturating_sub(d[6]),
+                        p: [d[7], d[8]],
+                        ps: [d[9], d[10]],
+                        worst: d[11].to_le_bytes(),
+                        same: d[0] % 2 == 1,
+                        c: d[12],
                     })
                     .filter(|d| u32::from(d.day) <= today && today - u32::from(d.day) < HIST_DAYS as u32)
                     .collect();
@@ -807,6 +972,8 @@ impl LineWatch {
             .collect();
         ring_restore(&mut self.lat[1], &v["hour"], (now / 3600) as u32);
         ring_restore(&mut self.lat[2], &v["day"], today);
+        ring_restore(&mut self.web[1], &v["webHour"], (now / 3600) as u32);
+        ring_restore(&mut self.web[2], &v["webDay"], today);
         ring_restore(&mut self.days, &v["days"], today);
         let max = self.event_max();
         let mut events: Vec<Event> = list(&v["events"]).iter().filter_map(|e| event_of(e, now)).collect();
@@ -822,6 +989,9 @@ impl LineWatch {
             self.quota.speed_routine = n32(&q[5]);
             self.quota.speed_extra = n32(&q[6]);
             self.quota.https = n32(&q[7]);
+            self.quota.https_kb = n32(&q[8]);
+            self.quota.conns = n32(&q[9]);
+            self.quota.ext_kb = n32(&q[10]);
         }
     }
 }
