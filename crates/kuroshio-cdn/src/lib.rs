@@ -36,6 +36,7 @@ pub mod util;
 pub mod v6store;
 pub mod verifier;
 pub mod watch;
+pub mod webcheck;
 
 #[cfg(test)]
 mod tests;
