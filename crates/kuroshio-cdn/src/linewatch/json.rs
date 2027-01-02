@@ -210,7 +210,10 @@ fn text(e: &Event) -> String {
             None => format!("{at}{what}，改用別的節點"),
         },
         ("degraded", _) => format!("{at}{what}，沒有更好的節點可以換，維持不動"),
-        ("flapping", _) => format!("{at}今天已經換走 {} 次，先不再換", alert::SWITCH_ROUTE_DAY),
+        ("flapping", _) => format!(
+            "{at}時好時壞，24 小時內已經換走 {} 次：固定用換過去的節點，次數降下來之後再重新判斷",
+            alert::SWITCH_ROUTE_DAY
+        ),
         ("recover", "not-confirmed") => format!("{at}確認之後正常，不用換"),
         ("recover", "cleared") => format!("{at}自己恢復正常，不用換"),
         ("recover", _) => format!("{at}連續 {} 分鐘正常，恢復使用", alert::CLEAR_SECS / 60),

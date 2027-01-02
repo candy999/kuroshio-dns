@@ -33,6 +33,8 @@ const HOLD_NODES: usize = 16;
 const HOLD_NODES_LITE: usize = 8;
 /// 主程式沒有給位址、資料庫也沒有的服務：多久解析一次
 const RESOLVE_SECS: u64 = 3600;
+/// 一個時段裡一條線最多量幾個位址（換了節點要量新的；答案一直輪替時不跟著一直量）
+const SLOT_TRIES: u8 = 3;
 /// 公開頁的「網站 N」一天最多編到幾號（比同時追蹤的上限大很多，正常用不完）
 const NUMBERS_MAX: usize = 99;
 
@@ -264,6 +266,9 @@ impl Cdn {
         let frozen = [line.suspect(false), line.suspect(true)];
         let (tasks, notes) = self.with_state(|st| {
             st.lw.roll(now);
+            if std::mem::take(&mut st.lw.rewound) {
+                st.watch.clock_back(now);
+            }
             if line_down {
                 st.lw.note_line_down();
             }
@@ -274,7 +279,10 @@ impl Cdn {
             }
             let used: std::collections::HashSet<NetKey> = st.watch.in_use(now).filter_map(|x| net_key(x.0)).collect();
             let held: std::collections::HashSet<NetKey> = st.watch.slow_held().filter_map(|x| net_key(x.0)).collect();
-            let steps = st.lw.step(now, &|k| used.contains(&k), &|k| held.contains(&k), frozen);
+            let dead: std::collections::HashSet<NetKey> = st.watch.stopped().filter_map(net_key).collect();
+            let steps = st
+                .lw
+                .step(now, &|k| used.contains(&k), &|k| held.contains(&k), &|k| dead.contains(&k), frozen);
             let mut tasks = Vec::new();
             let mut notes = Vec::new();
             for (net, why) in steps.hold {
@@ -365,7 +373,14 @@ impl Cdn {
             .map(|i| {
                 let t = &st.lw.tracked[i];
                 let v = self.lw_view(st, &t.site);
-                let used = st.db.get(&t.site).map_or(0, |e| e.last_seen / 1000);
+                let e = st.db.get(&t.site);
+                let used = e.map_or(0, |e| e.last_seen / 1000);
+                // 原本的答案常常有好幾個位址輪流排第一個：還在裡面就繼續量同一個
+                let keep = t.ip(ORIG).filter(|ip| e.is_some_and(|e| e.ips4.contains(ip)));
+                let v = v.map(|v| match keep {
+                    Some(ip) if ip != v.served => View { orig: ip, ..v },
+                    _ => v,
+                });
                 (v, used)
             })
             .collect();
@@ -904,9 +919,10 @@ impl Cdn {
             self.with_state(|st| {
                 for (ip, (ok, ms)) in l {
                     let t = st.lw.tracked.iter().find(|t| &*t.site == site);
-                    // 一小時以前的完整檢查（流量用完之後）不能再代表現在
-                    let t = t.filter(|t| u64::from(st.lw.slot.saturating_sub(t.full_slot)) * st.lw.k.slot <= 3600);
-                    let last = t.and_then(|t| t.lines.iter().find(|l| l.ip == Some(ip))).and_then(|l| l.last);
+                    // 同一個位址上一次完整檢查的結論。一小時以前的（流量用完之後）不能再代表現在
+                    let recent = |slot: u32| u64::from(st.lw.slot.saturating_sub(slot)) * st.lw.k.slot <= 3600;
+                    let last = t.and_then(|t| t.lines.iter().find(|l| l.last_of.0 == Some(ip) && recent(l.last_of.1)));
+                    let last = last.and_then(|l| l.last);
                     let m = judge_conn(ok, ms, last, st.lw.usual_of(site, ip).0);
                     st.lw.note_https(site, ip, m);
                     full |= m.state != Slot::Up && !tired;
@@ -929,8 +945,10 @@ impl Cdn {
                     st.lw.ask_again(site, now);
                 }
             }
+            // 兩邊都要是這個時段量現在這個位址的：同一個時段裡剛換過節點，上一個節點的結果不算
             let t = st.lw.tracked.iter().find(|t| &*t.site == site)?;
-            Some((t.lines[ORIG].now?, t.lines[SERVED].now?))
+            let of = |i: usize, ip: Option<IpAddr>| t.lines[i].fresh(st.lw.slot).filter(|_| t.ip(i) == ip);
+            Some((of(ORIG, orig)?, of(SERVED, served)?))
         });
         let Some((o, s)) = ends else { return };
         // 原本的、黑潮給的都連不上：先問線路通不通，斷了就不算任何一邊
@@ -939,7 +957,8 @@ impl Cdn {
         }
         // 黑潮給的壞了、原本的正常：只換這個網站（跟 `watch_deep` 一樣）。像是路線的問題就交給狀態機
         let Some(ip) = served.filter(|ip| Some(*ip) != orig) else { return };
-        let bad = !s.conn && s.content != Content::Ok && s.content != Content::Mismatch;
+        // 只確認連線的不能用來換節點（內容是沿用上一次完整檢查的）
+        let bad = !s.conn && !o.conn && s.content != Content::Ok && s.content != Content::Mismatch;
         if bad && o.content == Content::Ok && (deep || self.cfg.linewatch.alert) && !(s.net_fail && self.lw_handles(ip)) {
             self.site_broken(site, ip);
         }
@@ -1268,7 +1287,8 @@ impl Tracked {
         let mut out: Vec<IpAddr> = Vec::new();
         for i in 0..3 {
             let l = &self.lines[(i + slot as usize) % 3];
-            if let Some(ip) = l.ip.filter(|ip| l.cur.is_none() && !out.contains(ip)) {
+            let want = l.cur.is_none() || (l.now_of != (l.ip, slot) && l.tries < SLOT_TRIES);
+            if let Some(ip) = l.ip.filter(|ip| want && !out.contains(ip)) {
                 out.push(ip);
             }
         }

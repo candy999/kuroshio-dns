@@ -254,6 +254,11 @@ struct Line {
     /// 最近一次完整檢查；最近一次（不管是完整檢查還是只確認連線）
     last: Option<Meas>,
     now: Option<Meas>,
+    /// 上面兩個各是量哪個位址、在哪個時段量的。同一個時段裡會換節點：上一個節點的結果不能拿來判斷這一個
+    last_of: (Option<IpAddr>, u32),
+    now_of: (Option<IpAddr>, u32),
+    /// 這個時段量過幾個位址
+    tries: u8,
     /// 最近正常的幾個時段：連線、第一個位元組（後者只有完整檢查的時段有）
     base: [VecDeque<u16>; 2],
     slow_run: u16,
@@ -273,6 +278,11 @@ impl Line {
             self.last = self.last.filter(|m| m.content == Content::Ok);
         }
         self.ip = ip;
+    }
+
+    /// 這個時段量到的、現在這個位址的結果
+    fn fresh(&self, slot: u32) -> Option<Meas> {
+        self.now.filter(|_| self.ip.is_some() && self.now_of == (self.ip, slot))
     }
 
     fn clear_base(&mut self) {
@@ -295,13 +305,14 @@ impl Line {
 
     fn close(&mut self, new_normal_slots: u32) {
         let st = self.state();
-        if let Some(m) = self.cur.take() {
+        if self.cur.take().is_some() {
             self.slow_run = if st == Slot::Slow { self.slow_run.saturating_add(1) } else { 0 };
             if u32::from(self.slow_run) >= new_normal_slots {
                 self.clear_base();
                 self.slow_run = 0;
             }
-            if st == Slot::Up {
+            // 平常只收現在這個位址的
+            if let Some(m) = self.now.filter(|_| st == Slot::Up && self.now_of.0 == self.ip) {
                 for (b, x) in self.base.iter_mut().zip([m.ms[0], m.ms[2]]).filter(|x| x.1 != 0) {
                     if b.len() >= LINE_BASE {
                         b.pop_front();
@@ -311,6 +322,7 @@ impl Line {
             }
         }
         self.speed = None;
+        self.tries = 0;
     }
 }
 
@@ -703,6 +715,8 @@ pub struct LineWatch {
     hint_until: u64,
     hint_from: u64,
     stepped: u64,
+    /// 時鐘剛往回跳：停著的節點也要重算（[`crate::watch::Watch::clock_back`]）
+    rewound: bool,
 }
 
 impl LineWatch {
@@ -745,6 +759,7 @@ impl LineWatch {
             hint_until: 0,
             hint_from: 0,
             stepped: 0,
+            rewound: false,
         }
     }
 
@@ -822,8 +837,15 @@ impl LineWatch {
 
     /// 走到目前的時段：前一個時段結束就結算
     fn roll(&mut self, now: u64) {
-        self.quota.roll(now);
         let slot = (now / self.k.slot) as u32;
+        // 時鐘往回調一點點（校時）：留在目前的時段，等它走到
+        if slot + 1 == self.slot {
+            return;
+        }
+        if slot < self.slot {
+            self.clock_back(now, slot);
+        }
+        self.quota.roll(now);
         if slot == self.slot {
             return;
         }
@@ -845,6 +867,51 @@ impl LineWatch {
         self.slot = slot;
         self.line_down = false;
         self.routes.retain(|r| r.a.abnormal() || now.saturating_sub(r.last_at) < 86_400);
+    }
+
+    /// 時鐘往回跳（以前的時間不對，現在校正了）：比現在晚的都不算。不處理的話，圖要等到時鐘追上才會再寫，
+    /// 預警會以為「剛剛才做過」一直不動。歷史與平常留著，進行中的事件重新判斷
+    fn clock_back(&mut self, now: u64, slot: u32) {
+        let (hour, day, bin) = ((now / 3600) as u32, (now / 86_400) as u32, (now / self.k.full) as u32);
+        for (r, to) in self.lat.iter_mut().zip([slot, hour, day]) {
+            r.rewind(to);
+        }
+        for (r, to) in self.web.iter_mut().zip([bin, hour, day]) {
+            r.rewind(to);
+        }
+        self.days.rewind(day);
+        self.down.rewind(slot);
+        for h in &mut self.hist {
+            h.days.retain(|d| u32::from(d.day) <= day);
+        }
+        self.hist.retain(|h| !h.days.is_empty());
+        self.events.retain(|e| e.at <= now);
+        self.parked.iter_mut().for_each(|p| p.2.rewind(slot));
+        self.turns.iter_mut().for_each(|t| t.1 = t.1.min(now));
+        for t in &mut self.tracked {
+            t.slots.rewind(slot);
+            t.detail.iter_mut().for_each(|d| d.rewind(slot));
+            t.since = t.since.min(now);
+            t.last_used = t.last_used.min(now);
+            t.off_since = t.off_since.min(now);
+            t.full_slot = 0;
+            t.web.0 = 0;
+            for l in &mut t.lines {
+                (l.last_of, l.now_of) = Default::default();
+                l.tries = 0;
+            }
+        }
+        for s in &mut self.services {
+            (s.used, s.asked) = (s.used.min(now), s.asked.min(now));
+        }
+        self.speeds.retain(|s| s.at <= now && s.retest <= now + alert::SPEED_RETEST_SECS);
+        self.routes.iter_mut().for_each(|r| r.clock_back(now, slot));
+        self.short.clear();
+        (self.hint_until, self.hint_from) = (0, 0);
+        self.seen.0 = 0;
+        self.started = self.started.min(now);
+        self.stepped = self.stepped.min(now);
+        self.rewound = true;
     }
 
     fn close_slot(&mut self, slot: u32) {
@@ -980,9 +1047,12 @@ impl LineWatch {
             {
                 l.cur = Some(m);
             }
-            l.now = Some(m);
+            if l.now_of != (Some(ip), slot) {
+                l.tries = l.tries.saturating_add(1);
+            }
+            (l.now, l.now_of) = (Some(m), (Some(ip), slot));
             if !m.conn {
-                l.last = Some(m);
+                (l.last, l.last_of) = (Some(m), (Some(ip), slot));
             }
         }
     }
@@ -1061,7 +1131,14 @@ impl LineWatch {
 
     /// 走一步。`used(網段)`、`held(網段)`：這條路線有沒有正在用的節點、有沒有因為變慢停著的。
     /// 回傳要換走的、要放掉的路線。`frozen`：這個家族的線路剛斷，不動
-    pub(crate) fn step(&mut self, now: u64, used: &dyn Fn(NetKey) -> bool, held: &dyn Fn(NetKey) -> bool, frozen: [bool; 2]) -> Steps {
+    pub(crate) fn step(
+        &mut self,
+        now: u64,
+        used: &dyn Fn(NetKey) -> bool,
+        held: &dyn Fn(NetKey) -> bool,
+        dead: &dyn Fn(NetKey) -> bool,
+        frozen: [bool; 2],
+    ) -> Steps {
         let mut out = Steps::default();
         let dt = now.saturating_sub(self.stepped).min(120) as u32;
         self.stepped = now;
@@ -1104,6 +1181,7 @@ impl LineWatch {
                 clear_for: r.clear_for(now),
                 used: used(r.net),
                 held: held(r.net),
+                alt_dead: r.a.alt.is_some_and(dead),
                 can: self.quota.can_switch(&r.a, &k, switched, now),
                 room: entered < alert::SUSPECT_PER_TICK,
             };

@@ -176,6 +176,7 @@ pub(crate) struct Alert {
     /// 換過去的那條路線（一起縮短，才能很快換回來）
     pub alt: Option<NetKey>,
     pub switches: [u64; SWITCH_ROUTE_DAY],
+    /// 時好時壞（24 小時內換走 [`SWITCH_ROUTE_DAY`] 次）：固定用換過去的節點，次數降下來之前不放回來
     pub flapping: bool,
 }
 
@@ -234,6 +235,8 @@ pub(crate) struct In {
     pub used: bool,
     /// 有節點因為變慢停著
     pub held: bool,
+    /// 換過去的那條路線也停著了
+    pub alt_dead: bool,
     pub can: Can,
     /// 這一輪還可以有新的路線進入懷疑
     pub room: bool,
@@ -281,7 +284,8 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                 (true, true) => k.severe_confirm,
                 (true, false) => k.confirm,
             };
-            let may_ask = now >= a.asked + k.fast && (latency || now >= a.speed_bad + SPEED_RETEST_SECS);
+            let every = if a.rounds < k.fast_max { k.fast } else { k.slot };
+            let may_ask = now >= a.asked + every && (latency || now >= a.speed_bad + SPEED_RETEST_SECS);
             let c = a.confirm.filter(|c| now.saturating_sub(c.at) <= k.fast + k.tick);
             // 測速那一種：要等第二次測速的結果才算
             let c = c.filter(|c| latency || c.at >= a.speed_bad + SPEED_RETEST_SECS);
@@ -304,7 +308,6 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                 a.why = c.why;
                 a.rounds = 0;
                 out.push(Act::Log("degraded"));
-                flapping(a, &c, i.can, &mut out);
             }
         }
         RouteState::Degraded => {
@@ -324,7 +327,6 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                     hold(a, &c, now, &mut out);
                     return out;
                 }
-                flapping(a, &c, i.can, &mut out);
             }
             let every = if a.rounds < k.fast_max && a.why != WHY_SPEED {
                 k.fast
@@ -341,7 +343,13 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
                 out.push(Act::Log("recovered"));
                 return out;
             }
-            if now.saturating_sub(a.since) >= NEW_NORMAL_SECS {
+            // 時好時壞：固定用換過去的。換過去的也壞了就不再固定，照一般的條件放回來；結束固定時重新計時
+            let fixed = a.switches_24h(now) >= SWITCH_ROUTE_DAY && !i.alt_dead;
+            if a.flapping && !fixed {
+                a.since = now;
+            }
+            a.flapping = fixed;
+            if !fixed && now.saturating_sub(a.since) >= NEW_NORMAL_SECS {
                 a.back_to_ok();
                 out.extend([Act::NewNormal, Act::Log("new-normal")]);
                 return out;
@@ -349,6 +357,9 @@ pub(crate) fn step(a: &mut Alert, i: &In, k: &K, now: u64) -> Vec<Act> {
             // 換走一分鐘後再比一次：換得對不對（只記次數）
             if a.rounds == 0 && now >= a.asked + k.fast {
                 a.ask(now);
+            }
+            if fixed {
+                return out;
             }
             // 快要可以恢復：先確認網站（與速度）真的正常
             let every = match a.why {
@@ -381,11 +392,8 @@ fn hold(a: &mut Alert, c: &Confirm, now: u64, out: &mut Vec<Act>) {
         *x = now;
     }
     out.extend([Act::Hold(c.why), Act::Log("switch")]);
-}
-
-fn flapping(a: &mut Alert, c: &Confirm, can: Can, out: &mut Vec<Act>) {
-    if c.better && can == Can::RouteMax && !a.flapping {
-        a.flapping = true;
+    a.flapping = a.switches_24h(now) >= SWITCH_ROUTE_DAY;
+    if a.flapping {
         out.push(Act::Log("flapping"));
     }
 }
@@ -393,7 +401,8 @@ fn flapping(a: &mut Alert, c: &Confirm, can: Can, out: &mut Vec<Act>) {
 impl Alert {
     /// 因為變慢停著的節點可以恢復了嗎（連得上之外的條件）
     pub fn clear(&self, clear_for: u64, now: u64) -> bool {
-        self.state != RouteState::Held || (clear_for >= CLEAR_SECS && self.held_ok != 0 && now.saturating_sub(self.held_ok) <= HELD_OK_SECS)
+        self.state != RouteState::Held
+            || (!self.flapping && clear_for >= CLEAR_SECS && self.held_ok != 0 && now.saturating_sub(self.held_ok) <= HELD_OK_SECS)
     }
 }
 
