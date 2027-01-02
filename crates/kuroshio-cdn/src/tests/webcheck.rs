@@ -262,39 +262,6 @@ fn rows_are_bounded_and_snapshot_survives_bad_data() {
     assert!(WebCheck::restore(&vec![b' '; 200 * 1024], false, T0).snapshot(T0).len() < 100);
 }
 
-#[test]
-fn three_reasons_one_decision() {
-    let h = |broken, handshake, route, web| Holds {
-        broken,
-        handshake,
-        route,
-        web,
-    };
-    assert_eq!(hold(&h(false, 0, 0, 0), T0), None);
-    assert_eq!(hold(&h(true, T0 + 9, 0, T0 + 99), T0).unwrap().0, HoldWhy::Broken);
-    assert_eq!(
-        hold(&h(false, T0 + 900, 0, T0 + 99), T0),
-        Some((HoldWhy::Handshake, T0 + 900)),
-        "取最晚的"
-    );
-    assert_eq!(hold(&h(false, T0 + 900, u64::MAX, T0 + 99), T0), Some((HoldWhy::Route, u64::MAX)));
-    assert_eq!(
-        hold(&h(false, T0, 0, T0 + 99), T0),
-        Some((HoldWhy::Web, T0 + 99)),
-        "一個到期，另一個還在"
-    );
-    let (ok, web, bad) = (h(false, 0, 0, 0), h(false, 0, 0, T0 + 99), h(true, 0, 0, 0));
-    assert_eq!(choose(&[web, ok], false, T0), Choice::Cand(1));
-    assert_eq!(choose(&[web, bad], false, T0), Choice::Orig);
-    assert_eq!(
-        choose(&[bad, h(false, 0, u64::MAX, 0), web], true, T0),
-        Choice::Cand(2),
-        "原本的壞了：停用中的也比沒有好"
-    );
-    assert_eq!(choose(&[bad], true, T0), Choice::Orig);
-    assert_eq!(choose(&[], true, T0), Choice::Orig, "一定有答案");
-}
-
 // ============================================================ 實測資料
 
 type Data = BTreeMap<(u16, char, char), Vec<Shot>>;

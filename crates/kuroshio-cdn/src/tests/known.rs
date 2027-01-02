@@ -252,3 +252,80 @@ async fn known_node_still_gets_ipv6() {
     );
     assert_eq!(net.calls("dns").len(), 1);
 }
+
+/// 一次回應，帶分段時間（握手、開始回應）；連線時間由節點決定
+fn timed(connect: f64, ttfb: f64) -> ProbeResult {
+    let mut r = resp(200, &[], "<title>x</title>");
+    r.timing = kuroshio_net::probe::Timing {
+        connect_ms: connect,
+        tls_ms: connect,
+        ttfb_ms: ttfb,
+    };
+    r
+}
+
+/// 延遲比較低、但節點回主機很慢：重量 3 輪之後不換，記著；下次不再試那個節點，也不算借不到。原本的連不上時照用
+#[tokio::test(start_paused = true)]
+async fn near_but_slow_page_is_not_used() {
+    let (c, net) = lib_setup(1, 2, &[("198.51.100.1", 3, 3, 1)], true);
+    net.set_cached("198.51.100.1", 30.0);
+    net.on_dns(|_, name, qtype, _| Some(msg(name, qtype, &[], vec![])));
+    net.on_https(|i, _| if i == ip(ORIG) { timed(120.0, 130.0) } else { timed(30.0, 600.0) });
+    let e = probe(&c, "www.example.com").await.unwrap();
+    assert!(e.is("fail") && e.ips4.is_none());
+    let why = e.reason.unwrap();
+    assert!(why.contains("網頁沒有變快") && why.contains("130 → 600"), "{why}");
+    assert_eq!(net.calls("https").len(), 2 + 6, "驗證時的兩次，加 3 輪");
+    let saved = String::from_utf8(c.state().nodes.to_json()).unwrap();
+    assert!(!saved.contains("\"borrow\""), "節點是好的，不算借不到：{saved}");
+    // 停用期間：不再驗證、不再重量
+    probe(&c, "www.example.com").await;
+    assert_eq!(net.calls("https").iter().filter(|x| x.contains("198.51.100.1 ")).count(), 4);
+    // 存檔、讀回來還記得
+    let bytes = c.state().web.snapshot(now_ms() / 1000);
+    let w = crate::webcheck::WebCheck::restore(&bytes, false, now_ms() / 1000);
+    assert!(w.blocked("www.example.com", ip("198.51.100.1"), now_ms() / 1000));
+    assert!(!w.blocked("b.example.com", ip("198.51.100.1"), now_ms() / 1000), "只記這個網站");
+}
+
+/// 第一次慢、之後就快（冷節點）：照樣換過去。看起來就不慢的不多連線。名額用完的照只看延遲的方式換
+#[tokio::test(start_paused = true)]
+async fn cold_node_and_quota_still_switch() {
+    let (c, net) = lib_setup(1, 2, &[("198.51.100.1", 3, 3, 1)], true);
+    net.set_cached("198.51.100.1", 30.0);
+    net.on_dns(|_, name, qtype, _| Some(msg(name, qtype, &[], vec![])));
+    let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let m = n.clone();
+    net.on_https(move |i, h| {
+        let cold = i != ip(ORIG) && h == "a.example.com" && m.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+        let always = i != ip(ORIG) && h == "c.example.com";
+        if i == ip(ORIG) {
+            timed(120.0, 130.0)
+        } else {
+            timed(30.0, if cold || always { 900.0 } else { 40.0 })
+        }
+    });
+    assert!(probe(&c, "a.example.com").await.unwrap().is("ok"));
+    assert_eq!(net.calls("https").len(), 8);
+    assert!(probe(&c, "b.example.com").await.unwrap().is("ok"));
+    assert_eq!(net.calls("https").len(), 10, "不慢的只用驗證時的兩次");
+    c.with_state(|st| while st.web.start(false, now_ms() / 1000) {});
+    let e = probe(&c, "c.example.com").await.unwrap();
+    assert!(e.is("ok"), "名額用完：沒比過，照只看延遲的方式換");
+    assert_eq!(net.calls("https").len(), 12);
+}
+
+/// 已經換過去的，複查時第一次變慢先不動，隔 10 分鐘以上第二次還是慢才換回
+#[tokio::test(start_paused = true)]
+async fn serving_node_needs_two_slow_checks() {
+    let (c, net) = lib_setup(1, 2, &[("198.51.100.1", 3, 3, 1)], true);
+    net.set_cached("198.51.100.1", 30.0);
+    net.on_dns(|_, name, qtype, _| Some(msg(name, qtype, &[], vec![])));
+    net.on_https(|i, _| timed(if i == ip(ORIG) { 120.0 } else { 30.0 }, 130.0));
+    assert!(probe(&c, "www.example.com").await.unwrap().is("ok"));
+    net.on_https(|i, _| if i == ip(ORIG) { timed(120.0, 130.0) } else { timed(30.0, 700.0) });
+    assert!(probe(&c, "www.example.com").await.unwrap().is("ok"), "第一次慢：先不動");
+    let now = now_ms() / 1000;
+    assert!(!c.state().web.blocked("www.example.com", ip("198.51.100.1"), now));
+    assert!(c.with_state(|st| st.web.slow("www.example.com", ip("198.51.100.1"), true, false, now + 601)));
+}

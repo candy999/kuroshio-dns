@@ -920,6 +920,31 @@ fn cdn_multi_cdn_and_removed_options_from_uci() {
     assert_eq!(o["cdn"]["providers"], json!({ "apple": {}, "cdn77": { "ecs": false } }));
 }
 
+/// 3.8.0：舊設定檔寫死的 8 個鄰近網段沒改過就照新的預設（多廣東）；改過的照使用者的
+#[test]
+fn old_near_subnets_follow_the_new_default() {
+    let old = [
+        "219.76.0",
+        "133.13.0",
+        "133.5.0",
+        "60.56.0",
+        "211.129.14",
+        "168.126.63",
+        "202.92.128",
+        "165.21.83",
+    ];
+    let text = |v: &[&str]| {
+        let l: String = v.iter().map(|n| format!("\tlist near_subnet '{n}.0/24'\n")).collect();
+        format!("config ecs 'ecs'\n{l}")
+    };
+    let n = |v: &[&str]| g(&load(&text(v), &env()), "cdn.ecs.nearSubnets").as_array().unwrap().len();
+    assert_eq!(n(&old), 9);
+    assert_eq!(n(&old[..7]), 7, "刪過的不動");
+    let mut other = old;
+    other.swap(0, 1);
+    assert_eq!(n(&other), 8, "調過順序的不動");
+}
+
 /// 3.8.0：線路與服務觀測預設開；UCI 是 `config linewatch`，外部來源可以個別關。附帶的預設 UCI 只寫註解
 #[test]
 fn linewatch_from_uci() {

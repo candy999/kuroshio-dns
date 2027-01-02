@@ -17,6 +17,7 @@ use crate::net::parse_subnet;
 use crate::nodelib::{kind_of, resent, tune, InTaiwan};
 use crate::providers::{other_zone, OTHER, OTHER_KEY};
 use crate::util::{self, intern, now_ms, Num, HOUR_MS};
+use crate::webcheck::{self, Check, Page, Shot, Side, Verdict};
 use kuroshio_net::probe::{HttpsOpts, ProbeResult};
 use kuroshio_proto::logic::ips_of;
 use kuroshio_proto::message::rtype;
@@ -117,6 +118,7 @@ struct Probe<'a> {
     ms: HashMap<IpAddr, f64>,
     /// 原本節點的回應（要比對時才問，只問一次）
     base: Option<ProbeResult>,
+    base_ip: Option<IpAddr>,
     /// 還能做幾次 HTTPS、量幾個品質
     https_left: u32,
     quality_left: usize,
@@ -126,6 +128,11 @@ struct Probe<'a> {
     from_lib: Vec<IpAddr>,
     /// 用這個網站驗證過的
     good: Vec<IpAddr>,
+    /// 網頁回應還能重量幾個候選；有候選因為網頁比較慢沒用（節點是好的，不算借不到）
+    web_left: u32,
+    web_slow: bool,
+    /// 已經換過去的
+    used: &'a [IpAddr],
     /// 第一個沒通過的原因
     failed: Option<(String, Option<Arc<str>>)>,
 }
@@ -322,11 +329,15 @@ impl Cdn {
             tw_far: self.tw_far_ms(),
             ms: HashMap::new(),
             base: None,
+            base_ip: None,
             https_left: tune::HTTPS_MAX,
             quality_left: 4,
             tried_known: false,
             from_lib: vec![],
             good: vec![],
+            web_left: crate::webcheck::PER_PROBE,
+            web_slow: false,
+            used: &used,
             failed: None,
         };
 
@@ -370,7 +381,7 @@ impl Cdn {
             if self.good_gain(orig, m) {
                 won = self.ecs_verify(&mut p, vec![(m, None, ips, true)], None).await;
                 // 原本的節點沒有正常的頁面可以比對：不是已知的節點不合用，不算
-                if won.is_some() || p.tried_known {
+                if won.is_some() || (p.tried_known && !p.web_slow) {
                     self.with_state(|st| st.nodes.borrowed(&key, &kind, won.is_some()));
                     misfit.store(won.is_none(), Relaxed);
                 }
@@ -528,7 +539,7 @@ impl Cdn {
     /// 驗證幾組候選，快的先試；每一組最快的那個不通過就換下一組，其餘要回給用戶端的 IP 也逐一驗證。
     /// 選中之後再驗證一組當備用，最多試 2 組。`won`：已經選中的（已知的節點）；明顯比它快的才換，它就當備用。
     ///
-    /// 3.8.0 的網頁回應檢查接在這裡：`ecs_check` 通過時回的就是候選節點的回應（有時間），`p.base` 是原本節點的
+    /// 要比對原本節點的，通過之後再看網頁有沒有跟著變快（3.8.0，[`Cdn::web_slow`]）
     async fn ecs_verify(&self, p: &mut Probe<'_>, mut picks: Vec<Pick>, mut won: Option<Won>) -> Option<Won> {
         let cfg = &self.cfg.ecs;
         let orig_best = p.orig_best();
@@ -563,6 +574,18 @@ impl Cdn {
                         .is_some_and(|m| m.is_finite() && (!compare || self.good_gain(orig_best, *m)))
                 })
                 .collect();
+            // 網頁比較慢、先不用的；原本的連不上就照用，不會因此沒有答案
+            if orig_best.is_finite() {
+                let (n, now) = (ips.len(), now_ms() / 1000);
+                let st = self.state();
+                ips.retain(|ip| !st.web.blocked(p.name, *ip, now));
+                drop(st);
+                if ips.is_empty() && n > 0 {
+                    p.web_slow = true;
+                    p.failed = Some(("延遲比較低，但之前比過網頁沒有變快，先不換".into(), subnet.as_deref().map(intern)));
+                    continue;
+                }
+            }
             ips.sort_by(|a, b| p.ms[a].total_cmp(&p.ms[b]));
             if let Some((e, ..)) = won.as_ref().filter(|_| !better) {
                 ips.retain(|ip| !e.ips4.iter().flatten().any(|x| x == ip));
@@ -579,6 +602,7 @@ impl Cdn {
                 });
                 if let Some(o) = o {
                     p.https_left -= 1;
+                    p.base_ip = Some(o);
                     p.base = Some(self.net.https_probe(o, p.name, "/", ecs_opts(true)).await);
                 }
             }
@@ -596,6 +620,7 @@ impl Cdn {
             };
             p.tried_known |= subnet.is_none();
             let mut good = Vec::new();
+            let mut shots = Vec::new();
             let mut why = String::new();
             for (i, &ip) in ips.iter().enumerate() {
                 if p.https_left == 0 {
@@ -604,7 +629,10 @@ impl Cdn {
                 }
                 p.https_left -= 1;
                 match self.ecs_check(p.name, p.provider, ip, base).await {
-                    Ok(_) => good.push(ip),
+                    Ok(r) => {
+                        good.push(ip);
+                        shots.push(Shot::from(&r));
+                    }
                     // DNS 給的：最快的那個不行就整組不用。已知的節點：各自獨立，逐一試；憑證不符的話同類的多半都不行，不試了
                     Err(e) => {
                         let stop = if subnet.is_some() { i == 0 } else { e.contains("CERT") };
@@ -615,10 +643,36 @@ impl Cdn {
                     }
                 }
             }
-            let Some(&first) = good.first() else {
+            if good.is_empty() {
                 p.failed.get_or_insert_with(|| (why, subnet.as_deref().map(intern)));
                 continue;
-            };
+            }
+            // 要給裝置的那一個：網頁有沒有跟著變快。備用的不比（用到時原本的已經壞了）
+            while let (Some(&ip), Some(b), Some(o), true) = (good.first(), base, p.base_ip, better && orig_best.is_finite()) {
+                let taiwan = p.ms[&ip] < p.tw_far;
+                let Some(text) = self
+                    .web_slow(p.name, (o, b), (ip, shots[0]), taiwan, p.used.contains(&ip), &mut p.web_left)
+                    .await
+                else {
+                    break;
+                };
+                p.web_slow = true;
+                p.failed = Some((
+                    format!(
+                        "延遲 {} → {}ms，但網頁沒有變快（{text}），先不換",
+                        fmt_s(orig_best),
+                        fmt_s(p.ms[&ip])
+                    ),
+                    subnet.as_deref().map(intern),
+                ));
+                // 同一段的也一樣，不用再比
+                let net = crate::pools::net_key(ip);
+                let keep: Vec<bool> = good.iter().map(|x| crate::pools::net_key(*x) != net).collect();
+                let (mut a, mut b) = (keep.iter(), keep.iter());
+                good.retain(|_| a.next() == Some(&true));
+                shots.retain(|_| b.next() == Some(&true));
+            }
+            let Some(&first) = good.first() else { continue };
             p.good.extend(&good);
             if let Some((e, ..)) = won.as_mut().filter(|_| !better) {
                 e.alt4 = Some(good);
@@ -676,6 +730,66 @@ impl Cdn {
             won = Some((e, top, near_net.map(str::to_string)));
         }
         won
+    }
+
+    /// 候選節點的網頁是不是比原本的慢（[`crate::webcheck`]）：慢回說明，不慢、比不出來、名額用完回 None（照只看延遲的方式用）。
+    /// `orig`、`cand`：驗證時各連過的那一次；大部分的網站用它們就有結論，不多連線
+    async fn web_slow(
+        &self,
+        name: &str,
+        (orig_ip, base): (IpAddr, &ProbeResult),
+        (ip, cand): (IpAddr, Shot),
+        taiwan: bool,
+        serving: bool,
+        left: &mut u32,
+    ) -> Option<String> {
+        let lite = self.cfg.lite;
+        let file = webcheck::static_path(name, &base.body);
+        let mut c = Check::new(Shot::from(base), cand, taiwan, file.is_some());
+        let mut started = false;
+        while let Some(s) = c.next() {
+            if !started && (*left == 0 || !self.with_state(|st| st.web.start(lite, now_ms() / 1000))) {
+                c.stop();
+                break;
+            }
+            *left -= u32::from(!started);
+            started = true;
+            tokio::time::sleep(Duration::from_millis(s.wait_ms)).await;
+            let path = match s.page {
+                Page::Home => "/",
+                Page::Static => file.as_deref().unwrap_or("/"),
+            };
+            for side in s.order {
+                let to = if side == Side::Orig { orig_ip } else { ip };
+                let o = HttpsOpts {
+                    max_body: 0,
+                    ..ecs_opts(false)
+                };
+                let r = self.net.https_probe(to, name, path, o).await;
+                c.add(s.page, side, Shot::from(&r));
+            }
+            self.with_state(|st| st.web.spend(2 * webcheck::SHOT_BYTES, now_ms() / 1000));
+        }
+        let out = c.outcome();
+        let now = now_ms() / 1000;
+        match out.verdict {
+            Verdict::Unknown => None,
+            Verdict::Pass => {
+                self.with_state(|st| st.web.passed(name, ip, now));
+                None
+            }
+            Verdict::Veto => {
+                let (o, k) = out.home?;
+                let text = format!(
+                    "開始回應 {} → {}ms，合計 {} → {}ms",
+                    fmt_s(o.ttfb_ms),
+                    fmt_s(k.ttfb_ms),
+                    fmt_s(o.total_ms),
+                    fmt_s(k.total_ms)
+                );
+                self.with_state(|st| st.web.slow(name, ip, serving, lite, now)).then_some(text)
+            }
+        }
     }
 
     /// IPv6：同一個網段再問一次 AAAA（取得的是 CDN 自己給那裡的用戶的 IPv6），一樣要驗證過才回

@@ -2,23 +2,11 @@
 //!
 //! 只用來**擋掉**「延遲低、但節點回主機很慢」的節點，不用來排名。全部是純邏輯：不連網路、時間由呼叫端傳入。
 //!
-//! 接法（`ecs.rs` 驗證候選之後）：
+//! 接在 `ecs.rs` 的 `ecs_verify`：候選通過驗證之後，用驗證時既有的兩次回應先看（[`Check::new`]），看起來慢才再連。
+//! 否決的節點照「網站＋網段」記著，到期前不再選。
 //!
-//! ```text
-//! 1. 選候選：[`WebCheck::blocked`] 為真的先排到後面；都被擋就照 [`choose`]（不會變成沒有答案）。
-//! 2. 驗證時既有的兩次 HTTPS（原本、候選）各做成一個 [`Shot`]，不用另外連線。
-//! 3. let mut c = Check::new(原本, 候選, 候選在不在台灣級距, static_path(..).is_some());
-//! 4. while let Some(s) = c.next() {
-//!        if 第一次進來 && !web.start(lite, now) { c.stop(); break }   // 今天的名額用完：當成沒比過
-//!        等 s.wait_ms；依 s.order 先後各量一次 s.page（只收標頭），c.add(..)；web.spend(收到的位元組)
-//!    }
-//! 5. match c.outcome().verdict
-//!      Pass    → web.passed(網站, 節點)，採用
-//!      Veto    → web.slow(..) 回 true 就不採用（換過去之後的複查要連續兩次才算）
-//!      Unknown → 照只看延遲的方式採用，標成「還沒比過網頁回應」
-//! ```
-//!
-//! 換回原本節點的三種理由（握手比較慢、路線變慢、網頁變慢）由 [`hold`] 一起決定，各自的到期時間不互相取消。
+//! 跟其他停用理由的關係：連不上、路線變慢換走的節點由 `watch`／`linewatch` 管，那些節點根本不會進到候選；這裡管的是網頁比較慢的。
+//! 兩邊各看各的到期時間，都到期才會再用，所以一個先到期不會讓節點提早回來。
 
 use crate::pools::net_key;
 use kuroshio_net::probe::{ProbeResult, Timing};
@@ -53,6 +41,12 @@ pub const CONFIRM_GAP_SECS: u32 = 600;
 pub const CONFIRM_TTL_SECS: u32 = 2 * 86_400;
 /// 最多記幾筆（網站＋節點網段）；[0]＝一般、[1]＝小機器
 pub const ROWS: [usize; 2] = [512, 128];
+/// 狀態檔（相對於狀態目錄）
+pub const FILE: &str = "cdn/web-check.json";
+/// 重量一次大約多少流量（握手＋標頭＋已經送出來的前段；估計值）
+pub const SHOT_BYTES: u64 = 12 * 1024;
+/// 一輪找節點最多重量幾個候選
+pub const PER_PROBE: u32 = 2;
 /// 存檔的大小上限與版本
 const SNAPSHOT_MAX: usize = 128 * 1024;
 const VERSION: u64 = 1;
@@ -343,65 +337,6 @@ pub fn static_path(host: &str, body: &str) -> Option<String> {
     })
 }
 
-// ============================================================ 換不換的優先順序
-
-/// 一個節點現在被哪些理由停用（Unix 秒；0＝沒有）
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Holds {
-    /// 連不上、憑證不符、回錯誤
-    pub broken: bool,
-    /// 握手比原本慢（`reach::slower_than`）
-    pub handshake: u64,
-    /// 路線狀態機換走了（線路觀測）；沒有固定期限、由它自己恢復的填 `u64::MAX`
-    pub route: u64,
-    /// 網頁比原本慢（[`WebCheck::until`]）
-    pub web: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldWhy {
-    Broken,
-    Handshake,
-    Route,
-    Web,
-}
-
-/// 能不能用。節點壞掉最優先；其他的取最晚到期的那一個，所以一個理由先到期不會讓節點提早回來
-pub fn hold(h: &Holds, now: u64) -> Option<(HoldWhy, u64)> {
-    if h.broken {
-        return Some((HoldWhy::Broken, u64::MAX));
-    }
-    [(HoldWhy::Route, h.route), (HoldWhy::Web, h.web), (HoldWhy::Handshake, h.handshake)]
-        .into_iter()
-        .filter(|x| x.1 > now)
-        .reduce(|a, b| if b.1 > a.1 { b } else { a })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Choice {
-    /// 第幾個候選
-    Cand(usize),
-    /// 用原本的答案
-    Orig,
-}
-
-/// 選一個給裝置。`cands` 照偏好排好。
-/// 沒被停用的 → 原本的（沒壞的話）→ 停用中但沒壞的（最早到期的）→ 原本的。一定有答案
-pub fn choose(cands: &[Holds], orig_broken: bool, now: u64) -> Choice {
-    let held: Vec<_> = cands.iter().map(|h| hold(h, now)).collect();
-    if let Some(i) = held.iter().position(Option::is_none) {
-        return Choice::Cand(i);
-    }
-    if !orig_broken {
-        return Choice::Orig;
-    }
-    held.iter()
-        .enumerate()
-        .filter_map(|(i, h)| h.filter(|x| x.0 != HoldWhy::Broken).map(|x| (i, x.1)))
-        .min_by_key(|x| x.1)
-        .map_or(Choice::Orig, |x| Choice::Cand(x.0))
-}
-
 // ============================================================ 名額與否決紀錄（要存檔）
 
 /// 一筆否決：網站＋節點的網段
@@ -425,6 +360,8 @@ pub struct WebCheck {
     sites: u16,
     kb: u32,
     rows: Vec<Row>,
+    /// 否決紀錄有變、要存檔（名額跟著存，自己不觸發寫入）
+    pub dirty: bool,
 }
 
 fn secs(now: u64) -> u32 {
@@ -463,6 +400,7 @@ impl WebCheck {
             *self = WebCheck {
                 day,
                 rows: std::mem::take(&mut self.rows),
+                dirty: self.dirty,
                 ..Default::default()
             };
         }
@@ -499,7 +437,9 @@ impl WebCheck {
     /// 比過、沒有比較慢：連續次數重新算。停用中的不提早解除
     pub fn passed(&mut self, site: &str, ip: IpAddr, now: u64) {
         let now = secs(now);
+        let n = self.rows.len();
         self.rows.retain(|r| !r.is(site, ip) || r.active(now));
+        self.dirty |= self.rows.len() != n;
     }
 
     /// 比過、比較慢。回 true＝不要用這個節點。
@@ -507,6 +447,7 @@ impl WebCheck {
     pub fn slow(&mut self, site: &str, ip: IpAddr, serving: bool, lite: bool, now: u64) -> bool {
         let Some(net) = net_key(ip) else { return false };
         let now = secs(now);
+        self.dirty = true;
         self.rows.retain(|r| r.alive(now));
         let i = self.rows.iter().position(|r| r.is(site, ip));
         if let Some(r) = i.map(|i| &mut self.rows[i]) {
@@ -557,7 +498,7 @@ impl WebCheck {
             day: self.day,
             sites: self.sites,
             kb: self.kb,
-            rows: Vec::new(),
+            ..Default::default()
         };
         c.roll(now);
         json!({ "sitesToday": c.sites, "sitesMax": DAY_SITES[i], "kbToday": c.kb, "kbMax": DAY_KB[i],

@@ -10,6 +10,18 @@ use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 
+/// 3.7.x 隨附設定檔的鄰近網段（見 `cdn.ecs.nearSubnets`）
+const OLD_NEAR_SUBNETS: [&str; 8] = [
+    "219.76.0.0/24",
+    "133.13.0.0/24",
+    "133.5.0.0/24",
+    "60.56.0.0/24",
+    "211.129.14.0/24",
+    "168.126.63.0/24",
+    "202.92.128.0/24",
+    "165.21.83.0/24",
+];
+
 /// 執行環境（init 腳本傳入）
 #[derive(Debug, Clone, Default)]
 pub struct Env {
@@ -713,6 +725,10 @@ fn convert(uci: &Value, env: &Env, w: &Warns) -> Value {
         "ecs.",
         w,
     );
+    // 3.8.0 以前隨附的設定檔寫死當時的 8 個鄰近網段。原封不動的照新的預設（多一個廣東），自己改過的不動
+    if ecs.get("nearSubnets") == Some(&json!(OLD_NEAR_SUBNETS)) {
+        ecs.remove("nearSubnets");
+    }
     if !ecs.is_empty() {
         cdn.insert("ecs".into(), Value::Object(ecs));
     }

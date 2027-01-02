@@ -191,6 +191,8 @@ pub struct State {
     pub v6: V6Store,
     /// 自己收集的 CDN 節點（3.7.0，`nodes.rs`）
     pub nodes: crate::nodes::Nodes,
+    /// 網頁回應檢查的名額與否決紀錄（3.8.0，`webcheck.rs`）
+    pub web: crate::webcheck::WebCheck,
     /// 正在用的節點還連得上嗎（3.7.0，`watch.rs`）
     pub watch: crate::watch::Watch,
     /// 線路與服務觀測（3.8.0，`linewatch.rs`）
@@ -453,13 +455,14 @@ pub struct DomainChanges {
 }
 
 /// 狀態檔（相對於狀態目錄）
-pub const STATE_FILES: [&str; 6] = [
+pub const STATE_FILES: [&str; 7] = [
     pools::FILE,
     v6store::FILE,
     db::FILE,
     db::HARVEST_FILE,
     pools::ZONE_FILE,
     crate::nodes::FILE,
+    crate::webcheck::FILE,
 ];
 
 impl Cdn {
@@ -552,6 +555,10 @@ impl Cdn {
             })
             .unwrap_or_default();
 
+        let web = read(crate::webcheck::FILE)
+            .map(|b| crate::webcheck::WebCheck::restore(&b, c.lite, now_ms() / 1000))
+            .unwrap_or_default();
+
         // 重新載入：上一輪交出的網域資料庫（3.6.0 F2）
         let adopted = adopt.and_then(|mut db| {
             let (shards, evicted) = (db.shards, db.evicted_count());
@@ -635,6 +642,7 @@ impl Cdn {
                 pools,
                 v6,
                 nodes,
+                web,
                 watch: crate::watch::Watch::new(c.watch && c.enabled, c.lite),
                 lw: crate::linewatch::LineWatch::new(&c.linewatch, c.lite, c.trial_ttl),
                 stats: Stats::default(),
@@ -1001,6 +1009,10 @@ impl Cdn {
             if all || st.nodes.dirty {
                 st.nodes.dirty = false;
                 out.push((crate::nodes::FILE.to_string(), st.nodes.to_json()));
+            }
+            if all || st.web.dirty {
+                st.web.dirty = false;
+                out.push((crate::webcheck::FILE.to_string(), st.web.snapshot(now_ms() / 1000)));
             }
         }
         if let Some((at, (mut buf, tail, keys))) = dump {
@@ -2192,6 +2204,7 @@ impl Cdn {
         let mut v = json!({
             "enabled": self.cfg.enabled, "stats": self.stats_of(&st), "pools": st.pools.status(), "domains": st.db.domains.len(),
             "cross": { "explored": st.cross_explored, "ok": st.cross_ok },
+            "webCheck": st.web.status(self.cfg.lite, util::now_ms() / 1000),
             "ecsNodes": st.nodes.status((util::now_ms() / 60_000) as u32),
             "watch": st.watch.status(), "down": st.watch.down_list(),
         });
