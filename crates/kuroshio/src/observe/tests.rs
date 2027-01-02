@@ -130,7 +130,7 @@ fn freshness_omits_disabled_features() {
     );
     let tw = &items[5];
     assert_eq!(tw.note.as_deref(), Some("資料產生於 2026-11-01"));
-    let f = &items[7];
+    let f = &items[6];
     assert_eq!((f.failing, f.failing_items), (true, Some(2)));
     let p = items[7].json(NOW);
     assert_eq!(
@@ -140,7 +140,7 @@ fn freshness_omits_disabled_features() {
     );
     let c = &items[8];
     assert!(c.failing && c.chain);
-    let fr = items[8].json(NOW);
+    let fr = items[9].json(NOW);
     assert_eq!(fr["failingItems"], 1);
     assert_eq!(fr["fails"], 4);
     assert_eq!(fr["nextAt"], NOW + 60_000);
@@ -156,7 +156,7 @@ fn freshness_capped_at_16() {
         ..FreshInputs::default()
     };
     assert!(fresh_items(&inp).is_empty(), "不認得的工作不列");
-    // 每一種最多一項，加起來 9 項，不超過 16
+    // 每一種最多一項，加起來 10 項，不超過 16
     assert!(JOBS.len() + 4 <= FRESH_MAX);
 }
 

@@ -106,7 +106,7 @@ async fn memory_ladder_realistic() {
         "resolver": { "lastResort": [], "rankIps": false, "warmNames": 0 },
         "community": { "enabled": false },
         "filter": { "customRules": [tmp.join("custom-rules.txt")], "lists": lists },
-        "jobs": { "dns-benchmark": { "enabled": false }, "cdn-pool": { "enabled": false }, "cdn-ranges": { "enabled": false }, "cdn-scan": { "enabled": false } },
+        "jobs": { "dns-benchmark": { "enabled": false }, "cdn-pool": { "enabled": false }, "cdn-recheck": { "enabled": false }, "cdn-ranges": { "enabled": false }, "cdn-scan": { "enabled": false } },
     }));
     let started = kuroshio::app::start(&cfg).await.unwrap();
     let st = started.state.clone();

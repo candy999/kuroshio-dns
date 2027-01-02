@@ -157,7 +157,7 @@ impl Cdn {
             .filter(|e| !st.v6comp.seen.contains_key(&crate::nodes::fnv(&e.name)))
             .map(|e| (e.hits, e.name.clone()))
             .collect();
-        by.sort_by(|a, b| b.0.cmp(&a.0));
+        by.sort_by_key(|a| std::cmp::Reverse(a.0));
         names.extend(by.into_iter().map(|x| x.1));
         let mut out = vec![];
         for name in names {

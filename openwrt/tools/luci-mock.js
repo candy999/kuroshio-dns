@@ -95,7 +95,7 @@ const DDNS = () => (uci.kuroshio.ddns.enabled === '1' ? { enabled: true, provide
 // luci-e2e.js 檢查頁面上看得到原文字、而且沒有被當成 HTML 執行（window.__xss 沒有被設）
 const XSS = '<img src=x onerror="window.__xss=(window.__xss||0)+1">';
 const STATUS = {
-    version: '3.8.0', stats: { uptimeSec: 3700, today: { date: '2026-11-11', query: 1234, hit: 900, hitRate: 72.9, servfail: 3, blocked: 50, blockedAds: 40, blockedTelemetry: 8, blockedMalware: 2, route: {}, latency: { hit: { p50: 1, p95: 2 }, miss: { p50: 20, p95: 80 } } } },
+    version: '3.8.1', stats: { uptimeSec: 3700, today: { date: '2026-11-11', query: 1234, hit: 900, hitRate: 72.9, servfail: 3, blocked: 50, blockedAds: 40, blockedTelemetry: 8, blockedMalware: 2, route: {}, latency: { hit: { p50: 1, p95: 2 }, miss: { p50: 20, p95: 80 } } } },
     cacheEntries: 800, cacheBytes: 300000,
     prefetch: { enabled: true, used: 30, unused: 10, usefulPct: 75 },
     warmup: { state: 'running', total: 300, done: 120, stored: 110, failed: 2, retried: 5, perSec: 7.5, maxPerSec: 20, startsInSec: 0, why: null,
@@ -312,10 +312,12 @@ function HISTORY(now) {
 // 自己收集的節點、節點故障時換備用（3.7.0）
 const CDN_STATUS = {
   ecsNodes: {
-    cdn77: { label: 'CDN77', nodes: 12, wins: 5, paused: false, bestMs: 6.2 },
+    cdn77: { label: 'CDN77', nodes: 12, wins: 5, paused: false, bestMs: 6.2, nodes6: 7, best6Ms: 6.4 },
     'other:example.net': { label: 'example.net', nodes: 3, wins: 1, paused: false, bestMs: 31.5 },
     vercel: { label: 'Vercel', nodes: 0, wins: 0, paused: true }
   },
+  recheck: { at: Date.now() - 3600e3, peak: false, kinds: 9, measured: 84, adopted: 3, dropped: 1, left: 0, offline: false },
+  v6Compare: { sitesToday: 12, sitesMax: 60, slowSites: 2, pulled: 1 },
   watch: { enabled: true, nodes: 9, down: 1, switched: 2 },
   down: [{ ip: '192.0.2.77', since: 0, times: 1 }]
 };
@@ -521,7 +523,7 @@ function kuroshio(method, args) {
             return /(^|&)rpcd=1(&|$)/.test(args.query) ? { ok: true, result: { error: '資料庫裡沒有這個網域 ' + XSS, status: 404 } } : { ok: false, error: '服務沒有回應（可能尚未啟動）' };
         return { ok: true, result: { ok: true } };
     case 'defaults': return { result: defaults };
-    case 'about': return { core: { name: '黑潮 DNS', version: '3.8.0', language: 'Rust', target: 'mock', features: ['doh', 'dot'], license: 'GPL-3.0-or-later', licenseUrl: 'https://www.gnu.org/licenses/gpl-3.0.html', source: 'https://github.com/candy999/kuroshio-dns', qrSource: QR_SOURCE }, ui: '3.6.8-r1' };
+    case 'about': return { core: { name: '黑潮 DNS', version: '3.8.1', language: 'Rust', target: 'mock', features: ['doh', 'dot'], license: 'GPL-3.0-or-later', licenseUrl: 'https://www.gnu.org/licenses/gpl-3.0.html', source: 'https://github.com/candy999/kuroshio-dns', qrSource: QR_SOURCE }, ui: '3.6.8-r1' };
     case 'acme_status': return { running: false, log: '', cert: PATHS.tls.info };
     case 'acme_issue': return { started: true };
     case 'log': return { lines: ['kuroshio: mock'] };

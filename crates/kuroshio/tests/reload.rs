@@ -79,7 +79,7 @@ fn config(dir: &Path, over: Value) -> Value {
         "site": { "enabled": true, "hostname": "" },
         "upstream": { "pinned": ["udp://127.0.0.1:9"], "fallback": [], "autoTypes": [] },
         "resolver": { "lastResort": [], "rankIps": false },
-        "jobs": { "dns-benchmark": { "enabled": false }, "cdn-pool": { "enabled": false }, "cdn-ranges": { "enabled": false },
+        "jobs": { "dns-benchmark": { "enabled": false }, "cdn-pool": { "enabled": false }, "cdn-recheck": { "enabled": false }, "cdn-ranges": { "enabled": false },
                   "cdn-scan": { "enabled": false }, "tw-ip": { "enabled": false } },
     }));
     kuroshio_config::merge(&mut cfg, &over);

@@ -76,7 +76,7 @@ function serve(port) {
                 const d = FX.STATES[h.state](range);
                 return route.fulfill(json(isAdmin && u.pathname.startsWith('/api') ? FX.admin(d) : FX.pub(d)));
             }
-            if (u.pathname === '/api/session') return route.fulfill(json({ auth: false, loggedIn: true, mode: 'cmd', version: '3.8.0', os: 'test', configFile: 'config.json' }));
+            if (u.pathname === '/api/session') return route.fulfill(json({ auth: false, loggedIn: true, mode: 'cmd', version: '3.8.1', os: 'test', configFile: 'config.json' }));
             if (u.pathname === '/api/config') return route.fulfill(json({ user: {}, defaults: { linewatch: { enabled: 'auto' } } }));
             if (/\/api\//.test(u.pathname)) return route.fulfill({ status: 503, body: '' });   // 其他區塊不在這裡測（讀不到的樣子）
             return route.continue();

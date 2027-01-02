@@ -468,7 +468,7 @@ fn base_cfg(dir: &Path, dns: u16, admin: u16) -> Value {
         "listen": { "plain": { "binds": ["127.0.0.1"], "port": dns } },
         "upstream": { "pinned": [], "fallback": [], "autoTypes": [] },
         "resolver": { "lastResort": [], "rankIps": false, "timeoutMs": TIMEOUT_MS },
-        "jobs": { "dns-benchmark": { "enabled": false }, "cdn-pool": { "enabled": false }, "cdn-ranges": { "enabled": false },
+        "jobs": { "dns-benchmark": { "enabled": false }, "cdn-pool": { "enabled": false }, "cdn-recheck": { "enabled": false }, "cdn-ranges": { "enabled": false },
                   "cdn-scan": { "enabled": false }, "tw-ip": { "enabled": false } },
     })
 }

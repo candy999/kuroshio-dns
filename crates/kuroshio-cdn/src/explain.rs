@@ -283,7 +283,8 @@ impl Cdn {
             steps.push(
                 json!({ "what": "ecs", "result": x.verdict.as_deref().unwrap_or("none"), "reason": x.reason,
                                "gainMs": x.gain_ms.get(), "ms": x.ecs_ms.get(), "origMs": x.orig_ms.get(),
-                               "subnet": x.subnet.as_deref(), "near": x.near == Some(true), "at": x.at, "until": x.until }),
+                               "subnet": x.subnet.as_deref(), "near": x.near == Some(true),
+                               "ms6": x.ecs6_ms.get(), "origMs6": x.orig6_ms.get(), "at": x.at, "until": x.until }),
             );
         }
         if let Some(x) = e.cross4.as_deref() {

@@ -327,7 +327,7 @@ function followTheme(root, tries) {
 	root.setAttribute('data-kd-host', dark ? 'dark' : 'light');
 }
 
-var BUILD = '3.8.0';
+var BUILD = '3.8.1';
 
 return baseclass.extend({
 	build: BUILD,

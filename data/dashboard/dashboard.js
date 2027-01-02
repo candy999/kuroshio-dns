@@ -2203,7 +2203,7 @@
     // 自己收集的節點、節點故障時換備用（3.7.0）；舊版核心沒有這些欄位時不顯示
     function learnedCard(wrap, cs) {
       if (!cs || !cs.ecsNodes) return;
-      const rows = Object.values(cs.ecsNodes).filter(r => r.nodes || r.wins).sort((a, b) => b.nodes - a.nodes);
+      const rows = Object.values(cs.ecsNodes).filter(r => r.nodes || r.nodes6 || r.wins).sort((a, b) => b.nodes + (b.nodes6 || 0) - a.nodes - (a.nodes6 || 0));
       const c = el('div', 'card glass');
       c.appendChild(el('h3', '', '自己收集的節點'));
       const w = cs.watch;
@@ -2211,9 +2211,14 @@
         const down = (cs.down || []).map(d => d.ip);
         c.appendChild(el('div', 'muted', `正在看 ${w.nodes} 個使用中的節點 · 節點故障、換成備用 ${nf.format(w.switched)} 次` + (down.length ? ` · 現在連不上：${down.join('、')}` : '')));
       }
+      // 離峰重新驗證、IPv4／IPv6 互比（3.8.1）
+      const rc = cs.recheck, vc = cs.v6Compare;
+      if (rc && rc.at) c.appendChild(el('div', 'muted', `最近一次重新驗證 ${new Date(rc.at).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}${rc.peak ? '（晚上尖峰）' : ''}：量了 ${nf.format(rc.measured)} 個，收進 ${nf.format(rc.adopted)} 個、淘汰 ${nf.format(rc.dropped)} 個` + (rc.offline ? '，線路不通所以先停' : rc.left ? `，還剩 ${nf.format(rc.left)} 個明天繼續` : '')));
+      if (vc) c.appendChild(el('div', 'muted', `IPv6 網頁比較慢、先走 IPv4 的網站 ${nf.format(vc.slowSites)} 個 · 拿掉個別比較慢的 IPv6 ${nf.format(vc.pulled)} 個 · 今天比了 ${nf.format(vc.sitesToday)}／${nf.format(vc.sitesMax)} 個網站`));
       const t = el('table'); const box = el('div', o.rich ? 'tbl scroll kd-mt8' : 'tbl kd-mt8'); box.appendChild(t); c.appendChild(box);
       table(t, rows, [
         { h: 'CDN', v: r => r.label }, { h: '節點', v: r => nf.format(r.nodes), num: 1 }, { h: '最快 ms', v: r => r.bestMs ?? '—', num: 1 },
+        { h: 'IPv6 節點', v: r => r.nodes6 ? nf.format(r.nodes6) : '—', num: 1 }, { h: 'IPv6 最快 ms', v: r => r.best6Ms ?? '—', num: 1 },
         { h: '找到更近的', v: r => nf.format(r.wins) + ' 次', num: 1 }, { h: '狀態', v: r => r.paused ? tag('沒有更近的，先停') : tag('使用中', 'ok') }
       ], '還沒有收集到節點');
       wrap.appendChild(c);
