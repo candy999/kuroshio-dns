@@ -284,6 +284,7 @@
 .lw-cells .c1 { background: var(--lw-ok); } .lw-cells .c2 { background: var(--lw-slow); } .lw-cells .c3 { background: var(--lw-down); }
 .lw-cells .c0 { background: linear-gradient(135deg, transparent 42%, var(--text-3) 42% 58%, transparent 58%), var(--lw-none); }
 .lw-mini { display: grid; gap: 2px; width: 150px; } .lw-mini .lw-cells { height: 7px; gap: 1px; } .lw-mini i { border-radius: 1px; }
+.lw-five { display: inline-flex; gap: 4px; } .lw-two { display: grid; gap: 3px; }
 
 .lw-cols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: 8px 28px; align-items: start; }
 .lw .lw-stages th, .lw .lw-stages td { white-space: normal; }
