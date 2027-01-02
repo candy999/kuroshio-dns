@@ -682,7 +682,7 @@
               { "value": "flash", "label": "Flash（隨身碟、記憶卡：少寫）" },
               { "value": "ram", "label": "記憶體（重開機就消失）" }
             ] },
-            { "key": "system.flashWriteBudgetKB", "type": "int", "label": "每天寫入量目標（KB）", "help": "超過就延後寫入，但不會超過「最久未存」。", "pro": true, "min": 0 },
+            { "key": "system.flashWriteBudgetKB", "type": "int", "label": "每天寫入量目標（KB）", "help": "超過就延後寫入，但不會超過「最久未存」。過濾清單更新後馬上寫，不受這個限制。", "pro": true, "min": 0 },
             { "key": "system.persistMaxAgeHours", "type": "int", "label": "最久未存（小時）", "help": "學到的資料至少每隔這麼久一定存一次（Flash 上最多 24 小時）。越小，斷電時遺失越少，但 Flash 寫入越多。", "pro": true, "min": 1, "max": 24, "placeholder": "24" },
             { "key": "system.storageReserveMB", "type": "int", "label": "儲存保留空間（MB）", "help": "資料目錄所在的磁碟至少留這麼多給系統。空間在保留量以上時，過濾清單的本機副本、統計這類可以重建的資料大方留著（重開機更快、少下載）；低於保留量 + 遲滯就依序刪日誌 → 清單副本 → 可重建的資料，核心資料（CDN 驗證紀錄、節點、社群身分、設定）絕不自動刪除。0 = 自動（硬碟：max(256 MB, 2%)；Flash：max(1 MB, 10%)）。跟百分比都填時取大的。", "pro": true, "min": 0, "placeholder": "0" },
             { "key": "system.storageReservePercent", "type": "int", "label": "儲存保留空間（%）", "help": "磁碟大小的百分比（最多 90）。0 = 不用百分比。", "pro": true, "min": 0, "max": 90, "placeholder": "0" },

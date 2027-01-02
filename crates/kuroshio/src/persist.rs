@@ -1157,8 +1157,9 @@ impl Persister {
                     true => self.policy.daily_budget - self.policy.daily_budget / SMALL_FILES_SHARE,
                     false => self.policy.daily_budget,
                 };
-                // 過濾清單副本（只有它，3.8.0：其他大檔照舊等額度，不多寫）等著寫的時候整份佔著記憶體：不等額度（3.7.3）。這種檔一天本來就會寫一次
-                // （不寫也會到最久未存上限），所以不會多寫；離上次寫不到上限的一半時照舊等，改得很勤也不會一直寫
+                // 過濾清單副本等著寫的時候整份佔著記憶體：不等額度（3.7.3；3.8.0 起只有它，其他大檔照舊等）。
+                // 清單每天更新就每天多寫一次（約 3.6 MB），是額度以外加上去的；離上次寫不到上限的一半時照舊等，
+                // 改得很勤也不會一直寫
                 let holds_memory = name.starts_with("filter-lists/")
                     && matches!(&p.data, Data::Bytes(_, b) if b.len() >= HELD_BYTES_MIN)
                     && (e.written_at == 0 || now.saturating_sub(e.written_at) >= self.policy.max_age / 2);

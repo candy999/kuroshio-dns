@@ -18,7 +18,7 @@
 | `system.memoryRestart` | `true` | 記憶體回不來時離峰原地重新啟動（只有 Linux；設定頁「記憶體回不來時離峰重新啟動」） |
 | `system.storageReserveMB` / `system.storageReservePercent` | `0`（自動） | 儲存空間的保留量 |
 | `system.persistMaxAgeHours` | `24` | 學到的資料最久多久一定存檔（可以調小） |
-| `system.flashWriteBudgetKB` | `4096` | 每天寫 Flash 的目標量 |
+| `system.flashWriteBudgetKB` | `4096` | 每天寫 Flash 的目標量；過濾清單的副本（全部更新約 3.6 MB）與放滿 24 小時的資料不受它限制 |
 | `system.catchUpWindow` | 空 | 補跑時段（見下面） |
 | `resolver.cacheMax` | `auto` | DNS 快取上限，見[快取](cache.md) |
 | `cdn.lite` | `auto` | 小記憶體的機器 CDN 減量，見 [CDN](cdn.md#驗證的速率與小機器減量) |
@@ -97,7 +97,7 @@
 - 重要資料在 Flash 上最少 6 小時才寫一次（記憶體越多、留在記憶體越久）、內容沒變不寫、壓縮後才寫（約 1/5–1/8）。
 - CDN 驗證紀錄分成多個小檔，只重寫有變動的那幾個；查詢次數這類計數不單獨觸發寫入。
 - 學到的資料最久 24 小時一定存檔（`system.persistMaxAgeHours`），路由器常斷電也不會好幾天的資料都沒存；關機時一定寫出。
-- 一般家庭每天約 1–2 MB，16 MB 的 NOR Flash 照這個量寫一百年也用不完抹寫次數；每天的寫入量有目標（`system.flashWriteBudgetKB`），超過就延後，但不超過最久未存時間。
+- 一般家庭每天約 1–2 MB，過濾清單有更新的日子再加約 3–4 MB（更新後馬上寫，才能放掉記憶體）；學到很多網域的機器約 8–11 MB。16 MB 的 NOR Flash 照這個量寫一百年也用不完抹寫次數；每天的寫入量有目標（`system.flashWriteBudgetKB`），超過就延後，但不超過最久未存時間。
 - 寫快照在低優先權的背景執行緒上做，不佔用處理查詢的執行緒。
 
 **儲存空間的保留量**（`system.storageReserveMB` / `storageReservePercent`）：空間大方時留著過濾清單的本機副本這類可以重建的資料（重開機不用等下載）；快滿時依序刪日誌、清單副本、可以重建的資料。CDN 驗證紀錄、節點、社群身分這些核心資料絕不自動刪除。
