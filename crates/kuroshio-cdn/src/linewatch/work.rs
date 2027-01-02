@@ -583,7 +583,7 @@ impl Cdn {
         }
     }
 
-    fn lw_save(&self) -> alert::Save {
+    pub(crate) fn lw_save(&self) -> alert::Save {
         self.state().lw.quota.save(self.cfg.linewatch.daily_mb)
     }
 

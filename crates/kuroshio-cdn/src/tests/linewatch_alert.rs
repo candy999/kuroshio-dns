@@ -904,7 +904,9 @@ async fn connection_only_slots_never_replace_a_node() {
     });
     let n = s.net.calls("https ").iter().filter(|x| x.contains("192.0.2.5")).count();
     s.run(WARM + 1230, WARM + 3000).await;
-    assert_eq!(s.net.calls("https ").iter().filter(|x| x.contains("192.0.2.5")).count(), n);
+    // 節點真的做了檢查是壞的，才去看原本的；原本的也壞，就不換（半小時最多 3 次）
+    let more = s.net.calls("https ").iter().filter(|x| x.contains("192.0.2.5")).count() - n;
+    assert!(more <= 3, "{more}");
     let v = s.admin(Range::Day);
     assert_eq!(v["tracked"][0]["stages"]["served"]["content"], "error", "舊的結論還留著");
     assert_eq!(
@@ -1008,4 +1010,26 @@ async fn ttl_recovers_during_a_long_background_scan() {
     drop(w);
     s.run(WARM + 2430, WARM + 2520).await;
     assert_eq!(s.served(), ALT, "掃描結束就接著確認");
+}
+
+/// 今天的流量用完之後，追蹤中的網站在節點上壞了（連得上、回 503）還是要換掉；一小時最多 6 次
+#[tokio::test(start_paused = true)]
+async fn broken_node_is_replaced_after_the_daily_limit() {
+    let mut s = sim_with(json!({ "linewatch": { "dailyMB": 1 } }));
+    s.used.push((SITE.into(), ip(ALT)));
+    s.run(DAY0, WARM + 300).await;
+    assert!(!s.c.linewatch_ext_bytes_at(4 << 20, WARM + 300), "今天的流量用完了");
+    let before = s.net.calls("https 198.51.100.1").len();
+    s.run(WARM + 330, WARM + 300 + 3600).await;
+    let n = s.net.calls("https 198.51.100.1").len() - before;
+    assert!((1..=7).contains(&n), "沒壞的時候一小時 {n} 次");
+    s.net.on_https(|i, _| {
+        if i == ip(NODE) {
+            resp(503, &[], "")
+        } else {
+            page(usual(i), usual(i) * 3.0)
+        }
+    });
+    s.run(WARM + 330 + 3600, WARM + 300 + 2 * 3600).await;
+    assert_eq!(s.served(), ALT, "流量用完之後壞掉的節點沒有被換掉");
 }

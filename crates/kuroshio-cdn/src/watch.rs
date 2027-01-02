@@ -629,8 +629,9 @@ impl Cdn {
         let Some((ip, site)) = self.with_state(|st| st.watch.deep(now, gap)) else {
             return;
         };
-        // 追蹤中的網站（3.8.0）：這個時段的完整檢查就是同一件事，不另外做一次
-        if self.lw_checks(&site, ip) {
+        // 追蹤中的網站（3.8.0）：這個時段的完整檢查就是同一件事，不另外做一次。
+        // 今天的流量用完之後那邊只確認連線，看不出網站在節點上壞了：這一個照原本的做
+        if self.lw_checks(&site, ip) && self.lw_save() != crate::linewatch::alert::Save::Limit {
             return self.lw_check(&site, now, true).await;
         }
         // 節點自己的拒絕頁也算壞了（3.7.1）：以前只看 5xx，網站在這個節點上整個打不開也抓不到

@@ -86,6 +86,24 @@ fn config(dir: &Path, over: Value) -> Value {
     cfg
 }
 
+/// 先放一份累積過的網域資料庫（3.8.0 起種子不帶網站紀錄，新安裝是空的）
+fn put_domains(dir: &Path) {
+    let at = 1_794_000_000_000u64;
+    let list: Vec<Value> = (0..3000u64)
+        .map(|i| {
+            json!({ "name": format!("www.site{i}.example.com"), "provider": "cloudflare", "via": "cname",
+                    "cname": format!("www.site{i}.example.com.cdn.cloudflare.net"), "firstSeen": at - i, "lastSeen": at + i,
+                    "hits": i % 50 + 1, "ips4": [format!("198.51.100.{}", i % 254 + 1)], "ips6": [], "policy": "auto" })
+        })
+        .collect();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::write(
+        dir.join("state").join(kuroshio_cdn::db::FILE),
+        serde_json::to_vec(&json!({ "domains": list })).unwrap(),
+    )
+    .unwrap();
+}
+
 /// 一輪留下的弱參照
 struct Gen {
     state: Weak<kuroshio::app::AppState>,
@@ -194,6 +212,7 @@ fn ended_generation_is_dropped() {
 fn unwritten_snapshots_do_not_keep_generation() {
     let _g = serial();
     let dir = tmp("unwritten");
+    put_domains(&dir);
     let cfg = config(&dir, json!({}));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1155,7 +1174,7 @@ fn cdn_round(cfg: &Value) -> Option<CdnSeen> {
     seen
 }
 
-/// CDN 開著（種子資料），公開頁與 DoH 關掉
+/// CDN 開著，公開頁與 DoH 關掉
 fn cdn_config(dir: &Path, over: Value) -> Value {
     let mut base = json!({ "site": { "enabled": false }, "listen": { "doh": { "enabled": false } } });
     kuroshio_config::merge(&mut base, &over);
@@ -1168,10 +1187,11 @@ fn cdn_config(dir: &Path, over: Value) -> Value {
 fn reload_hands_over_cdn_db() {
     let _g = serial();
     let dir = tmp("cdn-handoff");
+    put_domains(&dir);
     let cfg = cdn_config(&dir, json!({}));
-    // 第一輪：種子資料帶入
+    // 第一輪：從檔案讀
     let first = cdn_round(&cfg).expect("CDN 開著");
-    assert!(!first.adopted && first.len > 1000, "第一輪從種子帶入：{} 筆", first.len);
+    assert!(!first.adopted && first.len > 1000, "第一輪從檔案讀：{} 筆", first.len);
     assert!(kuroshio::app::cdn_handoff_pending(), "交給下一輪");
 
     // 第二輪（改了 CDN 的設定）：接手，內容一樣、是同一份記憶體（沒有讀檔）
@@ -1190,8 +1210,9 @@ fn reload_hands_over_cdn_db() {
     let same = second.keys.iter().filter(|k| first.keys.iter().any(|a| Arc::ptr_eq(a, k))).count();
     assert!(same > 0, "名稱是同一份記憶體（沒有重新讀檔）");
 
-    // 快照目錄換了：不交接（新的目錄從種子帶入），交出的那一份丟掉
+    // 快照目錄換了：不交接（讀新目錄自己的），交出的那一份丟掉
     let other = tmp("cdn-handoff-other");
+    put_domains(&other);
     let third = cdn_round(&cdn_config(&other, json!({}))).unwrap();
     assert!(!third.adopted, "快照目錄換了不交接");
 
@@ -1293,6 +1314,7 @@ fn bind_failure_names_address_and_reason() {
 fn reload_20_times_keeps_cdn_db() {
     let _g = serial();
     let dir = tmp("cdn-20");
+    put_domains(&dir);
     let first = cdn_round(&cdn_config(&dir, json!({}))).unwrap();
     for i in 1..=20 {
         // 每次改一個不相干的小設定（同 D3 的做法）

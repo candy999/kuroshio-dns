@@ -980,7 +980,8 @@ async fn daily_budget_slows_down_then_only_connects() {
     s.net.on_ping(|i| lat(usual(i) + if i == ip(NODE) { 500.0 } else { 0.0 }));
     s.run(DAY0 + 24_030, DAY0 + 24_600).await;
     let more = s.net.calls("https ").iter().skip(n).filter(|x| x.contains(SITE)).count();
-    assert_eq!(more, 0, "一次完整檢查都沒有");
+    // 只剩 `watch` 每 10 分鐘挑一個的那一次（節點上壞了還是要換）
+    assert!(more <= 8, "一小時多做了 {more} 次");
     assert_eq!(s.served(), ALT, "還是會換");
     // 換日重新算
     s.run(DAY0 + 86_400, DAY0 + 86_460).await;
