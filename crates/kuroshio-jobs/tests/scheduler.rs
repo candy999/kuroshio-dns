@@ -1373,3 +1373,58 @@ async fn retry_goes_before_waiting_catch_up_jobs() {
     assert_eq!(*order.lock().unwrap(), ["r", "m", "r", "a"]);
     assert!(s.status()["state"]["r"].get("retries").is_none());
 }
+
+/// 3.8.0：掃描讓給重試之後，5 分鐘內重新啟動（或設定重新載入），續跑不會不見
+#[tokio::test(start_paused = true)]
+async fn yielded_job_resumes_after_a_restart() {
+    let clock = Arc::new(ManualClock::new(tpe(2026, 11, 10, 3, 0)));
+    let cfg = json!({ "jobs": { "scan": { "at": "03:20", "weekdays": [0], "startDelaySec": 120 } } });
+    let s = sched(cfg.clone(), None, &clock);
+    s.register("scan", |ctx: JobCtx| async move {
+        ctx.resume_later(Duration::from_secs(300), "續跑");
+        Ok(())
+    });
+    s.request("scan", "補跑");
+    assert!(s.try_start_next());
+    idle(&s).await;
+    assert_eq!(s.status()["nextRun"]["scan"], json!(tpe(2026, 11, 10, 3, 5)));
+    assert!(s.tick().is_empty(), "還沒到");
+    let (_, saved) = s.snapshot();
+    drop(s);
+    // 關機一陣子，時間早就過了：開機先等網路通（補跑的延遲），再續跑，只跑一次
+    clock.set(tpe(2026, 11, 10, 4, 0));
+    let s = sched(cfg, Some(&saved), &clock);
+    let _h = s.start();
+    s.register("scan", noop);
+    assert!(s.tick().is_empty(), "剛開機");
+    clock.set(tpe(2026, 11, 10, 4, 2));
+    assert_eq!(s.tick(), ["scan"]);
+    idle(&s).await;
+    assert!(s.tick().is_empty());
+    assert!(s.status()["state"]["scan"].get("resumeAt").is_none());
+}
+
+/// 3.8.0：重試到一半被重新載入中斷、重排的，再失敗是下一次重試，不是從頭算
+#[tokio::test(start_paused = true)]
+async fn interrupted_retry_keeps_counting() {
+    let clock = Arc::new(ManualClock::new(tpe(2026, 11, 10, 3, 0)));
+    let cfg = json!({ "jobs": { "w": { "at": "03:10", "weekdays": [0], "retryMin": [10, 60] } } });
+    let s = sched(cfg, None, &clock);
+    s.register("w", |_: JobCtx| async { anyhow::bail!("沒有網路") });
+    s.request("w", "補跑");
+    assert!(s.try_start_next());
+    idle(&s).await;
+    clock.set(tpe(2026, 11, 10, 3, 10));
+    s.request(
+        "w",
+        &kuroshio_jobs::scheduler::interrupted_reason(kuroshio_jobs::scheduler::RETRY_REASON),
+    );
+    assert!(s.try_start_next());
+    idle(&s).await;
+    let st = s.status()["state"]["w"].clone();
+    assert_eq!(
+        (&st["retries"], &st["retryAt"]),
+        (&json!(2), &json!(tpe(2026, 11, 10, 4, 10))),
+        "{st}"
+    );
+}

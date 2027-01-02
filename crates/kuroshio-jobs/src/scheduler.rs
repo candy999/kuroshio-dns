@@ -138,6 +138,21 @@ impl JobCtx {
         });
     }
 
+    /// 同 [`JobCtx::request_later`]，但記在工作紀錄（`jobs.json`）裡：等的時候設定重新載入、重新啟動也不會忘記（3.8.0）。
+    /// 做到一半讓出的掃描用：紀錄上這一次是成功的，忘了續跑就要等到下週
+    pub fn resume_later(&self, delay: Duration, reason: &str) {
+        let Some(i) = self.sched.as_ref().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let at = self.now_ms() + delay.as_millis() as u64;
+        let mut st = i.st.lock().unwrap();
+        let e = st.state.entry(self.name.clone()).or_insert_with(|| json!({}));
+        if let Some(o) = e.as_object_mut() {
+            o.insert("resumeAt".into(), Value::from(at));
+            o.insert("resumeReason".into(), Value::String(reason.to_string()));
+        }
+    }
+
     pub fn should_defer(&self) -> bool {
         self.defer.as_ref().map(|f| f()).unwrap_or(false)
     }
@@ -506,6 +521,9 @@ fn retry_min(c: &Value) -> Vec<u64> {
 
 /// 重試的原因（排程狀態的 `reason`）
 pub const RETRY_REASON: &str = "上次失敗，重試";
+
+/// 續跑最多等多久；比這還久就是時鐘往回跳了
+const RESUME_MAX_MS: u64 = 60 * MIN_MS;
 
 /// 一個排程工作的新鮮度（3.5.0 E1，`/api/status.freshness` 用）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -902,7 +920,43 @@ impl Scheduler {
                 queued.push(name);
             }
         }
+        for (name, why) in self.due_resumes(now) {
+            if self.request(&name, &why)["ok"] == json!(true) {
+                queued.push(name);
+            }
+        }
         queued
+    }
+
+    /// 剛啟動時網路還沒通（3.8.0）：時間早就到了的也照補跑的延遲等一下，不然白白用掉一次重試
+    fn just_started(st: &St, c: &Value, now: u64) -> bool {
+        st.started_ms.is_some_and(|t| now.saturating_sub(t) < start_delay_sec(c) * 1000)
+    }
+
+    /// 該續跑的工作（[`JobCtx::resume_later`]）：（工作，原因）。時鐘往回跳時不必等時間追上
+    fn due_resumes(&self, now: u64) -> Vec<(String, String)> {
+        let mut st = self.inner.st.lock().unwrap();
+        let mut out = Vec::new();
+        for (name, c) in Self::jobs_cfg(&st.cfg) {
+            let Some(at) = ms_field(st.state.get(&name), "resumeAt") else {
+                continue;
+            };
+            if (now < at && at - now <= RESUME_MAX_MS) || Self::just_started(&st, &c, now) {
+                continue;
+            }
+            let Some(o) = st.state.get_mut(&name).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            o.remove("resumeAt");
+            let why = o
+                .remove("resumeReason")
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if enabled(&c) {
+                out.push((name, why));
+            }
+        }
+        out
     }
 
     /// 該重試的工作（`retryAt` 到了）。時鐘往回跳時不必等時間追上
@@ -915,7 +969,7 @@ impl Scheduler {
             };
             let list = retry_min(&c);
             let max = list.iter().max().copied().unwrap_or(0) * MIN_MS;
-            if now < at && at - now <= max {
+            if (now < at && at - now <= max) || Self::just_started(&st, &c, now) {
                 continue;
             }
             if let Some(o) = st.state.get_mut(&name).and_then(Value::as_object_mut) {
@@ -1151,6 +1205,9 @@ impl Scheduler {
                 let o = entry.as_object_mut().unwrap();
                 o.insert("lastStart".into(), Value::from(now));
                 o.insert("reason".into(), Value::String(reason.clone()));
+                // 要續跑的，現在就在跑了
+                o.remove("resumeAt");
+                o.remove("resumeReason");
                 let c = Self::jobs_cfg(&st.cfg).get(&name).cloned().unwrap_or(Value::Null);
                 let mut ctx = JobCtx::new(&name, &reason, st.cfg.clone()).with_clock(self.inner.opts.clock.clone());
                 ctx.sched = Some(Arc::downgrade(&self.inner));
@@ -1225,7 +1282,8 @@ impl Scheduler {
                 o.remove("retryAt");
             } else {
                 // 3.7.2：重試。這一次不是重試就從頭算
-                let n = if o.get("reason").and_then(Value::as_str) == Some(RETRY_REASON) {
+                // （重試到一半被重新載入中斷、重排的，原因後面多了一段，也算重試，3.8.0）
+                let n = if o.get("reason").and_then(Value::as_str).is_some_and(|r| r.starts_with(RETRY_REASON)) {
                     o.get("retries").and_then(Value::as_u64).unwrap_or(0)
                 } else {
                     0
@@ -1271,9 +1329,10 @@ impl Scheduler {
             .map(|(n, c)| {
                 let t = next_run_seeded(c, now, seed_in(&st.state, n));
                 // 失敗之後的重試比排定時間早
-                let t = t.map(|t| ms_field(st.state.get(n), "retryAt").map_or(t, |r| r.min(t)));
+                let soon = |k| ms_field(st.state.get(n), k).unwrap_or(u64::MAX);
+                let t = t.map(|t| t.min(soon("retryAt")).min(soon("resumeAt")));
                 // 重試已經在排隊（3.7.3）：馬上就輪到，不要顯示成下一週
-                let waiting = st.queue.iter().any(|(q, why)| q == n && why == RETRY_REASON);
+                let waiting = st.queue.iter().any(|(q, why)| q == n && why.starts_with(RETRY_REASON));
                 let t = if waiting { Some(now) } else { t };
                 (n.clone(), t.map(Value::from).unwrap_or(Value::Null))
             })

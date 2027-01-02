@@ -4,12 +4,12 @@
 //! - 連線斷掉就重新連線再試一次
 //! - 用戶端端點（UDP socket）每個 tokio runtime 的 IPv4 / IPv6 各一個，同一個 runtime 的全部上游共用
 
-use crate::tls::{client_config, resolve_host};
+use crate::tls::{client_config, resolve_host, STALL};
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tracing::debug;
@@ -191,11 +191,41 @@ pub async fn connect_addrs(host: &str, addrs: &[SocketAddr], alpn: &[u8], timeou
     Err(last)
 }
 
+/// 送出查詢之後 [`STALL`] 都沒收到任何封包就換一條連線（3.8.0，跟 DoT、DoH 一樣）。重新撥號、路由器換 IP 之後舊連線不會收到通知，
+/// 以前要等 30 秒的閒置上限，這段期間這個上游每一筆都逾時。只在逾時的時候看，不多送封包；同時最多一個在等
+#[derive(Default)]
+struct Stall(Arc<AtomicBool>);
+
+/// 送出之前：那條連線收過幾個封包、什麼時候送的
+type Mark = (u64, tokio::time::Instant);
+
+fn mark(c: &quinn::Connection) -> Mark {
+    (c.stats().udp_rx.datagrams, tokio::time::Instant::now())
+}
+
+impl Stall {
+    fn timed_out(&self, c: &quinn::Connection, (got, at): Mark) {
+        if c.stats().udp_rx.datagrams != got || self.0.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (c, busy) = (c.clone(), self.0.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at + STALL).await;
+            if c.stats().udp_rx.datagrams == got {
+                debug!("QUIC 連線沒有回應，關掉重連");
+                c.close(0u32.into(), b"");
+            }
+            busy.store(false, Ordering::Relaxed);
+        });
+    }
+}
+
 // ---------------- DoQ ----------------
 
 #[derive(Default)]
 pub struct Doq {
     conn: Arc<tokio::sync::Mutex<Option<(quinn::Connection, OpenGuard)>>>,
+    stall: Stall,
 }
 
 /// 最後一個持有者丟掉時就關閉連線（不等閒置逾時：keep-alive 會讓閒置逾時永遠不到）
@@ -239,6 +269,7 @@ impl Doq {
         for _ in 0..2 {
             let conn = self.get(host, port, timeout, bad).await?;
             bad = Some(conn.stable_id());
+            let m = mark(&conn);
             let r = tokio::time::timeout(timeout, async {
                 let (mut send, mut recv) = conn.open_bi().await?;
                 send.write_all(&msg).await?;
@@ -265,7 +296,10 @@ impl Doq {
                     debug!("DoQ {host} 失敗，重新連線：{e}");
                     last = e;
                 }
-                Err(_) => bail!("DoQ 逾時"),
+                Err(_) => {
+                    self.stall.timed_out(&conn, m);
+                    bail!("DoQ 逾時")
+                }
             }
         }
         Err(last)
@@ -291,6 +325,7 @@ type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 #[derive(Default)]
 pub struct Doh3 {
     send: Arc<tokio::sync::Mutex<Option<(H3Send, quinn::Connection, OpenGuard)>>>,
+    stall: Stall,
 }
 
 impl Drop for Doh3 {
@@ -303,13 +338,13 @@ impl Drop for Doh3 {
 
 impl Doh3 {
     /// 同 [`Doq::get`]；另外回傳是哪一條連線
-    async fn get(&self, host: &str, port: u16, timeout: Duration, bad: Option<usize>) -> Result<(H3Send, usize)> {
+    async fn get(&self, host: &str, port: u16, timeout: Duration, bad: Option<usize>) -> Result<(H3Send, quinn::Connection)> {
         let mut slot = self.send.clone().lock_owned().await;
         if let Some((s, c, _)) = slot
             .as_ref()
             .filter(|(_, c, _)| c.close_reason().is_none() && Some(c.stable_id()) != bad)
         {
-            return Ok((s.clone(), c.stable_id()));
+            return Ok((s.clone(), c.clone()));
         }
         let host = host.to_string();
         tokio::spawn(async move {
@@ -322,9 +357,8 @@ impl Doh3 {
                 let e = driver.wait_idle().await;
                 debug!("DoH3 連線結束：{e}");
             });
-            let id = conn.stable_id();
-            *slot = Some((send.clone(), conn, guard));
-            Ok((send, id))
+            *slot = Some((send.clone(), conn.clone(), guard));
+            Ok((send, conn))
         })
         .await
         .map_err(|_| anyhow!("DoH3 連線失敗"))?
@@ -339,8 +373,9 @@ impl Doh3 {
         let mut last = anyhow!("DoH3 失敗");
         let mut bad = None;
         for _ in 0..2 {
-            let (mut send, id) = self.get(host, port, timeout, bad).await?;
-            bad = Some(id);
+            let (mut send, conn) = self.get(host, port, timeout, bad).await?;
+            bad = Some(conn.stable_id());
+            let m = mark(&conn);
             let r = tokio::time::timeout(timeout, async {
                 let req = doh3_request(&authority, path, body.len())?;
                 let mut stream = send.send_request(req).await?;
@@ -375,7 +410,10 @@ impl Doh3 {
                     debug!("DoH3 {host} 失敗，重新連線：{e}");
                     last = e;
                 }
-                Err(_) => bail!("DoH3 逾時"),
+                Err(_) => {
+                    self.stall.timed_out(&conn, m);
+                    bail!("DoH3 逾時")
+                }
             }
         }
         Err(last)

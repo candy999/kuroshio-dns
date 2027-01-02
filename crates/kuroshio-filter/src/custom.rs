@@ -45,6 +45,10 @@ impl ClientId {
         if let Some((a, p)) = v.split_once('/') {
             if let (Ok(ip), Ok(p)) = (a.parse::<IpAddr>(), p.parse::<u8>()) {
                 if p <= if ip.is_ipv4() { 32 } else { 128 } {
+                    // `::ffff:192.168.1.0/120` 就是 192.168.1.0/24
+                    if let (IpAddr::V6(_), v4 @ IpAddr::V4(_), 96..) = (ip, ip.to_canonical(), p) {
+                        return ClientId::Net(v4, p - 96);
+                    }
                     return ClientId::Net(ip, p);
                 }
             }
@@ -740,6 +744,7 @@ mod tests {
         assert!(hit("0.0.0.0/0", "198.51.100.1") && !hit("0.0.0.0/0", "2001:db8::1"));
         assert!(hit("::/0", "2001:db8::1") && hit("2001:db8::/32", "2001:db8:ffff::1") && !hit("2001:db8::/32", "2001:db9::1"));
         assert!(hit("192.168.1.2", "::ffff:192.168.1.2"), "IPv4 對應位址");
+        assert!(hit("::ffff:192.168.1.0/120", "192.168.1.9") && !hit("::ffff:192.168.1.0/120", "192.168.2.9"));
         assert_eq!(ClientId::parse("192.168.1.0/33"), ClientId::Name("192.168.1.0/33".into()));
     }
 

@@ -207,7 +207,7 @@ fn cross_node_must_be_usable() {
     // 換過去的節點暫停了：查詢路徑回自己家的流程，不再說已經換過去
     c.with_state(|st| st.pools.mark_bad("cloudflare", ip(NODE), "x"));
     assert_eq!(code(&c), "trial", "Akamai：找自己的節點");
-    c.with_state(|st| st.pools.unpause("cloudflare", ip(NODE), now_ms()));
+    c.with_state(|st| st.pools.unpause("cloudflare", ip(NODE), now_ms(), true));
     ecs(&c, "none", now_ms() + HOUR_MS, &[]);
     assert_eq!(code(&c), "cross");
     // 跨 CDN 關掉：不管以前的結果

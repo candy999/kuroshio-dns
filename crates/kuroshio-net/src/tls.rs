@@ -662,7 +662,7 @@ type Reply = oneshot::Sender<Result<Vec<u8>>>;
 
 /// 送出查詢之後，連線多久完全沒有收到東西就當成斷了（3.7.2）。重新撥號、路由器換 IP 之後，舊連線不會收到通知，
 /// 系統要十幾分鐘才會放棄；以前這段期間這個上游每一筆都逾時
-const STALL: Duration = Duration::from_secs(6);
+pub(crate) const STALL: Duration = Duration::from_secs(6);
 
 /// 上游回了 HTTP 錯誤（429、5xx…）：連線是好的，不重新連線、也不再送一次（3.7.2；以前每一筆都重新握手、問兩次）
 #[derive(Debug)]

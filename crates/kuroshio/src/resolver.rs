@@ -990,12 +990,13 @@ impl Resolver {
         }
         // 查詢不該帶答案（3.7.2）：64 KB 的查詢塞幾千筆紀錄，解開要好幾 MB，幾條連線就能吃光小機器的記憶體。
         // 只看標頭的筆數，不用解析（授權區留 1 筆給 IXFR 的 SOA；附加區有 EDNS、TSIG）
-        if h.ancount > 0 || h.nscount > 1 || h.arcount > 4 {
+        // 一個查詢就一題（3.8.0）：題目也能塞一萬多題，解開約 3 MB
+        if h.qdcount != 1 || h.ancount > 0 || h.nscount > 1 || h.arcount > 4 {
             return Some((Out::Raw(kuroshio_proto::error_response(buf, kuroshio_proto::RCODE_FORMERR)), false));
         }
         let query = match Message::parse(buf) {
             Ok(m) if m.questions.len() == 1 => m,
-            Ok(_) | Err(_) => return Some((Out::Raw(kuroshio_proto::error_response(buf, kuroshio_proto::RCODE_FORMERR)), false)),
+            _ => return Some((Out::Raw(kuroshio_proto::error_response(buf, kuroshio_proto::RCODE_FORMERR)), false)),
         };
         // 加密連線、用戶端的查詢帶 padding 選項 → 回應也補齊
         let pad = matches!(ctx.proto, "dot" | "doh" | "doh3" | "doq") && logic::wants_padding(&query);

@@ -19,6 +19,9 @@ pub const MAX: usize = 256;
 /// 對應到另一個網域時，最多一路跟幾層（自訂對應之間、`$dnsrewrite` 之間）
 pub const MAX_DEPTH: usize = 8;
 
+/// 狀態頁提醒的開頭（對外開放的詳細頁靠它認出來、拿掉）
+pub const WARNING: &str = "自訂網域對應有設定沒有生效";
+
 /// 對應表
 #[derive(Debug, Default)]
 pub struct Table {
@@ -119,10 +122,7 @@ impl Table {
         } else {
             String::new()
         };
-        Some(format!(
-            "自訂網域對應有設定沒有生效：{}{more}",
-            self.problems[..n.min(3)].join("；")
-        ))
+        Some(format!("{WARNING}：{}{more}", self.problems[..n.min(3)].join("；")))
     }
 
     /// 互相指來指去的（A → B → A）拿掉：一筆的目標固定，所以跟著目標走一遍就知道會不會繞回來

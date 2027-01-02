@@ -2117,7 +2117,7 @@ async fn local_forward_is_bounded_when_the_server_is_silent() {
 async fn query_with_records_is_refused_before_parsing() {
     let (up, n) = upstream(0, answer).await;
     let r = kuroshio::app::build_resolver(&cfg(&[up], json!({}))).unwrap();
-    for at in [6usize, 8, 10] {
+    for at in [4usize, 6, 8, 10] {
         let mut b = q(7, "x.test", 1);
         b[at..at + 2].copy_from_slice(&5000u16.to_be_bytes());
         let resp = r.handle(&b, &CTX).await.unwrap();

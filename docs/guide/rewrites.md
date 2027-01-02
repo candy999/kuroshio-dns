@@ -17,7 +17,7 @@
 | 設定鍵 | 預設 | 說明 |
 |---|---|---|
 | `rewrites` | `[]` | 對應的清單，最多 256 筆；每一筆是 `domain`、`answer`、`enabled` |
-| `rewritesPublic` | `false` | 也開放給外面（OpenWrt：`main.rewrites_public`） |
+| `rewritesPublic` | `false` | 也開放給外面（OpenWrt：`main.rewrites_public`）。預設時，對外開放的詳細頁也不顯示這些對應（3.8.0） |
 
 JSON：
 

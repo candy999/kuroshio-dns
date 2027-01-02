@@ -87,11 +87,12 @@ t('自訂網域對應：放行內網 IP，dnsmasq 自己管的網域底下的轉
     [D + 'local']: '/lan/', [D + 'rebind_domain']: ['old.example.com'],
     'kuroshio.a': 'rewrite', 'kuroshio.a.domain': 'nas.example.com', 'kuroshio.b': 'rewrite', 'kuroshio.b.domain': '*.lab.example.com',
     'kuroshio.c': 'rewrite', 'kuroshio.c.domain': 'nas.lan', 'kuroshio.d': 'rewrite', 'kuroshio.d.domain': 'off.lan', 'kuroshio.d.enabled': '0',
+    'kuroshio.e': 'rewrite', 'kuroshio.e.domain': 'typo.lan', 'kuroshio.e.enabled': 'n', 'kuroshio.f': 'rewrite', 'kuroshio.f.domain': 'on.lan', 'kuroshio.f.enabled': 'on',
 }, {}, x => {
     const before = x.get();
     x.run('apply');
-    assert.deepStrictEqual(x.get()[D + 'rebind_domain'], ['old.example.com', 'nas.example.com', 'lab.example.com', 'nas.lan']);
-    assert.deepStrictEqual(x.get()[D + 'server'], ['127.0.0.1#5335', '/nas.lan/127.0.0.1#5335']);
+    assert.deepStrictEqual(x.get()[D + 'rebind_domain'], ['old.example.com', 'nas.example.com', 'lab.example.com', 'nas.lan', 'on.lan']);
+    assert.deepStrictEqual(x.get()[D + 'server'], ['127.0.0.1#5335', '/nas.lan/127.0.0.1#5335', '/on.lan/127.0.0.1#5335']);
     assert.strictEqual(x.why(), '1', '轉給本程式的不算別的上游');
     x.run('revert');
     assert.deepStrictEqual(x.get(), before);

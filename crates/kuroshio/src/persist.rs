@@ -1157,9 +1157,10 @@ impl Persister {
                     true => self.policy.daily_budget - self.policy.daily_budget / SMALL_FILES_SHARE,
                     false => self.policy.daily_budget,
                 };
-                // 大份的內容（過濾清單副本）等著寫的時候整份佔著記憶體：不等額度（3.7.3）。這種檔一天本來就會寫一次
+                // 過濾清單副本（只有它，3.8.0：其他大檔照舊等額度，不多寫）等著寫的時候整份佔著記憶體：不等額度（3.7.3）。這種檔一天本來就會寫一次
                 // （不寫也會到最久未存上限），所以不會多寫；離上次寫不到上限的一半時照舊等，改得很勤也不會一直寫
-                let holds_memory = matches!(&p.data, Data::Bytes(_, b) if b.len() >= HELD_BYTES_MIN)
+                let holds_memory = name.starts_with("filter-lists/")
+                    && matches!(&p.data, Data::Bytes(_, b) if b.len() >= HELD_BYTES_MIN)
                     && (e.written_at == 0 || now.saturating_sub(e.written_at) >= self.policy.max_age / 2);
                 let over = self.policy.class == StorageClass::Flash && !holds_memory && self.stats.bytes_today + size > budget;
                 let why = if force {
@@ -1836,8 +1837,8 @@ mod tests {
         p.stage_with("a", Snapshot::Bytes(vec![1; 1000]), Opts::default(), t);
         p.flush(t).unwrap();
         p.stage_with("filter-lists/x.zst", list(1), Opts::default(), t);
-        p.stage_with("z", Snapshot::Bytes(vec![1; 1000]), Opts::default(), t);
-        assert_eq!(p.flush(t + 300).unwrap(), 1, "清單副本寫出，小的照舊等額度");
+        p.stage_with("z", list(9), Opts::default(), t);
+        assert_eq!(p.flush(t + 300).unwrap(), 1, "清單副本寫出，別的大檔照舊等額度（3.8.0）");
         assert!(p.is_pending("z"));
         p.stage_with("filter-lists/x.zst", list(2), Opts::default(), t + 7 * 3600);
         assert_eq!(p.flush(t + 7 * 3600).unwrap(), 0, "7 小時前才寫過：等額度");

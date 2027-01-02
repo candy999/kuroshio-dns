@@ -891,10 +891,15 @@ impl Site {
             );
         }
         let mut body = r.body;
+        // 自訂網域對應預設只回答區網：對外開放的詳細頁也不說有哪些、指到哪裡（3.8.0）
+        let lan_only = self.public && state.resolver.rewrites.get().is_some_and(|t| !t.public);
         match sub {
             "/api/status" => {
                 mask_clients(&mut body);
                 strip_paths(&mut body);
+                if let Some(w) = body.get_mut("warnings").and_then(Value::as_array_mut).filter(|_| lan_only) {
+                    w.retain(|x| !x.as_str().is_some_and(|s| s.starts_with(crate::rewrites::WARNING)));
+                }
                 if self.public {
                     let stats = &state.resolver.stats;
                     let rank = |blocked| anon_top(stats.anon_ranking(1, blocked, self.min_clients, 20));
@@ -911,6 +916,9 @@ impl Site {
                     if let Some(o) = body.as_object_mut() {
                         o.remove("cache");
                         o.remove("cdnDb");
+                        if lan_only {
+                            o.remove("rewrite");
+                        }
                     }
                 }
             }

@@ -46,7 +46,8 @@ add_rewrites() { # add_rewrites <本程式的埠號>
 		END {
 			for (i = 1; i <= n && c < 256; i++) {
 				d = dom[id[i]]; e = en[id[i]]
-				if (e == "0" || e == "off" || e == "no" || e == "false" || e == "disabled") continue
+				# 有寫而且不是開的就是停用（跟核心讀設定的判斷一樣）
+				if (e != "" && e != "1" && e != "on" && e != "yes" && e != "true") continue
 				sub(/^\*\./, "", d); sub(/\.$/, "", d)
 				if (d ~ /^[a-z0-9_-][a-z0-9_.-]*$/ && !(d in seen)) { seen[d] = 1; c++; print d }
 			}

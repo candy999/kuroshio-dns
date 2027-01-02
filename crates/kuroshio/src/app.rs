@@ -1156,8 +1156,10 @@ fn register_cdn_jobs(sched: &Arc<kuroshio_jobs::Scheduler>, cdn: &Arc<kuroshio_c
         }
     });
     let c = cdn.clone();
-    // 有手動執行的工作在等時，在一家 CDN 掃完的邊界讓出、5 分鐘後續跑（跳過已經掃完的那幾家），最多讓出 3 次（3.5.0）
-    let resume: Arc<Mutex<scan::Resume>> = Default::default();
+    // 有手動執行的工作、失敗後的重試在等時，在一家 CDN 掃完的邊界讓出、5 分鐘後續跑（跳過已經掃完的那幾家），最多讓出 3 次（3.5.0）
+    // 整個程式共用一份（3.8.0）：設定重新載入之後續跑，掃完的那幾家照樣跳過
+    static RESUME: std::sync::OnceLock<Arc<Mutex<scan::Resume>>> = std::sync::OnceLock::new();
+    let resume = RESUME.get_or_init(Default::default).clone();
     sched.register("cdn-scan", move |ctx: kuroshio_jobs::JobCtx| {
         let (c, resume) = (c.clone(), resume.clone());
         async move {
@@ -1175,7 +1177,7 @@ fn register_cdn_jobs(sched: &Arc<kuroshio_jobs::Scheduler>, cdn: &Arc<kuroshio_c
             let r = scan::run(&cctx).await?;
             resume.lock().unwrap().finish(&r, Instant::now());
             if r.yielded {
-                ctx.request_later(Duration::from_secs(300), "續跑（讓給手動執行的工作）");
+                ctx.resume_later(Duration::from_secs(300), "續跑（讓給優先的工作）");
                 return Ok(());
             }
             if r.changed {

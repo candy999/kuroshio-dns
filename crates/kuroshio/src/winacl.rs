@@ -88,7 +88,7 @@ impl Report {
             out.push((
                 true,
                 format!(
-                    "{} 裡有不是系統管理員建立的檔案，請確認內容是你自己放的（尤其是 config.json）：{}{}",
+                    "{} 裡有不是系統管理員建立的檔案或連結，請確認內容是你自己放的（尤其是 config.json）：{}{}",
                     dir.display(),
                     self.foreign.join("、"),
                     more(self.foreign.len(), self.foreign_total)
@@ -246,16 +246,20 @@ mod imp {
             let one = (|| -> Result<Option<bool>> {
                 let f = open(&p)?;
                 let m = f.metadata()?;
+                let h = f.as_raw_handle() as HANDLE;
+                let old = read_sddl(h)?;
                 if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     // 整個資料夾是連結：不知道會改到哪裡，交給使用者自己處理
                     return if kind == Kind::Root {
                         Err(Error::other("這個資料夾是連結，不自動改權限"))
                     } else {
+                        // 裡面的連結一樣不改，但是別人放的要說出來（3.8.0）：指到的內容不在這個資料夾裡、別人還改得動
+                        if !trusted_owner(&old) && owner_of(&old) != user {
+                            r.foreign(&p);
+                        }
                         Ok(None)
                     };
                 }
-                let h = f.as_raw_handle() as HANDLE;
-                let old = read_sddl(h)?;
                 if kind == Kind::Root && !force && settled(&old) {
                     return Ok(None);
                 }
@@ -537,6 +541,13 @@ mod tests {
         let r = imp::tighten(&root, None, false).expect("第一次要處理");
         assert_eq!(r.failed_total, 0, "{:?}", r.failed);
         assert_eq!(r.changed, 6, "資料夾 3 個、檔案 3 個");
+        if linked && !trusted_owner(&imp::sddl_of(&link).unwrap()) {
+            assert!(
+                r.foreign.iter().any(|f| f.ends_with("link")),
+                "別人放的連結要列出來：{:?}",
+                r.foreign
+            );
+        }
         let tight = |p: &Path| {
             let s = imp::sddl_of(p).unwrap();
             assert_eq!(s.matches("(A;").count(), 2, "{}：{s}", p.display());

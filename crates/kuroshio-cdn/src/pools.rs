@@ -725,12 +725,15 @@ impl Pools {
         all.filter(|ip| self.paused(*ip, now).is_some_and(|p| p.can_check)).collect()
     }
 
-    /// 確認過可以用了：提早結束暫停。次數留著，一天內再壞照樣加倍
-    pub(crate) fn unpause(&mut self, provider: &str, ip: IpAddr, now: u64) {
-        let Some(d) = self.p.get_mut(provider) else { return };
-        d.marks.release(ip, now);
+    /// 確認過可以用了：提早結束暫停。次數留著，一天內再壞照樣加倍。
+    /// `all`：照健檢的方式確認過（機房也對），全部解除；只用網站確認的，只解除驗證標的。回傳是不是又可以用了
+    pub(crate) fn unpause(&mut self, provider: &str, ip: IpAddr, now: u64, all: bool) -> bool {
+        let Some(d) = self.p.get_mut(provider) else { return true };
+        let bits = if all { u8::MAX } else { crate::marks::why::VERIFY };
+        let free = d.marks.release(ip, bits, now);
         self.dirty = true;
         self.reach_dirty = true;
+        free
     }
 
     pub fn empty(cfg: Arc<CdnConfig>) -> Pools {

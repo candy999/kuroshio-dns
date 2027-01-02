@@ -1131,3 +1131,32 @@ async fn line_off_or_private() {
     assert_eq!((a.code, a.body), (200, json!({ "enabled": false })));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 3.8.0：對外開放的詳細頁不說只給區網的自訂網域對應（有哪些、指到哪裡、哪一筆寫錯）
+#[tokio::test]
+async fn public_detail_hides_lan_only_rewrites() {
+    let dir = tmp("public-rewrites");
+    let rewrites = json!([
+        { "domain": "nas.example.com", "answer": "192.168.1.2" },
+        { "domain": "www.example.com", "answer": "192.168.1.2" },
+        { "domain": "typo.example.com", "answer": "not an address!" },
+    ]);
+    for (doh, open) in [(true, false), (true, true), (false, false)] {
+        let cfg = config(
+            &dir,
+            json!({ "listen": { "doh": { "enabled": doh } }, "rewrites": rewrites, "rewritesPublic": open }),
+        );
+        let (s, st, _) = site(&cfg);
+        let dp = s.detail_path().to_string();
+        let trace = json_of(&get(&s, &format!("{dp}/api/trace?name=nas.example.com")).await.unwrap());
+        let status = text(&get(&s, &format!("{dp}/api/status")).await.unwrap()).to_string();
+        let shown = !doh || open;
+        assert_eq!(trace.get("rewrite").is_some_and(|r| !r.is_null()), shown, "{trace}");
+        assert_eq!(trace.to_string().contains("192.168.1.2"), shown);
+        assert_eq!(status.contains("typo.example.com"), shown, "對外 {doh}、對應也對外 {open}");
+        // 管理 API 一直看得到
+        let raw = kuroshio::admin::route(&st, "/api/status", &Default::default()).await.body;
+        assert!(raw["warnings"].to_string().contains("typo.example.com"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

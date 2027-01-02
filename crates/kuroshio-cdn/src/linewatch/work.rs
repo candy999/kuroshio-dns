@@ -230,7 +230,7 @@ impl Cdn {
             db,
             ..
         } = st;
-        let sites: std::collections::HashMap<IpAddr, Option<&Arc<str>>> = watch.in_use().map(|x| (x.0, x.2)).collect();
+        let sites: std::collections::HashMap<IpAddr, Option<&Arc<str>>> = watch.in_use(now).map(|x| (x.0, x.2)).collect();
         for (ip, _, ms, retried) in list {
             let Some((r, new)) = lw.open_route(*ip, now) else { continue };
             let site = sites.get(ip).copied().flatten();
@@ -269,7 +269,7 @@ impl Cdn {
             if frozen[0] || line_down {
                 return (vec![], vec![]);
             }
-            let used: std::collections::HashSet<NetKey> = st.watch.in_use().filter_map(|x| net_key(x.0)).collect();
+            let used: std::collections::HashSet<NetKey> = st.watch.in_use(now).filter_map(|x| net_key(x.0)).collect();
             let held: std::collections::HashSet<NetKey> = st.watch.slow_held().filter_map(|x| net_key(x.0)).collect();
             let steps = st.lw.step(now, &|k| used.contains(&k), &|k| held.contains(&k), frozen);
             let mut tasks = Vec::new();
@@ -298,9 +298,9 @@ impl Cdn {
     fn lw_hold(&self, st: &mut State, net: NetKey, why: u8, now: u64) -> (Vec<Task>, String) {
         let on = |ip: &IpAddr| net_key(*ip) == Some(net);
         let max = if self.cfg.linewatch.lite { HOLD_NODES_LITE } else { HOLD_NODES };
-        let mut nodes: Vec<IpAddr> = st.watch.in_use().map(|x| x.0).filter(on).collect();
+        let mut nodes: Vec<IpAddr> = st.watch.in_use(now).map(|x| x.0).filter(on).collect();
         let mut sites: Vec<Arc<str>> = Vec::new();
-        for (ip, _, site) in st.watch.in_use() {
+        for (ip, _, site) in st.watch.in_use(now) {
             if let Some(s) = site.filter(|s| on(&ip) && !sites.contains(s)) {
                 sites.push(s.clone());
             }
@@ -366,7 +366,7 @@ impl Cdn {
                 (v, used)
             })
             .collect();
-        let in_use: Vec<(Arc<str>, u64)> = st.watch.in_use().filter_map(|x| Some((x.2?.clone(), x.1))).collect();
+        let in_use: Vec<(Arc<str>, u64)> = st.watch.in_use(now).filter_map(|x| Some((x.2?.clone(), x.1))).collect();
         let LineWatch { tracked, services, .. } = &mut st.lw;
         for (t, (v, used)) in tracked.iter_mut().zip(seen) {
             let svc = t.service.as_ref().and_then(|id| services.iter().find(|s| *s.def.id == **id));
@@ -410,7 +410,7 @@ impl Cdn {
         }
         let svc_host = |site: &str| st.lw.services.iter().any(|s| s.def.hosts.iter().any(|h| is_under(site, h)));
         let mut cands: Vec<Cand> = Vec::new();
-        for (_, used, site) in st.watch.in_use() {
+        for (_, used, site) in st.watch.in_use(now) {
             let Some(site) = site.filter(|s| !svc_host(s)) else { continue };
             match cands.iter_mut().find(|c| c.site == *site) {
                 Some(c) => c.last_used = c.last_used.max(used),

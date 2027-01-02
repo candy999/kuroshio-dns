@@ -195,7 +195,8 @@ impl Watch {
     /// 這一輪要看的節點；順便丟掉沒有人用的。停著的不因為沒有人用就丟掉，不然等於沒確認恢復就當成好的
     fn due(&mut self, now: u64) -> Vec<IpAddr> {
         self.items.retain(|_, x| match x.down {
-            0 => now.saturating_sub(x.used) <= IDLE_SECS,
+            // 一天內壞過的留著次數（3.8.0）：以前恢復時早就過了 10 分鐘沒人用，馬上被丟掉，再壞又從 5 分鐘算起，不會加倍
+            0 => now.saturating_sub(x.used) <= IDLE_SECS || (x.times > 0 && now.saturating_sub(x.last_down) <= FORGET_SECS),
             _ => now.saturating_sub(x.last_down) <= GONE_SECS,
         });
         self.trim_down();
@@ -205,7 +206,7 @@ impl Watch {
         let mut out = Vec::new();
         for (ip, x) in &mut self.items {
             let go = match x.down {
-                0 => true,
+                0 => now.saturating_sub(x.used) <= IDLE_SECS,
                 // 因為變慢停著的要先連續 5 分鐘不慢才能恢復：早一點開始看
                 d if now
                     + if x.why == 0 {
@@ -343,11 +344,16 @@ impl Watch {
         }
     }
 
+    /// 只是留著次數、沒有人在用的（不看、也不算「正在用」）
+    fn idle(x: &Item, now: u64) -> bool {
+        x.down == 0 && now.saturating_sub(x.used) > IDLE_SECS
+    }
+
     /// 正在用、沒有停著的：節點、最近一次給裝置的時間、用它的網站（3.8.0，`linewatch.rs`）
-    pub(crate) fn in_use(&self) -> impl Iterator<Item = (IpAddr, u64, Option<&Arc<str>>)> {
+    pub(crate) fn in_use(&self, now: u64) -> impl Iterator<Item = (IpAddr, u64, Option<&Arc<str>>)> {
         self.items
             .iter()
-            .filter(|(_, x)| x.down == 0)
+            .filter(move |(_, x)| x.down == 0 && !Self::idle(x, now))
             .map(|(ip, x)| (*ip, x.used, x.site.as_ref()))
     }
 
@@ -380,7 +386,9 @@ impl Watch {
 
     /// 狀態：開了沒、看幾個、停著幾個、換過幾次
     pub fn status(&self) -> serde_json::Value {
-        serde_json::json!({ "enabled": self.on, "nodes": self.items.len(), "down": self.down_set().len(), "switched": self.switched })
+        let now = now_ms() / 1000;
+        let n = self.items.values().filter(|x| !Self::idle(x, now)).count();
+        serde_json::json!({ "enabled": self.on, "nodes": n, "down": self.down_set().len(), "switched": self.switched })
     }
 
     /// 停著的節點（管理介面用）
@@ -576,8 +584,18 @@ impl Cdn {
                 ok
             };
             if ok {
-                self.with_state(|st| st.pools.unpause(p.provider, ip, now));
-                info!("節點 {ip} 確認正常，提早結束暫停，可以再用");
+                // 只用網站確認過的：健檢標的（機房變了）留著，下一輪再用健檢的方式確認（3.8.0）
+                let all = p.left_ms == 0;
+                let free = self.with_state(|st| {
+                    let free = st.pools.unpause(p.provider, ip, now, all);
+                    if !free {
+                        st.watch.queue_confirm(ip);
+                    }
+                    free
+                });
+                if free {
+                    info!("節點 {ip} 確認正常，提早結束暫停，可以再用");
+                }
             } else {
                 info!("節點 {ip} 確認還有問題，照原本的時間繼續暫停");
             }
@@ -715,6 +733,38 @@ mod tests {
         w.result(ip(1), true, 1700);
         assert_eq!(w.result(ip(1), true, 1730), Change::None, "第二次停 10 分鐘");
         assert_eq!(w.result(ip(1), true, 1990), Change::Up);
+    }
+
+    /// 3.8.0：停著的時候沒有人用（當然），恢復之後也還記得壞過幾次，再壞會加倍；沒人用的不去連、不算正在用
+    #[test]
+    fn strikes_survive_idle_after_recovery() {
+        let mut w = Watch::new(true, false);
+        w.used("a.example.com", [ip(1)], 1000);
+        w.result(ip(1), false, 1030);
+        w.result(ip(1), false, 2000);
+        w.result(ip(1), true, 2400);
+        assert_eq!(w.result(ip(1), true, 2430), Change::Up);
+        assert!(w.due(2460).is_empty(), "沒有人用：不去連");
+        assert_eq!(w.in_use(2460).count(), 0);
+        assert!(w.items.contains_key(&ip(1)));
+        w.used("a.example.com", [ip(1)], 3000);
+        assert_eq!((w.due(3000), w.in_use(3000).count()), (vec![ip(1)], 1));
+        w.result(ip(1), false, 3030);
+        w.result(ip(1), true, 3340);
+        assert_eq!(w.result(ip(1), true, 3370), Change::None, "第二次停 10 分鐘");
+        w.result(ip(1), true, 3700);
+        assert!(!w.down_set().contains(&ip(1)));
+        w.due(3030 + FORGET_SECS + 1);
+        assert!(w.items.is_empty(), "一天沒再壞就忘掉");
+        // 滿了先換掉這種的
+        let mut w = Watch::new(true, true);
+        w.used("a.example.com", (1..=MAX_WATCH_LITE as u8).map(ip), 1000);
+        w.result(ip(1), false, 1000);
+        w.result(ip(1), true, 1600);
+        w.result(ip(1), true, 1630);
+        w.used("a.example.com", (2..=MAX_WATCH_LITE as u8).map(ip), 1700);
+        w.used("b.example.com", [ip(99)], 1700);
+        assert!(w.items.contains_key(&ip(99)) && !w.items.contains_key(&ip(1)));
     }
 
     #[test]

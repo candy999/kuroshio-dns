@@ -2327,6 +2327,61 @@ async fn paused_node_comes_back_early_only_after_a_check() {
     }
 }
 
+/// 3.8.0：健檢也標過（不是台灣機房）的，網站打得開不算數，要照健檢的方式確認過才放回來
+#[tokio::test(start_paused = true)]
+async fn site_check_does_not_clear_a_health_mark() {
+    let (c, net) = setup(json!({}));
+    let a = ip("192.0.2.1");
+    c.with_state(|st| {
+        st.pools.p.get_mut("cloudflare").unwrap().pool4 = vec![PoolNode::new(a)];
+        st.watch.used("a.example.com", [a], now_ms() / 1000);
+    });
+    let t = now_ms() / 1000;
+    only_bad(&net, "192.0.2.1");
+    c.watch_tick_at(t).await;
+    c.with_state(|st| {
+        st.pools.note_conn_fail("cloudflare", a, "a.example.com", "x");
+        st.pools.note_conn_fail("cloudflare", a, "b.example.com", "x");
+        let d = st.pools.p.get_mut("cloudflare").unwrap();
+        d.marks.set(a, crate::marks::why::HEALTH, "不是台灣機房", now_ms());
+    });
+    only_bad(&net, "");
+    // 網站都正常，但是機房還是不對
+    net.on_https(|_, _| resp(200, &[("cf-ray", "1234-LAX")], ""));
+    ticks(&c, t + 30, t + 900).await;
+    assert!(c.state().pools.p["cloudflare"].is_bad(a), "健檢標的還在");
+}
+
+/// 3.8.0：探測的時候線路斷了，什麼都連不上：原本成功的照用，不換成「沒找到」停用好幾個小時
+#[tokio::test]
+async fn probe_while_the_line_is_down_keeps_the_good_result() {
+    for known in [true, false] {
+        let (c, net) = learn_setup();
+        net.set_cached("198.51.100.1", 5.0);
+        if known {
+            c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+            assert!(ecs_of(&c, "a.test").is("ok"));
+        }
+        net.cache.lock().unwrap().clear();
+        net.on_ping(|_| kuroshio_net::iprank::Latency {
+            ok: false,
+            ms: f64::INFINITY,
+        });
+        // 以前連上過，現在全部連不上
+        net.uplink.note_ok(ip("1.1.1.1"));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        c.ecs_probe("a.test", &ips(&["198.51.100.9"]), &[]).await;
+        let e = ecs_of(&c, "a.test");
+        let left = e.until.unwrap().saturating_sub(now_ms());
+        if known {
+            assert_eq!((e.is("ok"), e.ips4.clone()), (true, Some(ips(&["198.51.100.1"]))), "{e:?}");
+        } else {
+            assert!(!e.is("ok") && left <= 30 * 60_000, "早點重找：{left}");
+        }
+        assert!(left > 20 * 60_000, "也不是馬上又找：{left}");
+    }
+}
+
 /// 探測途中節點就恢復了：照原本成功的，不寫成沒找到
 #[tokio::test]
 async fn recovery_during_the_probe_keeps_the_good_result() {

@@ -7,7 +7,8 @@
 //! - **線路的延遲**：工作期間每秒連一個平常就很穩的台灣節點（最多 3 個輪流），比開始時慢很多就把速率減半，
 //!   穩定之後再慢慢加回來；下載測速前先等線路回穩。沒有節點可以量時只有上面那一條。
 //!
-//! 只調快慢，要量的東西一樣不少。速率最低留 [`MIN_PCT`]，線路一直很忙時也做得完。
+//! 只調快慢，要量的東西一樣不少。速率最低留 [`MIN_PCT`]、而且每秒至少 [`MIN_RATE`] 條，線路一直很忙時也做得完。
+//! 參考的節點自己壞了（別的都正常）就不看它，不然會一直當成線路慢、整個工作停在最低速（3.8.0）。
 
 use crate::net::Net;
 use serde_json::{json, Value};
@@ -26,6 +27,10 @@ const DEAD_SEC: u64 = 120;
 const LIVE_SEC: u64 = 10;
 /// 速率最低降到幾 %
 pub const MIN_PCT: u32 = 10;
+/// 每秒至少幾條（3.8.0）：小機器每秒只有 25 條，一成是 2 條，網段分類要 6 小時以上，超過工作時限（4 小時）就被中斷
+const MIN_RATE: u32 = 5;
+/// 參考的節點連續幾次連不上、而別的地方連得上，就是它自己壞了：不再看它
+const GONE_RUN: u8 = 5;
 /// 比平常慢這麼多才算變慢（毫秒；平常就慢的線路另外要慢一半以上）
 const SLOW_MS: f64 = 15.0;
 /// 多久量一次
@@ -43,6 +48,9 @@ struct Target {
     ip: IpAddr,
     /// 這一段、上一段的最低延遲
     low: [f64; 2],
+    /// 連續幾次連不上、從什麼時候開始
+    fails: u8,
+    since: std::time::Instant,
 }
 
 struct St {
@@ -218,6 +226,8 @@ impl LineGate {
                     ip,
                     // 開始時線路可能正忙：節點池上次量到的也算「平常」，最多用一段時間（別台的種子資料差很多時會自己修正）
                     low: [l.ms, if usual > 0.0 { usual } else { f64::INFINITY }],
+                    fails: 0,
+                    since: std::time::Instant::now(),
                 });
             }
         }
@@ -245,10 +255,32 @@ impl LineGate {
             }
             i = (i + 1) % ts.len();
             let t = &mut ts[i];
+            if t.fails == 0 {
+                t.since = std::time::Instant::now();
+            }
             let l = self.net.tcp_ping(t.ip, Duration::from_secs(1), 1).await;
             let base = t.low[0].min(t.low[1]);
             if l.ok {
                 t.low[0] = t.low[0].min(l.ms);
+                t.fails = 0;
+            } else {
+                t.fails = t.fails.saturating_add(1);
+                // 別的參考節點都連得上；只有這一個時看這段時間有沒有別的連線成功過
+                let (run, since, v6) = (t.fails, t.since, t.ip.is_ipv6());
+                let others_ok = if ts.len() > 1 {
+                    ts.iter().enumerate().any(|(k, x)| k != i && x.fails == 0)
+                } else {
+                    self.net.uplink().ok_since(v6, since)
+                };
+                if run >= GONE_RUN && others_ok {
+                    ts.remove(i);
+                    if ts.is_empty() {
+                        // 沒有節點可以量：跟一開始就沒有一樣，只照連線追蹤表的上限做
+                        self.st.lock().unwrap().pct = 100;
+                        return;
+                    }
+                    continue;
+                }
             }
             let slow = !l.ok || (base.is_finite() && l.ms > base + SLOW_MS.max(base * 0.5));
             let mut st = self.st.lock().unwrap();
@@ -269,7 +301,7 @@ impl LineGate {
                 if st.held + st.inflight == 0 || st.held + st.inflight + n <= MAX_ENTRIES {
                     st.inflight += n;
                     let at = st.next.max(now);
-                    let rate = u64::from((st.per_sec * st.pct / 100).max(1));
+                    let rate = u64::from((st.per_sec * st.pct / 100).max(MIN_RATE.min(st.per_sec)).max(1));
                     st.next = at + Duration::from_micros(1_000_000 * u64::from(n) / rate);
                     Some(at)
                 } else {
@@ -446,5 +478,52 @@ mod tests {
         }
         let s = t0.elapsed().as_secs();
         assert!((118..=125).contains(&s), "一次 10 秒、總共 2 分鐘：{s}");
+    }
+
+    /// 3.8.0：參考的節點自己壞了、別的都正常，不能一直當成線路慢；全部都連不上才是線路的問題
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_reference_node_does_not_keep_the_job_slow() {
+        for (ips, alive) in [(2u8, true), (1, true), (2, false)] {
+            let net = MockNet::new();
+            net.on_ping(|_| crate::tests::lat(5.0));
+            let g = LineGate::new(net.clone());
+            let targets = (1..=ips).map(|n| (IpAddr::from([192, 0, 2, n]), 5.0)).collect();
+            let _w = g.watch("test-dead", 200, targets).await;
+            let dead = kuroshio_net::iprank::Latency {
+                ok: false,
+                ms: f64::INFINITY,
+            };
+            net.on_ping(move |ip| match alive && ip != IpAddr::from([192, 0, 2, 1]) {
+                true => crate::tests::lat(5.0),
+                false => dead,
+            });
+            // 掃描還在做，別的連線都成功
+            for _ in 0..240 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if alive {
+                    net.uplink.note_ok("1.1.1.1".parse().unwrap());
+                    std::thread::sleep(Duration::from_millis(1)); // 線路的紀錄用真的時間
+                }
+            }
+            assert_eq!(g.level().0, if alive { 100 } else { MIN_PCT }, "{ips} 個參考節點、線路正常 {alive}");
+        }
+    }
+
+    /// 3.8.0：小機器（每秒 25 條）線路一直忙也有 5 條，不會慢到超過工作時限
+    #[tokio::test(start_paused = true)]
+    async fn small_machine_keeps_a_useful_rate_on_a_busy_line() {
+        let g = gate();
+        {
+            let mut st = g.st.lock().unwrap();
+            st.per_sec = 25;
+            st.pct = MIN_PCT;
+        }
+        let t0 = Instant::now();
+        for _ in 0..500 {
+            g.admit(1).await;
+            g.done(1, 0);
+        }
+        let s = t0.elapsed().as_secs_f64();
+        assert!((95.0..106.0).contains(&s), "{s}");
     }
 }

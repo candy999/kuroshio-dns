@@ -155,11 +155,13 @@ impl Marks {
     }
 
     /// 另外確認過可以用了：提早結束暫停。次數留著，一天內再壞照樣加倍
-    pub fn release(&mut self, ip: IpAddr, now: u64) {
+    /// `bits` 是這次確認得了的原因；別人標的不動（3.8.0）。回傳是不是又可以用了
+    pub fn release(&mut self, ip: IpAddr, bits: u8, now: u64) -> bool {
         if let Some(m) = self.0.get_mut(&ip).filter(|m| m.strike.n > 0) {
             m.strike.at = m.strike.at.min(now.saturating_sub(m.strike.hold_ms()));
         }
-        self.clear(ip, u8::MAX);
+        self.clear(ip, bits);
+        !self.is_bad(ip)
     }
 
     /// 換上新的節點池：剛量過，全部重新算；還在暫停時間裡而且還在節點池的留著（3.7.2）
@@ -260,7 +262,7 @@ mod tests {
         let s = m.fail(ip(1), "x", T + 40 * MIN);
         assert_eq!((s.n, s.hold_ms()), (2, 60 * MIN));
         // 提早結束暫停
-        m.release(ip(1), T + 41 * MIN);
+        assert!(m.release(ip(1), u8::MAX, T + 41 * MIN));
         assert!(!m.is_bad(ip(1)) && m.left_ms(ip(1), T + 41 * MIN) == 0);
         assert_eq!(m.strike(ip(1)).n, 2);
         // 一天沒再發生：從 1 算

@@ -181,6 +181,9 @@ impl Cdn {
         let cfg = &self.cfg.ecs;
         let ttl = (cfg.result_hours * HOUR_MS as f64) as u64;
         let now = (now_ms() / 60_000) as u32;
+        let since = std::time::Instant::now();
+        // 一個都連不上、而且確認過線路是斷的（3.8.0）：這次的「沒找到」不算數
+        let offline = AtomicBool::new(false);
         // `key`：節點記在哪一家。沒收錄的 CDN 依 CNAME 的主網域分開
         let (provider, key, used, down) = {
             let st = self.state();
@@ -212,10 +215,21 @@ impl Cdn {
         // 結論：記到網域上，也記「這一家試了有沒有用」
         let set = |mut e: Ecs, near: Option<&str>| {
             let ok = e.is("ok");
-            if !ok && hit_down.load(Relaxed) {
-                e.until = e.until.map(|u| u.min(now_ms() + DOWN_RETRY_MS));
-            }
+            let offline = !ok && offline.load(Relaxed);
             self.with_state(|st| {
+                // 等節點恢復的網站也一樣早點重找（3.8.0）：不然重新載入之後忘了它在等，要停用到 6～24 小時
+                if !ok && (offline || hit_down.load(Relaxed) || st.watch.holding(name)) {
+                    e.until = e.until.map(|u| u.min(now_ms() + DOWN_RETRY_MS));
+                }
+                if offline {
+                    // 原本成功的照用，半小時後再試；沒有的就早點重找。不算「這一家試了沒用」
+                    if let Some(mut x) = st.db.get(name).and_then(|d| d.ecs.as_deref()).filter(|x| x.is("ok")).cloned() {
+                        x.until = Some(x.until.unwrap_or(0).max(now_ms() + DOWN_RETRY_MS));
+                        e = x;
+                    }
+                    st.db.set_ecs(name, e);
+                    return;
+                }
                 // 因為選中的、備用的都壞了才重找，又沒找到別的：原本成功的那筆留著，節點恢復就放回去（`watch.rs`）
                 let old = st.db.get(name).and_then(|d| d.ecs.as_deref()).filter(|x| {
                     !ok && x.is("ok")
@@ -285,7 +299,11 @@ impl Cdn {
             self.ecs_rank(&fresh, &mut ms).await;
             all.extend(fresh);
         }
-        if learn {
+        // 從來沒有 IPv4 的線路不算斷線（不然每半小時重找一次）
+        let had4 = self.net.uplink().ok_ago_sec(false).is_some();
+        if had4 && !ms.values().any(|m| m.is_finite()) && !self.line_ok(false, since).await {
+            offline.store(true, Relaxed);
+        } else if learn {
             self.note_nodes(&provider, &key, &all, &ms, now);
         }
         if sets.is_empty() && pool.is_empty() {

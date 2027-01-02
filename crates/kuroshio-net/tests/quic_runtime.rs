@@ -179,3 +179,67 @@ fn runtime_shutting_down_does_not_deadlock() {
     rt.shutdown_timeout(Duration::from_secs(3));
     assert_eq!(endpoints_of(id), 0);
 }
+
+/// 中間的路由器：`cut` 之後舊連線的封包都丟掉（重新撥號換了 IP），新的握手照樣通。
+/// 短標頭（最高位元 0）是已經連好的連線在用的；看到新的握手就恢復
+async fn router(to: u16) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    back.connect(("127.0.0.1", to)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c = cut.clone();
+    tokio::spawn(async move {
+        let (mut a, mut b) = (vec![0u8; 2048], vec![0u8; 2048]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                Ok((n, from)) = front.recv_from(&mut a) => {
+                    client = Some(from);
+                    if a[0] & 0x80 != 0 {
+                        c.store(false, SeqCst);
+                    }
+                    if !c.load(SeqCst) {
+                        let _ = back.send(&a[..n]).await;
+                    }
+                }
+                Ok(n) = back.recv(&mut b) => {
+                    if let (Some(to), false) = (client, c.load(SeqCst)) {
+                        let _ = front.send_to(&b[..n], to).await;
+                    }
+                }
+            }
+        }
+    });
+    (port, cut)
+}
+
+/// 3.8.0：線路換過之後舊連線收不到任何東西：約 6 秒就換一條，不必等 30 秒的閒置上限
+#[tokio::test]
+async fn dead_connection_is_replaced_in_seconds() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _t = turn().lock().await;
+    let (doq, h3) = server();
+    let ((p1, cut1), (p2, cut2)) = (router(doq).await, router(h3).await);
+    let (d, h) = (Doq::default(), Doh3::default());
+    let q = kuroshio_proto::build_query(7, "quic.test", 1);
+    let ask = |t| {
+        let (d, h, q) = (&d, &h, &q);
+        async move {
+            let t = Duration::from_millis(t);
+            tokio::join!(d.exchange("127.0.0.1", p1, q, t), h.exchange("127.0.0.1", p2, "/dns-query", q, t))
+        }
+    };
+    let (a, b) = ask(5000).await;
+    a.unwrap();
+    b.unwrap();
+    cut1.store(true, SeqCst);
+    cut2.store(true, SeqCst);
+    let (a, b) = ask(500).await;
+    assert!(a.is_err() && b.is_err());
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    let (a, b) = ask(3000).await;
+    a.expect("DoQ 換了新的連線");
+    b.expect("DoH3 換了新的連線");
+}
