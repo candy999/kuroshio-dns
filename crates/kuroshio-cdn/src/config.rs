@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(d.ecs_mode("azure"), EcsMode::Trial, "沒有台灣節點時才會走到");
         assert_eq!(d.ecs_mode(crate::providers::OTHER), EcsMode::Trial);
         assert_eq!(d.ecs_mode("cloudflare"), EcsMode::Off);
-        assert_eq!(d.ecs.near_subnets.len(), 8);
+        assert_eq!(d.ecs.near_subnets.len(), 9);
         assert!(d.ecs.tw_subnets.contains(&"175.96.0.0/24".to_string()) && d.ecs.tw_subnets.len() == 5);
         for v in [json!(false), json!("0")] {
             let c = CdnConfig::from_value(&json!({ "cdn": { "ecs": { "learn": v } } }));

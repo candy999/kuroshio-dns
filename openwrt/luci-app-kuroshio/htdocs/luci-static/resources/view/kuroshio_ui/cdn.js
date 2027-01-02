@@ -171,7 +171,7 @@ return view.extend({
 		o.default = common.def('cdn.ecs.learn') === false ? '0' : '1';
 		o.rmempty = false;
 		o = s.option(form.DynamicList, 'near_subnet', _('鄰近國家網段'),
-			_('台灣問不到夠近的節點時才問。預設依序是香港、沖繩、福岡、大阪、東京、首爾、馬尼拉、新加坡。'));
+			_('台灣問不到夠近的節點時才問。預設依序是香港、沖繩、福岡、大阪、東京、首爾、馬尼拉、新加坡、廣東。'));
 		o.datatype = 'cidr4';
 		o.depends('learn', '1');
 		if (pro) {
