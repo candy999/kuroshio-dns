@@ -54,7 +54,7 @@ const SPARE: usize = 2;
 const DOWN_RETRY_MS: u64 = 30 * 60_000;
 
 /// 驗證用的選項；要比對內容時多收一點（標題）
-fn ecs_opts(body: bool) -> HttpsOpts {
+pub(crate) fn ecs_opts(body: bool) -> HttpsOpts {
     let mut o = HttpsOpts {
         timeout: Duration::from_millis(5000),
         ..Default::default()
@@ -650,8 +650,9 @@ impl Cdn {
             // 要給裝置的那一個：網頁有沒有跟著變快。備用的不比（用到時原本的已經壞了）
             while let (Some(&ip), Some(b), Some(o), true) = (good.first(), base, p.base_ip, better && orig_best.is_finite()) {
                 let taiwan = p.ms[&ip] < p.tw_far;
+                let file = webcheck::static_path(p.name, &b.body);
                 let Some(text) = self
-                    .web_slow(p.name, (o, b), (ip, shots[0].0), taiwan, p.used.contains(&ip), &mut p.web_left)
+                    .web_slow(p.name, (o, b), (ip, shots[0].0), taiwan, file, p.used.contains(&ip), &mut p.web_left)
                     .await
                 else {
                     break;
@@ -734,18 +735,19 @@ impl Cdn {
     }
 
     /// 候選節點的網頁是不是比原本的慢（[`crate::webcheck`]）：慢回說明，不慢、比不出來、名額用完回 None（照只看延遲的方式用）。
-    /// `orig`、`cand`：驗證時各連過的那一次；大部分的網站用它們就有結論，不多連線
-    async fn web_slow(
+    /// `orig`、`cand`：驗證時各連過的那一次；大部分的網站用它們就有結論，不多連線。`file`：可以比的靜態檔路徑
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn web_slow(
         &self,
         name: &str,
         (orig_ip, base): (IpAddr, &ProbeResult),
         (ip, cand): (IpAddr, Shot),
         taiwan: bool,
+        file: Option<String>,
         serving: bool,
         left: &mut u32,
     ) -> Option<String> {
         let lite = self.cfg.lite;
-        let file = webcheck::static_path(name, &base.body);
         let mut c = Check::new(Shot::from(base), cand, taiwan, file.is_some());
         let mut started = false;
         while let Some(s) = c.next() {

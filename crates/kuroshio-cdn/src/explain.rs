@@ -152,6 +152,9 @@ fn verdict_step(what: &str, v: Option<&Verdict>, now: u64) -> Value {
             // 比原本慢（3.5.0 E7）：兩邊的握手時間（毫秒；3.5.0 F9 起不含 TTFB）
             if is_slower(v) {
                 j["slower"] = json!(true);
+                if v.extra.get(crate::verifier::WEB_SLOW).is_some() {
+                    j["webSlow"] = json!(true);
+                }
                 j["score"] = v.extra.get("score").cloned().unwrap_or(Value::Null);
                 j["origScore"] = v.extra.get("origScore").cloned().unwrap_or(Value::Null);
             }
@@ -243,7 +246,7 @@ impl Cdn {
         };
         let (decision, detail) = (said.code, &said.detail);
         let mut v = json!({ "name": name, "decision": decision, "text": said.full(&label) });
-        if decision == d::SLOWER && self.cfg.lite {
+        if decision == d::SLOWER && self.cfg.lite && said.text.is_none() {
             let detail = if detail.is_empty() {
                 String::new()
             } else {
@@ -530,7 +533,7 @@ impl Cdn {
             AliasPlan::NotNearer(None) => (d::NO_TW_NODE, "原本的答案已經是最近的節點".into()).into(),
             AliasPlan::NotNearer(Some(_)) => (d::NO_TW_NODE, "還沒量過原本的節點，量過才知道最近的節點有沒有比較快".into()).into(),
             AliasPlan::Failed { .. } => match v {
-                Some(v) => Self::say_failed(v),
+                Some(v) => Self::say_failed(v, label),
                 None => (d::VERIFY_FAILED, String::new()).into(),
             },
             AliasPlan::Swap(s) if s.trial => {
@@ -572,7 +575,17 @@ impl Cdn {
     }
 
     /// 驗證沒通過的原因
-    fn say_failed(v: &Verdict) -> Said {
+    fn say_failed(v: &Verdict, label: &str) -> Said {
+        if is_slower(v) && v.extra.get(crate::verifier::WEB_SLOW).is_some() {
+            return Said {
+                code: d::SLOWER,
+                detail: String::new(),
+                text: Some(format!(
+                    "這個網域用 {label}，{}；過一段時間有人查再重驗。",
+                    v.reason.as_deref().unwrap_or("節點連得到，但網頁比原本慢，暫時用原本的答案")
+                )),
+            };
+        }
         if is_slower(v) {
             let n = |k: &str| {
                 let x = v.extra.get(k).and_then(Value::as_f64);

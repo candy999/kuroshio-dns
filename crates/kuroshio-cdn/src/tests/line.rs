@@ -1307,14 +1307,16 @@ async fn slower_skipped_for_v6_nearest_policy_always_and_unmeasured() {
     net.on_https(|i, _| cf_ok(if i == ip(ORIG) { "NRT" } else { "TPE" }));
     assert_eq!(verify(&c).await, Some("ok"));
     assert!(v4(&c).extra.is_empty());
-    // IPv6
+    // IPv6：沒有握手那條規則；網頁慢很多的由網頁檢查擋下（3.8.1）
     let (c, net) = setup(json!({}));
     set_pool(&c, "cloudflare", 6, vec![node("2001:db8:1::1", "TPE", 3.0)]);
     c.with_state(|st| {
         st.db.touch(SITE, "cloudflare", "ip", &[], &ips(&["2001:db8:9::1"]), None);
     });
     net.on_https(|i, _| page("TPE", if i == ip("2001:db8:9::1") { 100.0 } else { 250.0 }));
-    assert_eq!(c.verify(SITE, "cloudflare", 6, Some(ip("2001:db8:9::1"))).await, Some("ok"));
+    assert_eq!(c.verify(SITE, "cloudflare", 6, Some(ip("2001:db8:9::1"))).await, Some("fail"));
+    let v6 = c.state().db.get(SITE).unwrap().v6.clone().unwrap();
+    assert!(v6.extra.get(crate::verifier::WEB_SLOW).is_some() && crate::verifier::slow1_at(&v6).is_none());
     // 最近節點型（Fastly）、只能用 HTTP 驗證（沒有握手）
     let r = page("NRT", 250.0);
     let base = page("HKG", 100.0);

@@ -1224,6 +1224,8 @@
   const LW_WHY = { 0: '連不上', 1: '變慢', 2: '下載很慢', down: '連不上', slow: '變慢', speed: '下載很慢' };
 
   /** 還沒開始量：沒有任何時段，也沒有任何一條線有數字 */
+  /** 剛重開時「24 小時」是空的（每 5 分鐘的紀錄只放在記憶體），較長的紀錄還在：說一聲要去哪裡看（3.8.1） */
+  const lwOlder = (d, range) => (d.range || range) === '24h' && !lwNoSites(d) ? '「24 小時」在黑潮重新啟動後會重新累積，之前的紀錄請看「7 天」。' : '';
   const lwFresh = d => !((d.summary || {}).slots > 0) && !['orig', 'servedTw', 'servedNear'].some(k => lwHas((d.latency || {})[k]));
   /** 量了一陣子還是沒有可以比較的網站：沒有任何網站被換過節點（伺服器有給 startedAt 才分得出來） */
   const lwNoSites = d => lwFresh(d) && d.startedAt && (d.generatedAt || Date.now()) - d.startedAt > 36e5;
@@ -1317,7 +1319,7 @@
       b.textContent = '';
       b.appendChild(lwLine(d));
       if (lwNoSites(d)) { b.appendChild(el('p', 'lw-note', '目前沒有被黑潮換過節點的網站，原本與黑潮之後是同一條線。')); return; }
-      if (fresh) b.appendChild(el('p', 'lw-note', '已經開始量測，約 30 分鐘後有第一批數字；比較可用率需要一天的資料。'));
+      if (fresh) b.appendChild(el('p', 'lw-note', '已經開始量測，約 30 分鐘後有第一批數字；比較可用率需要一天的資料。' + lwOlder(d, range)));
       const A = k => fresh || !s[k] || typeof s[k].avail !== 'number' ? '—' : pct(s[k].avail, 2);
       const tiles = el('div', 'lw-tiles');
       [['黑潮的可用率', A('served'), fresh ? '還沒有資料' : '實際給裝置的節點'],
@@ -1357,7 +1359,7 @@
       const yes = list.length > 0 && !!lat.stepSec;
       [latLegend, latBox, latTable.parentNode.parentNode].forEach(n => show(n, yes)); show(latEmpty, !yes);
       latEmpty.textContent = '';
-      if (!yes) { latEmpty.appendChild(empty(lwNoSites(d) ? '沒有可以比較的網站，這裡沒有線可以畫。' : web && !lwFresh(d) ? '這段期間沒有「網頁開始回應」的資料。' : '還沒有資料。量到第一批數字後，這裡會出現折線。')); return; }
+      if (!yes) { latEmpty.appendChild(empty(lwNoSites(d) ? '沒有可以比較的網站，這裡沒有線可以畫。' : web && !lwFresh(d) ? '這段期間沒有「網頁開始回應」的資料。' : '還沒有資料。量到第一批數字後，這裡會出現折線。' + lwOlder(d, range))); return; }
       latLegend.textContent = '';
       if (list.length > 1) latLegend.appendChild(legend(list.map(s => key(s.color, s.name))));
       lwLatency(latBox, latTable, lat, d.events, d.range || range, metric);
@@ -1370,7 +1372,7 @@
       slotRows = sv0.concat(oth).map(v => ({ v, cells: lwCells(v.strip) })).filter(r => r.cells.length);
       slotBody.textContent = '';
       show(slotTable.parentNode.parentNode, slotRows.length > 0);
-      if (!slotRows.length) { slotBody.appendChild(empty(lwNoSites(d) ? '目前沒有可以比較的網站。' : '還沒有資料。')); return; }
+      if (!slotRows.length) { slotBody.appendChild(empty(lwNoSites(d) ? '目前沒有可以比較的網站。' : '還沒有資料。' + lwOlder(d, range))); return; }
       slotBody.appendChild(legend([key('var(--lw-ok)', '正常', 1), key('var(--lw-slow)', '變慢（還能用）', 1), key('var(--lw-down)', '不可用', 1), key('linear-gradient(135deg, transparent 40%, var(--text-3) 40% 60%, transparent 60%), var(--lw-none)', '沒有資料', 1)]));
       const step = slotRows[0].v.strip.stepSec, each = step < 7200 ? step / 60 + ' 分鐘' : step < 86400 ? step / 3600 + ' 小時' : '1 天';
       slotRows.forEach((r, ri) => {

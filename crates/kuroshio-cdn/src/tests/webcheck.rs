@@ -364,3 +364,76 @@ fn real_data_replay() {
     let veto: u32 = count.iter().filter(|x| x.0 .1.starts_with("Veto")).map(|x| x.1).sum();
     assert_eq!(veto, 8);
 }
+
+/// 固定節點池的網站也比網頁（3.8.1）：節點連得到、但網頁慢很多 → 重量 3 輪，同網段先不用、換下一個；
+/// 都慢就先用原本的答案，不算失敗、節點不標壞。一定換、本來就不慢的不多連線
+#[tokio::test(start_paused = true)]
+async fn pool_sites_are_compared_too() {
+    use super::{selftest::setup, *};
+    let (name, o) = ("www.example.com", "104.21.0.5");
+    let page = |connect: f64, ttfb: f64, pop: &str, body: &str| {
+        let mut r = resp(200, &[("cf-ray", &format!("x-{pop}")), ("server", "cloudflare")], body);
+        r.timing = kuroshio_net::probe::Timing {
+            connect_ms: connect,
+            tls_ms: connect,
+            ttfb_ms: ttfb,
+        };
+        r.ms = connect * 2.0 + ttfb;
+        r
+    };
+    let html = r#"<link rel="stylesheet" href="/a.css">"#;
+    let touch = |c: &Arc<Cdn>| {
+        c.with_state(|st| {
+            st.db.touch(name, "cloudflare", "ip", &ips(&[o]), &[], None);
+        })
+    };
+    let orig = move || page(130.0, 200.0, "LAX", html);
+
+    // 全部都慢：量兩個就不量了，先用原本的
+    let (c, net) = setup(json!({}));
+    touch(&c);
+    net.on_https(move |i, _| if i == ip(o) { orig() } else { page(4.0, 900.0, "TPE", html) });
+    assert_eq!(c.verify(name, "cloudflare", 4, Some(ip(o))).await, Some("fail"));
+    let v = c.state().db.get(name).unwrap().v4.clone().unwrap();
+    assert!(v.reason.as_deref().unwrap().contains("網頁比原本慢"), "{:?}", v.reason);
+    assert_eq!(v.fails, Some(0), "節點沒有壞");
+    assert!(v.until.unwrap() > crate::util::now_ms() + 20 * 3_600_000, "照停用的時間再試");
+    assert!(c.state().pools.p["cloudflare"].marks.count() == 0);
+    let e = c.explain(name, crate::explain::Context::default());
+    assert_eq!(e["decision"], "slower", "{e}");
+    assert!(
+        e["text"].as_str().unwrap().contains("網頁比原本慢") && !e["text"].as_str().unwrap().contains("握手"),
+        "{e}"
+    );
+    let n = net.calls("https ").len();
+    assert!(n <= 1 + 3 * 2 + 2 * 12 + 1, "{n}");
+    assert_eq!(c.stats().slower_fallback, 1);
+
+    // 只有第一個慢：換下一個不同網段的
+    let (c, net) = setup(json!({}));
+    touch(&c);
+    let first = c.state().pools.serve_ips("cloudflare", 4)[0];
+    net.on_https(move |i, _| match i {
+        i if i == ip(o) => orig(),
+        i if i == first => page(4.0, 900.0, "TPE", html),
+        _ => page(4.0, 190.0, "TPE", html),
+    });
+    assert_eq!(c.verify(name, "cloudflare", 4, Some(ip(o))).await, Some("ok"));
+    let v = c.state().db.get(name).unwrap().v4.clone().unwrap();
+    assert!(v.ip != Some(first) && !v.ips.unwrap().contains(&first));
+    assert_eq!((v.conn_ms.get(), c.state().db.get(name).unwrap().base.as_ref().unwrap().conn_ms.get()), (Some(4.0), Some(130.0)));
+
+    // 手動「一定換」、本來就不慢：不重量
+    for (always, ttfb) in [(true, 900.0), (false, 190.0)] {
+        let (c, net) = setup(json!({}));
+        touch(&c);
+        if always {
+            c.with_state(|st| {
+                st.db.set_policy(name, crate::db::Policy::Always);
+            });
+        }
+        net.on_https(move |i, _| if i == ip(o) { orig() } else { page(4.0, ttfb, "TPE", html) });
+        assert_eq!(c.verify(name, "cloudflare", 4, Some(ip(o))).await, Some("ok"));
+        assert_eq!(c.state().web.status(false, crate::util::now_ms() / 1000)["sitesToday"], 0);
+    }
+}

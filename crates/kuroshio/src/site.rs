@@ -1248,9 +1248,10 @@ fn moved_to(e: &kuroshio_cdn::db::Domain) -> Option<(&'static str, &str, Option<
     let c = if pop.is_empty() || is_tw_pop(pop) {
         "TW"
     } else {
-        place::near_country(pop, "", ms(&v.ms)).unwrap_or(NEAR_UNKNOWN)
+        place::near_country(pop, "", ms(&v.conn_ms).or(ms(&v.ms))).unwrap_or(NEAR_UNKNOWN)
     };
-    Some((c, pop, e.base.as_ref().and_then(|b| ms(&b.ms)), ms(&v.ms)))
+    // 兩種換法都用連線延遲（3.8.1；以前這裡是整頁的時間，含第一次的握手，看起來常常變慢）
+    Some((c, pop, e.base.as_ref().and_then(|b| ms(&b.conn_ms)), ms(&v.conn_ms)))
 }
 
 fn routes_json(routes: BTreeMap<&'static str, RouteAcc>) -> Vec<Value> {

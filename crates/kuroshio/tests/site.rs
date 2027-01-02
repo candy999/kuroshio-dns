@@ -812,7 +812,7 @@ async fn csv_download_with_cdn() {
     assert_eq!(limited, 15, "每分鐘 30 次");
     // CDN 開著時公開統計也算得出來：加速成效、原本的 POP → 台灣 POP（依查詢次數加權）
     let entries = [
-        json!({ "name": "a.example", "provider": "cloudflare", "hits": 5, "base": { "pop": "SJC", "ms": 150 }, "v4": { "verdict": "ok", "pop": "TPE", "ms": 20 } }),
+        json!({ "name": "a.example", "provider": "cloudflare", "hits": 5, "base": { "pop": "SJC", "ms": 150, "connMs": 130 }, "v4": { "verdict": "ok", "pop": "TPE", "ms": 20, "connMs": 4 } }),
         json!({ "name": "b.example", "provider": "akamai", "hits": 0, "base": { "pop": "HKG", "ms": 50 }, "ecs": { "verdict": "ok", "gainMs": 40 } }),
         json!({ "name": "c.example", "provider": "fastly", "hits": 2, "base": { "pop": "TPE" },
                 "cross4": { "verdict": "ok", "from": "fastly", "to": "cloudflare" } }),
@@ -837,10 +837,10 @@ async fn csv_download_with_cdn() {
         json!([{ "pop": "SJC", "count": 5, "fixed": 5 }, { "pop": "HKG", "count": 1, "fixed": 0 }])
     );
     assert_eq!(v["toPops"], json!({ "TPE": 5 }));
-    // 3.8.0：只有台灣
+    // 3.8.0：只有台灣。3.8.1：兩邊都是連線延遲，不是整頁的時間
     assert_eq!(
         v["routes"],
-        json!([{ "to": "TW", "count": 6, "fromMs": 150.0, "toMs": 20.0, "pops": ["TPE"],
+        json!([{ "to": "TW", "count": 6, "fromMs": 130.0, "toMs": 4.0, "pops": ["TPE"],
                  "from": [{ "pop": "SJC", "count": 5 }, { "pop": "HKG", "count": 1 }] }])
     );
     assert_eq!(v["crossCdn"]["explored"], 1);

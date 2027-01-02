@@ -404,11 +404,16 @@ impl WebCheck {
         }
     }
 
-    /// 要開始重量一個網站：還有名額就用掉一個
-    pub fn start(&mut self, lite: bool, now: u64) -> bool {
+    /// 今天還有名額
+    pub fn room(&mut self, lite: bool, now: u64) -> bool {
         self.roll(now);
         let i = usize::from(lite);
-        let ok = self.sites < DAY_SITES[i] && self.kb < DAY_KB[i];
+        self.sites < DAY_SITES[i] && self.kb < DAY_KB[i]
+    }
+
+    /// 要開始重量一個網站：還有名額就用掉一個
+    pub fn start(&mut self, lite: bool, now: u64) -> bool {
+        let ok = self.room(lite, now);
         self.sites += u16::from(ok);
         ok
     }

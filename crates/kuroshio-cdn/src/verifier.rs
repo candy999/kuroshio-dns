@@ -197,6 +197,8 @@ struct Done {
     /// None = 不更新（TLS 失敗時沒有 POP）
     pop: Option<String>,
     ms: Option<f64>,
+    /// 連線延遲（3.8.1）：只在換過去時有
+    conn_ms: Num,
     status: Option<u16>,
     ip: IpAddr,
     ips: Option<Vec<IpAddr>>,
@@ -246,6 +248,8 @@ const VERIFY_MAX_BODY: usize = 4096;
 
 /// 驗證結果 `extra` 裡「比原本慢」的欄位（3.5.0 E7；`score`、`origScore` 同 B4 的 `Cross`，3.5.0 F9 起是握手時間）
 pub const SLOWER: &str = "slower";
+/// 跟 [`SLOWER`] 一起寫的：慢的是網頁回應，不是握手（3.8.1）
+pub const WEB_SLOW: &str = "webSlow";
 /// 第一次握手比原本慢、還沒確認（3.5.0 F9）：`{ "at": 毫秒, "score": 台灣, "origScore": 原本 }`
 pub const SLOW1: &str = "slow1";
 
@@ -260,6 +264,16 @@ pub(crate) enum SlowMark {
     Keep,
     /// 確認比原本慢：暫時用原本的答案。`gap_min` = 跟第一次相隔幾分鐘；None = 退回之後重驗還是慢
     Fallback { tw: f64, og: f64, gap_min: Option<u64> },
+    /// 連得比較近、但網頁比原本慢（3.8.1，[`crate::webcheck`]）：暫時用原本的答案
+    Web,
+}
+
+/// 固定節點池的網頁檢查結果（3.8.1）：最後一個比較慢的節點
+struct WebVeto {
+    ip: IpAddr,
+    pop: Option<String>,
+    status: Option<u16>,
+    text: String,
 }
 
 /// [`Cdn::slower_check`] 的結果
@@ -294,7 +308,10 @@ pub(crate) struct PrevSlow {
 impl PrevSlow {
     pub(crate) fn of(v: Option<&crate::db::Verdict>) -> PrevSlow {
         PrevSlow {
-            was_slower: v.is_some_and(|v| v.extra.get(SLOWER).and_then(serde_json::Value::as_bool) == Some(true)),
+            // 網頁比較慢的有自己的確認次數（`webcheck`），不算握手的
+            was_slower: v.is_some_and(|v| {
+                v.extra.get(SLOWER).and_then(serde_json::Value::as_bool) == Some(true) && v.extra.get(WEB_SLOW).is_none()
+            }),
             slow1_at: v.and_then(slow1_at),
         }
     }
@@ -343,10 +360,16 @@ fn apply_slow(extra: &mut util::Extra, mark: SlowMark, now: u64) {
         if m.remove(SLOWER).is_some() {
             m.remove("score");
             m.remove("origScore");
+            m.remove(WEB_SLOW);
         }
     }
     match mark {
         SlowMark::Clear | SlowMark::Keep => {}
+        SlowMark::Web => {
+            let m = extra.0.get_or_insert_with(Default::default);
+            m.insert(SLOWER.into(), serde_json::Value::Bool(true));
+            m.insert(WEB_SLOW.into(), serde_json::Value::Bool(true));
+        }
         SlowMark::First { tw, og } => {
             let m = extra.0.get_or_insert_with(Default::default);
             m.insert(SLOW1.into(), serde_json::json!({ "at": now, "score": tw, "origScore": og }));
@@ -360,6 +383,16 @@ fn apply_slow(extra: &mut util::Extra, mark: SlowMark, now: u64) {
     }
     if extra.0.as_ref().is_some_and(|m| m.is_empty()) {
         extra.0 = None;
+    }
+}
+
+/// 一次驗證的連線延遲（TCP 交握）。整頁時間含第一次的握手與主機處理，不能拿來說「連到哪裡多遠」（3.8.1）
+fn conn_ms(r: &ProbeResult) -> Num {
+    let m = r.timing.connect_ms;
+    if r.ok && m.is_finite() && m > 0.0 {
+        Num::V(util::round(m, 1))
+    } else {
+        Num::Absent
     }
 }
 
@@ -481,11 +514,18 @@ impl Cdn {
         let prov = providers::get(provider);
         let label = providers::label(provider);
         // （上一次的失敗次數，上一次的握手比原本慢的狀態（3.5.0 F9），手動設成「一定換」，原本的 IP）
-        let (prev_fails, prev_slow, always, orig) = {
+        let (prev_fails, prev_slow, prev_used, always, orig) = {
             let st = self.state();
-            let of = |v: Option<&crate::db::Verdict>| (v.and_then(|v| v.fails).unwrap_or(0), PrevSlow::of(v));
+            let of = |v: Option<&crate::db::Verdict>| {
+                // 現在換過去的節點（網頁檢查：已經在用的要連續兩次慢才換回）
+                let used: Vec<IpAddr> = v
+                    .filter(|v| v.is("ok"))
+                    .map(|v| v.ips.iter().flatten().copied().chain(v.ip).collect())
+                    .unwrap_or_default();
+                (v.and_then(|v| v.fails).unwrap_or(0), PrevSlow::of(v), used)
+            };
             // 多來源（3.5.0 B3）：這一家已經沒有格子（被別家擠掉、過期）→ 不驗證，結果沒有地方放
-            let ((f, w), always, seen) = match st.db.get(name).map(|e| (e, slot_of(e, provider, st.db.multi_cdn))) {
+            let ((f, w, used), always, seen) = match st.db.get(name).map(|e| (e, slot_of(e, provider, st.db.multi_cdn))) {
                 Some((e, Slot::Main)) => (
                     of(e.verdict(family)),
                     e.policy() == crate::db::Policy::Always,
@@ -497,9 +537,9 @@ impl Cdn {
                     if family == 6 { &a.ips6[..] } else { &a.ips4[..] },
                 ),
                 Some((_, Slot::None)) => return None,
-                None => ((0, PrevSlow::default()), false, &[][..]),
+                None => ((0, PrevSlow::default(), Vec::new()), false, &[][..]),
             };
-            (f, w, always, fit_orig(&st.pools, provider, family, orig, seen))
+            (f, w, used, always, fit_orig(&st.pools, provider, family, orig, seen))
         };
         let t = Duration::from_millis(self.cfg.verify_timeout_ms);
 
@@ -555,6 +595,7 @@ impl Cdn {
                             status: if b.status > 0 { Num::V(b.status as f64) } else { Num::Null },
                             pop: Some(intern(&pop)),
                             ms: if b.ok { Num::V(util::round(b.ms, 1)) } else { Num::Null },
+                            conn_ms: conn_ms(&b),
                             error: b.error.clone(),
                             ..Default::default()
                         },
@@ -652,6 +693,12 @@ impl Cdn {
                 h.result = Some(ok);
             }
         };
+        // 網頁檢查（3.8.1）：原本的開得起來才有得比；「一定換」、只能用 HTTP 的不比。
+        // 之前比過、網頁比較慢的先不用，換別的節點試
+        let web_base = base_ok.zip(orig).filter(|_| self.cfg.slower_fallback && !always && !http_mode);
+        let web_blocked = |ip: IpAddr| web_base.is_some() && self.state().web.blocked(name, ip, now_ms() / 1000);
+        let mut web_left = crate::webcheck::PER_PROBE;
+        let mut web_veto: Option<WebVeto> = None;
         let mut last_reason = "無可用台灣節點".to_string();
         let mut zone_fail: Option<ZoneFail> = None;
         // 這一次連不上或憑證不符的不同節點數（3.5.1 K2）
@@ -659,6 +706,15 @@ impl Cdn {
         // 本機通訊端的錯誤（3.5.1 L4：連接埠用完、緩衝不足…）：不是網站也不是節點的結論
         let mut local_err: Option<String> = None;
         for (idx, &ip) in candidates.iter().enumerate() {
+            if web_blocked(ip) {
+                web_veto.get_or_insert_with(|| WebVeto {
+                    ip,
+                    pop: None,
+                    status: None,
+                    text: "之前比過".into(),
+                });
+                continue;
+            }
             note(hinted_out, ip, false);
             let r = self.probe_site(ip, name, http_mode).await;
             if !r.ok {
@@ -745,6 +801,7 @@ impl Cdn {
                             Done {
                                 pop: Some(pop),
                                 ms: Some(r.ms),
+                                conn_ms: conn_ms(&r),
                                 status: Some(r.status),
                                 ip,
                                 ips: None,
@@ -781,6 +838,7 @@ impl Cdn {
                     Done {
                         pop: Some(pop),
                         ms: None,
+                        conn_ms: Num::Absent,
                         status: Some(r.status),
                         ip,
                         ips: None,
@@ -805,6 +863,7 @@ impl Cdn {
                         Done {
                             pop: Some(pop),
                             ms: None,
+                            conn_ms: Num::Absent,
                             status: Some(r.status),
                             ip,
                             ips: None,
@@ -854,6 +913,7 @@ impl Cdn {
                     Done {
                         pop: Some(pop),
                         ms: Some(r.ms),
+                        conn_ms: conn_ms(&r),
                         status: Some(r.status),
                         ip,
                         ips: None,
@@ -867,10 +927,22 @@ impl Cdn {
                     false,
                 ));
             }
+            // 連握手都比較慢的，上面那條規則會處理（連續兩次才退回），這裡不搶先
+            if let Some((b, o)) = web_base.filter(|_| chk.mark == SlowMark::Clear) {
+                if let Some(text) = self.pool_web_slow(name, (o, b), (ip, &r), prev_used.contains(&ip), &mut web_left).await {
+                    web_veto = Some(WebVeto {
+                        ip,
+                        pop: Some(pop),
+                        status: Some(r.status),
+                        text,
+                    });
+                    continue;
+                }
+            }
             // 其餘候選也逐一確認：回給用戶端的每個 IP 都要驗證過（Cloudflare 有些網站只能用特定 IP）
             let mut ips = vec![ip];
             if !octet {
-                for &ip2 in &candidates[idx + 1..] {
+                for &ip2 in candidates[idx + 1..].iter().filter(|x| !web_blocked(**x)) {
                     let ok = self.passes(provider, name, http_mode, ip2, base_ok, base_https.as_ref()).await;
                     note(hinted_out, ip2, ok);
                     if ok && self.state().pools.usable(provider, ip2) {
@@ -888,7 +960,7 @@ impl Cdn {
                     if ips.len() >= want || extra >= 4 {
                         break;
                     }
-                    if pop_of(ip2) != my_pop {
+                    if pop_of(ip2) != my_pop || web_blocked(ip2) {
                         continue;
                     }
                     extra += 1;
@@ -908,6 +980,7 @@ impl Cdn {
                 Done {
                     pop: Some(pop),
                     ms: Some(r.ms),
+                    conn_ms: conn_ms(&r),
                     status: Some(r.status),
                     ip,
                     ips: Some(ips),
@@ -919,6 +992,36 @@ impl Cdn {
                     returned: chk.returned,
                 },
                 true,
+            ));
+        }
+        // 有能用的節點，但網頁都比原本慢（3.8.1）：暫時用原本的答案，到最早可以再試的那一個為止。節點沒有壞，不加失敗次數
+        if let Some(w) = web_veto {
+            let sec = now_ms() / 1000;
+            let until = {
+                let st = self.state();
+                candidates.iter().map(|ip| st.web.until(name, *ip, sec)).filter(|u| *u > 0).min()
+            };
+            return Some(self.done(
+                name,
+                provider,
+                family,
+                false,
+                prev_fails,
+                Done {
+                    pop: w.pop,
+                    ms: None,
+                    conn_ms: Num::Absent,
+                    status: w.status,
+                    ip: w.ip,
+                    ips: None,
+                    tried: None,
+                    http: None,
+                    reason: Some(format!("節點連得到，但網頁比原本慢（{}），暫時用原本的答案", w.text)),
+                    retry_at: Some(until.map_or(0, |u| u * 1000).max(now_ms() + self.slower_retest_ms())),
+                    slow: SlowMark::Web,
+                    returned: false,
+                },
+                false,
             ));
         }
         // 一個都沒通過，而且連不上（或憑證不符）的不同節點有 3 個以上：這個網站的問題（例如只接受業者專用的 IP），
@@ -960,6 +1063,7 @@ impl Cdn {
                 Done {
                     pop: z.pop,
                     ms: None,
+                    conn_ms: Num::Absent,
                     status: z.status,
                     ip: z.ip,
                     ips: None,
@@ -985,6 +1089,7 @@ impl Cdn {
                 Done {
                     pop: None,
                     ms: None,
+                    conn_ms: Num::Absent,
                     status: None,
                     ip: failed_nodes[0],
                     ips: None,
@@ -1101,6 +1206,39 @@ impl Cdn {
         }
     }
 
+    /// 固定節點池的網頁檢查（3.8.1）：驗證時兩邊各連過一次，看起來慢才重量（名額、門檻同 [`Cdn::web_slow`]）。
+    /// 台灣的節點要有靜態檔才判得出來；驗證只讀首頁前 4 KB，找不到時才多讀一次
+    async fn pool_web_slow(
+        &self,
+        name: &str,
+        (orig_ip, base): (IpAddr, &ProbeResult),
+        (ip, r): (IpAddr, &ProbeResult),
+        serving: bool,
+        left: &mut u32,
+    ) -> Option<String> {
+        use crate::webcheck::{static_path, Check, Shot};
+        let taiwan = r.timing.connect_ms < self.tw_far_ms();
+        Check::new(Shot::from(base), Shot::from(r), taiwan, true).next()?;
+        // 這一次已經量過幾個、都比較慢：剩下的不再量，也不當成通過
+        if *left == 0 {
+            return Some("前面的節點也一樣".into());
+        }
+        if !self.with_state(|st| st.web.room(self.cfg.lite, now_ms() / 1000)) {
+            return None;
+        }
+        let mut file = static_path(name, &base.body);
+        if file.is_none() && (200..300).contains(&base.status) {
+            let b = self.net.https_probe(orig_ip, name, "/", crate::ecs::ecs_opts(true)).await;
+            self.with_state(|st| st.web.spend(u64::from(b.bytes), now_ms() / 1000));
+            file = static_path(name, &b.body);
+        }
+        if taiwan && file.is_none() {
+            return None;
+        }
+        self.web_slow(name, (orig_ip, base), (ip, Shot::from(r)), taiwan, file, serving, left)
+            .await
+    }
+
     /// 台灣節點的握手時間是不是比原本的慢（3.5.0 F9，E7 第二版）。
     ///
     /// 只處理 IPv4、非最近節點型、不是手動「一定換」、不是只能用 HTTP 驗證的網站（沒有握手）、原本的 IP 探測成功、
@@ -1164,7 +1302,7 @@ impl Cdn {
             SlowMark::Fallback { .. } => ("slower", 0),
             SlowMark::First { .. } => ("slow1", gap),
             SlowMark::Keep => ("slow1", gap.saturating_sub(age.unwrap_or(0))),
-            SlowMark::Clear => ("ok", 0),
+            SlowMark::Clear | SlowMark::Web => ("ok", 0),
         };
         SlowCheck {
             mark,
@@ -1236,7 +1374,7 @@ impl Cdn {
     #[allow(clippy::too_many_arguments)]
     fn done(&self, name: &str, provider: &str, family: u8, ok: bool, prev_fails: u32, d: Done, full: bool) -> &'static str {
         // 比原本慢（3.5.0 E7／F9）：節點沒有壞，失敗次數不加
-        let fallback = matches!(d.slow, SlowMark::Fallback { .. });
+        let fallback = matches!(d.slow, SlowMark::Fallback { .. } | SlowMark::Web);
         let returned = ok && d.returned;
         let fails = if ok {
             0
@@ -1274,6 +1412,7 @@ impl Cdn {
                     }
                     if let Some(m) = d.ms {
                         v.ms = Num::V(util::round(m, 1));
+                        v.conn_ms = d.conn_ms;
                     }
                     if let Some(s) = d.status {
                         v.status = Num::V(s as f64);
@@ -1307,6 +1446,8 @@ impl Cdn {
                     "↷ {name} IPv{family} 重驗握手還是比原本慢（{tw} 對 {og} 毫秒）：繼續用原本的答案，{minutes} 分鐘後有人查再重驗"
                 ),
             }
+        } else if d.slow == SlowMark::Web {
+            info!("↷ {name} IPv{family} {}", d.reason.as_deref().unwrap_or(""));
         } else if ok {
             let note = match d.slow {
                 SlowMark::First { tw, og } => {

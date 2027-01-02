@@ -352,6 +352,9 @@ pub struct Verdict {
     pub pop: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
     pub ms: Num,
+    /// 連線延遲（3.8.1；`ms` 是整頁的時間）。舊資料沒有
+    #[serde(default, skip_serializing_if = "Num::is_absent")]
+    pub conn_ms: Num,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
     pub status: Num,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_ip")]
@@ -398,6 +401,9 @@ pub struct Base {
     pub pop: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Num::is_absent")]
     pub ms: Num,
+    /// 連線延遲（3.8.1；`ms` 是整頁的時間）。舊資料沒有
+    #[serde(default, skip_serializing_if = "Num::is_absent")]
+    pub conn_ms: Num,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_string")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_u64")]
