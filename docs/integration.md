@@ -1300,7 +1300,11 @@ rpcd 用 `uclient-fetch` 呼叫管理 API，碰到 4xx／5xx 不輸出回應的�
 
 ### `/api/linewatch?range=24h|7d|30d`
 
-後台用，rpcd 白名單要加這一個路徑。沒開時回 `{"enabled": false}`（HTTP 200）。畫面用共用儀表板的 `KuroshioDashboard.lineMount()` 就好（見「[網頁共用檔](#網頁共用檔自己的管理頁面要嵌入時)」），不用自己解析。公開的那一份在 DoH 埠的 `/api/public/line`。
+後台用，rpcd 白名單要加這一個路徑。沒開時回 `{"enabled": false}`（HTTP 200）。畫面用共用儀表板的 `KuroshioDashboard.lineMount()` 就好（見「[網頁共用檔](#網頁共用檔自己的管理頁面要嵌入時)」），不用自己解析。公開的那一份在 DoH 埠的 `/api/public/line`，欄位一樣，差別是沒達到 `site.minClients` 的網站不寫名稱與節點。
+
+`budget`：`dailyMB`、`totalBytesToday`（今天全部的流量）、`httpsBytesToday`、`extBytesToday`、`speedBytesToday`、`httpsToday`／`connsToday`（完整檢查、只確認連線的次數）、`saving`（`none`／`slow` 用到八成／`limit` 用完）與 `savingText`（給人看的說明）。
+
+地圖：`/api/dashboard` 與 `/api/public/stats` 多 `routes`（改走台灣與各鄰近國家的合計，見[規格 13 第 5.1 節](spec/13-v3.8.0.md)），當成 `KuroshioDashboard.routeMap()` 的第 7 個參數；沒有傳就跟以前一樣只有台灣。
 
 ### `/api/status` 的 `linewatch`
 
