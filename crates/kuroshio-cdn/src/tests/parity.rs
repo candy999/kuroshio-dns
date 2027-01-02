@@ -144,6 +144,7 @@ fn bg_json(t: &Task) -> Value {
         Task::Cross { name, from, orig } => json!(["cross", name, from, orig.to_string()]),
         Task::TryV6 { provider, ip } => json!(["tryV6", provider, ip.to_string()]),
         Task::Latency(ip) => json!(["latency", ip.to_string()]),
+        Task::FarLabel { provider, ip } => json!(["farLabel", provider, ip.to_string()]),
     }
 }
 
@@ -333,7 +334,13 @@ fn parity_rewrite_decisions() {
         );
         assert_eq!(r.cross_to, opt_str(&want["crossTo"]), "{sname}：跨 CDN");
         assert_eq!(r.gain_ms, want["gainMs"].as_f64(), "{sname}：省下的毫秒");
-        let bg: Vec<Value> = opt.take_tasks().iter().map(bg_json).collect();
+        // 3.8.0 多的「清單標成台灣的自己確認」2.x 沒有，不比
+        let bg: Vec<Value> = opt
+            .take_tasks()
+            .iter()
+            .filter(|t| !matches!(t, Task::FarLabel { .. }))
+            .map(bg_json)
+            .collect();
         assert_eq!(Value::Array(bg), sc["bg"], "{sname}：背景工作");
     }
 }

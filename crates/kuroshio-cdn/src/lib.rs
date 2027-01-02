@@ -14,6 +14,7 @@ pub mod cross;
 pub mod db;
 pub mod ecs;
 pub mod explain;
+pub mod farlabel;
 mod health;
 pub mod intake;
 pub mod jobs;

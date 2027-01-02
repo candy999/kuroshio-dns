@@ -70,6 +70,13 @@ impl V6Store {
         }
     }
 
+    /// 附帶的紀錄：別條線路量到的延遲不用（3.8.0）
+    pub fn forget_measured(&mut self) {
+        for n in self.providers.values_mut().flat_map(|m| m.values_mut()) {
+            n.ms = Num::Absent;
+        }
+    }
+
     pub fn from_json(b: &[u8], max: usize) -> anyhow::Result<V6Store> {
         let f: FileFmt = serde_json::from_slice(b)?;
         let mut s = V6Store::new(max);

@@ -909,6 +909,7 @@ impl Cdn {
         let s = match self.alias_plan(&st.pools, st.db.get(name), provider, family, &recs, now) {
             AliasPlan::NotMine => return,
             AliasPlan::AlreadyTw => {
+                tasks.extend(self.far_label_task(st, provider, &recs));
                 res.tags.push(format!("{label}:已是台灣"));
                 return;
             }

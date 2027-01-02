@@ -820,7 +820,7 @@ impl Cdn {
     }
 
     /// 多慢就不像在台灣（毫秒）：`cdn.cross.minOrigMs`；線路本來就慢的，照這條線到台灣節點池最快的往上加
-    fn tw_far_ms(&self) -> f64 {
+    pub(crate) fn tw_far_ms(&self) -> f64 {
         let far = self.cfg.cross.min_orig_ms;
         let st = self.state();
         let tw = crate::providers::PROVIDERS

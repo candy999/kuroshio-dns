@@ -2,6 +2,7 @@
 
 use super::selftest::setup;
 use super::*;
+use crate::cdn::Task;
 use crate::db::Policy;
 use crate::explain::Context;
 use crate::util::now_ms;
@@ -163,7 +164,8 @@ fn explain_expired_slower_with_taiwan_answer_is_already_tw() {
     let r = c.apply(&mut m, name, 1);
     assert!(r.tags.iter().any(|t| t.contains("已是台灣")), "{:?}", r.tags);
     assert!(r.ttl_cap.is_none(), "沒有縮短 TTL");
-    assert!(c.take_tasks().is_empty(), "沒有排驗證");
+    let t = c.take_tasks();
+    assert!(t.iter().all(|t| matches!(t, Task::FarLabel { .. })), "沒有排驗證：{t:?}");
     assert_eq!(decision(&c, name), "already-tw");
     // 舊資料沒有這家的 IP：才用存著的基準 POP
     c.with_state(|st| {

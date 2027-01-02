@@ -113,6 +113,17 @@ async fn probe_node(net: &dyn crate::net::Net, prov: &providers::Provider, ip: I
     (status, pop, lat.ms, reason)
 }
 
+/// 這個位址現在由哪個機房回答；問不到是空的（3.8.0，`farlabel.rs`）
+pub(crate) async fn pop_now(net: &dyn crate::net::Net, prov: &providers::Provider, ip: IpAddr) -> String {
+    let Some((host, path)) = prov.probe else { return String::new() };
+    let r = net.http_probe(ip, host, path, Duration::from_millis(3000)).await;
+    if r.ok {
+        prov.pop(&r.headers, &r.body)
+    } else {
+        String::new()
+    }
+}
+
 struct HResult {
     ip: IpAddr,
     status: HStatus,

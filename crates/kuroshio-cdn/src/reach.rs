@@ -964,6 +964,7 @@ impl Cdn {
             st.line.wan_changed();
             st.nodes.wan_changed();
             st.watch.clear();
+            st.far.clear(&mut st.pools);
             st.lw.wan_changed();
             self.any_alert.store(false, std::sync::atomic::Ordering::Relaxed);
             self.sync_down(st);

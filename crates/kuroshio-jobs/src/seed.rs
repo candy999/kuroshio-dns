@@ -56,6 +56,34 @@ fn v6_empty(d: &Value) -> bool {
             .unwrap_or(false)
 }
 
+/// 附帶的節點只留位址與機房：延遲、速度、分數是別條線路量到的，這台要自己量（3.8.0）。
+/// 跟 `kuroshio-cdn` 的 `PoolsFile::forget_measured` 同一件事（那邊是主程式自己帶入時用）
+fn pools_unmeasured(d: &mut Value, _now: u64) {
+    let Some(providers) = d.get_mut("providers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for p in providers.values_mut() {
+        for k in ["v4", "v6"] {
+            for n in p.get_mut(k).and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(o) = n.as_object_mut() {
+                    o.retain(|k, _| matches!(k.as_str(), "ip" | "pop" | "permanent"));
+                }
+            }
+        }
+    }
+}
+
+fn v6_unmeasured(d: &mut Value, _now: u64) {
+    let Some(providers) = d.get_mut("providers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for n in providers.values_mut().filter_map(Value::as_object_mut).flat_map(|p| p.values_mut()) {
+        if let Some(o) = n.as_object_mut() {
+            o.remove("ms");
+        }
+    }
+}
+
 /// 2.x 的 `SEEDS`（3.5.0 起不帶上游評測結果：那是別條線路上的結果，第一次啟動改用預設名單的 A 級，
 /// 見 [`initial_upstreams`]；3.8.0 起不帶網站的驗證紀錄：一定會過期，而且都要重新驗證才能用。
 /// 改成附帶節點庫 `cdn-nodes.bin`，唯讀、不寫進 state，見 `kuroshio-cdn` 的 `nodelib.rs`）
@@ -65,7 +93,7 @@ pub const SEEDS: [SeedSpec; 2] = [
         state: "cdn/pools.json",
         label: "台灣節點池",
         empty: pools_empty,
-        transform: None,
+        transform: Some(pools_unmeasured),
         present: &[],
     },
     SeedSpec {
@@ -73,7 +101,7 @@ pub const SEEDS: [SeedSpec; 2] = [
         state: "cdn/v6-nodes.json",
         label: "永久 IPv6 節點",
         empty: v6_empty,
-        transform: None,
+        transform: Some(v6_unmeasured),
         present: &[],
     },
 ];

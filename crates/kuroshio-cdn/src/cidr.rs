@@ -3,19 +3,27 @@
 
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CidrSet {
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
     sorted: bool,
 }
 
+/// 空的集合就是排好的，可以直接查
+impl Default for CidrSet {
+    fn default() -> CidrSet {
+        CidrSet {
+            v4: Vec::new(),
+            v6: Vec::new(),
+            sorted: true,
+        }
+    }
+}
+
 impl CidrSet {
     pub fn new() -> CidrSet {
-        CidrSet {
-            sorted: true,
-            ..Default::default()
-        }
+        CidrSet::default()
     }
 
     /// 加一筆（`a.b.c.d/len`、單一 IP、v6 同理）；註解、空行、格式錯誤回 false

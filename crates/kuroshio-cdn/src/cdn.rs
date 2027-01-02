@@ -183,6 +183,8 @@ pub enum Task {
     TryV6 { provider: String, ip: IpAddr },
     /// 先測個延遲（下次查詢時就有數字可比）
     Latency(IpAddr),
+    /// 網段清單標成台灣的，這台量起來真的在台灣嗎（3.8.0，`farlabel.rs`）
+    FarLabel { provider: String, ip: IpAddr },
 }
 
 pub struct State {
@@ -193,6 +195,8 @@ pub struct State {
     pub nodes: crate::nodes::Nodes,
     /// 網頁回應檢查的名額與否決紀錄（3.8.0，`webcheck.rs`）
     pub web: crate::webcheck::WebCheck,
+    /// 清單標成台灣、這台量到不在台灣的網段（3.8.0，`farlabel.rs`）
+    pub far: crate::farlabel::FarLabels,
     /// 正在用的節點還連得上嗎（3.7.0，`watch.rs`）
     pub watch: crate::watch::Watch,
     /// 線路與服務觀測（3.8.0，`linewatch.rs`）
@@ -240,7 +244,7 @@ impl DerefMut for StateGuard<'_> {
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         if self.mutated && !self.g.classifier.same_as(&self.g.pools) {
-            let c = Arc::new(self.g.pools.classifier());
+            let c = Arc::new(self.g.pools.classifier(Some(&self.g.classifier)));
             self.g.classifier = c.clone();
             *self.cdn.classifier.write().unwrap_or_else(|e| e.into_inner()) = c;
             // 先換內容、再加版本號（讀的那邊順序相反）：不會有人把舊內容記成新版本
@@ -509,10 +513,11 @@ impl Cdn {
             })
             .unwrap_or_else(|| V6Store::new(c.v6_max));
         if v6.is_empty() {
-            if let Some(s) = seed("v6-nodes.json")
+            if let Some(mut s) = seed("v6-nodes.json")
                 .and_then(|b| V6Store::from_json(&b, c.v6_max).ok())
                 .filter(|s| !s.is_empty())
             {
+                s.forget_measured();
                 v6 = s;
                 v6.dirty = true;
                 used.push("永久 IPv6 節點");
@@ -532,6 +537,8 @@ impl Cdn {
                 .and_then(|b| serde_json::from_slice::<PoolsFile>(&b).ok())
                 .filter(|p| !p.is_empty())
             {
+                let mut s = s;
+                s.forget_measured();
                 pf = Some(s);
                 pools_seeded = true;
                 used.push("台灣節點池");
@@ -613,7 +620,7 @@ impl Cdn {
             .then(|| crate::nodelib::NodeLib::open(&paths.seed_dir.join(crate::nodelib::FILE)))
             .flatten();
 
-        let classifier = Arc::new(pools.classifier());
+        let classifier = Arc::new(pools.classifier(None));
         let mut line = crate::reach::Line::default();
         line.recompute_reach(&pools, now_ms());
         pools.reach_dirty = false;
@@ -643,6 +650,7 @@ impl Cdn {
                 v6,
                 nodes,
                 web,
+                far: Default::default(),
                 watch: crate::watch::Watch::new(c.watch && c.enabled, c.lite),
                 lw: crate::linewatch::LineWatch::new(&c.linewatch, c.lite, c.trial_ttl),
                 stats: Stats::default(),
@@ -1947,6 +1955,20 @@ impl Cdn {
                     g.0.bg_count(Kind::Latency, true);
                 });
             }
+            // 跟延遲量測共用名額
+            Task::FarLabel { provider, ip } => {
+                if bg.latency >= LATENCY_MAX {
+                    bg.deferred += 1;
+                    return;
+                }
+                bg.latency += 1;
+                rt.spawn(async move {
+                    let g = BgSlot(me, Kind::Latency, String::new());
+                    g.0.bg_count(Kind::Latency, false);
+                    g.0.far_label_check(&provider, ip).await;
+                    g.0.bg_count(Kind::Latency, true);
+                });
+            }
         }
     }
 
@@ -2371,6 +2393,7 @@ impl Cdn {
         let now = now_ms();
         // 3.5.1 L3：相容性紀錄（ip-zone）的「不服務」7 天沒有新的就消退（每小時一次，跟複驗一起）
         self.with_state(|st| st.pools.decay_zone(now));
+        self.schedule_all(self.far_label_recheck(now));
         let (tasks, sampled) = self.recheck_tasks(now);
         let n = tasks.len();
         if n > 0 {

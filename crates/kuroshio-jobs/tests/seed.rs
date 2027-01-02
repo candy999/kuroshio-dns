@@ -267,3 +267,32 @@ fn repository_lists_give_encrypted_initial_upstreams() {
     assert_eq!(ops.len(), n, "{v:#}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 3.8.0：附帶的節點只帶位址與機房，別條線路量到的延遲、速度、分數不帶進來
+#[test]
+fn seeds_carry_no_measurements() {
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/seed");
+    let state = tmp("unmeasured");
+    apply_seeds(&state, &seed);
+    let pools = read(&state.join("cdn/pools.json"));
+    let mut n = 0;
+    for p in pools["providers"].as_object().unwrap().values() {
+        for x in ["v4", "v6"].iter().filter_map(|k| p[*k].as_array()).flatten() {
+            n += 1;
+            assert!(x["ip"].is_string() && x["pop"].is_string(), "{x}");
+            assert!(
+                x.as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|k| ["ip", "pop", "permanent"].contains(&k.as_str())),
+                "{x}"
+            );
+        }
+    }
+    assert!(n > 20, "{n}");
+    let v6 = read(&state.join("cdn/v6-nodes.json"));
+    for p in v6["providers"].as_object().unwrap().values() {
+        assert!(p.as_object().unwrap().values().all(|x| x.get("ms").is_none()));
+    }
+    let _ = std::fs::remove_dir_all(&state);
+}

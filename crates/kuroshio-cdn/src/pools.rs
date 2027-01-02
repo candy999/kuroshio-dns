@@ -130,6 +130,15 @@ impl NodeSample {
 }
 
 impl PoolNode {
+    /// 附帶資料裡的節點：只留位址與機房，別條線路量到的數字不用（3.8.0）
+    fn forget_measured(&mut self) {
+        *self = PoolNode {
+            pop: self.pop.take(),
+            permanent: self.permanent,
+            ..PoolNode::new(self.ip)
+        };
+    }
+
     pub fn new(ip: IpAddr) -> PoolNode {
         PoolNode {
             ip,
@@ -451,6 +460,13 @@ pub struct PoolsFile {
 }
 
 impl PoolsFile {
+    /// 第一次啟動帶入附帶的節點池：別條線路量到的延遲、速度、分數都拿掉，等這台自己的健檢（啟動後 20 秒）量（3.8.0）
+    pub fn forget_measured(&mut self) {
+        for p in self.providers.values_mut() {
+            p.v4.iter_mut().chain(p.v6.iter_mut()).flatten().for_each(PoolNode::forget_measured);
+        }
+    }
+
     /// 2.x 的種子判斷：有任何一家有 v4 節點才算有資料
     pub fn is_empty(&self) -> bool {
         !self
@@ -473,6 +489,8 @@ pub struct ProviderPools {
     pub pool4: Vec<PoolNode>,
     pub pool6: Vec<PoolNode>,
     pub tw48: Arc<CidrSet>,
+    /// 清單標成台灣（或沒有回應）、這台量到其實不在台灣的網段（3.8.0，`farlabel.rs`）；平常是空的
+    pub far: Arc<CidrSet>,
     /// 最近節點型（Fastly）：每個 POP 的所有 /24（每日工作掃出來）
     pub prefixes: IndexMap<String, Vec<u32>>,
     /// 哪些位址現在不能用、誰標的、標過幾次（3.7.2 合成一份）
@@ -497,16 +515,20 @@ impl ProviderPools {
             }
             // 沒有台灣 POP 的 CDN：舊掃描的「TW」是誤判，一律當成國外
             if self.tw.contains(ip) {
-                return Some(if nearest { Cls::Global } else { Cls::Tw });
+                return Some(if nearest || self.far.contains(ip) { Cls::Global } else { Cls::Tw });
             }
             if self.dead.contains(ip) {
-                return Some(Cls::Dead);
+                return Some(if self.far.contains(ip) { Cls::Global } else { Cls::Dead });
             }
             if self.range4.contains(ip) {
                 return Some(Cls::Unknown);
             }
         } else if self.range6.contains(ip) {
-            return Some(if self.tw48.contains(ip) { Cls::Tw } else { Cls::Global });
+            return Some(if self.tw48.contains(ip) && !self.far.contains(ip) {
+                Cls::Tw
+            } else {
+                Cls::Global
+            });
         }
         None
     }
@@ -523,12 +545,16 @@ impl ProviderPools {
 
     /// 範圍與分類是不是同一份（比指標）
     fn same_ranges(&self, o: &ProviderPools) -> bool {
+        self.same_lists(o) && Arc::ptr_eq(&self.tw48, &o.tw48) && Arc::ptr_eq(&self.far, &o.far)
+    }
+
+    /// 官方範圍與掃描清單是不是同一份（不比 `tw48`、`far`：它們都在官方範圍裡，不影響聯集）
+    fn same_lists(&self, o: &ProviderPools) -> bool {
         Arc::ptr_eq(&self.range4, &o.range4)
             && Arc::ptr_eq(&self.range6, &o.range6)
             && Arc::ptr_eq(&self.tw, &o.tw)
             && Arc::ptr_eq(&self.global, &o.global)
             && Arc::ptr_eq(&self.dead, &o.dead)
-            && Arc::ptr_eq(&self.tw48, &o.tw48)
     }
     pub fn pool(&self, family: u8) -> &Vec<PoolNode> {
         if family == 6 {
@@ -559,7 +585,7 @@ pub(crate) fn unmap(ip: IpAddr) -> IpAddr {
 #[derive(Debug, Default)]
 pub struct Classifier {
     /// 所有 CDN 的範圍聯集（先用它篩掉不是 CDN 的 IP）
-    any: CidrSet,
+    any: Arc<CidrSet>,
     /// （CDN，是不是最近節點型，範圍與分類——只有這幾個欄位有內容）
     list: Vec<(&'static str, bool, ProviderPools)>,
 }
@@ -577,12 +603,16 @@ impl Classifier {
 
     /// 跟 `pools` 目前的範圍是不是同一份（CDN 的數量、順序、每個集合的指標都一樣）
     pub fn same_as(&self, pools: &Pools) -> bool {
+        self.matches(pools, ProviderPools::same_ranges)
+    }
+
+    fn matches(&self, pools: &Pools, same: fn(&ProviderPools, &ProviderPools) -> bool) -> bool {
         self.list.len() == pools.p.len()
             && self
                 .list
                 .iter()
                 .zip(&pools.p)
-                .all(|((name, _, a), (n2, b))| name == n2 && a.same_ranges(b))
+                .all(|((name, _, a), (n2, b))| name == n2 && same(a, b))
     }
 }
 
@@ -1417,16 +1447,23 @@ impl Pools {
     }
 
     /// 目前範圍與分類的唯讀快照（共用同一份 `CidrSet`，只複製指標）
-    pub fn classifier(&self) -> Classifier {
+    /// `prev` 的聯集還能用就沿用（只有 `tw48`、`far` 變了時，不必重新合併幾萬個網段）
+    pub fn classifier(&self, prev: Option<&Classifier>) -> Classifier {
         // 所有 CDN 的範圍合成一個集合：不在裡面的 IP（絕大多數）查一次就知道不是 CDN
-        let mut any = CidrSet::new();
-        for d in self.p.values() {
-            for s in [&d.range4, &d.range6, &d.tw, &d.global, &d.dead] {
-                any.extend_from(s);
+        let any = match prev.filter(|c| c.matches(self, ProviderPools::same_lists)) {
+            Some(c) => c.any.clone(),
+            None => {
+                let mut any = CidrSet::new();
+                for d in self.p.values() {
+                    for s in [&d.range4, &d.range6, &d.tw, &d.global, &d.dead] {
+                        any.extend_from(s);
+                    }
+                }
+                Arc::new(any.done())
             }
-        }
+        };
         Classifier {
-            any: any.done(),
+            any,
             list: self
                 .p
                 .iter()
@@ -1441,6 +1478,7 @@ impl Pools {
                             global: d.global.clone(),
                             dead: d.dead.clone(),
                             tw48: d.tw48.clone(),
+                            far: d.far.clone(),
                             ..Default::default()
                         },
                     )
